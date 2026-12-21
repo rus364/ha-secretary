@@ -481,6 +481,31 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(done.task_id, hit.task_id)
         self.assertEqual(len(store.data["items"]), 1)
 
+    async def test_store_save_and_readback_sanitize_errors_and_allow_cancellation(self):
+        e = self.providers["home"]
+        data = await task_data.load(self.hass, e)
+        store = self.stores[e.entry_id]
+        for method in ("async_save", "async_load"):
+            with self.subTest(method=method), patch.object(store, method) as operation:
+                operation.side_effect = OSError("private")
+                with self.assertRaisesRegex(Problem, "^unavailable$") as error:
+                    await task_data.save(self.hass, e, data)
+                self.assertTrue(error.exception.__suppress_context__)
+                operation.side_effect = asyncio.CancelledError
+                with self.assertRaises(asyncio.CancelledError):
+                    await task_data.save(self.hass, e, data)
+
+    async def test_failed_receipt_readback_blocks_until_reconciled(self):
+        _, target = await self.lists()
+        await self.propose(target, action="create", title="New")
+        store = task_data.store(self.hass, self.providers["one"])
+        with patch.object(store, "async_load", side_effect=[None, OSError("private")]):
+            await self.tap("Approve")
+        self.assertTrue(self.book.data["pending"][0]["uncertain"])
+        await self.tap("Check result")
+        self.assertFalse(self.book.data["pending"])
+        self.assertEqual(len(self.google.writes), 1)
+
     async def test_local_missing_receipt_stays_blocked_after_restart(self):
         target, = await self.lists("home", "local")
         key = await self.propose(target, action="create", title="Unconfirmed")
@@ -577,6 +602,31 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
         ):
             await todo.async_setup_entry(self.hass, self.service, entities.extend)
         return entities, timer.call_args.args[2]
+
+    @unittest.skipUnless(find_spec("homeassistant"), "Requires Home Assistant Core")
+    async def test_dashboard_local_store_failure_and_recovery(self):
+        from homeassistant.exceptions import HomeAssistantError
+
+        self.service.options["accounts"]["one"]["local_tasks"] = True
+        entities, refresh = await self.dashboard("one", "two")
+        target, = await self.lists("one", "local")
+        await self.propose(target, action="create", title="Local")
+        await self.tap("Approve")
+        await refresh()
+        local, _, first, _, second = entities
+        self.assertEqual(local.todo_items[0].summary, "Local")
+        store = self.stores[self.providers["one"].entry_id]
+        for error in (OSError, HomeAssistantError):
+            self.google.row["title"] += " updated"
+            self.other_google.row["title"] += " updated"
+            with patch.object(store, "async_load", side_effect=error("private")):
+                await refresh()
+            self.assertFalse(local.available)
+            self.assertIsNone(local.todo_items)
+            self.assertEqual(first.todo_items[-1].summary, self.google.row["title"])
+            self.assertEqual(second.todo_items[-1].summary, self.other_google.row["title"])
+            await refresh()
+            self.assertEqual(local.todo_items[0].summary, "Local")
 
     @unittest.skipUnless(find_spec("homeassistant"), "Requires Home Assistant Core")
     async def test_dashboard_timeout_does_not_starve_later_lists_or_accounts(self):

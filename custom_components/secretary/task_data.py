@@ -184,7 +184,10 @@ def store(hass, entry):
 
 
 async def load(hass, entry) -> dict:
-    data = await store(hass, entry).async_load()
+    try:
+        data = await store(hass, entry).async_load()
+    except Exception:
+        raise Problem("unavailable") from None
     proof = {"identity": entry.unique_id, "binding": entry.data["binding"]}
     if data is None:
         return {**proof, "items": {}, "receipts": {}}
@@ -199,6 +202,9 @@ async def load(hass, entry) -> dict:
 
 
 async def save(hass, entry, data) -> None:
-    await store(hass, entry).async_save(data)
+    try:
+        await store(hass, entry).async_save(data)
+    except Exception:
+        raise Problem("unavailable") from None
     if await load(hass, entry) != data:
         raise Problem("unavailable")

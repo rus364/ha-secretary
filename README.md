@@ -42,7 +42,11 @@ Use `/secretary` in the selected chat to open pending requests, enabled views an
 
 ### Reload or remove
 
-Use the Secretary entry menu in **Devices & services** to **Reload** after troubleshooting. Preferences survive reloads and restarts. Before deleting the service, check uncertain outcomes with the provider. **Delete** removes all connected account entries, local preferences and the approval store, including unresolved attempts. Telegram bot settings and provider accounts are unaffected. To start over, add the integration again.
+Use the Secretary entry menu in **Devices & services** to **Reload** after troubleshooting. Preferences survive reloads and restarts.
+
+**Before you disconnect an account or delete Secretary**, copy any local tasks you want to keep and check [uncertain outcomes](docs/tasks.md#safety-and-recovery) with the provider. Changing identities requires deleting the old connection. Deleting a connection permanently erases its local tasks and write receipts. Deleting the service erases them for all accounts. Remote task lists stay intact.
+
+**Delete** on the service also removes all connected account entries, local preferences and the approval store, including unresolved attempts. Telegram bot settings and provider accounts are unaffected. To start over, add the integration again.
 
 ## Integration boundaries
 
