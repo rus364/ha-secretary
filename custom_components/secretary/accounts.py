@@ -9,8 +9,10 @@ from typing import Any
 
 from .planner import DOMAIN, Problem
 from .providers import (
+    EMAIL,
     OPERATIONS,
     available,
+    organizer_key,
     permissions,
     validate_session,
 )
@@ -95,6 +97,7 @@ class Connection:
         self.calendar_settings = None
         self.retry_at = 0.0
         self.on_calendar_reset = None
+        self.calendar_organizer = None
         self.status = "unchecked"
         self.granted = ()
         self._card_failed = False
@@ -186,6 +189,7 @@ class Connection:
     ) -> tuple[list[str], str | None]:
         """Probe even an unexpired token. Never propagate provider response text."""
         async with self.lock:
+            organizer = None
             try:
                 email = await self._verify(hass, entry)
                 service = self._current(hass, entry)
@@ -210,6 +214,15 @@ class Connection:
                 self.status = (
                     "ready" if len(allowed) == len(entry.data["operations"]) else "partial"
                 )
+                if (
+                    entry.data["provider"] == "yandex" and "calendar_read" in allowed
+                    and EMAIL in entry.data["token"]["scope"].split()
+                ):
+                    try:
+                        organizer = organizer_key(entry.data["binding"], email)
+                    except Problem:
+                        # Only new invitations require a usable default address.
+                        pass
                 return allowed, email
             except asyncio.CancelledError:
                 self.granted = ()
@@ -229,6 +242,8 @@ class Connection:
                 self.invalidate_events()
                 self.status = "unavailable"
                 raise Problem("unavailable") from None
+            finally:
+                self.calendar_organizer = organizer
 
 
 def connection(hass, name: str):
@@ -308,7 +323,7 @@ async def async_check_local_tasks(hass, name, user_id, *, proposal: bool) -> Non
     )
 
 
-def calendar_review_available(hass, settings, name: str) -> bool:
+def calendar_review_available(hass, settings, name: str, *, recovery=False) -> bool:
     """Filter stored meeting summaries without fetching credentials or contacting providers."""
     try:
         service, entry = connection(hass, name)
@@ -321,11 +336,17 @@ def calendar_review_available(hass, settings, name: str) -> bool:
         and runtime.meetings is not None
         and isinstance(token, Mapping) and isinstance(token.get("scope"), str)
         and "calendar_read" in permissions(entry.data, None)
-        and (runtime.status == "unchecked" or "calendar_read" in runtime.granted)
+        and not runtime._invalid
+        and (
+            runtime.status == "unchecked" or "calendar_read" in runtime.granted
+            # A failed probe clears grants. Only a redacted status check can
+            # proceed until read authorization succeeds again.
+            or (recovery and runtime.status == "unavailable")
+        )
     )
 
 
-def calendar_review_guard(hass, name: str, calendar: str):
+def calendar_review_guard(hass, name: str, calendar: str, *, create=False):
     """Detect invalidation between a live meeting refresh and Telegram delivery."""
     _, entry = connection(hass, name)
     runtime = entry.runtime_data
@@ -335,6 +356,7 @@ def calendar_review_guard(hass, name: str, calendar: str):
         raise Problem("no_access")
     scope = token["scope"]
     granted = runtime.granted
+    organizer = runtime.calendar_organizer
     cache = runtime.calendar_cache
     projection = runtime.calendar_roles.get(calendar)
 
@@ -343,6 +365,7 @@ def calendar_review_guard(hass, name: str, calendar: str):
             getattr(entry, "runtime_data", None) is runtime and entry.data is data
             and data.get("token") is token and token.get("scope") == scope
             and runtime.granted == granted
+            and (not create or runtime.calendar_organizer == organizer)
             and runtime.calendar_cache is cache and runtime.calendar_roles.get(calendar) is projection
         )
 

@@ -30,6 +30,9 @@ class TranslationTest(unittest.TestCase):
         ru = json.loads((translations / "ru.json").read_text(encoding="utf-8"))
         self.assertEqual(source, en)
         self.assertEqual(placeholders(en), placeholders(ru))
+        for forms in (en, ru):
+            self.assertIn("login:email", forms["config"]["step"]["yandex"]["description"])
+            self.assertIn("login:email", forms["options"]["step"]["status"]["description"])
         self.assertIn("Configure", en["options"]["abort"]["options_changed"])
         self.assertIn("Настроить", ru["options"]["abort"]["options_changed"])
         for name, values in (

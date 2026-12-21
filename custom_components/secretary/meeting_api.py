@@ -132,21 +132,25 @@ async def _yandex(get, url, params, row, calendar):
     relation = row.get("relation_type")
     if relation not in api.YANDEX_PARTICIPANT_ROLES:
         raise Problem("denied")
+    organizer = _email(row["organizer"])
     guests = []
     async for _, items, _ in api._pages(get, False, url + "/participants", params):
         for item in items:
             api._complete(item)
             if item.get("participation_type") == "ORGANIZER":
-                if _email(item) != _email(row["organizer"]):
+                if _email(item) != organizer:
                     raise Problem("partial")
-            elif item.get("participation_type") != "ATTENDEE":
+            elif (
+                item.get("participation_type") != "ATTENDEE"
+                or _email(item) == organizer
+            ):
                 raise Problem("partial")
             guests.append(item)
     guests.sort(key=_email)
     mine = {}
     if relation == "ATTENDEE":
         mine = await get(url + "/participants/me", params=params)
-        if mine.get("participation_type") != "ATTENDEE":
+        if mine.get("participation_type") != "ATTENDEE" or _email(mine) == organizer:
             raise Problem("denied")
         matches = [a for a in guests if _email(a) == _email(mine)]
         if len(matches) != 1 or matches[0].get("decision") != mine.get("decision"):

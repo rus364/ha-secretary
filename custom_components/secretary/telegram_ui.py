@@ -117,9 +117,10 @@ class Menu:
             name = self.label(p.feature)
             if request.uncertain:
                 name = self.label("check")
-            lines.append(
-                f"{i}. {name} · {quoted(p.account[:24])} · {quoted(self.action(p)[:32])}"
-            )
+            line = f"{i}. {name}"
+            if not (request.uncertain and p.meeting):
+                line += f" · {quoted(p.account[:24])} · {quoted(self.action(p)[:32])}"
+            lines.append(line)
             rows.append(f"{i}. {name}:{VIEW}{request.id}")
         rows.append(self.button("secretary"))
         screen = Screen("\n".join(lines), rows)
@@ -188,7 +189,9 @@ class Menu:
                 elif key in ("scheduled", "deadline") and not value:
                     value = self.label("task_no_date")
             if p.meeting:
-                if key == "action":
+                if key == "revision" and p.action == "create":
+                    value = "new"  # The organizer proof stays private.
+                elif key == "action":
                     value = self.action(p)
                 elif key == "source":
                     key = "meeting_source"

@@ -106,15 +106,19 @@ class Reviews:
         """Return only the authenticated proposer's decision on this connection."""
         async with self._lock:
             users = await self._channel.users()
+            request = self._book.pending.get(key)
             if (
                 self._owner not in users or proposer not in users
-                or not accounts.calendar_review_available(self._channel.hass, self._settings, account)
+                or not accounts.calendar_review_available(
+                    self._channel.hass, self._settings, account,
+                    recovery=bool(request and request.uncertain and request.proposal.meeting),
+                )
                 or not self._settings.can_read(account, proposer, "calendars", calendar=calendar)
                 or not self._settings.can_read(account, self._owner, "calendars", calendar=calendar)
                 or not self._settings.can_propose(account, proposer, "calendars", calendar=calendar)
             ):
                 raise Problem("no_access")
-            if request := self._book.pending.get(key):
+            if request:
                 p = request.proposal
                 if (
                     p.meeting and request.proposer == proposer and p.account == account
@@ -176,7 +180,8 @@ class Reviews:
 
     def _visible(self, request: Request, users: set[str]) -> bool:
         if request.proposal.meeting and not accounts.calendar_review_available(
-            self._channel.hass, self._settings, request.proposal.account
+            self._channel.hass, self._settings, request.proposal.account,
+            recovery=request.uncertain,
         ):
             return False
         if request.uncertain:
@@ -218,7 +223,8 @@ class Reviews:
         if current.meeting:
             try:
                 guard = accounts.calendar_review_guard(
-                    self._channel.hass, current.account, current.destination
+                    self._channel.hass, current.account, current.destination,
+                    create=current.action == "create",
                 )
             except Problem:
                 return None

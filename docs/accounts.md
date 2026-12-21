@@ -47,7 +47,7 @@ Register an app in [Yandex OAuth](https://oauth.yandex.ru/) for [device-code aut
 
 Scan the locally generated QR or [open the device page](https://oauth.yandex.ru/device) in a browser. The QR contains only that public URL. Enter the separate temporary code, verify the account, consent, return to HA and submit. Wait the displayed interval before retrying. Restart if the code expires. Closing the dialog stops checks. No polling service runs in the background.
 
-Every connection requests `login:info`. Secretary checks the returned provider ID and client ID. Mail and contacts also request `login:email` for the default address.
+Every connection requests `login:info`. Secretary checks the returned provider ID and client ID. Mail, Contacts and **Change calendar events** also request `login:email` for the [Yandex ID default address](https://yandex.ru/dev/id/doc/ru/user-information). This permission grants no inbox access. Calendar reads, availability and local tasks alone do not request it.
 
 Yandex can omit `scope` from a successful [device token response](https://yandex.ru/dev/id/doc/ru/codes/screen-code-oauth) when it grants all mandatory scopes. In that case Secretary uses exactly the scopes sent for that device code. An explicit empty or invalid value grants no OAuth operations. A partial list grants only the listed permissions. CardDAV still requires its own app password, and Home Assistant user access is configured separately.
 
@@ -56,10 +56,12 @@ Yandex can omit `scope` from a successful [device token response](https://yandex
 | List calendars | `calendar:calendars.read` |
 | Read events | `calendar:events.read` |
 | Availability | `calendar:free_busy.read` |
-| Change events | `calendar:events.write` |
+| Change events | `calendar:events.write` and `login:email` for creating invitations |
 | Read mail | `mail:imap_ro` and [mail client access](https://mail.yandex.ru/#setup/client) for IMAP over TLS |
 | Send mail | `mail:smtp` and SMTP over TLS |
 | Read contacts | CardDAV with a dedicated [Contacts app password](https://id.yandex.ru/security/app-passwords) |
+
+For [meeting invitations](meetings.md), allow `login:email` in the app and select **Change calendar events** when connecting or renewing. A confirmed guest address works without Contacts. **Configure** shows whether the email scope was granted. An older grant does not expand on refresh. If it lacks the scope, use **Reconfigure** and sign in again as the same account. Creation also requires a valid `default_email` from Yandex ID. Until then, you can still read calendars, manage existing events and check earlier results with the respective calendar permissions.
 
 Mail requires an account and application with the relevant OAuth mail permissions and XOAUTH2 support. Never enter a mail password. If Contacts is selected and a default email is returned, generate a dedicated Contacts password in Yandex ID. Enter only that generated password and confirm its origin. Secretary accepts 16 lowercase Latin letters with optional spaces and checks the authenticated principal over TLS. This check cannot independently prove how a password was generated. Leave it empty to skip Contacts or clear an old password on renewal. If app passwords are disabled, skip Contacts. A changed default address requires a fresh Contacts connection. If Contact verification is unavailable, retry later or skip Contacts. A timeout or server error does not mean the password was rejected.
 

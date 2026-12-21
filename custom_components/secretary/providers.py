@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any
 
-from .planner import Problem
+from .planner import Problem, address
 from .settings import PROVIDERS, Account
 
 GOOGLE = "https://www.googleapis.com/auth/"
@@ -80,7 +80,7 @@ def scopes(provider: str, selected: list[str]) -> list[str]:
         scope = getattr(op, provider)
         if not scope:
             raise Problem("unsupported")
-        if provider == "yandex" and op.feature in ("mail", "contacts"):
+        if provider == "yandex" and (name == "calendar_write" or op.feature in ("mail", "contacts")):
             required.add(EMAIL)
         if scope != CARD:
             required.add(scope)
@@ -89,6 +89,11 @@ def scopes(provider: str, selected: list[str]) -> list[str]:
             if GOOGLE + broad in required:
                 required.discard(GOOGLE + broad + ".readonly")
     return sorted(required)
+
+
+def organizer_key(binding: str, email: str) -> str:
+    """Bind a creation to one canonical organizer without retaining the address."""
+    return digest(binding + "\n" + address(email))
 
 
 def permissions(data: Mapping[str, Any], email: str | None) -> list[str]:

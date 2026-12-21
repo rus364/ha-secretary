@@ -32,7 +32,7 @@
       },
       "yandex": {
         "title": "Yandex device sign-in",
-        "description": "Create or reuse a [Yandex ID app](https://oauth.yandex.ru/) supporting [device codes](https://yandex.ru/dev/id/doc/ru/codes/screen-code-oauth). Enable only the scopes below. No callback is used. For Calendar check [access requirements](https://yandex.ru/dev/yandex-360/calendar/ru/access).\n\n[Add Application Credentials](/config/application_credentials) for Secretary with a name like yandex:home. Submit to refresh the list or request a code.\n\nRequested scopes — {scopes}",
+        "description": "Create or reuse a [Yandex ID app](https://oauth.yandex.ru/) supporting [device codes](https://yandex.ru/dev/id/doc/ru/codes/screen-code-oauth). Enable only the scopes below. No callback is used. For Calendar check [access requirements](https://yandex.ru/dev/yandex-360/calendar/ru/access).\n\nChange calendar events requests login:email to verify the organizer’s default address when creating invitations. This scope gives no inbox access. Contacts are optional.\n\n[Add Application Credentials](/config/application_credentials) for Secretary with a name like yandex:home. Submit to refresh the list or request a code.\n\nRequested scopes — {scopes}",
         "data": {
           "application": "Yandex application"
         }
@@ -172,7 +172,7 @@
       },
       "status": {
         "title": "Account permissions",
-        "description": "Granted — {granted}\n\nMissing — {missing}\n\nUse Reconfigure to renew consent or change permissions. Deleting this account entry clears user grants and stops sharing calendars and task lists. It permanently deletes local tasks, write receipts, pending reviews and decision history for this account."
+        "description": "Granted — {granted}\n\nMissing — {missing}\n\nYandex needs a verified default address to create invitations. If an older connection lacks login:email, use Reconfigure and select Change calendar events. Reads, changes to existing events and result checks remain available without this email permission.\n\nUse Reconfigure to renew consent or change permissions. Deleting this account entry clears user grants and stops sharing calendars and task lists. It permanently deletes local tasks, write receipts, pending reviews and decision history for this account."
       },
       "discover": {
         "title": "Discover and select calendars",

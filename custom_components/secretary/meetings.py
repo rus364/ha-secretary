@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 import json
 import re
@@ -13,7 +13,7 @@ from . import accounts, calendar_api, calendars, meeting_api as api, people
 from .approvals import Handler, Meeting, Outcome, Proposal
 from .calendar_api import CalendarRef, Occurrence
 from .planner import DOMAIN, MAX_WINDOW, Problem, address, instant, local, provider_datetime
-from .providers import digest, permissions
+from .providers import EMAIL, digest, organizer_key, permissions
 from .telegram import get_reviews, register_handler
 
 
@@ -123,7 +123,7 @@ def _proposal(
         previous_start, previous_end = before.start.isoformat(), before.end.isoformat()
     else:
         attendees = tuple(row[0] for row in proofs)
-        if not attendees or organizer.lower() in attendees:
+        if not attendees or (google and organizer.lower() in attendees):
             raise Problem("clarify_person")
     if action in ("create", "reschedule"):
         start, end = _interval(start, minutes, time_zone)
@@ -194,6 +194,8 @@ async def async_prepare(
     await accounts.async_check_proposal(
         hass, via.account, "calendar_write", user_id, calendar=via.calendar
     )
+    adapter.current()
+    p = adapter.bind_organizer(p)
     async with _deadline():
         info, verified = await adapter.verify_selection(user_id, p)
     if reviews is not get_reviews(hass):
@@ -314,6 +316,21 @@ class MeetingAdapter:
             raise Problem("denied")
         return result
 
+    def bind_organizer(self, p):
+        """Use the Yandex ID verified for this connection, never the calendar ID."""
+        if self.google or p.action != "create":
+            return p
+        proof = self.runtime.calendar_organizer
+        if not proof or EMAIL not in self.entry.data["token"]["scope"].split():
+            raise Problem("yandex_organizer")
+        if any(organizer_key(p.binding, guest) == proof for guest in p.attendees):
+            raise Problem("clarify_person")
+        return p if p.revision == proof else replace(p, revision=proof)
+
+    def _check_organizer(self, p):
+        if self.bind_organizer(p) != p:
+            raise Problem("stale")
+
     async def verify_selection(self, user, p):
         """Verify this caller's source and contact proofs even for a matching retry."""
         self.current()
@@ -325,6 +342,7 @@ class MeetingAdapter:
             raise Problem("invalid_meeting")
         via = CalendarRef(self.name, p.destination)
         info = await self.calendar(user, via, create=p.action == "create")
+        self._check_organizer(p)
         verified = []
         if p.action == "create":
             for proof in p.meeting.proofs:
@@ -350,7 +368,7 @@ class MeetingAdapter:
             time_zone=p.time_zone if moving else None, title=p.title if not before else None,
             location=p.content if not before else None, proofs=p.meeting.proofs,
         )
-        if current != p:
+        if self.bind_organizer(current) != p:
             raise Problem("stale")
         if "calendar_write" not in self.runtime.granted:
             raise Problem("no_access")
@@ -379,6 +397,7 @@ class MeetingAdapter:
         self.current()
         if result.status != "ok":
             raise Problem(result.status)
+        self._check_organizer(p)
         if self.google:
             projection = self.runtime.calendar_roles.get(via.calendar)
             if not projection or projection.role not in calendar_api.GOOGLE_WRITERS:
@@ -435,6 +454,7 @@ class MeetingAdapter:
             self.hass, self.name, "calendar_write", user, calendar=via.calendar
         )
         self.current()
+        self._check_organizer(p)
         info = await self.calendar(self.owner, via, create=before is None)
         if before:
             latest = await self.read(
@@ -449,6 +469,7 @@ class MeetingAdapter:
         async with self.runtime.calendar_lock:
             await reviews.claim_execution(key, p, self.execute)
             self._check_access(p, info, data, projection)
+            self._check_organizer(p)
             calendars.check_cooldown(self.runtime)
             if reviews is not get_reviews(self.hass) or reviews.executing is not request:
                 raise Problem("no_access")
@@ -484,8 +505,13 @@ class MeetingAdapter:
             raise Problem("partial")
         return eid
 
-    @staticmethod
-    def _matches(p, event):
+    def _matches(self, p, event):
+        if not self.google and p.action == "create":
+            # Older receipts predate the organizer proof. They still require
+            # the provider's ORGANIZER relation and the exact guest set.
+            proof = self.runtime.calendar_organizer if p.revision == "new" else p.revision
+            if proof and proof != organizer_key(p.binding, event.organizer):
+                return False
         return (
             event.revision != p.revision
             and event.title == p.title and event.location == p.content

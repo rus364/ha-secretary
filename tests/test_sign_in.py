@@ -244,6 +244,50 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved["data"]["operations"], [])
         self.assertEqual(saved["data"]["token"]["scope"], "login:info")
 
+    async def test_yandex_calendar_only_renewal_requests_default_address_explicitly(self):
+        app, device, info = self.yandex()
+        self.service.options["accounts"]["blue"].update(features=["calendars"])
+        operations = ["calendar_list", "calendar_read", "free_busy", "calendar_write"]
+        old = "calendar:calendars.read calendar:events.read calendar:events.write calendar:free_busy.read login:info"
+        app._request = AsyncMock(side_effect=[device, {**self.token, "scope": old}, info])
+        flow = self.flow()
+        await flow.async_step_user()
+        await flow.async_step_connect({"account": "blue"})
+        form = await flow.async_step_permissions({"operations": operations})
+        requested = form["description_placeholders"]["scopes"]
+        self.assertEqual(set(requested.split()), {*old.split(), "login:email"})
+        await flow.async_step_yandex({"application": "test"})
+        flow._challenge.next_poll = 0
+        flow.async_set_unique_id = AsyncMock()
+        flow._abort_if_unique_id_configured = Mock()
+        review = await flow.async_step_device({})
+        self.assertEqual(review["step_id"], "confirm")
+        self.assertEqual(review["description_placeholders"]["missing"], "login:email")
+        saved = await flow.async_step_confirm({})
+        self.assertNotIn(info["default_email"], str(saved))
+        entry = SimpleNamespace(
+            entry_id=uuid4().hex, unique_id="yandex:" + digest(info["id"]),
+            state=ConfigEntryState.LOADED, data=saved["data"], runtime_data=Connection(),
+        )
+        self.entries[entry.entry_id] = entry
+        renewal = self.flow()
+        await renewal._renew(entry)
+        await renewal.async_step_permissions({"operations": operations})
+        del self.token["scope"]
+        app._request = AsyncMock(side_effect=[device, self.token, info])
+        await renewal.async_step_yandex({"application": "test"})
+        self.assertEqual(app._request.await_args.kwargs["data"]["scope"], requested)
+        renewal._challenge.next_poll = 0
+        review = await renewal.async_step_device({})
+        self.assertIn("login:email", review["description_placeholders"]["granted"])
+        self.assertEqual(entry.data["token"]["scope"], old)
+        renewal.async_update_reload_and_abort = Mock()
+        await renewal.async_step_confirm({})
+        renewed = renewal.async_update_reload_and_abort.call_args.kwargs["data"]
+        self.assertEqual(renewed["token"]["scope"], requested)
+        self.assertNotIn(info["default_email"], str(renewed))
+        self.assertNotIn("contacts_password", renewed)
+
     async def test_device_omission_grants_only_requested_oauth_scopes(self):
         _, device, info = self.yandex()
         profile = self.service.options["accounts"]["blue"]

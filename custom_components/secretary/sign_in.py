@@ -16,6 +16,7 @@ from .application_credentials import applications, resolve
 from .forms import choices, translated
 from .planner import DOMAIN, Problem
 from .providers import (
+    EMAIL,
     GOOGLE,
     OPERATIONS,
     available,
@@ -45,11 +46,17 @@ def _labels(provider, operations):
     ) or "—"
 
 
-def _result(provider, requested, granted):
-    return {
+def _result(data, granted):
+    provider, requested = data["provider"], data["operations"]
+    report = {
         "granted": _labels(provider, granted),
         "missing": _labels(provider, set(requested) - set(granted)),
     }
+    if provider == "yandex" and "calendar_write" in requested:
+        # Existing events can still be managed without the creation scope.
+        key = "granted" if EMAIL in data["token"]["scope"].split() else "missing"
+        report[key] = EMAIL if report[key] == "—" else f"{report[key]}, {EMAIL}"
+    return report
 
 
 class AccountStatusFlow(OptionsFlow):
@@ -64,9 +71,7 @@ class AccountStatusFlow(OptionsFlow):
             granted, _ = await runtime.check(self.hass, entry)
         except Problem as err:
             return self.async_abort(reason=str(err))
-        self._report = _result(
-            entry.data["provider"], entry.data["operations"], granted
-        )
+        self._report = _result(entry.data, granted)
         return await self.async_step_status()
 
     async def async_step_status(self, user_input=None):
@@ -350,9 +355,7 @@ class SignIn:
             return self.async_show_form(
                 step_id="confirm",
                 data_schema=vol.Schema({}),
-                description_placeholders=_result(
-                    self._provider, self._selected, granted
-                ),
+                description_placeholders=_result(self._data, granted),
                 errors={} if token.get("refresh_token") else {"base": "temporary"},
             )
         try:
