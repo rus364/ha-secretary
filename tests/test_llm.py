@@ -309,6 +309,61 @@ class Scheduling(Calls):
         self.assertIn("event", exact["items"][0])
         self.assertFalse(self.f.sent)
 
+    async def test_availability_uses_named_zone_or_start_offset_for_working_hours(self):
+        args = {**await self.calendar(), "minutes": 45, "first_hour": 9, "last_hour": 17}
+        moscow = await self.call(
+            "availability", **args, start="2026-03-28T05:00Z", end="2026-03-28T18:00Z",
+            time_zone="Europe/Moscow",
+        )
+        self.assertEqual(moscow["slots"], [
+            ["2026-03-28T09:00:00+03:00", "2026-03-28T17:00:00+03:00"],
+        ])
+        berlin = await self.call(
+            "availability", **args, start="2026-03-28T07:00Z", end="2026-03-29T19:00Z",
+            time_zone="Europe/Berlin",
+        )
+        self.assertEqual(berlin["slots"], [
+            ["2026-03-28T09:00:00+01:00", "2026-03-28T17:00:00+01:00"],
+            ["2026-03-29T09:00:00+02:00", "2026-03-29T17:00:00+02:00"],
+        ])
+        fixed = await self.call(
+            "availability", **args, start="2026-03-28T08:00+05:30", end="2026-03-28T15:30Z",
+        )
+        self.assertEqual(fixed["slots"], [
+            ["2026-03-28T09:00:00+05:30", "2026-03-28T17:00:00+05:30"],
+        ])
+
+    async def test_availability_measures_range_limit_in_requested_zone(self):
+        args = {
+            **await self.calendar(), "minutes": 45, "time_zone": "Europe/Berlin",
+            "start": "2026-09-01T07:00Z",
+        }
+        # The autumn clock change adds an elapsed hour to these 62 local days.
+        result = await self.call("availability", **args, end="2026-11-02T08:00Z")
+        self.assertEqual(result["slots"], [
+            ["2026-09-01T09:00:00+02:00", "2026-11-02T09:00:00+01:00"],
+        ])
+        beyond = await self.call("availability", **args, end="2026-11-02T08:01Z", error=True)
+        self.assertEqual(beyond["status"], "bad_interval")
+
+    async def test_availability_validates_zone_and_prepare_still_checks_offset(self):
+        calendar = await self.calendar()
+        for name, code in (
+            ("Invalid/Zone", "bad_interval"), ("x" * 129, "invalid_arguments"),
+            (None, "invalid_arguments"),
+        ):
+            with self.subTest(zone=name):
+                result = await self.call(
+                    "availability", **calendar, start=START, end=END, minutes=45,
+                    time_zone=name, error=True,
+                )
+                self.assertEqual(result["status"], code)
+        fields = await self.invitation()
+        fields["time_zone"] = "Europe/Moscow"
+        result = await self.call("prepare", **fields, error=True)
+        self.assertEqual(result["status"], "bad_interval")
+        self.assertFalse(self.f.sent)
+
     async def test_common_slots_cover_both_accounts_and_recheck_first_calendar_guests(self):
         blue = await self.calendar()
         self.f.providers["green"].data["operations"] = ["calendar_read"]
@@ -1120,7 +1175,7 @@ class Contracts(unittest.TestCase):
         for change in (
             {"minutes": True}, {"minutes": 1441}, {"minutes": "45"}, {"minutes": 1.0},
             {"first_hour": 8}, {"last_hour": 18}, {"first_hour": 18, "last_hour": 8},
-            {"start": "2026-01-01T11:00"}, {"time_zone": "Europe/Istanbul"},
+            {"start": "2026-01-01T11:00"}, {"time_zone": "Invalid/Zone"},
             {"end": (schedule.START + timedelta(days=63)).isoformat()},
             {"people": [{}]}, {"people": [uuid4().hex] * 6}, {"calendar": "primary"},
             {"account": "x" * 129}, {"user_id": uuid4().hex},

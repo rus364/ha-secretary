@@ -13,7 +13,8 @@ from uuid import uuid4
 
 from . import _providers, accounts, calendar_api, calendars, mail, meetings, people, tasks
 from .approvals import status_key
-from .assist_args import valid_account, validate
+from .assist_args import _string, _timestamp, valid_account, validate
+from .meeting_api import zone
 from .planner import Problem, instant
 from .providers import OPERATIONS, available, digest
 from .settings import Settings
@@ -48,6 +49,28 @@ def _preview(value: str) -> str:
         return ""
     text = "".join(c if c.isprintable() else " " for c in value[:161])
     return text if len(text) <= 160 else text[:159] + "…"
+
+
+def _arguments(tool, args):
+    # For availability the zone selects local working hours and display offsets.
+    # Only meeting proposals require the input offsets to match the named zone.
+    if (
+        tool != "availability" or type(args) is not dict or len(args) > 16
+        or "time_zone" not in args
+    ):
+        return validate(tool, args)
+    # Normalize before validation so the 62-day limit uses the same local
+    # clock as the planner, even when the interval crosses a DST transition.
+    _string("time_zone", args["time_zone"])
+    tz = zone(args["time_zone"])
+    fields = args.copy()
+    try:
+        for key in ("start", "end"):
+            _string(key, args.get(key))
+            fields[key] = _timestamp(args[key], None).astimezone(tz).isoformat()
+    except (ValueError, OverflowError):
+        raise Problem("invalid_arguments") from None
+    return validate(tool, fields)
 
 
 def _pick(args, names):
@@ -697,7 +720,7 @@ async def async_call(hass, context, tool, args) -> tuple[dict, bool]:
     try:
         if service := current_service(hass):
             settings = service.runtime_data
-        call = _Call(hass, context, tool, validate(tool, args))
+        call = _Call(hass, context, tool, _arguments(tool, args))
         async with asyncio.timeout(90):
             data, feature = await call.run(tool)
         call.check()

@@ -1331,6 +1331,24 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual((result.status, result.slots), ("partial", ()))
 
+    async def test_working_hours_follow_start_zone_across_dst(self):
+        for name, offsets in (
+            ("Europe/Istanbul", ("+03:00", "+03:00")),
+            ("Europe/Berlin", ("+01:00", "+02:00")),
+        ):
+            with self.subTest(zone=name):
+                start = datetime(2026, 3, 28, 8, tzinfo=ZoneInfo(name))
+                end = start.replace(day=29, hour=21)
+                self.responses.append({"accessRole": "reader", "items": []})
+                result = await async_common_slots(
+                    self.hass, self.user.id, [BLUE], [], start, end, 45, hours=(9, 17)
+                )
+                self.assertEqual(result.status, "ok")
+                self.assertEqual(result.slots, tuple(
+                    (f"2026-03-{day}T09:00:00{offset}", f"2026-03-{day}T17:00:00{offset}")
+                    for day, offset in enumerate(offsets, 28)
+                ))
+
     async def test_google_free_busy_checks_grant_target_and_full_coverage(self):
         self.responses.append(freebusy((10, 12), (11, 14)))
         result = await self.slots()
