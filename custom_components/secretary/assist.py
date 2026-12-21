@@ -25,7 +25,7 @@ _ERRORS = {
     "clarify_address", "unknown_person", "invalid_email", "invalid_meeting",
     "missing_event", "bad_interval", "stale", "denied", "rate_limited", "partial",
     "invalid_task", "stale_task", "unsupported_tasks", "mail_stale", "mail_content",
-    "mail_filter", "too_long", "no_access", "uncertain",
+    "mail_filter", "too_long", "no_access", "uncertain", "yandex_organizer",
 }
 
 
@@ -62,6 +62,14 @@ def _page(items, offset, more):
     return page
 
 
+def _calendar_operation(entry):
+    """Prefer labels, falling back to configured positions for event readers."""
+    for operation in ("calendar_list", "calendar_read"):
+        if accounts.operation_available(entry, operation, recovery=True):
+            return operation
+    return None
+
+
 def _event_signature(start, end, title):
     return instant(start), instant(end), digest(title)
 
@@ -92,6 +100,7 @@ class _Call:
         self.args = args
         self.account = args.get("account")
         self.required = set()
+        self._calendar: calendars.CalendarRef | None = None
         self.entry = None
         if self.account is not None:
             _, self.entry = accounts.connection(hass, self.account)
@@ -206,9 +215,10 @@ class _Call:
                 raise Problem("no_access")
 
     def calendar(self):
-        via = self.selected("calendar", self.args["calendar"])
-        self.require("calendars", via.calendar)
-        return via
+        if self._calendar is None:
+            self._calendar = self.selected("calendar", self.args["calendar"])
+        self.require("calendars", self._calendar.calendar)
+        return self._calendar
 
     def guests(self, via):
         guests = []
@@ -240,11 +250,12 @@ class _Call:
                 continue
             features = {
                 OPERATIONS[op].feature for op in available(profile)
-                if not OPERATIONS[op].write and accounts.operation_available(entry, op)
+                if not OPERATIONS[op].write and OPERATIONS[op].feature != "calendars"
+                and accounts.operation_available(entry, op)
             }
-            if not profile.calendars:
-                features.discard("calendars")
-            if "calendars" not in features:
+            if "calendars" in profile.features and profile.calendars and _calendar_operation(entry):
+                features.add("calendars")
+            else:
                 features.discard("contacts")
             if profile.local_tasks and entry.runtime_data.status in ("unchecked", "ready", "partial"):
                 features.add("tasks")
@@ -273,15 +284,24 @@ class _Call:
             via = calendars.CalendarRef(self.account, calendar)
             item = {"position": index}
             items.append(item)
-            if accounts.operation_available(self.entry, "calendar_list"):
-                info = await self.checked(self.calendar_info(via), "calendar_list")
+            operation = _calendar_operation(self.entry)
+            if operation is None:
+                raise Problem("no_access")
+            if operation == "calendar_list":
+                info = await self.checked(self.calendar_info(via), operation)
                 if info is None:
                     item["unavailable"] = True
                     continue
                 if info.name != calendar:
                     item["untrusted_label"] = _preview(info.name)
-            elif not accounts.operation_available(self.entry, "calendar_read"):
-                raise Problem("no_access")
+            elif not accounts.operation_available(self.entry, operation):
+                # Position-only discovery has no listing to reverify a failed connection.
+                self._calendar = via
+                await self.checked(
+                    accounts.async_read_access(
+                        self.hass, self.account, operation, self.user, calendar=calendar
+                    ), operation,
+                )
             item["calendar"] = self.remember("calendar", via)
         return _page(items, offset, len(allowed) > offset + limit)
 

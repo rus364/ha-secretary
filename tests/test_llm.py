@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from custom_components.secretary import accounts, assist, assist_args, review
 from custom_components.secretary.approvals import Book, MAX_HISTORY
-from custom_components.secretary.messages import RUSSIAN
+from custom_components.secretary.messages import ENGLISH, RUSSIAN
 from custom_components.secretary.planner import DOMAIN, Problem
 from custom_components.secretary.providers import digest, scopes
 from custom_components.secretary.telegram_ui import PREFIX, VIEW
@@ -107,6 +107,47 @@ class Scheduling(Calls):
         history = json.dumps(self.f.book.data["history"])
         for private in ("Project review", schedule.GUEST, "Room A", self.user.id, key):
             self.assertNotIn(private, history)
+
+    async def test_calendar_handle_expires_after_queueing(self):
+        fields = await self.invitation()
+        choices = self.f.providers["blue"].runtime_data.assist_choices
+        key = fields["calendar"]
+        original = assist.meetings.async_prepare
+
+        async def expire(*args, **kwargs):
+            result = await original(*args, **kwargs)
+            choices[key] = replace(choices[key], expires=0)
+            return result
+
+        with patch.object(assist.meetings, "async_prepare", expire):
+            pending = await self.call("prepare", **fields)
+        self.assertEqual(pending["status"], "pending")
+        await self.status(pending["request"], "pending")
+        retry = await self.call("prepare", **fields, error=True)
+        self.assertEqual(retry["status"], "select_again")
+        self.assertEqual(len(self.f.book.data["pending"]), 1)
+        self.assertEqual(len(self.f.sent), 1)
+        self.assertFalse(self.f.blue.writes)
+
+    async def test_yandex_create_reports_localized_organizer_error(self):
+        calendar = await self.calendar("green")
+        contact = await self.call(
+            "search", **calendar, kind="contact", source="email",
+            query=schedule.GUEST, confirmed_email=schedule.GUEST_DOMAIN,
+        )
+        self.f.providers["green"].runtime_data._verify.return_value = None
+        for language, messages in (("en", ENGLISH), ("ru", RUSSIAN)):
+            with self.subTest(language=language):
+                self.hass.config.language = language
+                result = await self.call(
+                    "prepare", **calendar, action="create", notification="provider",
+                    people=[contact["person"]], title="Planning", location="Room",
+                    start=START, minutes=60, time_zone="UTC", error=True,
+                )
+                self.assertEqual(result["status"], "yandex_organizer")
+                self.assertEqual(result["message"], messages["yandex_organizer"])
+        self.assertFalse(self.f.sent)
+        self.assertFalse(self.f.green.writes)
 
     async def test_active_non_system_context_only_and_no_identity_override(self):
         for context in (None, NS(), NS(user_id=None), NS(user_id=""), NS(user_id="absent")):
@@ -263,6 +304,53 @@ class Scheduling(Calls):
                     denied = await self.call("search", kind="calendars", account="blue", error=True)
                 self.assertEqual(denied["status"], "no_access")
                 self.assertNotIn("items", denied)
+
+    async def test_calendar_discovery_recovers_after_identity_outage(self):
+        # Blue can list calendars. Green can only discover configured positions.
+        self.f.providers["green"].data["operations"] = ["calendar_read"]
+        for account, failure in (("blue", "unavailable"), ("green", "invalid_response")):
+            with self.subTest(account=account):
+                entry = self.f.providers[account]
+                runtime = entry.runtime_data
+                runtime._verify.side_effect = Problem(failure)
+                with self.assertRaisesRegex(Problem, failure):
+                    await runtime.check(self.hass, entry)
+                self.assertEqual((runtime.status, runtime.granted), (failure, ()))
+
+                profiles = await self.call("search", kind="profiles")
+                features = {p["account"]: p["features"] for p in profiles["items"]}
+                self.assertEqual(features[account], ["calendars"])
+                failed = await self.call("search", kind="calendars", account=account, error=True)
+                self.assertEqual(failed["status"], "unavailable")
+                self.assertNotIn("items", failed)
+                self.assertFalse(runtime.assist_choices)
+
+                runtime._verify.side_effect = None
+                calendar = await self.calendar(account)
+                self.assertEqual(runtime.status, "ready")
+                agenda = await self.call("search", **calendar, kind="agenda", start=START, end=END)
+                self.assertEqual(agenda["items"], [])
+
+    async def test_calendar_discovery_blocks_renewal_and_invalid_connections(self):
+        runtime = self.f.providers["blue"].runtime_data
+        for status in (*accounts.RENEW, "unavailable"):
+            with self.subTest(status=status):
+                runtime.status = status
+                runtime._invalid = status == "unavailable"
+                profiles = await self.call("search", kind="profiles")
+                self.assertNotIn("blue", [p["account"] for p in profiles["items"]])
+                denied = await self.call("search", kind="calendars", account="blue", error=True)
+                self.assertEqual(denied["status"], "no_access")
+                self.assertNotIn("items", denied)
+        runtime._verify.assert_not_awaited()
+
+    async def test_free_busy_alone_does_not_advertise_calendars(self):
+        entry = self.f.providers["blue"]
+        entry.data["operations"] = ["free_busy"]
+        entry.data["token"]["scope"] = " ".join(scopes("google", ["free_busy"]))
+        await entry.runtime_data.check(self.hass, entry)
+        profiles = await self.call("search", kind="profiles")
+        self.assertEqual([p["account"] for p in profiles["items"]], ["green"])
 
     async def test_calendar_discovery_with_partial_consent(self):
         entry = self.f.providers["blue"]
