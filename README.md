@@ -28,6 +28,10 @@ Use **Add entry** on the integration to connect a configured profile. Follow [Go
 
 Nobody has access initially. Select active Home Assistant users separately for reading data and for proposing changes. Each permission applies only to enabled features on this profile. Proposing a change gives no read or execution rights. A write still needs independent approval. To revoke access, open **Edit features and access**, clear the relevant selections and submit. If a user is missing, check the user's status in Home Assistant and reopen Configure. Delete the connected entry before using **Remove account profile** to remove its local preferences.
 
+### Calendars and availability
+
+Use **Discover and select calendars** after connecting a profile. **Publish calendars to Home Assistant** is a separate, optional setting. Published calendars can expose private titles through HA entities and history independently of Secretary user grants. See [calendar setup, trusted reads and availability](docs/calendars.md) before enabling publication.
+
 ### Optional approval chat
 
 In Home Assistant's **Telegram bot** integration, configure the bot and allow the intended owner's private chat. In **Secretary → Configure → Choose Telegram approval chat**, select the responsible Home Assistant user, the bot and then the private chat. Verify the recipient yourself. Secretary saves references only and sends nothing. Choosing an owner grants no account access.

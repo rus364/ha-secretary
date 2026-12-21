@@ -93,7 +93,9 @@
           "edit_account": "Edit features and access",
           "remove_account": "Remove account profile",
           "telegram": "Choose Telegram approval chat",
-          "clear_telegram": "Disconnect approval chat"
+          "clear_telegram": "Disconnect approval chat",
+          "discover": "Discover and select calendars",
+          "publish": "Publish calendars to Home Assistant"
         }
       },
       "language": {
@@ -166,6 +168,34 @@
       "status": {
         "title": "Account permissions",
         "description": "Granted — {granted}\n\nMissing — {missing}\n\nUse Reconfigure to renew consent or change permissions. Delete this account entry to disconnect it and clear its user grants."
+      },
+      "discover": {
+        "title": "Discover and select calendars",
+        "description": "Choose a connected account with List calendars permission. Only this administrator dialog shows the full list.",
+        "data": {
+          "account": "Account"
+        }
+      },
+      "select_calendars": {
+        "title": "Discover and select calendars",
+        "description": "Choose calendars for Secretary readers of {account}. Deselecting a calendar also removes its publication and clears it as a default.",
+        "data": {
+          "calendars": "Allowed calendars"
+        }
+      },
+      "publish": {
+        "title": "Publish calendars to Home Assistant",
+        "description": "Choose a connected account with Read events permission. Publication starts disabled.",
+        "data": {
+          "account": "Account"
+        }
+      },
+      "publish_calendars": {
+        "title": "Publish calendars to Home Assistant",
+        "description": "Selected calendars from {account} expose events, including private titles, through Home Assistant entities independently of Secretary user grants. Other users, automations and history may see them. Clear all selections to stop publishing. Previous history may remain.",
+        "data": {
+          "published": "Publish these calendars"
+        }
       }
     },
     "error": {
@@ -189,7 +219,10 @@
       "pending": "Authorization pending. Wait before checking again.",
       "slow_down": "Authorization pending. Wait before checking again.",
       "checked": "Account checked.",
-      "still_connected": "Delete the connected account entry first to clear its credentials and grants."
+      "still_connected": "Delete the connected account entry first to clear its credentials and grants.",
+      "cannot_discover": "Could not list calendars. Check the connection, the Calendars feature and List calendars permission.",
+      "no_selection": "Connect the account, enable Calendars and select allowed calendars first.",
+      "rate_limited": "Too many calendar requests. Try again later."
     }
   },
   "selector": {

@@ -3,10 +3,35 @@
 import unittest
 from datetime import UTC, datetime, timedelta
 
-from custom_components.secretary.planner import free, merge
+from zoneinfo import ZoneInfo
+
+from custom_components.secretary.planner import Problem, free, merge, window
 
 
 class PlannerTest(unittest.TestCase):
+    def test_both_sides_of_the_repeated_hour_follow_elapsed_time(self):
+        zone = ZoneInfo("America/New_York")
+        start = datetime(2026, 11, 1, 1, 40, tzinfo=zone)
+        end = start.replace(minute=10, fold=1)
+        self.assertEqual(window({"end": end}, start)[1].fold, 1)
+        self.assertEqual(free(start, end, [], 30), [[start.isoformat(), end.isoformat()]])
+        self.assertEqual(free(start, end, [], 31), [])
+        self.assertEqual(free(start, end, [(start, end)], 1), [])
+        rows = merge([{"uid": "b", "start": end}, {"uid": "a", "start": start}], zone)
+        self.assertEqual([row["uid"] for row in rows], ["a", "b"])
+
+    def test_spring_gap_and_working_hours(self):
+        start = datetime(2026, 3, 8, 0, tzinfo=ZoneInfo("America/New_York"))
+        end = start.replace(hour=6)
+        self.assertEqual(free(start, end, [], 121, (1, 4)), [])
+        self.assertEqual(free(start, end, [], 120, (1, 4)), [[
+            "2026-03-08T01:00:00-05:00", "2026-03-08T04:00:00-04:00"
+        ]])
+        with self.assertRaisesRegex(Problem, "bad_interval"):
+            window({"start": "2026-03-08T02:15:00"}, start)
+        with self.assertRaisesRegex(Problem, "bad_interval"):
+            free(start, end, [], 1, (18, 8))
+
     def test_overlapping_meetings_block_one_continuous_interval(self):
         start = datetime(2026, 3, 3, 9, tzinfo=UTC)
         hour = timedelta(hours=1)

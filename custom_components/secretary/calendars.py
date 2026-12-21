@@ -1,0 +1,314 @@
+"""Trusted multi-account reads. No HA entities, credentials or HTTP data in results."""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from copy import deepcopy
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from . import accounts, calendar_api
+from .calendar_api import CalendarInfo, CalendarRef
+from .planner import Problem, address, free, instant, local, merge, window
+
+FRESH = timedelta(seconds=60)
+CACHE_SIZE = 8
+
+
+@dataclass(frozen=True)
+class VerifiedPerson:
+    """Trusted caller's resolved, authorized address, scoped to one grant."""
+
+    user_id: str
+    via: CalendarRef
+    email: str
+
+
+@dataclass(frozen=True)
+class Result:
+    """Only ok has complete coverage. checked_at is the oldest contributing read."""
+
+    status: str
+    checked_at: datetime | None = None
+    events: tuple[dict, ...] = ()
+    slots: tuple[tuple[str, str], ...] = ()
+
+
+def _status(error):
+    code = str(error)
+    if code in ("denied", "no_access", "reauth_required", "expired", "identity_error"):
+        return "denied"
+    if code in ("partial", "stale", "rate_limited"):
+        return code
+    return "unavailable"
+
+
+def _fresh(when):
+    return timedelta() <= datetime.now(UTC) - when < FRESH
+
+
+def _session(hass):
+    from homeassistant.helpers.aiohttp_client import async_get_clientsession
+
+    return async_get_clientsession(hass)
+
+
+async def _http(hass, access, url, params, body):
+    scheme = "Bearer" if access.provider == "google" else "OAuth"
+    try:
+        async with asyncio.timeout(20):
+            async with _session(hass).request(
+                "GET" if body is None else "POST",
+                url,
+                headers={"Authorization": f"{scheme} {access.credential}"},
+                params=params,
+                json=body,
+                allow_redirects=False,
+            ) as response:
+                if response.status == 429:
+                    raise Problem("rate_limited")
+                if response.status == 410:
+                    raise Problem("reset_sync")
+                if response.status in (401, 404):
+                    raise Problem("denied")
+                if response.status == 403:
+                    if access.provider == "google":
+                        try:
+                            error = (await response.json())["error"]
+                            if any(
+                                e["reason"] in ("rateLimitExceeded", "userRateLimitExceeded")
+                                for e in error["errors"]
+                            ):
+                                raise Problem("rate_limited")
+                        except (ValueError, KeyError, TypeError):
+                            pass
+                    raise Problem("denied")
+                if response.status == 206:
+                    raise Problem("partial")
+                if response.status != 200:
+                    raise Problem("unavailable")
+                return await response.json()
+    except Problem:
+        raise
+    except Exception:
+        # Exceptions from the client can contain a URL, a cursor or request data.
+        raise Problem("unavailable") from None
+
+
+class _Reader:
+    """One operation on one binding. Recheck after awaits and before releasing data."""
+
+    def __init__(self, hass, name, calendar, operation, user_id, *, managed=False):
+        if (not managed and not user_id) or (
+            not calendar and not (managed and operation == "calendar_list")
+        ):
+            raise Problem("denied")
+        self.hass = hass
+        self.name = name
+        self.calendar = calendar
+        self.operation = operation
+        self.user_id = user_id
+        self.managed = managed
+        service, self.entry = accounts.connection(hass, name)
+        self.options = service.options
+        self.settings = service.runtime_data
+        self.runtime = self.entry.runtime_data
+        self.google = self.entry.data["provider"] == "google"
+        self.data = self.entry.data
+        self.cache = self.runtime.calendar_cache
+
+    def check(self):
+        service, entry = accounts.connection(self.hass, self.name)
+        if (
+            service.options is not self.options
+            or service.runtime_data is not self.settings
+            or entry is not self.entry
+            or entry.runtime_data is not self.runtime
+            or entry.data is not self.data
+            or self.runtime.calendar_settings is not self.settings
+            or self.cache is not self.runtime.calendar_cache
+        ):
+            raise Problem("denied")
+
+    async def access(self):
+        self.check()
+        if self.managed:
+            access = await accounts._calendar_access(
+                self.hass, self.name, publication=self.calendar
+            )
+        else:
+            access = await accounts.async_read_access(
+                self.hass, self.name, self.operation, self.user_id, calendar=self.calendar
+            )
+        # HA can replace the token mapping during the authorized refresh.
+        if self.entry.data is not self.data:
+            if self.cache is not self.runtime.calendar_cache:
+                raise Problem("denied")
+            self.runtime.calendar_cache = self.cache = {}
+            self.data = self.entry.data
+        self.check()
+        if access.provider != self.data["provider"]:
+            raise Problem("denied")
+        return access
+
+    async def request(self, url, *, params=None, body=None):
+        if time.monotonic() < self.runtime.retry_at:
+            raise Problem("rate_limited")
+        access = await self.access()
+        result = await _http(self.hass, access, url, params, body)
+        self.check()
+        return result
+
+    async def run(self, action, *args):
+        async with self.runtime.calendar_lock:
+            if self.runtime.calendar_settings is not self.settings:
+                self.runtime.calendar_cache.clear()
+                self.runtime.calendar_settings = self.settings
+            self.check()
+            try:
+                result = await action(self.request, self.google, *args)
+            except Problem as err:
+                if str(err) == "rate_limited" and time.monotonic() >= self.runtime.retry_at:
+                    self.runtime.retry_at = time.monotonic() + 60
+                if str(err) in ("missing_time", "bad_interval"):
+                    raise Problem("partial") from None
+                raise
+            except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
+                raise Problem("partial") from None
+            self.check()
+            return result
+
+    async def snapshot(self, request, google, start, end, tz, refresh, for_slots):
+        ref = CalendarRef(self.name, self.calendar)
+        key = (self.calendar, instant(start), instant(end), str(tz))
+        cache = self.runtime.calendar_cache
+        # Filtered Yandex reads can neither consume nor replace the full agenda.
+        opaque_only = for_slots and not google
+        previous = None if opaque_only else cache.get(key)
+        if previous and not refresh and _fresh(previous.checked_at):
+            await self.access()
+            if self.runtime.calendar_cache is cache and _fresh(previous.checked_at):
+                cache[key] = cache.pop(key)
+                return previous
+            previous = None
+        # Never offer the old range again after an incomplete sync.
+        if not opaque_only:
+            cache.pop(key, None)
+        try:
+            snapshot = await calendar_api.events(
+                request, google, ref, start, end, tz, previous, opaque_only=opaque_only
+            )
+        except Problem as err:
+            if str(err) == "denied" and self.cache is self.runtime.calendar_cache:
+                self.runtime.reset_calendars()
+            elif str(err) == "no_access" and previous is not None:
+                cache[key] = previous
+            raise
+        self.check()
+        if not _fresh(snapshot.checked_at):
+            raise Problem("stale")
+        if opaque_only:
+            return snapshot
+        cache = self.runtime.calendar_cache
+        if len(cache) >= CACHE_SIZE:
+            cache.pop(next(iter(cache)))
+        cache[key] = snapshot
+        return snapshot
+
+
+async def _discover(hass, name) -> list[CalendarInfo]:
+    """Private to the HA administrator options flow. Never use for Assist."""
+    reader = _Reader(hass, name, None, "calendar_list", None, managed=True)
+    return await reader.run(calendar_api.calendars)
+
+
+async def async_calendar(hass, user_id: str, ref: CalendarRef) -> CalendarInfo:
+    reader = _Reader(hass, ref.account, ref.calendar, "calendar_list", user_id)
+    values = await reader.run(calendar_api.calendars, ref.calendar)
+    await accounts.active_user(hass, user_id)
+    reader.check()
+    if len(values) != 1:
+        raise Problem("no_access")
+    return values[0]
+
+
+async def _read(
+    hass, user_id, refs, start, end, *, managed=False, refresh=False, people=(),
+    minutes=None, hours=None,
+):
+    tz = ZoneInfo(hass.config.time_zone)
+    start, end = window({"start": instant(start), "end": instant(end)}, start)
+    refs = tuple(dict.fromkeys(refs))
+    if not refs and not people:
+        return Result("denied")
+    if any(
+        not isinstance(p, VerifiedPerson) or p.user_id != user_id or not user_id
+        for p in people
+    ):
+        return Result("denied")
+    readers = []
+    checks = []
+    events = []
+    busy = []
+    try:
+        for ref in refs:
+            reader = _Reader(
+                hass, ref.account, ref.calendar, "calendar_read", user_id, managed=managed
+            )
+            readers.append(reader)
+            snapshot = await reader.run(
+                reader.snapshot, start, end, tz, refresh, minutes is not None
+            )
+            checks.append(snapshot.checked_at)
+            events.extend(snapshot.rows.values())
+        if people:
+            # Include time spent waiting for authorization and every busy page.
+            checks.append(datetime.now(UTC))
+        for person in people:
+            ref = person.via
+            reader = _Reader(hass, ref.account, ref.calendar, "free_busy", user_id)
+            readers.append(reader)
+            busy.extend(
+                await reader.run(calendar_api.busy, address(person.email), start, end)
+            )
+        if not managed:
+            await accounts.active_user(hass, user_id)
+        for reader in readers:
+            reader.check()
+        checked = min(checks)
+        if not _fresh(checked):
+            raise Problem("stale")
+    except Problem as err:
+        if str(err) == "invalid_email":
+            raise
+        return Result(_status(err))
+
+    if minutes is None:
+        return Result("ok", checked, events=tuple(deepcopy(merge(events, tz))))
+    # For availability, every non-declined opaque source must be covered, even
+    # when another account's copy disagrees about the latest time or RSVP.
+    busy.extend(
+        (local(row["start"], tz), local(row["end"], tz))
+        for row in events if not row["declined"] and not row["transparent"]
+    )
+    slots = free(start, end, busy, minutes, hours)
+    return Result("ok", checked, slots=tuple((a, b) for a, b in slots))
+
+
+async def async_agenda(hass, user_id, refs, start, end, *, refresh=False) -> Result:
+    """Read explicitly selected calendars for an authenticated HA user."""
+    return await _read(hass, user_id, refs, start, end, refresh=refresh)
+
+
+async def async_common_slots(
+    hass, user_id, refs, people, start, end, minutes, *, hours=None,
+) -> Result:
+    """Refresh owner calendars and query each authorized person without event reads."""
+    if type(minutes) is not int or not 1 <= minutes <= 1440:
+        raise Problem("bad_interval")
+    return await _read(
+        hass, user_id, refs, start, end, refresh=True, people=tuple(people),
+        minutes=minutes, hours=hours,
+    )

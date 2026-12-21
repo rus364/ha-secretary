@@ -73,6 +73,33 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(form["step_id"], "account")
         return flow
 
+    async def test_discovery_and_publication_are_separate_dialogs(self):
+        self.entry.options["accounts"]["blue"].update(
+            features=["calendars"], binding=uuid4().hex
+        )
+        flow = await self.open_dialog()
+        selection = {"account": "blue"}
+        found = [SimpleNamespace(id="team", name="Shared", relation="reader")]
+        with patch(
+            "custom_components.secretary.config_flow._discover",
+            AsyncMock(return_value=found),
+        ):
+            form = await flow.async_step_discover(selection)
+        self.assertEqual(form["step_id"], "select_calendars")
+        self.save(await flow.async_step_select_calendars({"calendars": ["team"]}))
+        profile = self.entry.options["accounts"]["blue"]
+        self.assertEqual(profile["calendars"], ["team"])
+        self.assertFalse(profile["published"])
+        publisher = await self.open_dialog()
+        publish = await publisher.async_step_publish(selection)
+        self.assertEqual(publish["step_id"], "publish_calendars")
+        self.save(await publisher.async_step_publish_calendars({"published": ["team"]}))
+        self.assertEqual(self.entry.options["accounts"]["blue"]["published"], ["team"])
+        clear = await self.open_dialog()
+        await clear.async_step_publish(selection)
+        self.save(await clear.async_step_publish_calendars({}))
+        self.assertEqual(self.entry.options["accounts"]["blue"]["published"], [])
+
     async def test_removal_invalidates_open_editor_and_both_pickers(self):
         editor = await self.edit_profile()
         edit_picker = await self.open_dialog()

@@ -51,6 +51,7 @@ def set_binding(hass, service, name: str, **binding: str) -> None:
     """Synchronous with grant invalidation. Replace the mapping for stale dialogs."""
     accounts = dict(service.options["accounts"])
     profile = dict(accounts[name])
+    published = profile.pop("published", None)
     for key in ("binding", "identity"):
         profile.pop(key, None)
     accounts[name] = {**profile, "read_users": [], "propose_users": [], **binding}
@@ -58,6 +59,8 @@ def set_binding(hass, service, name: str, **binding: str) -> None:
     hass.config_entries.async_update_entry(service, options=options)
     if hasattr(service, "runtime_data"):
         service.runtime_data = Settings.from_options(service.options)
+        if published:
+            hass.config_entries.async_schedule_reload(service.entry_id)
 
 
 async def remove(hass, entry) -> None:
@@ -85,10 +88,21 @@ class Connection:
 
     def __init__(self):
         self.lock = asyncio.Lock()
+        self.calendar_lock = asyncio.Lock()
+        self.calendar_cache = {}
+        self.calendar_settings = None
+        self.retry_at = 0.0
+        self.on_calendar_reset = None
         self.status = "unchecked"
         self.granted = ()
         self._card_failed = False
         self._invalid = False
+
+    def reset_calendars(self):
+        self.calendar_cache = {}
+        self.calendar_settings = None
+        if self.on_calendar_reset:
+            self.on_calendar_reset()
 
     def _current(self, hass, entry):
         service = service_entry(hass)
@@ -151,6 +165,8 @@ class Connection:
                         self._current(hass, entry)
                     if self._card_failed:
                         allowed.remove("contacts_read")
+                if "calendar_read" in self.granted and "calendar_read" not in allowed:
+                    self.reset_calendars()
                 self.granted = tuple(allowed)
                 self.status = (
                     "ready" if len(allowed) == len(entry.data["operations"]) else "partial"
@@ -158,6 +174,7 @@ class Connection:
                 return allowed, email
             except Problem as err:
                 self.granted = ()
+                self.reset_calendars()
                 self.status = str(err)
                 if self.status in RENEW and not self._invalid:
                     self._invalid = True
@@ -165,6 +182,7 @@ class Connection:
                 raise
             except Exception:
                 self.granted = ()
+                self.reset_calendars()
                 self.status = "unavailable"
                 raise Problem("unavailable") from None
 
@@ -184,6 +202,13 @@ def connection(hass, name: str):
     raise Problem("detached")
 
 
+async def active_user(hass, user_id):
+    user = await hass.auth.async_get_user(user_id)
+    if not user or not user.is_active or user.system_generated:
+        raise Problem("no_access")
+    return user
+
+
 async def _authorize(hass, name, operation, user_id, calendar, *, proposal):
     op = OPERATIONS.get(operation)
     if not op or op.write != proposal:
@@ -198,9 +223,7 @@ async def _authorize(hass, name, operation, user_id, calendar, *, proposal):
 
     if not permitted():
         raise Problem("no_access")
-    user = await hass.auth.async_get_user(user_id)
-    if not user or not user.is_active or user.system_generated:
-        raise Problem("no_access")
+    user = await active_user(hass, user_id)
     if connection(hass, name)[1] is not entry or service.options is not options:
         raise Problem("no_access")
     allowed, email = await entry.runtime_data.check(
@@ -239,6 +262,31 @@ async def async_read_access(
         entry.data["token"]["access_token"],
         email if operation == "mail_read" else None,
     )
+
+
+async def _calendar_access(hass, name: str, *, publication: str | None) -> ReadAccess:
+    """Only for the HA admin list picker or an explicitly published entity."""
+    service, entry = connection(hass, name)
+    options = service.options
+    profile = Settings.from_options(options).accounts[name]
+    if "calendars" not in profile.features:
+        raise Problem("no_access")
+    if publication is None:
+        operation = "calendar_list"
+    elif publication in profile.published:
+        operation = "calendar_read"
+    else:
+        raise Problem("no_access")
+    runtime = entry.runtime_data
+    allowed, _ = await runtime.check(hass, entry, check_contacts=False)
+    if (
+        connection(hass, name)[1] is not entry
+        or entry.runtime_data is not runtime
+        or service.options is not options
+        or operation not in allowed
+    ):
+        raise Problem("no_access")
+    return ReadAccess(profile.provider, entry.data["token"]["access_token"])
 
 
 def summary(entry) -> dict[str, Any]:

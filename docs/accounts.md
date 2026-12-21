@@ -70,9 +70,11 @@ Mail requires an account and application with the relevant OAuth mail permission
 
 ## Integration API
 
-The service entry has unique ID `secretary` and `runtime_data` of type `Settings`. Use `accounts.service_entry(hass)` to find it. Each connection has a provider-qualified hash of the verified subject, a fresh binding shared with its profile, an Application Credentials reference and its own `data["token"]`. Sessions refresh through HA's `OAuth2Session` under a per-entry lock. No provider is contacted on service startup.
+The service entry has unique ID `secretary` and `runtime_data` of type `Settings`. Use `accounts.service_entry(hass)` to find it. Each connection has a provider-qualified hash of the verified subject, a fresh binding shared with its profile, an Application Credentials reference and its own `data["token"]`. Sessions refresh through HA's `OAuth2Session` under a per-entry lock. Ordinary service setup does not contact providers. Explicitly published calendars start polling after setup.
 
 Trusted adapters call `await accounts.async_read_access(hass, name, operation, user_id, calendar=calendar_id)` immediately before each read. Use `calendar_list`, `calendar_read` or `free_busy` with one allowed calendar ID. Filter list results to that calendar. Use `contacts_read`, `mail_read` or `tasks_read` without a calendar. Handle `Problem` per account. Never expose or cache the returned `ReadAccess`. Use its credential only at the fixed service endpoint for that operation. Google uses Bearer and Yandex Calendar uses OAuth. Pass Yandex `email` and `credential` to `yandex.contacts` for CardDAV or `yandex.inbox` in an executor for IMAP. Never pass tokens to the model.
+
+[Calendar adapters](calendars.md) enforce this policy for trusted user reads, including cache hits. Two HA-only paths use separate checks. The administrator settings picker may discover IDs on a connected profile with Calendars and List calendars enabled. Read-only HA entities require an explicit per-calendar publication plus Read events. Neither path grants voice access. Disconnecting clears publication along with the local grants.
 
 Use `await accounts.async_check_proposal(hass, name, operation, user_id, calendar=calendar_id)` with `calendar_write`, `mail_send` or `tasks_write`. Omit the calendar for mail and tasks. This checks proposal rights and provider consent, raises `Problem` on failure and returns no credentials. Any future approval handler must recheck local policy and the current binding. This integration does not implement an approval executor.
 

@@ -376,6 +376,9 @@ class SignIn:
     def _replace(self):
         if not self._current():
             return self.async_abort(reason="options_changed")
+        runtime = getattr(self._target, "runtime_data", None)
+        if isinstance(runtime, Connection):
+            runtime.reset_calendars()
         self._data["binding"] = self._previous["binding"]
         return self.async_update_reload_and_abort(
             self._target, data=self._data, reason="reauth_successful"

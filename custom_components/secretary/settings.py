@@ -39,6 +39,7 @@ class Account:
     default_task_list: str | None
     read_users: tuple[str, ...]
     propose_users: tuple[str, ...]
+    published: tuple[str, ...] = ()
 
     @classmethod
     def from_options(cls, data: Mapping[str, Any]) -> Account:
@@ -57,6 +58,11 @@ class Account:
             default_task_list=tasks if _identifier(tasks) else None,
             read_users=_identifiers(data.get("read_users")),
             propose_users=_identifiers(data.get("propose_users")),
+            published=tuple(
+                cid for cid in _identifiers(data.get("published"))
+                if cid in calendars and data.get("binding")
+                and "calendars" in _identifiers(data.get("features"))
+            ),
         )
 
     def includes(self, feature: str, calendar: str | None) -> bool:
@@ -164,6 +170,11 @@ def account_options(
         "default_calendar": default or None,
         "default_task_list": form.get("default_task_list", "").strip() or None,
     }
+    if "published" in previous:
+        updated["published"] = [
+            cid for cid in _identifiers(previous["published"])
+            if cid in calendars and "calendars" in updated["features"]
+        ]
     for grant in ("read_users", "propose_users"):
         selected = _identifiers(form.get(grant))
         if any(user_id not in users for user_id in selected):
