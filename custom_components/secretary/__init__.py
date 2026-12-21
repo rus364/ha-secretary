@@ -35,11 +35,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     else:
         entry.runtime_data = Connection()
 
-        def invalidate():
+        def invalidate(calendar=None):
             if getattr(hass, "data", {}).get(CALENDAR_ENTRY) == entry.data["service_id"]:
                 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
-                async_dispatcher_send(hass, CALENDAR_RESET, entry.data["profile"])
+                async_dispatcher_send(hass, CALENDAR_RESET, entry.data["profile"], calendar)
 
         entry.runtime_data.on_calendar_reset = invalidate
     return True

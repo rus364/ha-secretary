@@ -90,6 +90,7 @@ class Connection:
         self.lock = asyncio.Lock()
         self.calendar_lock = asyncio.Lock()
         self.calendar_cache = {}
+        self.calendar_roles = {}
         self.calendar_settings = None
         self.retry_at = 0.0
         self.on_calendar_reset = None
@@ -98,11 +99,23 @@ class Connection:
         self._card_failed = False
         self._invalid = False
 
-    def reset_calendars(self):
+    def invalidate_calendar(self, calendar):
+        """Discard every range and published projection for one calendar."""
+        for key in tuple(self.calendar_cache):
+            if key[0] == calendar:
+                del self.calendar_cache[key]
+        if self.on_calendar_reset:
+            self.on_calendar_reset(calendar)
+
+    def _invalidate_events(self):
         self.calendar_cache = {}
-        self.calendar_settings = None
         if self.on_calendar_reset:
             self.on_calendar_reset()
+
+    def reset_calendars(self):
+        self.calendar_roles.clear()
+        self.calendar_settings = None
+        self._invalidate_events()
 
     def _current(self, hass, entry):
         service = service_entry(hass)
@@ -166,7 +179,7 @@ class Connection:
                     if self._card_failed:
                         allowed.remove("contacts_read")
                 if "calendar_read" in self.granted and "calendar_read" not in allowed:
-                    self.reset_calendars()
+                    self._invalidate_events()
                 self.granted = tuple(allowed)
                 self.status = (
                     "ready" if len(allowed) == len(entry.data["operations"]) else "partial"

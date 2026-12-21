@@ -67,8 +67,11 @@ class PublishedCalendar(CalendarEntity):
         self.async_schedule_update_ha_state(True)
 
     @callback
-    def _invalidate(self, account):
-        if any(ref.account == account for ref in self._refs):
+    def _invalidate(self, account, calendar=None):
+        if any(
+            ref.account == account and (calendar is None or ref.calendar == calendar)
+            for ref in self._refs
+        ):
             self._attr_available = False
             self._event = self._checked = None
             self.async_write_ha_state()
@@ -113,17 +116,16 @@ class PublishedCalendar(CalendarEntity):
     async def async_update(self):
         tz = ZoneInfo(self.hass.config.time_zone)
         now = datetime.now(tz)
-        start = local(now.date(), tz)
         try:
-            checked, events = await self._events(
-                self.hass, start, start + timedelta(days=7)
+            start = local(now.date(), tz)
+            end = local(now.date() + timedelta(days=7), tz)
+            checked, events = await self._events(self.hass, start, end)
+            self._event = next(
+                (e for e in events if instant(local(e.end, tz)) > instant(now)), None
             )
-        except HomeAssistantError:
+        except (HomeAssistantError, Problem):
             self._attr_available = False
             self._event = self._checked = None
             return
         self._checked = checked
-        self._event = next(
-            (e for e in events if instant(local(e.end, tz)) > instant(now)), None
-        )
         self._attr_available = True

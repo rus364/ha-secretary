@@ -97,6 +97,17 @@ async def _http(hass, access, url, params, body):
         raise Problem("unavailable") from None
 
 
+@dataclass(frozen=True)
+class _Projection:
+    """Identity changes even if access is reduced and then restored."""
+
+    role: str | None
+
+    @property
+    def readable(self):
+        return self.role is None or self.role in calendar_api.GOOGLE_EVENT_ROLES
+
+
 class _Reader:
     """One operation on one binding. Recheck after awaits and before releasing data."""
 
@@ -118,8 +129,9 @@ class _Reader:
         self.google = self.entry.data["provider"] == "google"
         self.data = self.entry.data
         self.cache = self.runtime.calendar_cache
+        self.projection = None
 
-    def check(self):
+    def check(self, *, starting=False):
         service, entry = accounts.connection(self.hass, self.name)
         if (
             service.options is not self.options
@@ -127,10 +139,47 @@ class _Reader:
             or entry is not self.entry
             or entry.runtime_data is not self.runtime
             or entry.data is not self.data
-            or self.runtime.calendar_settings is not self.settings
             or self.cache is not self.runtime.calendar_cache
+            or (not starting and self.runtime.calendar_settings is not self.settings)
+            or (
+                not starting and self.operation == "calendar_read"
+                and self.projection is not self.runtime.calendar_roles.get(self.calendar)
+            )
         ):
             raise Problem("denied")
+
+    def observe(self, calendar, role):
+        """Apply a Google role under the account lock, even on an empty page."""
+        if calendar not in self.settings.accounts[self.name].calendars:
+            return
+        if role is not None and role not in calendar_api.GOOGLE_EVENT_ROLES:
+            role = "none"
+        roles = self.runtime.calendar_roles
+        old = roles.get(calendar)
+        if old and (role is None or role == old.role):
+            return
+        roles[calendar] = _Projection(role)
+        if self.operation == "calendar_read":
+            self.projection = roles[calendar]
+        if old:
+            self.runtime.invalidate_calendar(calendar)
+
+    def denied(self):
+        """An API denial invalidates past reads, never a person's busy lookup."""
+        if self.operation == "free_busy":
+            return
+        self.check()
+        if not self.google:
+            if self.operation == "calendar_read":
+                self.runtime.reset_calendars()
+            return
+        roles = self.runtime.calendar_roles
+        affected = (self.calendar,) if self.calendar else tuple(roles)
+        for calendar in affected:
+            old = roles.get(calendar)
+            if old and old.readable:
+                del roles[calendar]
+                self.runtime.invalidate_calendar(calendar)
 
     async def access(self):
         self.check()
@@ -142,6 +191,15 @@ class _Reader:
             access = await accounts.async_read_access(
                 self.hass, self.name, self.operation, self.user_id, calendar=self.calendar
             )
+        # A lost event scope clears snapshots during authorization. An
+        # independently authorized list or busy lookup still has its binding.
+        # A full reset clears calendar_settings until the next reader takes the lock.
+        if (
+            self.operation != "calendar_read"
+            and "calendar_read" not in self.runtime.granted
+            and self.runtime.calendar_settings is self.settings
+        ):
+            self.cache = self.runtime.calendar_cache
         # HA can replace the token mapping during the authorized refresh.
         if self.entry.data is not self.data:
             if self.cache is not self.runtime.calendar_cache:
@@ -159,17 +217,28 @@ class _Reader:
         access = await self.access()
         result = await _http(self.hass, access, url, params, body)
         self.check()
+        if self.google and self.operation == "calendar_read" and isinstance(result, dict):
+            # A narrower role also invalidates other ranges if this page later
+            # fails validation or forces a full sync.
+            self.observe(self.calendar, result.get("accessRole"))
+            if not self.projection.readable:
+                raise Problem("denied")
         return result
 
     async def run(self, action, *args):
         async with self.runtime.calendar_lock:
+            self.check(starting=True)
             if self.runtime.calendar_settings is not self.settings:
                 self.runtime.calendar_cache.clear()
+                self.runtime.calendar_roles.clear()
                 self.runtime.calendar_settings = self.settings
-            self.check()
+            # A queued reader has no event data yet. Bind it to the latest role.
+            self.projection = self.runtime.calendar_roles.get(self.calendar)
             try:
                 result = await action(self.request, self.google, *args)
             except Problem as err:
+                if str(err) == "denied":
+                    self.denied()
                 if str(err) == "rate_limited" and time.monotonic() >= self.runtime.retry_at:
                     self.runtime.retry_at = time.monotonic() + 60
                 if str(err) in ("missing_time", "bad_interval"):
@@ -187,6 +256,7 @@ class _Reader:
         # Filtered Yandex reads can neither consume nor replace the full agenda.
         opaque_only = for_slots and not google
         previous = None if opaque_only else cache.get(key)
+        projection = self.projection
         if previous and not refresh and _fresh(previous.checked_at):
             await self.access()
             if self.runtime.calendar_cache is cache and _fresh(previous.checked_at):
@@ -201,9 +271,10 @@ class _Reader:
                 request, google, ref, start, end, tz, previous, opaque_only=opaque_only
             )
         except Problem as err:
-            if str(err) == "denied" and self.cache is self.runtime.calendar_cache:
-                self.runtime.reset_calendars()
-            elif str(err) == "no_access" and previous is not None:
+            if (
+                str(err) == "no_access" and previous is not None
+                and projection is self.runtime.calendar_roles.get(self.calendar)
+            ):
                 cache[key] = previous
             raise
         self.check()
@@ -221,12 +292,12 @@ class _Reader:
 async def _discover(hass, name) -> list[CalendarInfo]:
     """Private to the HA administrator options flow. Never use for Assist."""
     reader = _Reader(hass, name, None, "calendar_list", None, managed=True)
-    return await reader.run(calendar_api.calendars)
+    return await reader.run(calendar_api.calendars, None, reader.observe)
 
 
 async def async_calendar(hass, user_id: str, ref: CalendarRef) -> CalendarInfo:
     reader = _Reader(hass, ref.account, ref.calendar, "calendar_list", user_id)
-    values = await reader.run(calendar_api.calendars, ref.calendar)
+    values = await reader.run(calendar_api.calendars, ref.calendar, reader.observe)
     await accounts.active_user(hass, user_id)
     reader.check()
     if len(values) != 1:

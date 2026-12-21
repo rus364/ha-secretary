@@ -1,11 +1,11 @@
 """Offline checks for the initial calendar prototype."""
 
 import unittest
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 
 from zoneinfo import ZoneInfo
 
-from custom_components.secretary.planner import Problem, free, merge, window
+from custom_components.secretary.planner import Problem, free, local, merge, window
 
 
 class PlannerTest(unittest.TestCase):
@@ -31,6 +31,26 @@ class PlannerTest(unittest.TestCase):
             window({"start": "2026-03-08T02:15:00"}, start)
         with self.assertRaisesRegex(Problem, "bad_interval"):
             free(start, end, [], 1, (18, 8))
+
+    def test_missing_midnight_is_only_adjusted_for_date_boundaries(self):
+        tz = ZoneInfo("America/Santiago")
+        day = date(2026, 9, 6)
+        start = local(day, tz)
+        end = local(day + timedelta(days=1), tz)
+        self.assertEqual(start.isoformat(), "2026-09-06T01:00:00-03:00")
+        self.assertEqual(end.isoformat(), "2026-09-07T00:00:00-03:00")
+        for zone in (None, tz):
+            with self.assertRaisesRegex(Problem, "bad_interval"):
+                local(datetime(2026, 9, 6, tzinfo=zone), tz)
+        with self.assertRaisesRegex(Problem, "bad_interval"):
+            local(date(2011, 12, 30), ZoneInfo("Pacific/Apia"))
+        self.assertEqual(free(start, end, [], 180, (0, 4)), [[
+            start.isoformat(), "2026-09-06T04:00:00-03:00"
+        ]])
+        self.assertEqual(free(start, end, [], 181, (0, 4)), [])
+        self.assertEqual(free(start, end, [], 480, (9, 17)), [[
+            "2026-09-06T09:00:00-03:00", "2026-09-06T17:00:00-03:00"
+        ]])
 
     def test_overlapping_meetings_block_one_continuous_interval(self):
         start = datetime(2026, 3, 3, 9, tzinfo=UTC)

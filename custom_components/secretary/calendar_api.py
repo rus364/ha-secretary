@@ -10,6 +10,7 @@ from .planner import Problem, gdate, instance, instant, local, ydate
 
 GOOGLE = "https://www.googleapis.com/calendar/v3"
 YANDEX = "https://cloud-api.yandex.net/v1/calendar"
+GOOGLE_EVENT_ROLES = ("owner", "writer", "reader")
 PAGE_SIZE = 100
 MAX_PAGES = 20
 MAX_ITEMS = PAGE_SIZE * MAX_PAGES
@@ -114,7 +115,7 @@ async def _pages(request, google, url, params, body=None):
     raise Problem("partial")
 
 
-async def calendars(request, google, selected=None):
+async def calendars(request, google, selected=None, observe=None):
     """Only the administrator's settings flow can omit the selection."""
     url = GOOGLE + "/users/me/calendarList" if google else YANDEX + "/user-calendars"
     result = []
@@ -122,18 +123,25 @@ async def calendars(request, google, selected=None):
     async for _, items, _ in _pages(request, google, url, params):
         for item in items:
             cid = _id(item["id" if google else "calendar_id"])
-            if item.get("deleted") or (selected is not None and cid != selected):
+            if selected is not None and cid != selected:
+                continue
+            if item.get("deleted"):
+                if google and observe:
+                    observe(cid, "none")
                 continue
             if google:
                 name = item.get("summaryOverride") or item.get("summary")
                 role = _id(item["accessRole"])
+                if observe:
+                    observe(cid, role)
                 create = edit = role in ("owner", "writer")
             else:
                 name = item.get("name")
-                role = _id(item["role"])
+                role = _id(item.get("relation_type"))
+                user_calendar = item.get("type") == "USER"
                 caps = item.get("capabilities") or {}
-                create = caps.get("can_create_events") is True
-                edit = caps.get("can_edit_events") is True
+                create = user_calendar and caps.get("can_create_events") is True
+                edit = user_calendar and caps.get("can_edit_events") is True
             result.append(CalendarInfo(cid, name or cid, role, create, edit))
     return result
 
@@ -282,13 +290,19 @@ async def events(
     rows = previous.rows.copy() if delta else {}
     token = None
     cancelled = set()
+    roles = set()
     try:
         async for page, items, final in _pages(request, google, url, params):
             if not google and ("from" in page or "to" in page):
                 _coverage(page, start, end, "from", "to")
             role = page.get("accessRole")
-            if google and role in ("freeBusyReader", "none"):
-                raise Problem("denied")
+            if google:
+                if role is not None and role not in GOOGLE_EVENT_ROLES:
+                    raise Problem("denied")
+                roles.add(role)
+                if len(roles) > 1:
+                    # Do not combine pages from different access levels.
+                    raise Problem("partial")
             if delta and role and any(row["access"] != role for row in rows.values()):
                 # Existing titles may now be private. Fetch the new projection.
                 raise Problem("reset_sync")
