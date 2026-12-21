@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 import json
 import time
+from unicodedata import normalize
 from uuid import uuid4
 
 from . import _providers, accounts, calendar_api, calendars, mail, meetings, people, tasks
@@ -62,6 +63,19 @@ def _page(items, offset, more):
     return page
 
 
+def _account_aliases(settings: Settings) -> dict[str, str]:
+    """Resolve unique Assist names across all profiles before filtering by grants."""
+    aliases: dict[str, str | None] = {}
+    for name in settings.accounts:
+        alias = name
+        if not valid_account(alias):
+            alias = " ".join(normalize("NFKC", name).split())
+            if not valid_account(alias):
+                continue
+        aliases[alias] = None if alias in aliases else name
+    return {alias: name for alias, name in aliases.items() if name is not None}
+
+
 def _calendar_operations(entry, profile, *, recovery=False):
     """Only offer positions usable for event reads or a permitted address book."""
     if "calendars" not in profile.features or not profile.calendars:
@@ -111,6 +125,7 @@ class _Call:
             raise Problem("no_access")
         self.options = self.service.options
         self.settings = self.service.runtime_data
+        self.aliases = _account_aliases(self.settings)
         self.preparing = tool == "prepare"
         self.new_mail = self.preparing and args["action"] == "send"
         self.reviews = get_reviews(hass)
@@ -128,9 +143,14 @@ class _Call:
             for key in args["calendars"]:
                 if key not in owners:
                     raise Problem("select_again")
+                if owners[key] not in self.aliases.values():
+                    raise Problem("no_access")
                 self.sources.append(_Source(hass, self.settings, owners[key], key))
         elif "account" in args:
-            self.sources.append(_Source(hass, self.settings, args["account"], args.get("calendar")))
+            account = self.aliases.get(args["account"])
+            if account is None:
+                raise Problem("no_access")
+            self.sources.append(_Source(hass, self.settings, account, args.get("calendar")))
         if self.sources:
             self.primary = self.sources[0]
             self.account = self.primary.account
@@ -301,7 +321,8 @@ class _Call:
 
     def profiles(self, offset, limit):
         result = []
-        for name, profile in self.settings.accounts.items():
+        for alias, name in self.aliases.items():
+            profile = self.settings.accounts[name]
             if self.user not in profile.read_users or not profile.connection:
                 continue
             try:
@@ -323,9 +344,9 @@ class _Call:
                 "unchecked", "ready", "partial", "unavailable", "invalid_response",
             ):
                 features.add("tasks")
-            if not features or not valid_account(name):
+            if not features:
                 continue
-            result.append({"account": name, "provider": profile.provider, "features": sorted(features)})
+            result.append({"account": alias, "provider": profile.provider, "features": sorted(features)})
             if len(result) > offset + limit:
                 break
         return _page(result[offset:offset + limit], offset, len(result) > offset + limit)

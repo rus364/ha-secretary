@@ -109,8 +109,8 @@ class Scheduling(Calls):
         item, = result["items"]
         return {"account": account, "calendar": item["calendar"]}
 
-    async def invitation(self):
-        calendar = await self.calendar()
+    async def invitation(self, account="blue"):
+        calendar = await self.calendar(account)
         contact = await self.call("search", **calendar, kind="contact", source="contacts", query="Lee")
         self.assertEqual(contact["email"], schedule.GUEST)
         self.assertNotIn("people/1", json.dumps(contact))
@@ -445,19 +445,54 @@ class Scheduling(Calls):
         error = await self.call("search", **args, error=True)
         self.assertEqual(error["status"], "select_again")
 
-    async def test_profiles_skip_unusable_nicknames(self):
+    async def load_profiles(self, blue, green):
         profiles = self.f.service.options["accounts"]
-        for name in ("home\u00a0office", "x" * (assist_args.LENGTHS["account"] + 1)):
-            with self.subTest(name=name):
-                self.f.service.options["accounts"] = {
-                    name: profiles["green"], "blue": profiles["blue"],
-                }
-                self.f.providers["green"].data["profile"] = name
-                await self.f.restart()
+        renamed = {}
+        for key, name in (("blue", blue), ("green", green)):
+            data = self.f.providers[key].data
+            renamed[name] = profiles[data["profile"]]
+            data["profile"] = name
+        self.f.service.options["accounts"] = renamed
+        await self.f.restart()
 
+    async def test_legacy_account_alias_preserves_proposal_name(self):
+        name, alias = "Home\u00a0Office", "Home Office"
+        await self.load_profiles(name, "green")
+        profiles = await self.call("search", kind="profiles")
+        self.assertEqual([p["account"] for p in profiles["items"]], [alias, "green"])
+
+        self.f.blue.existing()
+        self.f.blue.row["transparency"] = "transparent"
+        fields = await self.invitation(alias)
+        handle = fields["calendar"]
+        for selection in ({"account": alias, "calendar": handle}, {"calendars": [handle]}):
+            agenda = await self.call("search", kind="agenda", start=START, end=END, **selection)
+            event, = agenda["items"]
+            self.assertEqual(event["untrusted_title"], "Design")
+
+        pending = await self.call("prepare", **fields)
+        self.assertEqual(pending["status"], "pending")
+        request, = self.f.book.data["pending"]
+        self.assertEqual(request["proposal"]["account"], name)
+        self.assertIn(r"Home\u00a0Office", self.f.sent[-1]["message"])
+
+    async def test_colliding_account_aliases_are_unavailable(self):
+        await self.load_profiles("\uff28ome\u00a0 Office", "Home Office")
+        profiles = await self.call("search", kind="profiles")
+        self.assertEqual(profiles["items"], [])
+        denied = await self.call("search", kind="calendars", account="Home Office", error=True)
+        self.assertEqual(denied["status"], "no_access")
+        self.assertFalse(self.f.blue.calls)
+        self.assertFalse(self.f.green.calls)
+
+    async def test_profiles_skip_unusable_nicknames(self):
+        valid = "Team  ①"
+        for name in ("home\u200boffice", "x" * (assist_args.LENGTHS["account"] + 1)):
+            with self.subTest(name=name):
+                await self.load_profiles(name, valid)
                 result = await self.call("search", kind="profiles", limit=1)
                 item, = result["items"]
-                self.assertEqual(item["account"], "blue")
+                self.assertEqual(item["account"], valid)
                 self.assertNotIn("next_offset", result)
                 self.assertNotIn(name, json.dumps(result, ensure_ascii=False))
                 await self.calendar(item["account"])
