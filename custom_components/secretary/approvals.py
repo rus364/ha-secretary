@@ -402,6 +402,16 @@ class Registration:
     builtin: bool = False
 
 
+def status_key(request_id: str) -> str:
+    """An opaque Assist selection, distinct from the Telegram VIEW identifier."""
+    return digest("assist:" + request_id)[:32]
+
+
+def decision_key(proposer: str, selection: str) -> str:
+    """Check a presented selection together with its authenticated requester."""
+    return digest(f"decision:{selection}:{proposer}")
+
+
 @dataclass
 class Request:
     proposer: str
@@ -417,7 +427,17 @@ class Decision(ProfileScope):
     action: str
     status: str
     when: int
+    # Keep the Store v1 shape readable on rollback. A task digest also records
+    # its source so a grant on another source cannot unlock the decision.
     meeting_key: str = ""
+
+    @property
+    def caller_key(self) -> str:
+        return self.meeting_key.rpartition(":")[2]
+
+    @property
+    def task_source(self) -> str:
+        return self.meeting_key.rpartition(":")[0]
 
 
 @dataclass
@@ -441,8 +461,7 @@ class Book:
         }
         book.meeting_callers = {
             key: value for key, value in data.get("meeting_callers", {}).items()
-            if key in book.unresolved and book.unresolved[key].feature == "calendars"
-            and book.unresolved[key].meeting
+            if key in book.unresolved
         }
         return book
 
@@ -454,8 +473,8 @@ class Book:
                 continue
             if request.uncertain:
                 self.unresolved[key] = request.proposal
-                if request.proposal.feature == "calendars" and request.proposal.meeting:
-                    self.meeting_callers[key] = digest(key + request.proposer)
+                # Older detached records without a caller cannot disclose an outcome.
+                self.meeting_callers[key] = digest(key + request.proposer)
             del self.pending[key]
             changed = True
         history = [
@@ -477,6 +496,9 @@ class Book:
     def finish(self, request: Request, status: str, now: int) -> None:
         del self.pending[request.id]
         p = request.proposal
+        key = decision_key(request.proposer, status_key(request.id)) if p.builtin else ""
+        if key and p.feature == "tasks":
+            key = f"{p.source}:{key}"
         self.history.insert(
             0,
             Decision(
@@ -489,10 +511,7 @@ class Book:
                 action=p.action,
                 status=status,
                 when=now,
-                meeting_key=(
-                    digest(request.id + request.proposer)
-                    if p.feature == "calendars" and p.meeting else ""
-                ),
+                meeting_key=key,
             ),
         )
         del self.history[MAX_HISTORY:]

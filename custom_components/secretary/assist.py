@@ -1,0 +1,566 @@
+"""Authenticated, bounded Assist operations. No approval or execution path."""
+
+from __future__ import annotations
+
+import asyncio
+from contextvars import Context
+from dataclasses import dataclass, replace
+from datetime import datetime
+import json
+import time
+from uuid import uuid4
+
+from . import accounts, calendar_api, calendars, mail, meetings, people, tasks
+from .approvals import status_key
+from .assist_args import LENGTHS, validate
+from .planner import Problem, instant
+from .providers import OPERATIONS, available, digest
+from .settings import Settings
+from .telegram import get_reviews
+
+_CHOICE_SECONDS = 900
+_MAX_CHOICES = 128
+_ERRORS = {
+    "invalid_arguments", "select_again", "choose_calendar", "clarify_person",
+    "clarify_address", "unknown_person", "invalid_email", "invalid_meeting",
+    "missing_event", "bad_interval", "stale", "denied", "rate_limited", "partial",
+    "invalid_task", "stale_task", "unsupported_tasks", "mail_stale", "mail_content",
+    "mail_filter", "too_long", "no_access", "uncertain",
+}
+
+
+def current_service(hass):
+    service = accounts.service_entry(hass)
+    if (
+        service is not None and service.state.value == "loaded"
+        and hass.config_entries.async_get_entry(service.entry_id) is service
+        and isinstance(getattr(service, "runtime_data", None), Settings)
+        and service.runtime_data == Settings.from_options(service.options)
+    ):
+        return service
+    return None
+
+
+def _preview(value: str) -> str:
+    """Show only short printable metadata. Never infer recipients from it."""
+    if "@" in value:
+        return ""
+    text = "".join(c if c.isprintable() else " " for c in value[:161])
+    return text if len(text) <= 160 else text[:159] + "…"
+
+
+def _pick(args, names):
+    return {k: args[k] for k in names.split() if k in args}
+
+
+def _page(items, offset, more):
+    page = {"items": items}
+    if more:
+        if offset + len(items) > 10000:
+            raise Problem("partial")
+        page["next_offset"] = offset + len(items)
+    return page
+
+
+def _event_signature(start, end, title):
+    return instant(start), instant(end), digest(title)
+
+
+@dataclass(frozen=True, repr=False)
+class _Choice:
+    user: str
+    kind: str
+    expires: float
+    value: object
+    cleanup: asyncio.TimerHandle
+
+
+class _Call:
+    """Pin one invocation to its caller, settings and optional provider runtime."""
+
+    def __init__(self, hass, context, tool, args):
+        self.hass, self.context = hass, context
+        self.user = getattr(context, "user_id", None)
+        self.service = current_service(hass)
+        if self.service is None or type(self.user) is not str or not self.user:
+            raise Problem("no_access")
+        self.options = self.service.options
+        self.settings = self.service.runtime_data
+        self.preparing = tool == "prepare"
+        self.new_mail = self.preparing and args["action"] == "send"
+        self.reviews = get_reviews(hass)
+        self.args = args
+        self.account = args.get("account")
+        self.required = set()
+        self.entry = None
+        if self.account is not None:
+            _, self.entry = accounts.connection(hass, self.account)
+            self.runtime = self.entry.runtime_data
+            self.profile = self.settings.accounts[self.account]
+            self.choices = self.runtime.assist_choices
+
+    def check(self):
+        if (
+            self.context.user_id != self.user or current_service(self.hass) is not self.service
+            or self.service.runtime_data is not self.settings
+            or self.service.options is not self.options
+        ):
+            raise Problem("no_access")
+        if self.entry is None:
+            return
+        if (
+            accounts.connection(self.hass, self.account)[1] is not self.entry
+            or self.entry.runtime_data is not self.runtime
+            or self.settings.accounts.get(self.account) != self.profile
+            or self.runtime.status in accounts.RENEW or self.runtime._invalid
+            or (not self.new_mail and self.user not in self.profile.read_users)
+            or any(not accounts.operation_available(self.entry, op) for op in self.required)
+        ):
+            raise Problem("no_access")
+        if self.preparing and (
+            self.user not in self.profile.propose_users
+            or not self.reviews or get_reviews(self.hass) is not self.reviews
+            or not self.settings.telegram
+        ):
+            raise Problem("no_access")
+
+    async def users(self):
+        """Recheck deletions, grants and binding after every adapter operation."""
+        self.check()
+        data = self.entry.data if self.entry else None
+        if self.preparing:
+            users = await self.hass.auth.async_get_users()
+            active = {u.id for u in users if u.is_active and not u.system_generated}
+            if self.user not in active or self.settings.telegram.owner_id not in active:
+                raise Problem("no_access")
+        else:
+            await accounts.active_user(self.hass, self.user)
+        self.check()
+        if self.entry and self.entry.data is not data:
+            raise Problem("no_access")
+
+    async def checked(self, operation, *required):
+        try:
+            result = await operation
+        except Problem as err:
+            if str(err) in ("uncertain", "applied", "clarify_person", "unknown_person", "clarify_address"):
+                self.required.update(required)
+            await self.users()
+            raise
+        self.required.update(required)
+        if isinstance(result, calendars.Result) and result.status != "ok":
+            # Report incomplete coverage only to the still-authorized caller.
+            await self.users()
+            raise Problem(result.status)
+        guard = None
+        if "calendar_read" in self.required:
+            guard = accounts.calendar_review_guard(
+                self.hass, self.account, self.calendar().calendar
+            )
+        await self.users()
+        if guard and not guard():
+            raise Problem("no_access")
+        if self.runtime.status not in ("ready", "partial") and (
+            self.required or self.args.get("source") == "local"
+        ):
+            raise Problem("no_access")
+        return result
+
+    def remember(self, kind, value):
+        now = time.monotonic()
+        while self.choices:
+            first = next(iter(self.choices))
+            if len(self.choices) < _MAX_CHOICES and self.choices[first].expires > now:
+                break
+            self.choices.pop(first).cleanup.cancel()
+        key = uuid4().hex
+        # Expire even if the user abandons the conversation. Keep neither the
+        # invocation nor its context alive in the timer.
+        cleanup = asyncio.get_running_loop().call_later(
+            _CHOICE_SECONDS, self.choices.pop, key, None, context=Context()
+        )
+        self.choices[key] = _Choice(self.user, kind, now + _CHOICE_SECONDS, value, cleanup)
+        return key
+
+    def selected(self, kind, key):
+        choice = self.choices.get(key)
+        if (
+            not choice or choice.user != self.user or choice.kind != kind
+            or choice.expires <= time.monotonic()
+        ):
+            raise Problem("select_again")
+        return choice.value
+
+    def require(self, feature, calendar=None):
+        if not self.new_mail and not self.settings.can_read(
+            self.account, self.user, feature, calendar=calendar
+        ):
+            raise Problem("no_access")
+        if self.preparing:
+            owner = self.settings.telegram.owner_id
+            if (
+                not self.settings.can_propose(self.account, self.user, feature, calendar=calendar)
+                or not self.settings.can_read(self.account, owner, feature, calendar=calendar)
+                or not self.reviews.serving(self.account, feature, builtin=True, owner=owner)
+            ):
+                raise Problem("no_access")
+
+    def calendar(self):
+        via = self.selected("calendar", self.args["calendar"])
+        self.require("calendars", via.calendar)
+        return via
+
+    def guests(self, via):
+        guests = []
+        for key in self.args.get("people", ()):
+            person = self.selected("person", key)
+            if person.via != via:
+                raise Problem("select_again")
+            if person.source != "email":
+                self.required.add("directory_read" if person.source == "directory" else "contacts_read")
+            guests.append(person)
+        self.check()
+        return guests
+
+    def task_list(self):
+        self.require("tasks")
+        target = self.selected("list", self.args["task_list"])
+        if target.source != self.args["source"]:
+            raise Problem("select_again")
+        return target
+
+    def profiles(self, offset, limit):
+        result = []
+        for name, profile in self.settings.accounts.items():
+            if self.user not in profile.read_users or not profile.connection:
+                continue
+            try:
+                _, entry = accounts.connection(self.hass, name)
+            except Problem:
+                continue
+            features = {
+                OPERATIONS[op].feature for op in available(profile)
+                if not OPERATIONS[op].write and accounts.operation_available(entry, op)
+            }
+            if not profile.calendars:
+                features.discard("calendars")
+            if "calendars" not in features:
+                features.discard("contacts")
+            if profile.local_tasks and entry.runtime_data.status in ("unchecked", "ready", "partial"):
+                features.add("tasks")
+            if not features:
+                continue
+            if len(name) > LENGTHS["account"] or not name.isprintable():
+                raise Problem("partial")
+            result.append({"account": name, "provider": profile.provider, "features": sorted(features)})
+            if len(result) > offset + limit:
+                break
+        return _page(result[offset:offset + limit], offset, len(result) > offset + limit)
+
+    async def calendars(self, offset, limit):
+        items = []
+        allowed = self.profile.calendars
+        for index, calendar in enumerate(allowed[offset:offset + limit], offset + 1):
+            self.require("calendars", calendar)
+            via = calendars.CalendarRef(self.account, calendar)
+            item = {"position": index}
+            if "calendar_list" in self.entry.data["operations"]:
+                info = await self.checked(
+                    calendars.async_calendar(self.hass, self.user, via), "calendar_list"
+                )
+                if info.name != calendar:
+                    item["untrusted_label"] = _preview(info.name)
+            elif not accounts.operation_available(self.entry, "calendar_read"):
+                raise Problem("no_access")
+            item["calendar"] = self.remember("calendar", via)
+            items.append(item)
+        return _page(items, offset, len(allowed) > offset + limit)
+
+    async def contact(self):
+        via = self.calendar()
+        args = self.args
+        source = args["source"]
+        operations = {"contacts": ("contacts_read",), "directory": ("directory_read",)}
+        person = await self.checked(
+            people.async_resolve(
+                self.hass, self.user, via, args["query"], source=source,
+                confirmed_email=args.get("confirmed_email"),
+            ), *operations.get(source, ()),
+        )
+        return {"person": self.remember("person", person), "email": person.email}
+
+    def agenda_item(self, via, row):
+        if row["account"] != via.account or row["calendar"] != via.calendar:
+            raise Problem("partial")
+        start, end = row["start"], row["end"]
+        item = {"start": start.isoformat(), "end": end.isoformat()}
+        if (row.get("visibility") or "").lower() in ("private", "confidential"):
+            return item
+        item["untrusted_title"] = _preview(row["title"])
+        item["invitation"] = row["invitation"]
+        original = calendar_api.source_instance(row) or ""
+        if (
+            isinstance(start, datetime) and bool(original) == row["recurring"]
+            and len(row["id"]) <= 1024 and len(original) <= 128
+        ):
+            item["scope"] = "instance" if original else "single"
+            item["event"] = self.remember(
+                "event", (via, row["id"], original, _event_signature(start, end, row["title"]))
+            )
+        return item
+
+    async def agenda(self, offset, limit):
+        via = self.calendar()
+        result = await self.checked(
+            calendars.async_agenda(
+                self.hass, self.user, [via], self.args["start"], self.args["end"], refresh=True,
+            ), "calendar_read",
+        )
+        # Each source remains a distinct choice even if the iCalendar UID matches.
+        rows = [row for event in result.events for row in event["sources"]]
+        items = [self.agenda_item(via, row) for row in rows[offset:offset + limit]]
+        return _page(items, offset, len(rows) > offset + limit)
+
+    async def task_search(self, offset, limit):
+        self.require("tasks")
+        args = self.args
+        source = args["source"]
+        operations = ("tasks_read",) if source == "google" else ()
+        if args["kind"] == "lists":
+            rows = await self.checked(
+                tasks.async_lists(
+                    self.hass, self.user, self.account, source=source, offset=offset, limit=limit + 1,
+                ), *operations,
+            )
+            items = [
+                {"task_list": self.remember("list", replace(target, label="")),
+                 "untrusted_label": _preview(target.label)}
+                for target in rows[:limit]
+            ]
+        else:
+            target = self.task_list()
+            rows = await self.checked(
+                tasks.async_search(
+                    self.hass, self.user, target, offset=offset, limit=limit + 1,
+                    **_pick(args, "query view on"),
+                ), *operations,
+            )
+            items = []
+            for row in rows[:limit]:
+                item = {
+                    "untrusted_title": _preview(row.title), "done": row.done,
+                    "scheduled": row.scheduled, "deadline": row.deadline,
+                }
+                if not row.done and not row.assigned:
+                    item["task"] = self.remember(
+                        "task", (target.source, target.list_id, row.task_id, row.revision)
+                    )
+                items.append(item)
+        return _page(items, offset, len(rows) > limit)
+
+    async def inbox(self):
+        self.require("mail")
+        rows = await self.checked(
+            mail.async_search(
+                self.hass, self.account, self.user,
+                **_pick(self.args, "sender topic since before unread limit"),
+            ), "mail_read",
+        )
+        # The inbox adapter samples candidates. Even zero hits is not exhaustive.
+        result = {"count": len(rows), "sampled": True}
+        if self.args.get("details"):
+            result["items"] = [
+                {"message": self.remember("mail", row.ref), "received": row.received.isoformat(),
+                 "unread": row.unread, "untrusted_subject": _preview(row.subject)}
+                for row in rows
+            ]
+        return result
+
+    async def search(self):
+        kind = self.args["kind"]
+        offset = self.args.get("offset", 0)
+        limit = self.args.get("limit", 3 if kind == "calendars" else 5)
+        if kind == "profiles":
+            return self.profiles(offset, limit)
+        if kind == "calendars":
+            return await self.calendars(offset, limit)
+        if kind == "contact":
+            return await self.contact()
+        if kind == "agenda":
+            return await self.agenda(offset, limit)
+        if kind in ("lists", "tasks"):
+            return await self.task_search(offset, limit)
+        return await self.inbox()
+
+    async def availability(self):
+        args = self.args
+        via = self.calendar()
+        guests = self.guests(via)
+        hours = (args["first_hour"], args["last_hour"]) if "first_hour" in args else None
+        times = (args["start"], args["end"], args["minutes"])
+        if guests:
+            result = await self.checked(
+                people.async_openings(self.hass, self.user, via, guests, *times, hours=hours),
+                "calendar_read", "free_busy",
+            )
+        else:
+            result = await self.checked(
+                calendars.async_common_slots(self.hass, self.user, [via], [], *times, hours=hours),
+                "calendar_read",
+            )
+        limit = args.get("limit", 5)
+        return {
+            "slots": [list(pair) for pair in result.slots[:limit]],
+            "more": len(result.slots) > limit, "checked_at": result.checked_at.isoformat(),
+        }
+
+    async def prepare_meeting(self):
+        via = self.calendar()
+        args = self.args
+        guests = self.guests(via)
+        event_id = original = ""
+        scope = args.get("scope", "single")
+        if "event" in args:
+            selected, event_id, original, signature = self.selected("event", args["event"])
+            if selected != via or (scope == "instance") != bool(original):
+                raise Problem("select_again")
+        target = await self.checked(
+            meetings.async_select(
+                self.hass, self.user, via, scope=scope, event_id=event_id, original=original,
+            ), "calendar_list", "calendar_read",
+        )
+        if event_id:
+            event = target.event
+            if not event or signature != _event_signature(event.start, event.end, event.title):
+                raise Problem("select_again")
+        operations = ["calendar_write"]
+        if guests or args["action"] == "reschedule" and target.event.attendees:
+            operations.append("free_busy")
+        result = await self.checked(
+            meetings.async_prepare(
+                self.hass, self.user, target, attendees=guests,
+                **_pick(args, "action notification title location start minutes time_zone"),
+            ), *operations,
+        )
+        if result.status == "meeting_conflict":
+            response = {"status": "meeting_conflict"}
+            if args["action"] in ("create", "reschedule"):
+                response["alternatives"] = [list(pair) for pair in result.alternatives[:3]]
+            return response
+        if result.status != "pending" or not result.request_id:
+            raise Problem("unavailable")
+        return self.pending(result.request_id)
+
+    async def prepare_task(self):
+        target = self.task_list()
+        args = self.args
+        fields = _pick(args, "title notes scheduled deadline")
+        if "task" in args:
+            source, list_id, task_id, revision = self.selected("task", args["task"])
+            if (source, list_id) != (target.source, target.list_id):
+                raise Problem("select_again")
+            fields.update(task_id=task_id, revision=revision)
+        operations = ("tasks_read", "tasks_write") if target.source == "google" else ()
+        key = await self.checked(
+            tasks.async_propose(
+                self.hass, self.user, target, action=args["action"].removesuffix("_task"), **fields,
+            ), *operations,
+        )
+        return self.pending(key)
+
+    async def prepare_mail(self):
+        self.require("mail")
+        args = self.args
+        if args["action"] == "reply":
+            call = mail.async_prepare_reply(
+                self.hass, self.account, self.user, ref=self.selected("mail", args["message"]),
+                **_pick(args, "recipient body cc bcc"),
+            )
+        else:
+            call = mail.async_prepare(
+                self.hass, self.account, self.user, **_pick(args, "to cc bcc subject body"),
+            )
+        return self.pending(await self.checked(call, "mail_read", "mail_send"))
+
+    @staticmethod
+    def pending(key):
+        return {"status": "pending", "request": status_key(key)}
+
+    async def prepare(self):
+        action = self.args["action"]
+        if action in ("send", "reply"):
+            feature, prepare = "mail", self.prepare_mail
+        elif action.endswith("_task"):
+            feature, prepare = "tasks", self.prepare_task
+        else:
+            feature, prepare = "calendars", self.prepare_meeting
+        try:
+            result = await prepare()
+        except Problem as err:
+            # Only the queue can establish a matching attempt by this requester.
+            if str(err) not in ("uncertain", "applied"):
+                raise
+            result = {"status": str(err)}
+        if not self.reviews.serving(
+            self.account, feature, owner=self.settings.telegram.owner_id, builtin=True
+        ):
+            raise Problem("no_access")
+        return result, feature
+
+    async def run(self, tool):
+        await self.users()
+        if tool == "search":
+            return await self.search(), None
+        if tool == "availability":
+            return await self.availability(), None
+        if tool == "prepare":
+            return await self.prepare()
+        if not self.reviews:
+            raise Problem("no_access")
+        status, feature = await self.reviews.status(self.user, self.args["request"])
+        self.check()
+        if self.reviews is not get_reviews(self.hass):
+            raise Problem("no_access")
+        return {"status": status}, feature
+
+
+def _response(settings, language, data, feature=None, *, error=False):
+    status = data.setdefault("status", "ok")
+    label = {
+        "ok": "assist_ok", "pending": "assist_pending", "expired": "telegram_expired",
+        "unavailable": "telegram_unavailable",
+    }.get(status, status)
+    if status == "meeting_conflict" and "alternatives" not in data:
+        label = "invitation_conflict"
+    if status == "applied" and feature == "calendars":
+        label = "meeting_applied"
+    data["message"] = settings.message(label, language)
+    return data, error
+
+
+async def async_call(hass, context, tool, args) -> tuple[dict, bool]:
+    """Use only the authenticated HA Context. Never serialize exceptions."""
+    settings = Settings.from_options({})
+    language = getattr(hass.config, "language", "en")
+    code = "unavailable"
+    try:
+        if service := current_service(hass):
+            settings = service.runtime_data
+        call = _Call(hass, context, tool, validate(tool, args))
+        async with asyncio.timeout(90):
+            data, feature = await call.run(tool)
+        call.check()
+        if len(json.dumps(data, ensure_ascii=False).encode()) <= 12000:
+            return _response(settings, language, data, feature)
+        code = "partial"
+    except Problem as err:
+        if str(err) in _ERRORS:
+            code = str(err)
+        elif str(err) == "detached":
+            code = "no_access"
+    except Exception:
+        # Provider and parsing errors can contain correspondence or credentials.
+        pass
+    if tool == "status" and code != "invalid_arguments":
+        code = "no_access"
+    return _response(settings, language, {"status": code}, error=True)

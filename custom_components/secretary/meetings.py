@@ -214,6 +214,8 @@ async def async_prepare(
         before = await adapter.snapshot(user_id, p, info)
         result = await adapter.availability(user_id, p, before, verified)
         if result is not None and not result.slots:
+            if action not in ("create", "reschedule"):
+                return Preparation("meeting_conflict")
             alternatives = await adapter.availability(
                 user_id, p, before, verified, alternatives=True
             )

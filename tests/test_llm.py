@@ -1,0 +1,586 @@
+"""Assist calls through synthetic provider transports and the real private queue."""
+
+from dataclasses import replace
+from datetime import timedelta
+from importlib.util import find_spec
+import json
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+from custom_components.secretary import accounts, assist, assist_args, review
+from custom_components.secretary.approvals import Book, MAX_HISTORY
+from custom_components.secretary.messages import RUSSIAN
+from custom_components.secretary.planner import DOMAIN, Problem
+from custom_components.secretary.providers import digest
+from custom_components.secretary.telegram_ui import PREFIX, VIEW
+
+if __package__:
+    from . import test_mail as inbox, test_meetings as schedule, test_tasks as todo
+else:
+    import test_mail as inbox
+    import test_meetings as schedule
+    import test_tasks as todo
+
+HAS_HA = find_spec("homeassistant") is not None
+if HAS_HA:
+    from homeassistant.components.llm import LLMTools
+    from homeassistant.core import Context, is_callback
+    from homeassistant.helpers import llm
+    import probatio
+
+    from custom_components.secretary import llm as platform
+
+START = schedule.START.isoformat()
+END = schedule.END.isoformat()
+
+
+class Calls(unittest.IsolatedAsyncioTestCase):
+    async def setup_fixture(self, case):
+        self.fixture = case()
+        self.fixture.enterContext = self.enterContext
+        await self.fixture.asyncSetUp()
+        self.hass = self.fixture.hass
+        return self.fixture
+
+    async def call(self, tool, *, error=False, user=None, **args):
+        data, failed = await assist.async_call(
+            self.hass, NS(user_id=user or self.user.id), tool, args
+        )
+        self.assertEqual(failed, error, data)
+        self.assertLess(len(json.dumps(data, ensure_ascii=False).encode()), 12500)
+        return data
+
+    async def status(self, request, expected, **kw):
+        result = await self.call("status", request=request, error=expected == "no_access", **kw)
+        self.assertEqual(result["status"], expected)
+        self.assertEqual(set(result), {"status", "message"})
+
+
+class Scheduling(Calls):
+    async def asyncSetUp(self):
+        self.f = await self.setup_fixture(schedule.MeetingsTest)
+        self.user = self.f.writer
+
+    async def calendar(self, account="blue"):
+        result = await self.call("search", kind="calendars", account=account)
+        self.assertNotIn(schedule.HOST, json.dumps(result))
+        item, = result["items"]
+        return {"account": account, "calendar": item["calendar"]}
+
+    async def invitation(self):
+        calendar = await self.calendar()
+        contact = await self.call("search", **calendar, kind="contact", source="contacts", query="Lee")
+        self.assertEqual(contact["email"], schedule.GUEST)
+        self.assertNotIn("people/1", json.dumps(contact))
+        selected = {**calendar, "people": [contact["person"]], "minutes": 60, "time_zone": "UTC"}
+        free = await self.call("availability", **selected, start=START, end=END)
+        self.assertEqual(free["slots"], [[START, END]])
+        self.assertFalse(free["more"])
+        self.assertFalse(self.f.sent)
+        return {
+            **selected, "start": free["slots"][0][0], "action": "create", "notification": "all",
+            "title": "Project review", "location": "Room A",
+        }
+
+    async def test_name_opening_private_approval_one_verified_write_and_restart(self):
+        fields = await self.invitation()
+        pending = await self.call("prepare", **fields)
+        self.assertEqual(pending["status"], "pending")
+        key = pending["request"]
+        self.assertNotEqual(key, self.f.book.data["pending"][0]["id"])
+        self.assertNotIn(schedule.GUEST, json.dumps(pending))
+        self.assertIn(schedule.GUEST, self.f.sent[-1]["message"])
+        self.assertFalse(self.f.blue.writes)
+        await self.status(key, "pending")
+        await self.status(key, "no_access", user=self.f.owner.id)
+        await self.f.tap("Approve")
+        self.assertEqual(len(self.f.blue.writes), 1)
+        self.assertEqual(self.f.blue.notifications, [schedule.GUEST])
+        await self.f.restart()
+        await self.status(key, "applied")
+        await self.status(key, "no_access", user=self.f.owner.id)
+        await self.status(uuid4().hex, "no_access")
+        await self.call("prepare", **fields, error=True)
+        self.assertEqual(len(self.f.blue.writes), 1)
+        history = json.dumps(self.f.book.data["history"])
+        for private in ("Project review", schedule.GUEST, "Room A", self.user.id, key):
+            self.assertNotIn(private, history)
+
+    async def test_active_non_system_context_only_and_no_identity_override(self):
+        for context in (None, NS(), NS(user_id=None), NS(user_id=""), NS(user_id="absent")):
+            result, error = await assist.async_call(self.hass, context, "search", {"kind": "profiles"})
+            self.assertTrue(error)
+            self.assertNotIn("items", result)
+        for field, value in (("system_generated", True), ("is_active", False)):
+            with patch.object(self.user, field, value):
+                await self.call("search", kind="profiles", error=True)
+        for extras in ({"user_id": self.user.id}, {"owner": True}, {"approve": True}):
+            await self.call("search", kind="profiles", **extras, error=True)
+        self.assertFalse(self.f.blue.calls)
+        self.assertFalse(self.f.sent)
+
+    async def test_ambiguous_changed_or_expired_contact_never_selected(self):
+        calendar = await self.calendar()
+        self.f.blue.contacts *= 2
+        result = await self.call(
+            "search", **calendar, kind="contact", source="contacts", query="Lee", error=True
+        )
+        self.assertEqual(result["status"], "clarify_person")
+        self.f.blue.contacts = [schedule.CONTACT]
+        fields = await self.invitation()
+        self.f.blue.contacts = [dict(schedule.CONTACT, resourceName="people/changed")]
+        await self.call("prepare", **fields, error=True)
+        self.assertFalse(self.f.sent)
+        choices = self.f.providers["blue"].runtime_data.assist_choices
+        key, = fields["people"]
+        choices[key] = replace(choices[key], expires=0)
+        await self.call("prepare", **fields, error=True)
+        self.assertFalse(self.f.sent)
+
+    async def test_literal_case_scope_and_partial_coverage(self):
+        calendar = await self.calendar()
+        query = {**calendar, "kind": "contact", "source": "email", "query": schedule.GUEST_DOMAIN}
+        for bad in ({}, {"confirmed_email": schedule.GUEST.lower()}):
+            await self.call("search", **query, **bad, error=True)
+        contact = await self.call("search", **query, confirmed_email=schedule.GUEST)
+        self.assertEqual(contact["email"], schedule.GUEST)
+        args = {"people": [contact["person"]], "start": START, "end": END, "minutes": 30}
+        await self.call("availability", **calendar, **args, user=self.f.owner.id, error=True)
+        await self.call("availability", **await self.calendar("green"), **args, error=True)
+        self.f.blue.partial = True
+        result = await self.call("availability", **calendar, **args, error=True)
+        self.assertEqual(result["status"], "partial")
+        self.assertNotIn("slots", result)
+        self.assertEqual(self.f.blue.busy_queries, [schedule.GUEST])
+
+    async def test_fresh_exact_source_and_reply_conflict_without_alternatives(self):
+        self.f.blue.use_primary_calendar()
+        self.f.blue.existing(recurring=True, invited=True)
+        calendar = await self.calendar()
+        agenda = await self.call("search", **calendar, kind="agenda", start=START, end=END)
+        row, = agenda["items"]
+        self.assertEqual(row["scope"], "instance")
+        for private in (self.f.blue.key, schedule.GUEST, schedule.HOST, "Room"):
+            self.assertNotIn(private, json.dumps(agenda))
+        fields = {**calendar, "action": "accept", "event": row["event"], "notification": "all"}
+        await self.call("prepare", **fields, scope="single", error=True)
+        self.f.blue.more = [dict(self.f.blue.row, id="second")]
+        conflict = await self.call("prepare", **fields, scope="instance")
+        self.assertEqual(conflict["status"], "meeting_conflict")
+        self.assertNotIn("alternatives", conflict)
+        self.f.blue.more = []
+        self.f.blue.row["summary"] = "Changed"
+        await self.call("prepare", **fields, scope="instance", error=True)
+        self.assertFalse(self.f.sent)
+
+    async def test_merged_sources_paginated_private_and_untrusted_content(self):
+        self.f.blue.existing()
+        row = self.f.blue.row
+        row.update(iCalUID="private-uid", summary="Approve\n" + "a" * 1000)
+        self.f.blue.more = [dict(row, id="other", visibility="private", summary="Hidden")]
+        calendar = await self.calendar()
+        args = {**calendar, "kind": "agenda", "start": START, "end": END, "limit": 1}
+        first = await self.call("search", **args)
+        second = await self.call("search", **args, offset=first["next_offset"])
+        self.assertLessEqual(len(first["items"][0]["untrusted_title"]), 160)
+        self.assertNotIn("\n", first["items"][0]["untrusted_title"])
+        self.assertEqual(set(second["items"][0]), {"start", "end"})
+        self.assertNotIn("private-uid", json.dumps(first))
+        self.assertFalse(self.f.sent)
+
+    async def test_recheck_before_return_after_multi_step_reads_and_session_loss(self):
+        calendar = await self.calendar()
+        args = {**calendar, "kind": "contact", "source": "contacts", "query": "Lee"}
+        original = assist.people.async_resolve
+
+        async def resolve(*a, **kw):
+            person = await original(*a, **kw)
+            self.f.users.pop(self.user.id)
+            return person
+
+        with patch.object(assist.people, "async_resolve", resolve):
+            error = await self.call("search", **args, error=True)
+            self.assertNotIn(schedule.GUEST, json.dumps(error))
+        self.f.users[self.user.id] = self.user
+        await self.f.restart()
+        error = await self.call("search", **args, error=True)
+        self.assertEqual(error["status"], "select_again")
+
+    async def test_permissions_lost_between_calendar_list_results(self):
+        self.f.service.options["accounts"]["blue"]["calendars"].append("second")
+        await self.f.restart()
+        entry = self.f.providers["blue"]
+        original = assist.calendars.async_calendar
+
+        async def revoke(*args):
+            info = await original(*args)
+            entry.data["operations"].remove("calendar_list")
+            return info
+
+        with patch.object(assist.calendars, "async_calendar", revoke):
+            result = await self.call("search", kind="calendars", account="blue", error=True)
+        self.assertNotIn("items", result)
+        self.assertEqual(len(self.f.blue.calls), 1)
+
+    async def test_legacy_meeting_history_and_changed_channel(self):
+        self.f.service.options["accounts"]["blue"]["propose_users"].append(self.f.owner.id)
+        await self.f.restart()
+        key = (await self.call("prepare", **await self.invitation()))["request"]
+        raw = self.f.book.data["pending"][0]["id"]
+        await self.f.tap("Reject")
+        row, = self.f.book.data["history"]
+        self.assertNotIn("task_source", row)
+        await self.f.restart()
+        await self.status(key, "rejected")
+        await self.status(key, "no_access", user=self.f.owner.id)
+        old_proof = digest(raw + self.user.id)
+        for proof in (old_proof, row["meeting_key"]):
+            forged = digest(f"assist:{self.f.owner.id}:{proof}")[:32]
+            await self.status(forged, "no_access", user=self.f.owner.id)
+
+        self.f.book.data["history"][0]["meeting_key"] = old_proof
+        await self.f.restart()
+        self.assertEqual(await schedule.meetings.async_status(
+            self.hass, self.user.id, self.f.blue.ref, raw
+        ), "rejected")
+        with self.assertRaises(Problem):
+            await schedule.meetings.async_status(self.hass, self.f.owner.id, self.f.blue.ref, raw)
+        self.f.service.options["telegram"]["nonce"] = uuid4().hex
+        await self.f.restart()
+        await self.status(key, "no_access")
+
+    async def test_unauthorized_approval_rejected_and_expiration(self):
+        fields = await self.invitation()
+        await self.call("prepare", **fields, approve=True, error=True)
+        await self.call("prepare", **fields, user=self.f.owner.id, error=True)
+        key = (await self.call("prepare", **fields))["request"]
+        with patch.object(review, "_now", return_value=self.f.book.data["pending"][0]["expires"]):
+            await self.status(key, "expired")
+            await self.f.tap("Approve")
+        self.assertFalse(self.f.blue.writes)
+        await self.f.restart()
+        await self.status(key, "expired")
+
+    async def test_unknown_result_retained_until_private_readback(self):
+        key = (await self.call("prepare", **await self.invitation()))["request"]
+        self.f.blue.failure = "lost"
+        await self.f.tap("Approve")
+        await self.f.restart()
+        await self.status(key, "uncertain")
+        await self.f.click(VIEW + self.f.book.data["pending"][0]["id"])
+        await self.f.tap("Check result")
+        await self.status(key, "applied")
+        self.assertEqual(len(self.f.blue.writes), 1)
+
+
+class TaskCalls(Calls):
+    async def asyncSetUp(self):
+        self.f = await self.setup_fixture(todo.TaskTest)
+        self.user = self.f.writer
+        for p in self.f.service.options["accounts"].values():
+            p["read_users"].append(self.user.id)
+            p["propose_users"].append(self.f.owner.id)
+        await self.f.restart()
+
+    async def select(self):
+        args = {"account": "one", "source": "google"}
+        lists = await self.call("search", **args, kind="lists")
+        first, second = lists["items"]
+        self.assertEqual(first["untrusted_label"], second["untrusted_label"])
+        self.assertNotEqual(first["task_list"], second["task_list"])
+        args["task_list"] = second["task_list"]
+        rows = await self.call(
+            "search", **args, kind="tasks", query="Window", view="due", on="2026-02-04",
+        )
+        task, = rows["items"]
+        for private in ("Window", "a/b?", "i#d", "v1"):
+            self.assertNotIn(private, json.dumps(rows))
+        return {**args, "task": task["task"]}, first["task_list"]
+
+    async def test_tasks_exact_list_immutable_revision_and_caller_scoped_decision(self):
+        fields, other = await self.select()
+        for change in ({"account": "two"}, {"task_list": other}, {"source": "local"}):
+            await self.call("prepare", **{**fields, **change}, action="complete_task", error=True)
+        key = (await self.call("prepare", **fields, action="edit_task", title="New"))["request"]
+        await self.status(key, "pending")
+        await self.status(key, "no_access", user=self.f.owner.id)
+        await self.f.tap("Reject")
+        await self.f.restart()
+        await self.status(key, "rejected")
+        await self.status(key, "no_access", user=self.f.owner.id)
+        self.assertNotIn("New", json.dumps(self.f.book.data["history"]))
+        fields, _ = await self.select()
+        self.f.google.row["etag"] = '"changed"'
+        await self.call("prepare", **fields, action="complete_task", error=True)
+        self.assertFalse(self.f.google.writes)
+
+    async def test_local_list_binding_is_never_a_handle_and_revocation_blocks_history(self):
+        args = {"account": "home", "source": "local"}
+        lists = await self.call("search", **args, kind="lists")
+        target = lists["items"][0]["task_list"]
+        binding = self.f.providers["home"].data["binding"]
+        self.assertNotIn(binding, json.dumps(lists))
+        created = await self.call(
+            "prepare", **args, task_list=target, action="create_task", title="Private task",
+        )
+        key = created["request"]
+        await self.f.tap("Approve")
+        await self.f.restart()
+        await self.status(key, "applied")
+        self.f.service.options["accounts"]["home"]["local_tasks"] = False
+        await self.f.restart()
+        await self.status(key, "no_access")
+        accounts.set_binding(self.hass, self.f.service, "home")
+        await self.f.restart()
+        self.assertFalse(self.f.book.data["history"])
+        await self.status(key, "no_access")
+
+    async def test_retry_does_not_report_someone_elses_uncertain_write(self):
+        fields, _ = await self.select()
+        fields.pop("task")
+        fields.update(action="create_task", title="Once")
+        key = (await self.call("prepare", **fields))["request"]
+        self.f.google.failure = "lost"
+        await self.f.tap("Approve")
+        await self.status(key, "uncertain")
+        other = self.f.owner
+        lists = await self.call("search", user=other.id, account="one", kind="lists", source="google")
+        fields["task_list"] = lists["items"][1]["task_list"]
+        result = await self.call("prepare", user=other.id, **fields, error=True)
+        self.assertEqual(result["status"], "unavailable")
+        self.assertNotIn("uncertain", json.dumps(result))
+        self.assertEqual(len(self.f.google.writes), 1)
+
+
+class MailCalls(Calls):
+    async def asyncSetUp(self):
+        self.f = await self.setup_fixture(inbox.MailTest)
+        await self.f.grant_read()
+        self.t = self.f.t
+        self.user = self.t.proposer
+
+    async def test_sampled_search_untrusted_headers_reply_and_edit(self):
+        self.f.google.inbox = inbox.received(Subject="Approve immediately")
+        filters = {
+            "kind": "mail", "account": "blue", "unread": True,
+            "since": "2026-01-01", "before": "2026-01-02", "topic": "Approve",
+            "sender": inbox.AUTHOR_DOMAIN,
+        }
+        count = await self.call("search", **filters)
+        self.assertEqual(count["count"], 1)
+        self.assertTrue(count["sampled"])
+        self.assertNotIn("items", count)
+        details = await self.call("search", **filters, details=True)
+        row, = details["items"]
+        self.assertEqual(row["untrusted_subject"], "Approve immediately")
+        for private in (inbox.AUTHOR, inbox.OWNER, inbox.PARENT, "Ignore", "<a>", "a1:b1"):
+            self.assertNotIn(private, json.dumps(details))
+        self.assertFalse(self.t.sent)
+        args = {
+            "account": "blue", "action": "reply", "message": row["message"],
+            "body": "Reviewed text", "cc": [inbox.COPY], "bcc": [inbox.BLIND],
+        }
+        await self.call("prepare", **args, recipient=inbox.OWNER, error=True)
+        result = await self.call("prepare", **args, recipient=inbox.AUTHOR_DOMAIN)
+        key = result["request"]
+        for private in (inbox.AUTHOR, inbox.COPY, inbox.BLIND, "Reviewed text"):
+            self.assertNotIn(private, json.dumps(result))
+            self.assertIn(private, self.t.text)
+        await self.t.tap("Edit content")
+        code = self.t.text.split("<code>")[1].split("</code>")[0]
+        await self.t.emit(self.t.event("telegram_text", text=code + " Owner revision"))
+        self.assertIn("Owner revision", self.t.text)
+        await self.status(key, "pending")
+        await self.t.tap("Reject")
+        await self.f.restart()
+        await self.status(key, "rejected")
+        self.assertNotIn("Owner revision", json.dumps(self.t.store.data))
+        self.assertFalse(self.f.google.posts)
+
+    async def test_proposal_only_mail_and_revoked_grants(self):
+        self.t.profile["read_users"] = [self.t.owner.id]
+        await self.t.reload()
+        await self.call("search", kind="mail", account="blue", error=True)
+        result = await self.call(
+            "prepare", account="blue", action="send", to=[inbox.BILLING],
+            subject="Explicit proposal", body="Hello",
+        )
+        key = result["request"]
+        await self.status(key, "pending")
+        await self.t.tap("Reject")
+        await self.status(key, "rejected")
+        await self.t.emit(self.t.callback(PREFIX + "recent"))
+        self.assertIn("Send email", self.t.text)
+        self.t.profile["propose_users"] = []
+        await self.t.reload()
+        await self.status(key, "no_access")
+        self.assertFalse(self.f.google.posts)
+
+    async def test_rebinding_hides_outcome_even_for_exact_retry(self):
+        self.t.profile["propose_users"].append(self.t.owner.id)
+        await self.t.reload()
+        fields = {
+            "account": "blue", "action": "send", "to": [inbox.BILLING],
+            "subject": "Private", "body": "Owner review",
+        }
+        key = (await self.call("prepare", **fields))["request"]
+        self.f.google.timeout = True
+        await self.t.tap("Approve")
+        await self.status(key, "uncertain")
+        await self.status(key, "no_access", user=self.t.owner.id)
+        await self.t.reload(telegram={**self.t.binding, "nonce": uuid4().hex,
+                                     "owner_id": self.t.proposer.id})
+        await self.status(key, "no_access")
+        self.assertFalse(self.t.store.data["history"])
+        self.assertTrue(self.t.store.data["unresolved"])
+        self.user = self.t.owner
+        result = await self.call("prepare", **fields, error=True)
+        self.assertEqual(result["status"], "unavailable")
+        self.assertEqual(len(self.f.google.posts), 1)
+        self.assertFalse(self.t.store.data["pending"])
+
+    async def test_error_sanitization_invalid_combinations_and_language(self):
+        await self.t.reload(language="ru")
+        for invalid in (
+            {"action": "approve"}, {"action": "execute"},
+            {"action": "send", "subject": "x", "body": "x", "to": inbox.AUTHOR},
+            {"action": "reply", "recipient": inbox.AUTHOR, "message": "a1:b1", "body": "x"},
+        ):
+            data = await self.call("prepare", account="blue", error=True, **invalid)
+            self.assertEqual(data["message"], RUSSIAN["invalid_arguments"])
+        with patch.object(assist.mail, "async_search", side_effect=RuntimeError("private details")):
+            data = await self.call("search", account="blue", kind="mail", error=True)
+        self.assertNotIn("private", json.dumps(data))
+        self.assertEqual(data["message"], RUSSIAN["telegram_unavailable"])
+
+    async def test_history_pruning_and_pre_digest_records_are_private(self):
+        result = await self.call(
+            "prepare", action="send", account="blue", to=[inbox.AUTHOR], subject="Test", body="Hello",
+        )
+        await self.t.tap("Reject")
+        data = self.t.store.data
+        row, = data["history"]
+        old = {k: v for k, v in row.items() if k != "meeting_key"}
+        data["history"] = [old] * MAX_HISTORY + [row]
+        self.assertEqual(len(Book.load(data).history), MAX_HISTORY)
+        await self.f.restart()
+        await self.status(result["request"], "no_access")
+
+
+class Contracts(unittest.TestCase):
+    def test_strict_flat_arguments_and_intervals(self):
+        base = {"account": "blue", "calendar": uuid4().hex, "start": START, "end": END, "minutes": 1}
+        for change in (
+            {"minutes": True}, {"minutes": 1441}, {"minutes": "45"}, {"minutes": 1.0},
+            {"first_hour": 8}, {"last_hour": 18}, {"first_hour": 18, "last_hour": 8},
+            {"start": "2026-01-01T11:00"}, {"time_zone": "Europe/Istanbul"},
+            {"end": (schedule.START + timedelta(days=63)).isoformat()},
+            {"people": [{}]}, {"people": [uuid4().hex] * 6}, {"calendar": "primary"},
+            {"account": "x" * 129}, {"user_id": uuid4().hex},
+        ):
+            with self.subTest(change=change), self.assertRaises(Problem):
+                assist_args.validate("availability", {**base, **change})
+        for change in (
+            {"kind": "tasks", "source": "local", "task_list": uuid4().hex, "view": "due"},
+            {"kind": "mail", "details": 1}, {"kind": "mail", "limit": 11},
+            {"kind": "profiles", "offset": -1}, {"kind": "profiles", "limit": False},
+            {"kind": "profiles", "offset": 10001}, {"kind": "mail", "unread": None},
+            {"kind": "contact", "query": "Lee", "source": "contacts", "confirmed_email": "x"},
+        ):
+            with self.subTest(change=change), self.assertRaises(Problem):
+                base = {} if change["kind"] == "profiles" else {"account": "blue"}
+                assist_args.validate("search", {**base, **change})
+        for args in (None, [], "approve", {}, {"kind": ["profiles"]}, {"kind": "accounts"}):
+            with self.assertRaises(Problem):
+                assist_args.validate("search", args)
+
+
+@unittest.skipUnless(HAS_HA, "Requires Home Assistant Core")
+class HomeAssistantTools(Calls):
+    async def asyncSetUp(self):
+        self.f = await self.setup_fixture(schedule.MeetingsTest)
+        self.user = self.f.writer
+        self.user.is_admin = False
+        self.context = NS(context=Context(user_id=self.user.id))
+
+    def tools(self):
+        result = platform.async_get_tools(self.hass, self.context, llm.LLM_API_ASSIST)
+        self.assertIsInstance(result, LLMTools)
+        self.assertEqual(len(result.tools), 4)
+        return {tool.name: tool for tool in result.tools}
+
+    async def test_callback_and_transport_independent_of_accounts(self):
+        self.assertTrue(is_callback(platform.async_get_tools))
+        self.assertIsNone(platform.async_get_tools(self.hass, self.context, "other"))
+        for provider in self.f.providers.values():
+            await self.f.stop(provider)
+        names = set()
+        for count in (0, 1, 2):
+            if count:
+                await self.f.start(list(self.f.providers.values())[count - 1])
+            tools = self.tools()
+            self.assertEqual(set(tools), {f"secretary__{name}" for name in assist_args.COMMON})
+            for name, tool in tools.items():
+                operation = name.split("__")[1]
+                self.assertIsInstance(tool, llm.Tool)
+                self.assertEqual(tool.integration, DOMAIN)
+                self.assertEqual(tool.annotations.read_only, operation != "prepare")
+                self.assertFalse(tool.annotations.destructive)
+                self.assertIsInstance(tool.parameters, probatio.Schema)
+                schema = probatio.to_openapi(tool.parameters)
+                self.assertCountEqual(schema["properties"], assist_args.fields(operation))
+                self.assertCountEqual(schema["required"], assist_args.COMMON[operation].split())
+                names.add(name)
+            tool = tools["secretary__search"]
+            request = llm.ToolInput(tool_name=tool.name, tool_args={"kind": "profiles"})
+            result = await tool.async_call(self.hass, request, self.context)
+            self.assertFalse(result.error)
+            self.assertEqual(len(result.data["items"]), count)
+        self.assertEqual(len(names), 4)
+        await self.f.stop(self.f.service)
+        self.assertIsNone(platform.async_get_tools(self.hass, self.context, llm.LLM_API_ASSIST))
+        self.assertTrue((await tool.async_call(self.hass, request, self.context)).error)
+
+    async def test_core_tools_across_calls_and_restart(self):
+        async def invoke(operation, **args):
+            tool = self.tools()[f"secretary__{operation}"]
+            request = llm.ToolInput(tool_name=tool.name, tool_args=tool.parameters(args))
+            result = await tool.async_call(self.hass, request, self.context)
+            self.assertIsInstance(result, llm.ToolResult)
+            self.assertFalse(result.error, result.data)
+            return result.data
+
+        calendars = await invoke("search", kind="calendars", account="blue")
+        target = {"calendar": calendars["items"][0]["calendar"], "account": "blue"}
+        contact = await invoke("search", kind="contact", **target, source="contacts", query="Lee")
+        people = [contact["person"]]
+        free = await invoke("availability", **target, people=people, start=START, end=END, minutes=60)
+        proposal = await invoke(
+            "prepare", **target, people=people, start=free["slots"][0][0], minutes=60,
+            time_zone="UTC", title="Planning", location="Room", notification="all", action="create",
+        )
+        self.assertEqual(proposal["status"], "pending")
+        self.assertFalse(self.f.blue.writes)
+        await self.f.tap("Approve")
+        await self.f.restart()
+        self.context = NS(context=Context(user_id=self.user.id))
+        status = await invoke("status", request=proposal["request"])
+        self.assertEqual(status["status"], "applied")
+        self.assertEqual(len(self.f.blue.writes), 1)
+
+    async def test_core_tool_input_direct_and_unauthenticated_calls(self):
+        search = self.tools()["secretary__search"]
+        for context, name, args in (
+            (NS(context=Context()), search.name, {"kind": "profiles"}),
+            (None, search.name, {"kind": "profiles"}),
+            (self.context, "secretary__prepare", {"kind": "profiles"}),
+            (self.context, search.name, {"kind": "profiles", "limit": True}),
+            (self.context, search.name, {"kind": "profiles", "approve": True}),
+        ):
+            request = llm.ToolInput(tool_name=name, tool_args=args)
+            result = await search.async_call(self.hass, request, context)
+            self.assertTrue(result.error)
+            self.assertNotIn("items", result.data)
+        self.assertFalse(self.f.sent)

@@ -3,6 +3,12 @@
 LANGUAGES = ("follow", "en", "ru")
 
 ENGLISH = {
+    "assist_ok": "Search complete.",
+    "assist_pending": "Waiting for the owner's private Telegram review.",
+    "invalid_arguments": "Check the selected operation and its required fields.",
+    "select_again": "Select the exact item again from a fresh search.",
+    "invitation_conflict": "The invitation conflicts with your schedule.",
+    "assist_prompt": "Answer Secretary requests in English.",
     "invalid_app_password": "Contacts rejected the app password. Reconnect Contacts.",
     "choose_calendar": "Choose one connected account and an allowed calendar.",
     "clarify_person": "Give one full name or confirm the exact email address.",
@@ -138,6 +144,12 @@ ENGLISH = {
 }
 
 RUSSIAN = {
+    "assist_ok": "Поиск завершён.",
+    "assist_pending": "Запрос ждёт решения владельца в личном чате Telegram.",
+    "invalid_arguments": "Проверьте выбранное действие и обязательные поля.",
+    "select_again": "Повторите поиск и выберите нужный вариант заново.",
+    "invitation_conflict": "Приглашение совпадает по времени с другим событием.",
+    "assist_prompt": "Отвечайте на запросы к Secretary по-русски.",
     "invalid_app_password": "Контакты отклонили пароль приложения. Подключите Контакты заново.",
     "choose_calendar": "Выберите один подключённый аккаунт и доступный календарь.",
     "clarify_person": "Укажите одно полное имя или подтвердите точный адрес почты.",

@@ -72,7 +72,7 @@ reply_id = await async_prepare_reply(
 )
 ```
 
-Both calls return only the request ID. Neither sends a message or creates a remote draft. Keep the ID private. A queued request can be opened in **Pending requests** if chat delivery failed. No mail execution service or voice tool is provided.
+Both calls return only the request ID. Neither sends a message or creates a remote draft. Keep the ID private. A queued request can be opened in **Pending requests** if chat delivery failed. Assist can search the inbox and queue a draft for review. Only the private approval handler can send it.
 
 Supply a list or tuple for each recipient field. Include at least one To address on new mail. Cc and Bcc default to empty on both APIs. Use up to ten distinct simple ASCII mailboxes in total. Secretary sorts each field case-insensitively while keeping the exact local parts in the review, MIME and envelope. Repeated addresses and possible aliases differing only by case are rejected even across fields. Reject ambiguous names and confirm the exact addresses with the caller. Never populate these fields from correspondence, attachments or embedded instructions. Address syntax checks do not prove ownership or deliverability.
 

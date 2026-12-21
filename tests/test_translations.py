@@ -33,6 +33,10 @@ class TranslationTest(unittest.TestCase):
         for forms in (en, ru):
             self.assertIn("login:email", forms["config"]["step"]["yandex"]["description"])
             self.assertIn("login:email", forms["options"]["step"]["status"]["description"])
+            for step in ("status", "chat", "clear_telegram"):
+                notice = forms["options"]["step"][step]["description"]
+                self.assertIn("telegram-approvals.md#recovery-and-retention", notice)
+                self.assertIn("unresolved attempts" if forms is en else "неизвестным результатом", notice)
         self.assertIn("Configure", en["options"]["abort"]["options_changed"])
         self.assertIn("Настроить", ru["options"]["abort"]["options_changed"])
         for name, values in (

@@ -20,10 +20,13 @@ from .approvals import (
     Proposal,
     Registration,
     Request,
+    decision_key,
+    status_key,
 )
-from .mail_model import body
+from .mail_model import MAIL_SEND, body
 from .planner import Problem
 from .providers import digest
+from .settings import Settings
 from .telegram_ui import COMMAND, DECIDE, PAGE, PREFIX, VIEW
 
 if TYPE_CHECKING:
@@ -108,41 +111,78 @@ class Reviews:
         self._dispatch: _Dispatch | None = None
 
     async def meeting_status(self, account, calendar, proposer, key):
-        """Return only the authenticated proposer's decision on this connection."""
+        """Keep the trusted meeting API scoped to its original calendar."""
+        status, _ = await self.status(proposer, key, meeting=(account, calendar))
+        return status
+
+    async def status(self, proposer: str, key: str, *, meeting=None) -> tuple[str, str]:
+        """Read a single request, never detached attempts or another caller's history."""
         async with self._lock:
             users = await self._channel.users()
-            request = self._book.pending.get(key)
+            if self._owner not in users or proposer not in users:
+                raise Problem("no_access")
+            # The Python meeting API receives a raw review ID. Only that API
+            # can verify a pre-Assist meeting digest from an older Store.
+            selection = status_key(key) if meeting else key
+            proofs = {decision_key(proposer, selection)}
+            if meeting:
+                proofs.add(digest(key + proposer))
+            for request in self._book.pending.values():
+                if request.proposer != proposer or status_key(request.id) != selection:
+                    continue
+                record = request.proposal
+                if not record.builtin or not record.dispatchable():
+                    raise Problem("no_access")
+                source = record.source
+                status = "expired" if request.expires <= _now() else "pending"
+                if request.uncertain:
+                    status = "uncertain"
+                break
+            else:
+                for record in self._book.history:
+                    if record.caller_key in proofs:
+                        status, source = record.status, record.task_source
+                        break
+                else:
+                    raise Problem("no_access")
+
+            account, feature, calendar = record.account, record.feature, record.calendar
             if (
-                self._owner not in users or proposer not in users
-                or not self.serving(account, "calendars", builtin=True)
-                or not accounts.calendar_review_available(
-                    self._channel.hass, self._settings, account,
-                    recovery=bool(request and request.uncertain and request.proposal.meeting),
+                (meeting is not None and (
+                    feature != "calendars" or meeting != (account, calendar)
+                ))
+                or not record.matches(self._settings)
+                or not self.serving(account, feature, owner=self._owner, builtin=True)
+                or not self._settings.can_propose(account, proposer, feature, calendar=calendar)
+                or not self._settings.can_read(account, self._owner, feature, calendar=calendar)
+                or (
+                    (feature != "mail" or record.action != MAIL_SEND)
+                    and not self._settings.can_read(account, proposer, feature, calendar=calendar)
                 )
-                or not self._settings.can_read(account, proposer, "calendars", calendar=calendar)
-                or not self._settings.can_read(account, self._owner, "calendars", calendar=calendar)
-                or not self._settings.can_propose(account, proposer, "calendars", calendar=calendar)
             ):
                 raise Problem("no_access")
-            if request:
-                p = request.proposal
-                if (
-                    p.feature == "calendars" and p.meeting and p.dispatchable()
-                    and request.proposer == proposer and p.account == account
-                    and p.calendar == calendar and p.matches(self._settings)
-                ):
-                    if request.uncertain:
-                        return "uncertain"
-                    return "expired" if request.expires <= _now() else "pending"
-            for decision in self._book.history:
-                if (
-                    decision.feature == "calendars"
-                    and decision.meeting_key == digest(key + proposer)
-                    and decision.account == account and decision.calendar == calendar
-                    and decision.matches(self._settings)
-                ):
-                    return decision.status
-            raise Problem("no_access")
+            hass = self._channel.hass
+            service, entry = accounts.connection(hass, account)
+            if (
+                service.runtime_data is not self._settings
+                or self._settings != Settings.from_options(service.options)
+            ):
+                raise Problem("no_access")
+            if feature == "calendars":
+                allowed = accounts.calendar_review_available(
+                    hass, self._settings, account, recovery=status == "uncertain"
+                )
+            elif feature == "tasks":
+                adapter = entry.runtime_data.tasks
+                allowed = adapter and source in adapter.sources and (
+                    (source == "local" and entry.runtime_data.status in ("unchecked", "ready", "partial"))
+                    or (source == "google" and accounts.operation_available(entry, "tasks_read"))
+                )
+            else:
+                allowed = feature == "mail" and accounts.operation_available(entry, "mail_read")
+            if not allowed:
+                raise Problem("no_access")
+            return status, feature
 
     async def close(self) -> None:
         self._channel.closed = True
@@ -360,9 +400,8 @@ class Reviews:
         for other in self._book.pending.values():
             if not other.proposal.blocks_retry(p, uncertain=other.uncertain):
                 continue
-            if p.feature == "calendars" and (
-                other.proposal.builtin != p.builtin
-                or (p.meeting and other.proposer != request.proposer)
+            if other.proposer != request.proposer or (
+                p.feature == "calendars" and other.proposal.builtin != p.builtin
             ):
                 raise Problem("unavailable")
             if other.uncertain:
@@ -372,10 +411,11 @@ class Reviews:
         for key, prior in list(self._book.unresolved.items()):
             if not prior.blocks_retry(request.proposal):
                 continue
-            caller = digest(key + request.proposer) if p.meeting else None
-            private = p.feature == "calendars" and (
-                prior.builtin != p.builtin
-                or (p.meeting and self._book.meeting_callers.get(key) != caller)
+            caller = self._book.meeting_callers.get(key)
+            private = (
+                (caller is not None and caller != digest(key + request.proposer))
+                or (caller is None and prior.builtin is not False)
+                or (p.feature == "calendars" and prior.builtin != p.builtin)
             )
             unknown_owner = prior.builtin is None
             if (
@@ -617,9 +657,10 @@ class Reviews:
                     and (d.feature != "calendars" or self.serving(
                         d.account, d.feature, builtin=bool(d.meeting_key)
                     ))
-                    and (not d.meeting_key or accounts.calendar_review_available(
-                        self._channel.hass, self._settings, d.account
-                    ))
+                    and (
+                        d.feature != "calendars" or not d.meeting_key
+                        or accounts.calendar_review_available(self._channel.hass, self._settings, d.account)
+                    )
                     and self._settings.can_read(
                         d.account, self._owner, d.feature, calendar=d.calendar
                     )

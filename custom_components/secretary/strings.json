@@ -161,18 +161,18 @@
       },
       "chat": {
         "title": "Choose a private chat",
-        "description": "Select the private chat for {owner} with {bot}. Verify the chat ID and recipient before saving. Secretary cannot verify who controls this chat. Every save clears pending requests and recent decisions, even for the same chat. If the destination changes in Telegram bot settings, select it again here.",
+        "description": "Select the private chat for {owner} with {bot}. Verify the chat ID and recipient before saving. Secretary cannot verify who controls this chat. Every save clears the visible queue and recent decisions, even for the same chat. If the destination changes in Telegram bot settings, select it again here.\n\nSecretary privately keeps full details of unresolved attempts to check results and prevent duplicates. Deleting the Secretary service also erases those records. [Recovery and retention](https://github.com/rus364/ha-secretary/blob/main/docs/telegram-approvals.md#recovery-and-retention)",
         "data": {
           "chat_subentry_id": "Allowed private chat"
         }
       },
       "clear_telegram": {
         "title": "Disconnect approval chat",
-        "description": "Submit to clear the approval owner, bot and chat in Secretary. This clears pending requests and recent decisions. The Telegram bot configuration stays in Home Assistant."
+        "description": "Submit to clear the approval owner, bot and chat in Secretary. This clears the visible queue and recent decisions. The Telegram bot configuration stays in Home Assistant.\n\nSecretary privately keeps full details of unresolved attempts to check results and prevent duplicates. Deleting the Secretary service also erases those records. [Recovery and retention](https://github.com/rus364/ha-secretary/blob/main/docs/telegram-approvals.md#recovery-and-retention)"
       },
       "status": {
         "title": "Account permissions",
-        "description": "Granted — {granted}\n\nMissing — {missing}\n\nYandex needs a verified default address to create invitations. If an older connection lacks login:email, use Reconfigure and select Change calendar events. Reads, changes to existing events and result checks remain available without this email permission.\n\nUse Reconfigure to renew consent or change permissions. Deleting this account entry clears user grants and stops sharing calendars and task lists. It permanently deletes local tasks, write receipts, pending reviews and decision history for this account."
+        "description": "Granted — {granted}\n\nMissing — {missing}\n\nYandex needs a verified default address to create invitations. If an older connection lacks login:email, use Reconfigure and select Change calendar events. Reads, changes to existing events and result checks remain available without this email permission.\n\nUse Reconfigure to renew consent or change permissions. Deleting this account entry clears user grants and stops sharing calendars and task lists. It permanently deletes local tasks, write receipts, visible reviews and decision history for this account.\n\nSecretary privately keeps full details of unresolved attempts to check results and prevent duplicates. Deleting the Secretary service also erases those records. [Recovery and retention](https://github.com/rus364/ha-secretary/blob/main/docs/telegram-approvals.md#recovery-and-retention)"
       },
       "discover": {
         "title": "Discover and select calendars",

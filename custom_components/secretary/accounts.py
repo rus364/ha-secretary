@@ -107,9 +107,13 @@ class Connection:
         self.tasks = None
         self.unregister_mail = None
         self.task_lock = asyncio.Lock()
+        self.assist_choices = {}
 
     def detach_adapters(self) -> None:
         """Release only registrations owned by this provider runtime."""
+        for choice in self.assist_choices.values():
+            choice.cleanup.cancel()
+        self.assist_choices.clear()
         if self.unregister_mail:
             self.unregister_mail()
             self.unregister_mail = None
@@ -326,6 +330,34 @@ async def async_check_local_tasks(hass, name, user_id, *, proposal: bool) -> Non
     )
 
 
+def operation_available(entry, operation: str, *, recovery=False) -> bool:
+    """Check local consent and known revocations, never grant provider access."""
+    runtime = entry.runtime_data
+    data = entry.data
+    token = data.get("token")
+    if (
+        runtime._invalid or not isinstance(token, Mapping)
+        or not isinstance(token.get("scope"), str)
+        or operation not in data.get("operations", ())
+    ):
+        return False
+    # Yandex mail requires a verified address at read time. For local decisions
+    # after restart only the selected scopes and cached authorization are known.
+    if data["provider"] == "yandex" and operation in ("mail_read", "mail_send"):
+        if not {EMAIL, OPERATIONS[operation].yandex} <= set(token["scope"].split()):
+            return False
+    elif data["provider"] == "yandex" and operation == "contacts_read":
+        if EMAIL not in token["scope"].split() or not data.get("contacts_password"):
+            return False
+    elif operation not in permissions(data, None):
+        return False
+    return (
+        runtime.status == "unchecked"
+        or (runtime.status in ("ready", "partial") and operation in runtime.granted)
+        or (recovery and runtime.status in ("unavailable", "invalid_response"))
+    )
+
+
 def calendar_review_available(hass, settings, name: str, *, recovery=False) -> bool:
     """Allow local recovery during an outage, never event details or write access."""
     try:
@@ -336,18 +368,8 @@ def calendar_review_available(hass, settings, name: str, *, recovery=False) -> b
         runtime.meetings.current()
     except Problem:
         return False
-    token = entry.data.get("token")
-    return (
-        service.runtime_data is settings
-        and isinstance(token, Mapping) and isinstance(token.get("scope"), str)
-        and "calendar_read" in permissions(entry.data, None)
-        and not runtime._invalid
-        and (
-            runtime.status == "unchecked"
-            or (runtime.status in ("ready", "partial") and "calendar_read" in runtime.granted)
-            # A temporary failure clears grants. Reopening must verify them live.
-            or (recovery and runtime.status in ("unavailable", "invalid_response"))
-        )
+    return service.runtime_data is settings and operation_available(
+        entry, "calendar_read", recovery=recovery
     )
 
 

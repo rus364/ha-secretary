@@ -1275,8 +1275,10 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         self.blue.use_primary_calendar()
         self.blue.existing(invited=True)
         self.blue.more = [dict(self.blue.row, id="second")]
-        result = await self.prepare(self.blue, "accept")
-        self.assertEqual(result.status, "meeting_conflict")
+        for action in ("accept", "tentative"):
+            with self.subTest(action=action):
+                result = await self.prepare(self.blue, action)
+                self.assertEqual(result, meetings.Preparation("meeting_conflict"))
         self.assertFalse(self.sent)
 
     async def test_revision_and_acl_downgrade(self):
