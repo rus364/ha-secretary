@@ -313,13 +313,13 @@ async def events(
                 _coverage(page, start, end, "from", "to")
             role = page.get("accessRole")
             if google:
-                if role is not None and role not in GOOGLE_EVENT_ROLES:
+                if role not in GOOGLE_EVENT_ROLES:
                     raise Problem("denied")
                 roles.add(role)
                 if len(roles) > 1:
                     # Do not combine pages from different access levels.
                     raise Problem("partial")
-            if delta and role and any(row["access"] != role for row in rows.values()):
+            if delta and any(row["access"] != role for row in rows.values()):
                 # Existing titles may now be private. Fetch the new projection.
                 raise Problem("reset_sync")
             for item in items:

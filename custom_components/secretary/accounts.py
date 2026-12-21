@@ -104,7 +104,8 @@ class Connection:
         if self.on_calendar_reset:
             self.on_calendar_reset(calendar)
 
-    def _invalidate_events(self):
+    def invalidate_events(self):
+        """Discard event data without forgetting Google restrictions on this connection."""
         self.calendar_cache = {}
         if self.on_calendar_reset:
             self.on_calendar_reset()
@@ -112,7 +113,7 @@ class Connection:
     def reset_calendars(self):
         self.calendar_roles.clear()
         self.calendar_settings = None
-        self._invalidate_events()
+        self.invalidate_events()
 
     def _current(self, hass, entry):
         service = service_entry(hass)
@@ -176,15 +177,20 @@ class Connection:
                     if self._card_failed:
                         allowed.remove("contacts_read")
                 if "calendar_read" in self.granted and "calendar_read" not in allowed:
-                    self._invalidate_events()
+                    self.invalidate_events()
                 self.granted = tuple(allowed)
                 self.status = (
                     "ready" if len(allowed) == len(entry.data["operations"]) else "partial"
                 )
                 return allowed, email
+            except asyncio.CancelledError:
+                self.granted = ()
+                self.invalidate_events()
+                self.status = "unavailable"
+                raise
             except Problem as err:
                 self.granted = ()
-                self.reset_calendars()
+                self.invalidate_events()
                 self.status = str(err)
                 if self.status in RENEW and not self._invalid:
                     self._invalid = True
@@ -192,7 +198,7 @@ class Connection:
                 raise
             except Exception:
                 self.granted = ()
-                self.reset_calendars()
+                self.invalidate_events()
                 self.status = "unavailable"
                 raise Problem("unavailable") from None
 

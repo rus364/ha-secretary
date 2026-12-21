@@ -327,10 +327,17 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
             (BLUE, event(), event(first=17, last=18)),
             (GREEN, yevent(), yevent(start=ytime(20), end=ytime(21))),
         ):
-            cursor = "nextPageToken" if ref == BLUE else "iteration_key"
             for a, b in ((first, second), (second, first)):
                 with self.subTest(ref=ref, first=a, second=b):
-                    self.responses.extend([{"items": [a], cursor: "more"}, {"items": [b]}])
+                    if ref == BLUE:
+                        self.responses.extend([
+                            {"accessRole": "reader", "items": [a], "nextPageToken": "more"},
+                            {"accessRole": "reader", "items": [b]},
+                        ])
+                    else:
+                        self.responses.extend([
+                            {"items": [a], "iteration_key": "more"}, {"items": [b]},
+                        ])
                     result = await async_common_slots(
                         self.hass, self.user.id, [ref], [], START, END, 45
                     )
@@ -339,17 +346,22 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
     async def test_equal_wall_times_in_different_folds_conflict(self):
         self.hass.config.time_zone = "America/New_York"
         start = datetime(2026, 11, 1, tzinfo=ZoneInfo(self.hass.config.time_zone))
-        for ref, factory, field in (
-            (BLUE, event, "dateTime"), (GREEN, yevent, "date_time"),
+
+        def instances(factory, field):
+            return [
+                factory(
+                    start={field: f"2026-11-01T01:15:00{offset}"},
+                    end={field: f"2026-11-01T01:45:00{offset}"},
+                )
+                for offset in ("-04:00", "-05:00")
+            ]
+
+        for ref, page in (
+            (BLUE, {"accessRole": "reader", "items": instances(event, "dateTime")}),
+            (GREEN, {"items": instances(yevent, "date_time")}),
         ):
             with self.subTest(ref=ref):
-                self.responses.append({"items": [
-                    factory(
-                        start={field: f"2026-11-01T01:15:00{offset}"},
-                        end={field: f"2026-11-01T01:45:00{offset}"},
-                    )
-                    for offset in ("-04:00", "-05:00")
-                ]})
+                self.responses.append(page)
                 result = await async_common_slots(
                     self.hass, self.user.id, [ref], [], start, start.replace(hour=3), 30
                 )
@@ -358,11 +370,11 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
     async def test_delta_allows_identical_moves_but_discards_conflicting_cursor(self):
         moved = event(first=17, last=18)
         self.responses.extend([
-            {"items": [event()], "nextSyncToken": "initial"},
-            {"items": [moved], "nextPageToken": "more"},
-            {"items": [moved], "nextSyncToken": "changed"},
-            {"items": [event(), moved], "nextSyncToken": "invalid"},
-            {"items": [event()]},
+            {"accessRole": "reader", "items": [event()], "nextSyncToken": "initial"},
+            {"accessRole": "reader", "items": [moved], "nextPageToken": "more"},
+            {"accessRole": "reader", "items": [moved], "nextSyncToken": "changed"},
+            {"accessRole": "reader", "items": [event(), moved], "nextSyncToken": "invalid"},
+            {"accessRole": "reader", "items": [event()]},
         ])
         self.assertEqual(len((await self.agenda()).events), 1)
         changed = await self.agenda(refresh=True)
@@ -380,8 +392,8 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
         self.add(other, "google")
         self.reload()
         self.responses.extend([
-            {"items": [event(sequence=2), event(sequence=2)]},
-            {"items": [event(first=13, last=14, sequence=1)]},
+            {"accessRole": "reader", "items": [event(sequence=2), event(sequence=2)]},
+            {"accessRole": "reader", "items": [event(first=13, last=14, sequence=1)]},
         ])
         result = await async_common_slots(
             self.hass, self.user.id, [BLUE, other], [], START, END, 45
@@ -392,11 +404,15 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
     async def test_paged_sync_sparse_cancellation_move_and_expired_cursor(self):
         original = {"recurringEventId": "s", "originalStartTime": {"dateTime": at(10)}}
         self.responses.extend([
-            {"items": [event(**original)], "nextPageToken": "p", "nextSyncToken": "old"},
-            {"items": [event("2", "second")], "nextSyncToken": "first"},
-            {"items": [{"id": "2", "status": "cancelled"}], "nextPageToken": "q"},
-            {"items": [event(first=13, last=14, **original)], "nextSyncToken": "second"},
-            410, {"items": []},
+            {"accessRole": "reader", "items": [event(**original)],
+             "nextPageToken": "p", "nextSyncToken": "old"},
+            {"accessRole": "reader", "items": [event("2", "second")],
+             "nextSyncToken": "first"},
+            {"accessRole": "reader", "items": [{"id": "2", "status": "cancelled"}],
+             "nextPageToken": "q"},
+            {"accessRole": "reader", "items": [event(first=13, last=14, **original)],
+             "nextSyncToken": "second"},
+            410, {"accessRole": "reader", "items": []},
         ])
         self.assertEqual(len((await self.agenda()).events), 2)
         changed = await self.agenda(refresh=True)
@@ -417,12 +433,13 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_cancellation_before_older_copy_and_series_deletion(self):
         self.responses.extend([
-            {"items": [{"id": "1", "status": "cancelled"}], "nextPageToken": "p"},
-            {"items": [
+            {"accessRole": "reader", "items": [{"id": "1", "status": "cancelled"}],
+             "nextPageToken": "p"},
+            {"accessRole": "reader", "items": [
                 event(), event("2", "weekly", recurringEventId="s",
                                originalStartTime={"dateTime": at(10)}),
             ], "nextSyncToken": "delta"},
-            {"items": [{"id": "s", "status": "cancelled"}]},
+            {"accessRole": "reader", "items": [{"id": "s", "status": "cancelled"}]},
         ])
         self.assertEqual([e["id"] for e in (await self.agenda()).events], ["2"])
         result = await self.agenda(refresh=True)
@@ -430,11 +447,11 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_bad_event_time_or_incomplete_owner_never_confirms_a_slot(self):
         for response in (
-            {"items": [event(start={
+            {"accessRole": "reader", "items": [event(start={
                 "dateTime": "2026-11-01T01:30:00", "timeZone": "America/New_York",
             })]},
-            {"items": [], "has_more": True},
-            {"items": [], "total": 1},
+            {"accessRole": "reader", "items": [], "has_more": True},
+            {"accessRole": "reader", "items": [], "total": 1},
         ):
             self.responses.append(response)
             result = await self.slots(GREEN, (BLUE,))
@@ -451,12 +468,14 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
                 {"date": None, "dateTime": at(hour)},
             ):
                 with self.subTest(field=field, invalid=invalid):
-                    self.responses.append({"items": [event(**{field: invalid})]})
+                    self.responses.append({
+                        "accessRole": "reader", "items": [event(**{field: invalid})],
+                    })
                     result = await async_common_slots(
                         self.hass, self.user.id, [BLUE], [], START, START.replace(hour=12), 30
                     )
                     self.assertEqual((result.status, result.slots), ("partial", ()))
-        self.responses.append({"items": [event(
+        self.responses.append({"accessRole": "reader", "items": [event(
             start={"dateTime": "2026-03-03T10:00:00", "timeZone": "UTC"}
         )]})
         result = await async_common_slots(
@@ -482,10 +501,13 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
                 result = await self.slots(via)
                 self.assertEqual((result.status, result.slots), ("partial", ()))
         for ref, page in (
-            (BLUE, {"items": [event(originalStartTime={"dateTime": early})]}),
-            (BLUE, {"items": [{"id": "1", "status": "cancelled",
-                               "originalStartTime": {"dateTime": early}}]}),
-            (BLUE, {"timeMin": early, "timeMax": at(17), "items": []}),
+            (BLUE, {"accessRole": "reader", "items": [
+                event(originalStartTime={"dateTime": early}),
+            ]}),
+            (BLUE, {"accessRole": "reader", "items": [
+                {"id": "1", "status": "cancelled", "originalStartTime": {"dateTime": early}},
+            ]}),
+            (BLUE, {"accessRole": "reader", "timeMin": early, "timeMax": at(17), "items": []}),
             (GREEN, {"items": [yevent(start={**ytime(14), "date_time": early})]}),
             (GREEN, {"items": [yevent(recurrence_id=early)]}),
             (GREEN, {"from": at(9), "to": late, "items": []}),
@@ -524,7 +546,8 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
         full = {"accessRole": "writer", "items": [event(visibility="private")],
                 "nextSyncToken": "old"}
         self.responses.extend([
-            full, full, {"items": [event("2", "other")]}, {"items": [yevent()]},
+            full, full, {"accessRole": "reader", "items": [event("2", "other")]},
+            {"items": [yevent()]},
             listing("freeBusyReader"), {"items": [event()]}, freebusy(),
             listing("reader"), {"accessRole": "reader", "items": [event(summary="New")]},
             listing("none"),
@@ -548,6 +571,67 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("syncToken", self.calls[-1][3]["params"])
         self.assertEqual((await calendars._discover(self.hass, "blue"))[0].relation, "none")
         self.assertEqual([key[0] for key in runtime.calendar_cache], [other.calendar])
+
+    async def test_restriction_survives_identity_outage_until_explicit_upgrade(self):
+        other = self.allow_other()
+        runtime = self.entries["blue"].runtime_data
+        runtime.on_calendar_reset = Mock()
+        for outage in (Problem("unavailable"), OSError()):
+            with self.subTest(outage=outage):
+                self.responses.extend([
+                    {"accessRole": "owner", "items": [event()], "nextSyncToken": "old"},
+                    listing("freeBusyReader"), {"items": [event()]}, freebusy(),
+                    {"accessRole": "reader", "items": [event(summary="Restored")]},
+                ])
+                self.assertEqual((await self.agenda(other)).status, "ok")
+                await async_calendar(self.hass, self.user.id, BLUE)
+                restriction = runtime.calendar_roles[BLUE.calendar]
+                self.assertFalse(restriction.readable)
+                runtime.on_calendar_reset.reset_mock()
+                runtime._verify.side_effect = outage
+                failed = await self.agenda()
+                self.assertEqual((failed.status, failed.events), ("unavailable", ()))
+                self.assertIs(runtime.calendar_roles[BLUE.calendar], restriction)
+                self.assertFalse(runtime.calendar_cache)
+                runtime.on_calendar_reset.assert_called_once_with()
+                runtime._verify.side_effect = None
+                denied = await self.agenda()
+                self.assertEqual((denied.status, denied.events), ("denied", ()))
+                self.assertFalse(runtime.calendar_cache)
+                self.assertEqual((await self.slots()).status, "ok")
+                restored = await self.agenda()
+                self.assertEqual(restored.events[0]["title"], "Restored")
+                self.assertEqual(runtime.calendar_roles[BLUE.calendar].role, "reader")
+                self.assertNotIn("syncToken", self.calls[-1][3]["params"])
+
+    async def test_google_publication_needs_event_role_after_reload_and_cold_start(self):
+        self.hass.data = {}
+        entry = self.entries["blue"]
+        self.service.options["accounts"]["blue"]["published"] = [BLUE.calendar]
+        self.reload()
+        self.responses.extend([
+            listing("freeBusyReader"), {"items": [event()]},
+            {"items": [event()]}, listing("owner"), {"items": [event()]},
+            {"accessRole": "reader", "items": [event(summary="Visible")]},
+        ])
+        await calendars._discover(self.hass, "blue")
+        self.assertTrue(await async_unload_entry(self.hass, self.service))
+        self.hass.config_entries.async_forward_entry_setups = AsyncMock()
+        await async_setup_entry(self.hass, self.service)
+        published = await calendars._read(self.hass, None, [BLUE], START, END, managed=True)
+        self.assertEqual((published.status, published.events), ("denied", ()))
+        self.assertTrue(await async_unload_entry(self.hass, entry))
+        await async_setup_entry(self.hass, entry)
+        entry.runtime_data._verify = AsyncMock(return_value=None)
+        entry.runtime_data.on_calendar_reset = Mock()
+        fresh = await self.agenda()
+        self.assertEqual((fresh.status, fresh.events), ("denied", ()))
+        await async_calendar(self.hass, self.user.id, BLUE)
+        denied = await self.agenda()
+        self.assertEqual((denied.status, denied.events), ("denied", ()))
+        self.assertFalse(entry.runtime_data.calendar_cache)
+        restored = await calendars._read(self.hass, None, [BLUE], START, END, managed=True)
+        self.assertEqual(restored.events[0]["title"], "Visible")
 
     async def test_filtered_listing_observes_unselected_roles_and_deletions(self):
         other = self.allow_other()
@@ -603,6 +687,7 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(runtime.calendar_cache)
                 with self.assertRaisesRegex(Problem, "unavailable"):
                     await calendars._discover(self.hass, "blue")
+                self.assertFalse(runtime.calendar_roles[BLUE.calendar].readable)
                 self.assertEqual((await self.agenda()).status, "denied")
 
     async def test_filtered_list_denial_invalidates_the_whole_account_only(self):
@@ -610,7 +695,8 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
         runtime = self.entries["blue"].runtime_data
         runtime.on_calendar_reset = Mock()
         self.responses.extend([
-            {"items": [event()]}, {"items": [event("2", "other")]}, {"items": [yevent()]},
+            {"accessRole": "reader", "items": [event()]},
+            {"accessRole": "reader", "items": [event("2", "other")]}, {"items": [yevent()]},
             {"items": [], "nextPageToken": "next"}, 403, freebusy(),
         ])
         self.assertEqual((await self.agenda(BLUE, other)).status, "ok")
@@ -624,6 +710,13 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(await self.agenda(GREEN), unaffected)
         self.assertEqual((await self.slots(other)).status, "ok")
+        self.responses.extend([
+            {"items": [event()]},
+            {"accessRole": "reader", "items": [event(summary="Restored")]},
+        ])
+        self.assertEqual((await self.agenda(other)).status, "denied")
+        self.assertEqual((await self.agenda()).events[0]["title"], "Restored")
+        self.assertFalse(runtime.calendar_roles[other.calendar].readable)
 
     async def test_google_empty_range_downgrade_discards_more_privileged_projection(self):
         self.responses.extend([
@@ -657,6 +750,74 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
         fresh = await self.agenda()
         self.assertEqual((fresh.status, fresh.events), ("ok", ()))
         self.assertNotIn("syncToken", self.calls[-1][3]["params"])
+
+    async def test_google_unreadable_delta_page_discards_rows_cursor_and_slots(self):
+        runtime = self.entries["blue"].runtime_data
+        runtime.on_calendar_reset = Mock()
+        full = {"accessRole": "writer", "items": [event()], "nextSyncToken": "old"}
+        first = {"accessRole": "writer", "items": [], "nextPageToken": "more"}
+        missing = {"items": [], "nextSyncToken": "invalid"}
+        for pages in (
+            [missing], [first, missing],
+            [first, {"accessRole": None, "items": [], "nextSyncToken": "invalid"}],
+            [first, {"accessRole": "unknown", "items": [], "nextSyncToken": "invalid"}],
+        ):
+            with self.subTest(pages=pages):
+                self.responses.extend([full, *pages, {"items": [event()]}])
+                self.assertEqual((await self.agenda()).status, "ok")
+                self.assertNotIn("syncToken", self.calls[-1][3]["params"])
+                runtime.on_calendar_reset.reset_mock()
+                result = await async_common_slots(
+                    self.hass, self.user.id, [BLUE], [], START, END, 45
+                )
+                self.assertEqual((result.status, result.slots), ("denied", ()))
+                self.assertEqual(self.calls[-1][3]["params"]["syncToken"], "old")
+                if len(pages) == 2:
+                    self.assertEqual(self.calls[-1][3]["params"]["pageToken"], "more")
+                runtime.on_calendar_reset.assert_called_once_with(BLUE.calendar)
+                self.assertFalse(runtime.calendar_cache)
+                self.assertEqual((await self.agenda()).status, "denied")
+
+    async def test_google_interrupted_update_discards_published_projection(self):
+        runtime = self.entries["blue"].runtime_data
+        runtime.on_calendar_reset = Mock()
+        self.responses.extend([
+            {"accessRole": "reader", "items": [event()], "nextSyncToken": "old"},
+            {"accessRole": "reader", "items": [], "nextPageToken": "more"},
+            SimpleNamespace(status=200, json=AsyncMock(side_effect=asyncio.CancelledError)),
+            {"accessRole": "reader", "items": []},
+        ])
+        self.assertEqual((await self.agenda()).status, "ok")
+        with self.assertRaises(asyncio.CancelledError):
+            await self.agenda(refresh=True)
+        runtime.on_calendar_reset.assert_called_once_with(BLUE.calendar)
+        self.assertFalse(runtime.calendar_cache)
+        fresh = await self.agenda()
+        self.assertEqual((fresh.status, fresh.events), ("ok", ()))
+        self.assertNotIn("syncToken", self.calls[-1][3]["params"])
+
+    async def test_google_token_rotation_restarts_sync_and_requires_role(self):
+        entry = self.entries["blue"]
+        runtime = entry.runtime_data
+        runtime.on_calendar_reset = Mock()
+
+        def rotate(hass, current):
+            current.data = {
+                **current.data, "token": {**current.data["token"], "access_token": uuid4().hex}
+            }
+            runtime._verify.side_effect = None
+
+        self.responses.extend([
+            {"accessRole": "writer", "items": [event()], "nextSyncToken": "old"},
+            {"items": [], "nextSyncToken": "invalid"},
+        ])
+        self.assertEqual((await self.agenda()).status, "ok")
+        runtime._verify.side_effect = rotate
+        result = await self.agenda(refresh=True)
+        self.assertEqual((result.status, result.events), ("denied", ()))
+        self.assertNotIn("syncToken", self.calls[-1][3]["params"])
+        self.assertFalse(runtime.calendar_cache)
+        runtime.on_calendar_reset.assert_any_call()
 
     async def test_google_api_denials_discard_other_ranges_and_allow_fresh_reads(self):
         for denied in (
@@ -746,7 +907,10 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_event_scope_loss_keeps_independently_authorized_operations(self):
         entry = self.entries["blue"]
-        self.responses.extend([{"items": [event()]}, listing("freeBusyReader"), freebusy()])
+        self.responses.extend([
+            {"accessRole": "reader", "items": [event()]},
+            listing("freeBusyReader"), freebusy(),
+        ])
         self.assertEqual((await self.agenda()).status, "ok")
         entry.data["token"]["scope"] = " ".join(
             OPERATIONS[op].google for op in ("calendar_list", "free_busy")
@@ -810,7 +974,7 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_fresh_hits_reauthorize_and_never_return_mutable_cache(self):
         runtime = self.entries["blue"].runtime_data
-        self.responses.append({"items": [event()]})
+        self.responses.append({"accessRole": "reader", "items": [event()]})
         result = await self.agenda()
         result.events[0]["sources"][0]["title"] = "tampered"
         again = await self.agenda()
@@ -826,7 +990,7 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.calls), 1)
 
     async def test_oldest_empty_snapshot_and_slow_people_check(self):
-        self.responses.extend([{"items": []}, {"items": []}])
+        self.responses.extend([{"items": []}, {"accessRole": "reader", "items": []}])
         first = await self.agenda(GREEN)
         self.assertEqual(first.status, "ok")
         combined = await self.agenda(BLUE, GREEN)
@@ -851,14 +1015,14 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
             self.reload()
             return {"items": [yevent()]}
 
-        self.responses.extend([{"items": [event()]}, revoke])
+        self.responses.extend([{"accessRole": "reader", "items": [event()]}, revoke])
         result = await self.agenda(BLUE, GREEN)
         self.assertEqual(result.status, "denied")
         self.assertEqual(result.events, ())
         self.assertEqual((await self.agenda()).status, "denied")
         self.add(BLUE, "google")
         self.reload()
-        self.responses.append({"items": []})
+        self.responses.append({"accessRole": "reader", "items": []})
         self.assertEqual((await self.agenda()).events, ())
         self.service.options["accounts"]["blue"]["features"] = []
         self.reload()
@@ -867,7 +1031,8 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.agenda()).status, "unavailable")
 
     async def test_cache_bounded_and_expiry_requires_complete_refresh(self):
-        self.responses.extend([{"items": [event()]}] * (calendars.CACHE_SIZE + 1))
+        page = {"accessRole": "reader", "items": [event()]}
+        self.responses.extend([page] * (calendars.CACHE_SIZE + 1))
         for i in range(calendars.CACHE_SIZE + 1):
             await async_agenda(
                 self.hass, self.user.id, [BLUE], START - timedelta(minutes=i), END
@@ -875,7 +1040,7 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
         cache = self.entries["blue"].runtime_data.calendar_cache
         self.assertEqual(len(cache), calendars.CACHE_SIZE)
         next(reversed(cache.values())).checked_at -= timedelta(minutes=10)
-        self.responses.append({"partial": True, "items": []})
+        self.responses.append({"accessRole": "reader", "partial": True, "items": []})
         failed = await async_agenda(
             self.hass, self.user.id, [BLUE],
             START - timedelta(minutes=calendars.CACHE_SIZE), END,
@@ -885,7 +1050,7 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
     async def test_free_busy_only_colleague_without_subscription(self):
         self.entries["green"].data["operations"] = ["free_busy"]
         self.responses.extend([
-            {"items": [
+            {"accessRole": "reader", "items": [
                 event(), event("d", "declined", 9, 10,
                                attendees=[{"self": True, "responseStatus": "declined"}]),
                 event("t", "transparent", 13, 15, transparency="transparent"),
@@ -996,11 +1161,13 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
                 "start": {"date": date(2026, 9, day).isoformat()},
                 "end": {"date": date(2026, 9, day + 1).isoformat()},
             }
-            for refs, people, factory in (
-                ([BLUE], [], event), ([GREEN], [], yevent), ([], [person], ybusy),
+            for refs, people, page in (
+                ([BLUE], [], {"accessRole": "reader", "items": [event(**bounds)]}),
+                ([GREEN], [], {"items": [yevent(**bounds)]}),
+                ([], [person], {"items": [ybusy(**bounds)]}),
             ):
                 with self.subTest(day=day, refs=refs):
-                    self.responses.append({"items": [factory(**bounds)]})
+                    self.responses.append(page)
                     result = await async_common_slots(
                         self.hass, self.user.id, refs, people, start, end, 180, hours=(0, 4)
                     )
@@ -1009,7 +1176,7 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
     async def test_skipped_whole_date_is_partial(self):
         self.hass.config.time_zone = "Pacific/Apia"
         tz = ZoneInfo(self.hass.config.time_zone)
-        self.responses.append({"items": [event(
+        self.responses.append({"accessRole": "reader", "items": [event(
             start={"date": "2011-12-30"}, end={"date": "2011-12-31"}
         )]})
         result = await async_common_slots(
@@ -1061,7 +1228,7 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
         self.hass.config.time_zone = "America/New_York"
         start = datetime(2026, 3, 8, tzinfo=ZoneInfo(self.hass.config.time_zone))
         end = start + timedelta(days=2)
-        self.responses.extend([{"items": [event(
+        self.responses.extend([{"accessRole": "reader", "items": [event(
             start={"date": "2026-03-08"}, end={"date": "2026-03-09"}
         )]}] * 2)
         result = await async_agenda(self.hass, self.user.id, [BLUE], start, end)
@@ -1074,7 +1241,7 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
     async def test_deactivation_during_read_and_failed_busy_page(self):
         def deactivate():
             self.user.is_active = False
-            return {"items": [event()]}
+            return {"accessRole": "reader", "items": [event()]}
 
         self.responses.append(deactivate)
         self.assertEqual((await self.agenda()).status, "denied")
@@ -1094,7 +1261,7 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
         self.service.options["accounts"]["blue"]["published"] = [BLUE.calendar]
         await async_setup_entry(self.hass, self.service)
         store.async_forward_entry_setups.assert_awaited_once_with(self.service, ["calendar"])
-        self.responses.append({"items": [event()]})
+        self.responses.append({"accessRole": "reader", "items": [event()]})
         self.assertEqual((await self.agenda()).status, "ok")
         self.assertTrue(await async_unload_entry(self.hass, self.service))
         store.async_unload_platforms.assert_awaited_once_with(self.service, ["calendar"])
@@ -1106,7 +1273,7 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
         profile = self.service.options["accounts"]["blue"]
         profile.update(published=[BLUE.calendar], read_users=[])
         self.reload()
-        self.responses.append({"items": [event()]})
+        self.responses.append({"accessRole": "reader", "items": [event()]})
         result = await calendars._read(self.hass, None, [BLUE], START, END, managed=True)
         self.assertEqual(result.status, "ok")
         self.assertEqual((await self.agenda()).status, "denied")
@@ -1180,13 +1347,14 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
             {"items": [{"id": other.calendar, "accessRole": "reader"},
                        *listing("freeBusyReader")["items"]]},
             page, SimpleNamespace(status=403, json=AsyncMock(side_effect=OSError())),
+            page, {"items": [event()]},
         ])
         with (
             patch.object(calendar, "datetime") as clock,
             patch.object(calendar.PublishedCalendar, "async_write_ha_state") as write,
         ):
             clock.now.return_value = START
-            for attempt in range(2):
+            for attempt in range(3):
                 for entity in (first, second, combined):
                     await entity.async_update()
                     self.assertTrue(entity.available)
@@ -1209,7 +1377,9 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
         for ref in (BLUE, GREEN):
             self.service.options["accounts"][ref.account]["published"] = [ref.calendar]
         self.reload()
-        self.responses.extend([{"items": [event()]}, {"items": [yevent(sequence=2)]}])
+        self.responses.extend([
+            {"accessRole": "reader", "items": [event()]}, {"items": [yevent(sequence=2)]},
+        ])
         result = await self.agenda(BLUE, GREEN)
         add = Mock()
         await async_setup_entry(self.hass, self.service, add)

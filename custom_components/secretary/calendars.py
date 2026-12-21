@@ -104,11 +104,11 @@ async def _http(hass, access, url, params, body, on_denied=None):
 class _Projection:
     """Identity changes even if access is reduced and then restored."""
 
-    role: str | None
+    role: str
 
     @property
     def readable(self):
-        return self.role is None or self.role in calendar_api.GOOGLE_EVENT_ROLES
+        return self.role in calendar_api.GOOGLE_EVENT_ROLES
 
 
 class _Reader:
@@ -133,6 +133,7 @@ class _Reader:
         self.data = self.entry.data
         self.cache = self.runtime.calendar_cache
         self.projection = None
+        self.requested = False
         self.upgrades: dict[str, _Projection | None] = {}
 
     def check(self, *, starting=False):
@@ -156,13 +157,13 @@ class _Reader:
         """Apply a Google role under the account lock, even on an empty page."""
         if calendar not in self.settings.accounts[self.name].calendars:
             return
-        if role is not None and role not in calendar_api.GOOGLE_EVENT_ROLES:
+        if role not in calendar_api.GOOGLE_EVENT_ROLES:
             role = "none"
             # A conflicting entry on this or a later page cannot undo a denial.
             self.upgrades[calendar] = None
         roles = self.runtime.calendar_roles
         old = roles.get(calendar)
-        if old and (role is None or role == old.role):
+        if old and role == old.role:
             return
         if old and not old.readable:
             # Require a complete read before lifting a previous restriction.
@@ -212,7 +213,8 @@ class _Reader:
         if self.entry.data is not self.data:
             if self.cache is not self.runtime.calendar_cache:
                 raise Problem("denied")
-            self.runtime.calendar_cache = self.cache = {}
+            self.runtime.invalidate_events()
+            self.cache = self.runtime.calendar_cache
             self.data = self.entry.data
         self.check()
         if access.provider != self.data["provider"]:
@@ -222,16 +224,18 @@ class _Reader:
     async def request(self, url, *, params=None, body=None):
         if time.monotonic() < self.runtime.retry_at:
             raise Problem("rate_limited")
+        data = self.data
         access = await self.access()
+        if data is not self.data and params and "syncToken" in params:
+            # Token rotation discarded the base snapshot. Restart this range.
+            raise Problem("reset_sync")
+        self.requested = True
         result = await _http(self.hass, access, url, params, body, self.denied)
         self.check()
         if self.google and self.operation == "calendar_read" and isinstance(result, dict):
             # A narrower role also invalidates other ranges if this page later
             # fails validation or forces a full sync.
-            role = result.get("accessRole")
-            if "accessRole" in result and role is None:
-                role = "none"
-            self.observe(self.calendar, role)
+            self.observe(self.calendar, result.get("accessRole"))
             if not self.projection.readable and not self.upgrades.get(self.calendar):
                 raise Problem("denied")
         return result
@@ -240,8 +244,9 @@ class _Reader:
         async with self.runtime.calendar_lock:
             self.check(starting=True)
             if self.runtime.calendar_settings is not self.settings:
-                self.runtime.calendar_cache.clear()
-                self.runtime.calendar_roles.clear()
+                if self.runtime.calendar_settings is not None:
+                    self.runtime.reset_calendars()
+                    self.cache = self.runtime.calendar_cache
                 self.runtime.calendar_settings = self.settings
             # A queued reader has no event data yet. Bind it to the latest role.
             self.projection = self.runtime.calendar_roles.get(self.calendar)
@@ -286,16 +291,25 @@ class _Reader:
             snapshot = await calendar_api.events(
                 request, google, ref, start, end, tz, previous, opaque_only=opaque_only
             )
-        except Problem as err:
+            self.check()
+            if not _fresh(snapshot.checked_at):
+                raise Problem("stale")
+        except (Exception, asyncio.CancelledError) as err:
             if (
-                str(err) == "no_access" and previous is not None
+                google and self.requested and cache is self.runtime.calendar_cache
+                and projection is not None and projection is self.projection
+                and projection.readable
+            ):
+                # An interrupted read cannot leave an older projection on the dashboard
+                # or release it through an in-flight combined read.
+                self.observe(self.calendar, None)
+            elif (
+                isinstance(err, Problem) and str(err) == "no_access" and previous is not None
+                and cache is self.runtime.calendar_cache
                 and projection is self.runtime.calendar_roles.get(self.calendar)
             ):
                 cache[key] = previous
             raise
-        self.check()
-        if not _fresh(snapshot.checked_at):
-            raise Problem("stale")
         if opaque_only:
             return snapshot
         cache = self.runtime.calendar_cache
