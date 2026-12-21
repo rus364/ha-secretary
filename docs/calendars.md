@@ -12,6 +12,33 @@ The calendar platform runs inside the Secretary service and needs no Telegram bo
 
 An unavailable entity or a failed calendar query means coverage could not be confirmed. Check the service and account entries, provider permissions and calendar sharing. The entity state tracks current or upcoming events over seven local dates. The calendar view reads the requested range. Allow a polling cycle after setup or reload.
 
+### Calendar card and automation
+
+After publication, find the entity in **Settings → Devices & services → Entities**. Replace `calendar.secretary_example` in both examples. Paste this YAML into a manual dashboard card.
+
+```yaml
+type: calendar
+entities:
+  - calendar.secretary_example
+```
+
+In a new automation, choose **Edit in YAML**. This example posts a local notification at the start of each event, including overlapping events. It leaves the title out of the notification.
+
+```yaml
+alias: Notify when a shared calendar event starts
+triggers:
+  - trigger: calendar
+    entity_id: calendar.secretary_example
+    event: start
+actions:
+  - action: persistent_notification.create
+    data:
+      message: A shared calendar event is starting.
+mode: queued
+```
+
+The entity is read-only. HA calendar actions cannot create, edit or delete its events. Use [Assist](assist.md) to propose changes for private review.
+
 ## Trusted integration API for tasks 6 and 9
 
 Import the public functions and types below from `custom_components.secretary.calendars`. Use the authenticated HA context user ID. Resolve each profile and allowed calendar explicitly from `Settings`. Include every source needed for the answer. Omitting a source makes the answer apply to a narrower set. Do not use HA calendar entities or the settings discovery helper as an authorization path.

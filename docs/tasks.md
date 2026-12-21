@@ -18,6 +18,34 @@ In **Edit features and access**, select an active reader under **Share lists in 
 
 The read-only `todo` entities have no write features. Use the proposal API for changes. Secretary refreshes after startup and once a minute, skipping any tick while a refresh is running. It reads one list at a time. Each source has 45 seconds for discovery, and each list has its own 45 seconds to load. A timeout skips that read and lets the refresh continue with other lists and accounts. Allow one full refresh for changes, lost access or unavailable lists. A disabled or revoked reader cannot refresh data. Entity identity includes the connection binding, source and real list ID. Reusing a nickname creates a separate set of entities.
 
+#### To-do card and automation
+
+Find the published list in **Settings → Devices & services → Entities** and replace `todo.secretary_example` in both examples. Paste this YAML into a manual dashboard card. The entity is read-only. HA to-do actions cannot add, update, complete or remove items. Use [Assist](assist.md) to propose a change.
+
+```yaml
+type: todo-list
+entity: todo.secretary_example
+hide_create: true
+```
+
+The entity state counts incomplete items. In a new automation, choose **Edit in YAML**. This example posts a local notification when the count drops from a positive number to zero. It ignores recovery from an unknown or unavailable state.
+
+```yaml
+alias: Notify when the shared list has no open tasks
+triggers:
+  - trigger: state
+    entity_id: todo.secretary_example
+    to: "0"
+conditions:
+  - condition: template
+    value_template: >-
+      {{ trigger.from_state is not none and (trigger.from_state.state | int(0)) > 0 }}
+actions:
+  - action: persistent_notification.create
+    data:
+      message: The shared list has no open tasks.
+```
+
 ## Dates and provider limits
 
 The [Google task resource](https://developers.google.com/workspace/tasks/reference/rest/v1/tasks) represents a scheduled day in `due`. Secretary reads the supplied calendar date without converting it to another time zone and sends midnight UTC for a selected day. Google discards time of day. The distinct completion deadline is `deadline.date` with integer year, month and day. `completed` is the actual completion timestamp. HA has one due field, so it uses the deadline when present and otherwise the scheduled day. Both dates are labeled in the description alongside the notes. Due and overdue searches use this same precedence and exclude completed tasks.
