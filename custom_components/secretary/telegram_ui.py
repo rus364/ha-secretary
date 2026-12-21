@@ -9,6 +9,7 @@ from html import escape
 import json
 
 from .approvals import Decision, Request
+from .planner import MINUTE
 from .settings import Settings
 
 COMMAND = "/secretary"
@@ -154,6 +155,10 @@ class Menu:
         p = request.proposal
         lines = [self.label(notice)] if notice else []
         lines.append(self.label("uncertain" if request.uncertain else "review"))
+        if request.uncertain and p.meeting:
+            # Even the subject or location can repeat a contact's address.
+            lines.append(self.label("meeting_check"))
+            return self.back("\n".join(lines))
         for key in (
             "action",
             "account",
@@ -199,8 +204,13 @@ class Menu:
                 lines.append(f"{self.label(key)} · {quoted(value)}")
         if m := p.meeting:
             elapsed = datetime.fromisoformat(p.end) - datetime.fromisoformat(p.start)
+            minutes, remainder = divmod(elapsed, MINUTE)
+            duration = ("meeting_duration", minutes)
+            if remainder:
+                seconds = f"{minutes * 60 + remainder.seconds}.{remainder.microseconds:06d}"
+                duration = ("meeting_duration_seconds", seconds.rstrip("0").rstrip("."))
             for key, value in (
-                ("meeting_duration", int(elapsed.total_seconds() // 60)),
+                duration,
                 ("meeting_scope", self.label("meeting_" + m.scope)),
                 ("meeting_original", m.original),
                 ("meeting_as", m.responding_as),

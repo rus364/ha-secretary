@@ -73,6 +73,13 @@ class Meeting:
     previous_end: str = ""
     proofs: tuple[tuple[str, str, str, str], ...] = ()
 
+    @property
+    def contact_operations(self) -> set[str]:
+        return {
+            "directory_read" if source == "directory" else "contacts_read"
+            for _, source, _, _ in self.proofs if source != "email"
+        }
+
 
 @dataclass(frozen=True, kw_only=True)
 class Proposal(ProfileScope):
@@ -213,7 +220,7 @@ class Proposal(ProfileScope):
         if self.meeting:
             if not self.readable(settings, proposer):
                 return False
-            if any(row[1] != "email" for row in self.meeting.proofs) and not all(
+            if self.meeting.contact_operations and not all(
                 settings.can_read(self.account, user, "contacts") for user in (owner, proposer)
             ):
                 return False

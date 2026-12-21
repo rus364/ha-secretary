@@ -8,6 +8,7 @@ import secrets
 import time
 from typing import TYPE_CHECKING
 
+from . import accounts
 from .approvals import (
     LIFETIME,
     MAX_PENDING,
@@ -97,6 +98,7 @@ class Reviews:
             users = await self._channel.users()
             if (
                 self._owner not in users or proposer not in users
+                or not accounts.calendar_review_available(self._channel.hass, self._settings, account)
                 or not self._settings.can_read(account, proposer, "calendars", calendar=calendar)
                 or not self._settings.can_read(account, self._owner, "calendars", calendar=calendar)
                 or not self._settings.can_propose(account, proposer, "calendars", calendar=calendar)
@@ -163,6 +165,10 @@ class Reviews:
         )
 
     def _visible(self, request: Request, users: set[str]) -> bool:
+        if request.proposal.meeting and not accounts.calendar_review_available(
+            self._channel.hass, self._settings, request.proposal.account
+        ):
+            return False
         if request.uncertain:
             return self._owner in users and request.proposal.readable(
                 self._settings, self._owner
@@ -315,6 +321,19 @@ class Reviews:
         self._cards.pop(request.id, None)
         if not self._visible(request, await self._channel.users()):
             return
+        p = request.proposal
+        handler = self._handler(request)
+        if not request.uncertain and p.meeting and (operations := p.meeting.contact_operations):
+            try:
+                await accounts.async_check_contact_reads(
+                    self._channel.hass, p.account, self._owner, operations
+                )
+            except Problem:
+                await self._pending("unavailable")
+                return
+            users = await self._channel.users()
+            if not self._visible(request, users) or self._handler(request) is not handler:
+                return
         menu = self._channel.menu
         screen = menu.detail(request, notice)
         if not screen.fits():
@@ -330,7 +349,6 @@ class Reviews:
         screen.rows[:0] = [
             f"{menu.label(verb)}:{data}" for data, verb in buttons.items()
         ]
-        handler = self._handler(request)
         if message_id := await self._channel.send(screen):
             self._cards[request.id] = Card(message_id, buttons, handler)
 
@@ -412,6 +430,9 @@ class Reviews:
                 decisions = [
                     d for d in self._book.history
                     if d.matches(self._settings)
+                    and (not d.meeting_key or accounts.calendar_review_available(
+                        self._channel.hass, self._settings, d.account
+                    ))
                     and self._settings.can_read(
                         d.account, self._owner, d.feature, calendar=d.calendar
                     )

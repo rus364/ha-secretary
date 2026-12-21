@@ -288,7 +288,6 @@ class _Reader:
                 self.hass, access, url, params, body, self.denied, event=True
             )
             self.check()
-            calendar_api._complete(result)
             return result
         result = await _http(self.hass, access, url, params, body, self.denied)
         self.check()
@@ -298,6 +297,18 @@ class _Reader:
             self.observe(self.calendar, result.get("accessRole"))
             if not self.projection.readable and not self.upgrades.get(self.calendar):
                 raise Problem("denied")
+        return result
+
+    async def _event_request(self, url, *, params=None, body=None):
+        # A connection or HTTP denial revokes cached reads. After a successful
+        # GET, a restricted event or participant can only reject this selection.
+        try:
+            result = await self.request(url, params=params, body=body)
+        except Problem as err:
+            if str(err) == "denied":
+                self.denied()
+            raise
+        calendar_api._complete(result)
         return result
 
     async def run(self, action, *args):
@@ -310,10 +321,11 @@ class _Reader:
                 self.runtime.calendar_settings = self.settings
             # A queued reader has no event data yet. Bind it to the latest role.
             self.projection = self.runtime.calendar_roles.get(self.calendar)
+            request = self.request if self.event_role is None else self._event_request
             try:
-                result = await action(self.request, self.google, *args)
+                result = await action(request, self.google, *args)
             except Problem as err:
-                if str(err) == "denied":
+                if self.event_role is None and str(err) == "denied":
                     self.denied()
                 if str(err) == "rate_limited":
                     rate_limited(self.runtime)

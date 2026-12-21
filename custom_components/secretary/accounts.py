@@ -308,6 +308,31 @@ async def async_check_local_tasks(hass, name, user_id, *, proposal: bool) -> Non
     )
 
 
+def calendar_review_available(hass, settings, name: str) -> bool:
+    """Filter stored meeting summaries without fetching credentials or contacting providers."""
+    try:
+        service, entry = connection(hass, name)
+    except Problem:
+        return False
+    runtime = entry.runtime_data
+    token = entry.data.get("token")
+    return (
+        service.runtime_data is settings
+        and runtime.meetings is not None
+        and isinstance(token, Mapping) and isinstance(token.get("scope"), str)
+        and "calendar_read" in permissions(entry.data, None)
+        and (runtime.status == "unchecked" or "calendar_read" in runtime.granted)
+    )
+
+
+async def async_check_contact_reads(hass, name, user_id, operations: set[str]) -> None:
+    """Recheck address book grants for a full review without releasing credentials."""
+    for operation in operations:
+        entry, _ = await _authorize(hass, name, operation, user_id, None, proposal=False)
+        if not operations.issubset(entry.runtime_data.granted):
+            raise Problem("no_access")
+
+
 async def async_check_proposal(
     hass, name: str, operation: str, user_id: str, *, calendar: str | None = None
 ) -> None:

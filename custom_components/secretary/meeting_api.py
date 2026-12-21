@@ -96,7 +96,10 @@ def _google(row, role):
     if (
         row.get("status") not in ("confirmed", "tentative")
         or row.get("eventType", "default") != "default"
-        or row.get("locked") or row.get("attendeesOmitted") or row.get("privateCopy")
+        or any(
+            row.get(key, False) is not False
+            for key in ("locked", "attendeesOmitted", "privateCopy")
+        )
         or row.get("recurrence") is not None
         or api.google_obscured(row, role)
     ):
@@ -106,8 +109,12 @@ def _google(row, role):
         raise Problem("partial")
     host = row["organizer"].get("self") is True
     guests = api._items(row, "attendees") if "attendees" in row else []
+    for guest in guests:
+        api._complete(guest)
     mine = [a for a in guests if a.get("self") is True]
-    if len(mine) > 1 or (not host and (not mine or row.get("guestsCanSeeOtherGuests") is False)):
+    if len(mine) > 1 or (
+        not host and (not mine or row.get("guestsCanSeeOtherGuests", True) is not True)
+    ):
         raise Problem("denied")
     if any(a.get("additionalGuests") for a in guests):
         raise Problem("partial")
@@ -119,7 +126,7 @@ async def _yandex(get, url, params, row, calendar):
     if sum(link.get("calendar_id") == calendar for link in links) != 1:
         raise Problem("denied")
     relation = row.get("relation_type")
-    if relation not in ("ORGANIZER", "ATTENDEE"):
+    if relation not in api.YANDEX_PARTICIPANT_ROLES:
         raise Problem("denied")
     guests = []
     async for _, items, _ in api._pages(get, False, url + "/participants", params):

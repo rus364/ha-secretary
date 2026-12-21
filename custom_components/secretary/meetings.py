@@ -12,7 +12,7 @@ import re
 from . import accounts, calendar_api, calendars, meeting_api as api, people
 from .approvals import Handler, Meeting, Outcome, Proposal
 from .calendar_api import CalendarRef, Occurrence
-from .planner import DOMAIN, Problem, address, instant, local, provider_datetime
+from .planner import DOMAIN, MAX_WINDOW, Problem, address, instant, local, provider_datetime
 from .providers import digest, permissions
 from .telegram import get_reviews, register_handler
 
@@ -133,7 +133,12 @@ def _proposal(
         if start is not None or minutes is not None or time_zone is not None:
             raise Problem("invalid_meeting")
         start, end, time_zone = before.start, before.end, before.time_zone
-        _duration(start, end)
+        if action in ("cancel", "decline"):
+            api.zone(time_zone)
+            if instant(start) >= instant(end):
+                raise Problem("bad_interval")
+        else:
+            _duration(start, end)
     if (
         not isinstance(title, str) or not title.strip() or not isinstance(location, str)
         or (action == "create" and not location.strip())
@@ -409,9 +414,7 @@ class MeetingAdapter:
         required = {"calendar_list", "calendar_read", "calendar_write"}
         if p.action in ("create", "reschedule") and p.attendees:
             required.add("free_busy")
-        for _, source, _, _ in p.meeting.proofs:
-            if source != "email":
-                required.add("directory_read" if source == "directory" else "contacts_read")
+        required.update(p.meeting.contact_operations)
         # Finish all calendar reads before taking the transport lock. Check the
         # same projection and consume the private reservation inside that lock.
         projection = self.runtime.calendar_roles.get(via.calendar)
@@ -489,18 +492,23 @@ class MeetingAdapter:
             return self._matches(p, event)
         # Absence is meaningful only after an acknowledged delete and a complete
         # fresh range read with the original account's event access intact.
-        start, end = provider_datetime(p.start), provider_datetime(p.end)
-        agenda = await calendars.async_agenda(
-            self.hass, self.owner, [via], start, end, refresh=True
-        )
-        self.current()
-        if agenda.status != "ok" or any(
-            row["id"] == eid and (
-                (row["instance"] if self.google else row["recurrence_id"]) or ""
-            ) == p.meeting.original
-            for event in agenda.events for row in event["sources"]
-        ):
+        start, end = (instant(provider_datetime(s)) for s in (p.start, p.end))
+        if start >= end:
             return False
+        while start < end:
+            stop = min(start + MAX_WINDOW, end)
+            agenda = await calendars.async_agenda(
+                self.hass, self.owner, [via], start, stop, refresh=True
+            )
+            self.current()
+            if agenda.status != "ok" or any(
+                row["id"] == eid and (
+                    (row["instance"] if self.google else row["recurrence_id"]) or ""
+                ) == p.meeting.original
+                for event in agenda.events for row in event["sources"]
+            ):
+                return False
+            start = stop
         return await self.read(
             self.owner, via, eid, p.meeting.original, info.relation, deleted=True
         )

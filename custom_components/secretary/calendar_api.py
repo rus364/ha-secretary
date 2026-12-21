@@ -12,6 +12,7 @@ GOOGLE = "https://www.googleapis.com/calendar/v3"
 YANDEX = "https://cloud-api.yandex.net/v1/calendar"
 GOOGLE_WRITERS = ("owner", "writer", "writerWithoutPrivateAccess")
 GOOGLE_EVENT_ROLES = (*GOOGLE_WRITERS, "reader")
+YANDEX_PARTICIPANT_ROLES = ("ORGANIZER", "ATTENDEE")
 RATE_LIMIT_REASONS = ("rateLimitExceeded", "userRateLimitExceeded")
 PAGE_SIZE = 100
 MAX_PAGES = 20
@@ -198,9 +199,13 @@ def _bounds(item, google, tz):
 
 
 def google_obscured(item, role):
-    return (
-        role in ("reader", "writerWithoutPrivateAccess")
-        and item.get("visibility", "default") not in ("public", "default")
+    visibility = item.get("visibility", "default")
+    if role not in GOOGLE_EVENT_ROLES or visibility not in (
+        "default", "public", "private", "confidential"
+    ):
+        return True
+    return role in ("reader", "writerWithoutPrivateAccess") and visibility not in (
+        "public", "default"
     )
 
 
@@ -231,7 +236,9 @@ def _event(item, google, ref, tz, role):
     title = item.get("summary") or ""
     if not isinstance(title, str):
         raise Problem("partial")
-    obscured = google and google_obscured(item, role)
+    obscured = google_obscured(item, role) if google else (
+        visibility == "PRIVATE" and role not in YANDEX_PARTICIPANT_ROLES
+    )
     return {
         "provider": "google" if google else "yandex",
         "account": ref.account,

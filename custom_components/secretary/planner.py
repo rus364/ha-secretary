@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
 
 DOMAIN = "secretary"
 MINUTE = timedelta(minutes=1)
+MAX_WINDOW = timedelta(days=62)
 
 
 class Problem(Exception):
@@ -79,7 +80,7 @@ def window(args, now):
     end = (
         local(args["end"], now.tzinfo) if args.get("end") else start + timedelta(days=1)
     )
-    limit = (start + timedelta(days=62)).astimezone(UTC)
+    limit = (start + MAX_WINDOW).astimezone(UTC)
     if not instant(start) < instant(end) <= limit:
         raise Problem("bad_interval")
     return start, end
