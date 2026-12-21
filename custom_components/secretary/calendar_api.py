@@ -243,7 +243,7 @@ def _event(item, google, ref, tz, role):
     }
 
 
-def _apply(rows, cancelled, item, google, ref, tz, role, start, end):
+def _apply(rows, seen, cancelled, item, google, ref, tz, role, start, end):
     _complete(item)
     # Google sends sparse cancellations. Yandex replaces the whole range,
     # so an occurrence removed from the next complete read disappears.
@@ -259,10 +259,14 @@ def _apply(rows, cancelled, item, google, ref, tz, role, start, end):
         return
     row = _event(item, google, ref, tz, role)
     key = row["id"] if google else (row["id"], row["instance"])
-    if not google and key in rows and rows[key] != row:
+    a, b = instant(local(row["start"], tz)), instant(local(row["end"], tz))
+    # Same-zone datetime equality ignores fold. Compare UTC bounds as well,
+    # including for records that moved outside the requested range.
+    record = (row, a, b)
+    if seen.setdefault(key, record) != record:
         raise Problem("partial")
     rows.pop(key, None)
-    if instant(local(row["end"], tz)) > start and instant(local(row["start"], tz)) < end:
+    if b > start and a < end:
         rows[key] = row
 
 
@@ -297,6 +301,7 @@ async def events(
         }
 
     rows = previous.rows.copy() if delta else {}
+    seen = {}  # A delta may replace an older snapshot, but must agree across pages.
     token = None
     cancelled = set()
     roles = set()
@@ -318,7 +323,7 @@ async def events(
                 # Existing titles may now be private. Fetch the new projection.
                 raise Problem("reset_sync")
             for item in items:
-                _apply(rows, cancelled, item, google, ref, tz, role, start, end)
+                _apply(rows, seen, cancelled, item, google, ref, tz, role, start, end)
             if len(rows) > MAX_ITEMS:
                 raise Problem("partial")
             if google and final and "nextSyncToken" in page:

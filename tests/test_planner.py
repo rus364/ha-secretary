@@ -20,6 +20,49 @@ class PlannerTest(unittest.TestCase):
         rows = merge([{"uid": "b", "start": end}, {"uid": "a", "start": start}], zone)
         self.assertEqual([row["uid"] for row in rows], ["a", "b"])
 
+    def test_work_starts_or_ends_inside_chatham_repeated_hour(self):
+        start = datetime(2026, 4, 5, 2, tzinfo=ZoneInfo("Pacific/Chatham"))
+        end = start.replace(hour=4)
+        first = "2026-04-05T03:00:00+13:45"
+        jump = "2026-04-05T02:45:00+12:45"
+        second = "2026-04-05T03:00:00+12:45"
+        self.assertEqual(free(start, end, [], 90, (3, 4)), [])
+        self.assertEqual(free(start, end, [], 45, (3, 4)), [
+            [first, jump], [second, end.isoformat()],
+        ])
+        self.assertEqual(free(start, end, [], 15, (2, 3)), [
+            [start.isoformat(), first], [jump, second],
+        ])
+        self.assertEqual(free(start, end, [], 180, (2, 4)), [
+            [start.isoformat(), end.isoformat()],
+        ])
+
+    def test_work_during_fold_is_clipped_by_query_and_busy_times(self):
+        start = datetime(2026, 4, 5, 3, 30, tzinfo=ZoneInfo("Pacific/Chatham"))
+        end = start.replace(minute=20, fold=1)
+        busy = [(end.replace(minute=10), end.replace(minute=15))]
+        self.assertEqual(free(start, end, busy, 10, (3, 24)), [
+            [start.isoformat(), "2026-04-05T02:45:00+12:45"],
+            ["2026-04-05T03:00:00+12:45", "2026-04-05T03:10:00+12:45"],
+        ])
+
+    def test_repeated_whole_hour_stays_continuous(self):
+        start = datetime(2026, 11, 1, tzinfo=ZoneInfo("America/New_York"))
+        end = start + timedelta(days=1)
+        self.assertEqual(free(start, end, [], 120, (1, 2)), [[
+            "2026-11-01T01:00:00-04:00", "2026-11-01T02:00:00-05:00"
+        ]])
+        self.assertEqual(free(start, end, [], 1440, (0, 24)), [
+            [start.isoformat(), end.isoformat()],
+        ])
+
+    def test_work_boundary_inside_chatham_spring_gap(self):
+        start = datetime(2026, 9, 27, 2, tzinfo=ZoneInfo("Pacific/Chatham"))
+        end = start.replace(hour=4)
+        jump = "2026-09-27T03:45:00+13:45"
+        self.assertEqual(free(start, end, [], 45, (2, 3)), [[start.isoformat(), jump]])
+        self.assertEqual(free(start, end, [], 15, (3, 4)), [[jump, end.isoformat()]])
+
     def test_spring_gap_and_working_hours(self):
         start = datetime(2026, 3, 8, 0, tzinfo=ZoneInfo("America/New_York"))
         end = start.replace(hour=6)

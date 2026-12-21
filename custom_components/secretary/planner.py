@@ -2,6 +2,7 @@
 
 import re
 from datetime import UTC, date, datetime, time, timedelta
+from itertools import pairwise
 from zoneinfo import ZoneInfo
 
 DOMAIN = "secretary"
@@ -24,32 +25,35 @@ def address(value):
     return value.lower()
 
 
-def _boundary(day, tz, hour=0):
-    """Resolve a local date or working-hour boundary, including a forward gap."""
+def _boundaries(day, tz, hour):
+    """UTC instants where the local clock crosses a given hour."""
     wall = datetime.combine(day, time(hour), tz)
-    after = wall.astimezone(UTC)
-    if after.astimezone(tz) == wall:
-        return wall
-    # The two offsets of an imaginary time bracket the jump. A gap can
-    # straddle midnight, so simply rounding forward by its size can overshoot.
-    before = wall.replace(fold=1).astimezone(UTC)
-    while after - before > timedelta(microseconds=1):
+    first = wall.astimezone(UTC)
+    second = wall.replace(fold=1).astimezone(UTC)
+    if first == second:
+        return (first,)
+
+    # The two interpretations bracket the jump. A gap skips the boundary,
+    # while a fold can cross it forward, backward and forward again.
+    before, after = sorted((first, second))
+    offset = before.astimezone(tz).utcoffset()
+    while after - before > timedelta.resolution:
         middle = before + (after - before) // 2
-        if middle.astimezone(tz) < wall:
+        if middle.astimezone(tz).utcoffset() == offset:
             before = middle
         else:
             after = middle
-    result = after.astimezone(tz)
-    if result.date() != day:
-        raise Problem("bad_interval")
-    return result
+    return (after,) if first > second else (first, after, second)
 
 
 def local(value, tz):
     if isinstance(value, datetime):
         start = value
     elif isinstance(value, date):
-        return _boundary(value, tz)
+        start = _boundaries(value, tz, 0)[0].astimezone(tz)
+        if start.date() != value:
+            raise Problem("bad_interval")
+        return start
     else:
         start = datetime.fromisoformat(value)
     if start.tzinfo:
@@ -182,6 +186,24 @@ def merge(events, tz):
     return sorted(out.values(), key=lambda e: instant(local(e["start"], tz)))
 
 
+def _off_hours(first, last, tz, morning, evening):
+    """Block only the parts of the UTC range outside local working hours."""
+    if morning == 0 and evening == 24:
+        return
+    cuts = {first, last}
+    # UTC offsets are less than a day. Include adjacent dates even when
+    # a clock change takes the local date back across midnight.
+    first_day = max(date.min.toordinal(), first.toordinal() - 1)
+    last_day = min(date.max.toordinal(), last.toordinal() + 1)
+    for ordinal in range(first_day, last_day + 1):
+        day = date.fromordinal(ordinal)
+        for hour in (morning, evening % 24):
+            cuts.update(t for t in _boundaries(day, tz, hour) if first < t < last)
+    for a, b in pairwise(sorted(cuts)):
+        if not morning <= a.astimezone(tz).hour < evening:
+            yield a, b
+
+
 def free(start, end, busy, minutes, hours=None):
     """Subtract the union of busy ranges. Return actual continuous windows."""
     first, last = instant(start), instant(end)
@@ -199,19 +221,7 @@ def free(start, end, busy, minutes, hours=None):
             or not 0 <= morning < evening <= 24
         ):
             raise Problem("bad_interval")
-        day = start.date()
-        final_day = (last - timedelta(microseconds=1)).astimezone(tz).date()
-        while day <= final_day:
-            if morning:
-                a, b = instant(local(day, tz)), instant(_boundary(day, tz, morning))
-                if a < b:
-                    intervals.append((a, b))
-            if evening < 24:
-                a = instant(_boundary(day, tz, evening))
-                if a < last:
-                    b = last if day == final_day else instant(local(day + timedelta(days=1), tz))
-                    intervals.append((a, b))
-            day += timedelta(days=1)
+        intervals.extend(_off_hours(first, last, tz, morning, evening))
     for a, b in busy:
         a, b = instant(a), instant(b)
         if a >= b:

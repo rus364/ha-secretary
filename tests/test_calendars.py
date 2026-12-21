@@ -320,6 +320,75 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((result.status, result.slots), ("partial", ()))
         self.assertFalse(self.entries["green"].runtime_data.calendar_cache)
 
+    async def test_conflicting_active_records_are_partial_in_either_page_order(self):
+        for ref, first, second in (
+            (BLUE, event(sequence=2), event(first=13, last=14, sequence=1)),
+            (BLUE, event(), event(transparency="transparent")),
+            (BLUE, event(), event(first=17, last=18)),
+            (GREEN, yevent(), yevent(start=ytime(20), end=ytime(21))),
+        ):
+            cursor = "nextPageToken" if ref == BLUE else "iteration_key"
+            for a, b in ((first, second), (second, first)):
+                with self.subTest(ref=ref, first=a, second=b):
+                    self.responses.extend([{"items": [a], cursor: "more"}, {"items": [b]}])
+                    result = await async_common_slots(
+                        self.hass, self.user.id, [ref], [], START, END, 45
+                    )
+                    self.assertEqual((result.status, result.slots), ("partial", ()))
+
+    async def test_equal_wall_times_in_different_folds_conflict(self):
+        self.hass.config.time_zone = "America/New_York"
+        start = datetime(2026, 11, 1, tzinfo=ZoneInfo(self.hass.config.time_zone))
+        for ref, factory, field in (
+            (BLUE, event, "dateTime"), (GREEN, yevent, "date_time"),
+        ):
+            with self.subTest(ref=ref):
+                self.responses.append({"items": [
+                    factory(
+                        start={field: f"2026-11-01T01:15:00{offset}"},
+                        end={field: f"2026-11-01T01:45:00{offset}"},
+                    )
+                    for offset in ("-04:00", "-05:00")
+                ]})
+                result = await async_common_slots(
+                    self.hass, self.user.id, [ref], [], start, start.replace(hour=3), 30
+                )
+                self.assertEqual((result.status, result.slots), ("partial", ()))
+
+    async def test_delta_allows_identical_moves_but_discards_conflicting_cursor(self):
+        moved = event(first=17, last=18)
+        self.responses.extend([
+            {"items": [event()], "nextSyncToken": "initial"},
+            {"items": [moved], "nextPageToken": "more"},
+            {"items": [moved], "nextSyncToken": "changed"},
+            {"items": [event(), moved], "nextSyncToken": "invalid"},
+            {"items": [event()]},
+        ])
+        self.assertEqual(len((await self.agenda()).events), 1)
+        changed = await self.agenda(refresh=True)
+        self.assertEqual((changed.status, changed.events), ("ok", ()))
+        self.assertEqual(self.calls[-1][3]["params"]["syncToken"], "initial")
+        result = await async_common_slots(self.hass, self.user.id, [BLUE], [], START, END, 45)
+        self.assertEqual((result.status, result.slots), ("partial", ()))
+        self.assertEqual(self.calls[-1][3]["params"]["syncToken"], "changed")
+        self.assertFalse(self.entries["blue"].runtime_data.calendar_cache)
+        self.assertEqual(len((await self.agenda()).events), 1)
+        self.assertNotIn("syncToken", self.calls[-1][3]["params"])
+
+    async def test_distinct_accounts_block_both_copies_of_the_same_event(self):
+        other = CalendarRef("red", BLUE.calendar)
+        self.add(other, "google")
+        self.reload()
+        self.responses.extend([
+            {"items": [event(sequence=2), event(sequence=2)]},
+            {"items": [event(first=13, last=14, sequence=1)]},
+        ])
+        result = await async_common_slots(
+            self.hass, self.user.id, [BLUE, other], [], START, END, 45
+        )
+        self.assertEqual(result.status, "ok")
+        self.assertEqual(result.slots, ((at(9), at(10)), (at(11), at(13)), (at(14), at(17))))
+
     async def test_paged_sync_sparse_cancellation_move_and_expired_cursor(self):
         original = {"recurringEventId": "s", "originalStartTime": {"dateTime": at(10)}}
         self.responses.extend([
