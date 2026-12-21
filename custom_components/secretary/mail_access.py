@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from . import accounts
 from .mail_google import Gmail
 from .mail_model import mailbox
@@ -71,7 +73,9 @@ class Gate:
             raise Problem("no_access")
         if self.reviews and (
             get_reviews(self.hass) is not self.reviews
-            or not self.reviews.serving(self.name, "mail", self.handler, owner=self.reader)
+            or not self.reviews.serving(
+                self.name, "mail", self.handler, owner=self.reader, builtin=True
+            )
             or not settings.telegram or settings.telegram.owner_id != self.reader
         ):
             raise Problem("unavailable")
@@ -123,6 +127,8 @@ class Gate:
             self.proposer if self.reply else self.reader,
         )
         self._local()
+        if access.provider == "yandex":
+            access = replace(access, email=mailbox(access.email))
         if (
             access.provider != self.profile.provider
             or not access.credential.isascii() or not access.credential.isprintable()
@@ -145,7 +151,7 @@ class Gate:
         # from this exact session. Also catches a changed Yandex default address.
         await self.authorize()
         token = self.entry.data["token"]["access_token"]
-        if self.profile.provider == "yandex" and mailbox(self.email) != source:
+        if self.profile.provider == "yandex" and self.email != source:
             raise Problem("mail_stale")
         self.write_pending = False
         return token

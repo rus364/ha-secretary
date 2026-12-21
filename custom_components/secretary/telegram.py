@@ -8,7 +8,7 @@ from datetime import timedelta
 import logging
 from typing import TYPE_CHECKING
 
-from .approvals import SECTIONS, Book, Handler, Registration
+from .approvals import BUILTIN_ACTIONS, SECTIONS, Book, Handler, Registration
 from .planner import DOMAIN
 from .review import Reviews
 from .settings import Account, Settings, private_chat_id
@@ -33,19 +33,33 @@ def register_handler(
     profile: Account,
 ) -> Callable[[], None]:
     """Register against the adapter's connection, even before service setup."""
+    return _register(hass, account, feature, profile, Registration(handler))
+
+
+def register_builtin(
+    hass: HomeAssistant, account: str, feature: str, handler: Handler, *, profile: Account,
+) -> Callable[[], None]:
+    """Claim only the eligible built-in's exact slot. Never restore a displaced handler."""
+    if feature not in BUILTIN_ACTIONS:
+        raise ValueError("Unsupported built-in approval handler")
+    return _register(hass, account, feature, profile, Registration(handler, builtin=True))
+
+
+def _register(hass, account, feature, profile, registration):
     if profile.connection is None:
         raise ValueError("A connected account profile is required")
     handlers = hass.data.setdefault(_HANDLERS, {})
     key = (account, feature, profile.connection)
+    prior = handlers.get(key)
+    handler = registration.handler
     if (
-        key in handlers
+        (prior is not None and (prior.builtin or not registration.builtin))
         or feature not in SECTIONS.values()
         or not all(
             callable(f) for f in (handler.refresh, handler.execute, handler.reconcile)
         )
     ):
         raise ValueError("Duplicate or incomplete approval handler")
-    registration = Registration(handler)
     handlers[key] = registration
 
     def unregister() -> None:

@@ -45,6 +45,8 @@ else:
     import test_telegram as harness
 
 AUTHOR = "writer@example.invalid"
+AUTHOR_DOMAIN = "writer@EXAMPLE.invalid"
+BILLING = "Billing@example.invalid"
 OWNER = "owner@example.invalid"
 COPY = "copy@example.invalid"
 BLIND = "blind@example.invalid"
@@ -87,6 +89,7 @@ class GmailSession:
     """A received message, its thread and an independently searchable sent copy."""
 
     def __init__(self):
+        self.owner = OWNER
         self.inbox = received()
         self.draft = {**received(Subject="Private draft"), "id": "d1", "labelIds": ["DRAFT"]}
         self.sent = None
@@ -106,7 +109,7 @@ class GmailSession:
         if self.hook:
             self.hook(path)
         if path == "profile":
-            result = {"emailAddress": OWNER}
+            result = {"emailAddress": self.owner}
         elif path == "messages":
             row = {"INBOX": self.inbox, "DRAFT": self.draft, "SENT": self.sent}[
                 params["labelIds"]
@@ -230,7 +233,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_search_scoped_metadata_and_redaction(self):
         hit, = await self.search(
-            sender=AUTHOR.upper(), topic="January report", since=DAY,
+            sender=AUTHOR_DOMAIN, topic="January report", since=DAY,
             before=date(2026, 1, 2), unread=True, limit=1,
         )
         self.assertEqual((hit.sender, hit.received, hit.unread), (AUTHOR, DAY, True))
@@ -259,6 +262,75 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         self.google.status = 302
         with self.assertRaisesRegex(Problem, "^mail_error$"):
             await self.search()
+
+    async def test_exact_author_search_confirmation_and_reply_on_both_transports(self):
+        await self.grant_read()
+        await self.connect("red", "yandex")
+        box, smtp = Mailbox(), SMTP()
+        self.enterContext(patch.object(mail_yandex, "_Mailbox", return_value=box))
+        self.enterContext(patch.object(mail_yandex, "_SMTP", return_value=smtp))
+        address = "Billing@EXAMPLE.invalid"
+        headers = {
+            "From": f'"{BILLING}" <{address}>',
+            "Reply-To": f"=?utf-8?q?Accounts?= <{address}>",
+        }
+        for account in ("blue", "red"):
+            with self.subTest(account=account):
+                self.google.inbox = received(**headers)
+                box.headers.update(headers)
+                hit, = await self.search(account, sender=address)
+                self.assertEqual(hit.sender, BILLING)
+                self.assertEqual(await self.search(account, sender=BILLING.lower()), [])
+                with self.assertRaisesRegex(Problem, "mail_stale"):
+                    await self.reply(hit, account, recipient=BILLING.lower())
+                await self.reply(hit, account, recipient=address)
+                self.assertIn("To: " + BILLING, self.t.text)
+                await self.t.tap("Approve")
+        self.assertIn(f'from:"{BILLING}"', self.google.calls[0][2]["params"]["q"])
+        self.assertIn(f'"{BILLING}"', box.commands[0])
+        self.assertEqual(smtp.targets, [BILLING])
+        for msg in (self.google.posts[0][1], message(smtp.messages[0])):
+            self.assertEqual(msg["To"], BILLING)
+            self.assertEqual(msg["In-Reply-To"], PARENT)
+            self.assertIsNone(msg["Cc"])
+            self.assertIsNone(msg["Bcc"])
+
+    async def test_misleading_displays_and_changed_reply_to_on_both_transports(self):
+        await self.grant_read()
+        await self.connect("red", "yandex")
+        box = Mailbox()
+        self.enterContext(patch.object(mail_yandex, "_Mailbox", return_value=box))
+        matching = f'"{AUTHOR}" <{AUTHOR}>'
+        for sender in (
+            f'"{COPY}" <{AUTHOR}>', f'"{AUTHOR.upper()}" <{AUTHOR}>',
+            f"=?utf-8?q?writer=40example.invalid?= <{AUTHOR}>",
+            f'"{AUTHOR}" <=?utf-8?q?writer=40example.invalid?=>',
+            f'"{AUTHOR}" <"writer"@example.invalid>', f'"{AUTHOR}" <writer @example.invalid>',
+            f'{matching}, {COPY}', f"team: {matching};",
+        ):
+            with self.subTest(sender=sender):
+                self.google.inbox = received(From=sender)
+                box.headers["From"] = sender
+                for account in ("blue", "red"):
+                    self.assertEqual(await self.search(account), [])
+        self.google.inbox = received(From=matching)
+        box.headers["From"] = matching
+        with patch.object(mail_yandex, "_SMTP") as smtp:
+            for account in ("blue", "red"):
+                hit, = await self.search(account)
+                await self.reply(hit, account)
+                changed = {"From": matching, "Reply-To": AUTHOR.upper()}
+                self.google.inbox = received(**changed)
+                box.headers.update(changed)
+                await self.t.tap("Approve")
+                self.assertIn("Unavailable", self.t.text)
+                changed_hit, = await self.search(account)
+                with self.assertRaisesRegex(Problem, "mail_stale"):
+                    await self.reply(changed_hit, account)
+                self.google.inbox = received(From=matching)
+                del box.headers["Reply-To"]
+            smtp.assert_not_called()
+        self.assertFalse(self.google.posts)
 
     async def test_both_providers_match_beyond_the_private_subject_preview(self):
         await self.grant_read()
@@ -467,6 +539,108 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         await self.t.tap("Отклонить")
         self.assertFalse(self.google.posts)
 
+    async def test_service_claims_only_eligible_mail_and_task_registrations(self):
+        t = self.t
+        store = harness.MemoryStore()
+        self.enterContext(patch.object(task_data, "store", return_value=store))
+        await t.stop()
+        # Both explicit handlers are present before the service binds this provider.
+        release_mail = t.register(t.profile, t.handler, feature="mail")
+        release_tasks = t.unregister["tasks"]
+        other = {**t.profile, "binding": uuid4().hex}
+        release_other = t.register(other, t.handler, feature="mail")
+        profile = {**t.profile, "local_tasks": True}
+        t.entry.options = {**t.entry.options, "accounts": {"blue": profile}}
+        await t.start()
+        self.assertFalse(self.google.calls)
+        for feature in ("mail", "tasks"):
+            self.assertTrue(t.reviews.serving("blue", feature))
+            self.assertFalse(t.reviews.serving("blue", feature, t.handler))
+            with self.assertRaisesRegex(ValueError, "Duplicate"):
+                t.register(profile, t.handler, feature=feature)
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            t.register(other, t.handler, feature="mail")
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            mail.setup(self.hass, self.primary, t.entry.runtime_data.accounts["blue"])
+        release_other()
+        self.assertTrue(t.reviews.serving("blue", "calendars", t.handler))
+        mail_id = await self.prepare()
+        old = t.callback(t.buttons()["Approve"])
+        target, = await tasks.async_lists(self.hass, t.owner.id, "blue", source="local")
+        task_id = await tasks.async_propose(
+            self.hass, t.proposer.id, target, action="create", title="Separate task"
+        )
+        old_mail = self.primary.runtime_data.unregister_mail
+        old_tasks = self.primary.runtime_data.tasks.unregister
+        await t.reload()
+        for release in (release_mail, release_tasks, old_mail, old_tasks):
+            release()
+        await t.emit(old)
+        self.assertFalse(self.google.posts)
+        await t.open_request(task_id)
+        await t.tap("Approve")
+        self.assertEqual(list(store.data["receipts"]), [task_id])
+        await t.open_request(mail_id)
+        await t.tap("Approve")
+        self.assertEqual(len(self.google.posts), 1)
+        t.refresh.assert_not_awaited()
+        t.execute.assert_not_awaited()
+        await self.stop_provider(self.primary)
+        for feature in ("mail", "tasks"):
+            self.assertFalse(t.reviews.serving("blue", feature))
+        self.assertTrue(t.reviews.serving("blue", "calendars", t.handler))
+
+    async def test_provider_replacement_never_dispatches_across_adapter_owners(self):
+        t = self.t
+        key = await self.prepare()
+        stored = Proposal.load(t.store.data["pending"][0]["proposal"])
+        before = t.callback(t.buttons()["Approve"])
+        await self.stop_provider(self.primary)
+        release = t.register(t.profile, t.handler, feature="mail")
+        await t.emit(before)
+        await t.open_request(key)
+        await t.tap("Approve")
+        t.refresh.assert_not_awaited()
+        mock = replace(stored, builtin=False, title="Mock only")
+        mock_key = await t.propose(mock)
+        stale = t.callback(t.buttons()["Approve"])
+        t.refresh.assert_awaited_once_with(mock)
+        await self.start_provider(self.primary)
+        release()
+        await t.emit(stale)
+        await t.open_request(mock_key)
+        await t.tap("Approve")
+        self.assertFalse(self.google.posts)
+        await t.open_request(key)
+        self.google.timeout = True
+        await t.tap("Approve")
+        self.assertIn("Check result", t.buttons())
+        self.primary.runtime_data.detach_adapters()
+        t.register(t.profile, t.handler, feature="mail")
+        await t.open_request(key)
+        await t.tap("Check result")
+        self.google.calls.clear()
+        with self.assertRaisesRegex(Problem, "unavailable"):
+            await self.prepare(subject="Private proposal")
+        self.assertFalse(self.google.calls)
+        t.check.assert_not_awaited()
+        t.execute.assert_not_awaited()
+        t.refresh.assert_awaited_once_with(mock)
+        self.assertEqual(len(self.google.posts), 1)
+
+    async def test_setup_failure_after_mail_registration_is_visible_and_cleans_up(self):
+        t = self.t
+        profile = {**t.profile, "local_tasks": True}
+        with patch.object(tasks, "register_builtin", side_effect=ValueError("broken adapter")):
+            with self.assertRaisesRegex(ValueError, "broken adapter"):
+                await t.reload(accounts={"blue": profile})
+        self.assertIsNone(mail.get_reviews(self.hass))
+        self.assertIsNone(self.primary.runtime_data.unregister_mail)
+        self.assertIsNone(self.primary.runtime_data.tasks)
+        await t.stop()
+        await t.start()
+        await t.assert_menu()
+
     async def test_provider_loading_during_dashboard_retry_binds_only_final_snapshot(self):
         t = self.t
         t.unregister["tasks"]()
@@ -490,8 +664,8 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
 
         entries.async_forward_entry_setups.side_effect = forward
         with (
-            patch.object(mail, "register_handler", wraps=mail.register_handler) as mail_bind,
-            patch.object(tasks, "register_handler", wraps=tasks.register_handler) as task_bind,
+            patch.object(mail, "register_builtin", wraps=mail.register_builtin) as mail_bind,
+            patch.object(tasks, "register_builtin", wraps=tasks.register_builtin) as task_bind,
         ):
             await t.reload(accounts={"blue": profile})
         mail_bind.assert_called_once()
@@ -569,6 +743,130 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(field=field), self.assertRaises(Problem):
                 await self.t.propose(replace(proposal, **{field: "unexpected"}))
         self.assertFalse(self.google.posts)
+
+    async def test_case_sensitive_source_envelope_and_sent_proof(self):
+        provider = await self.connect("red", "yandex")
+        owner, cc, blind = "Owner@example.invalid", "Copy@example.invalid", "Blind@example.invalid"
+        box, smtp = Mailbox(), SMTP(owner=owner)
+        self.enterContext(patch.object(mail_yandex, "_Mailbox", return_value=box))
+        self.enterContext(patch.object(mail_yandex, "_SMTP", return_value=smtp))
+        smtp.timeout = self.google.timeout = True
+
+        def source(value):
+            self.google.owner = provider.runtime_data._verify.return_value = value
+
+        for account in ("blue", "red"):
+            with self.subTest(account=account):
+                source("Owner@EXAMPLE.invalid")
+                key = await self.prepare(
+                    account, to=["Billing@EXAMPLE.invalid"], cc=[cc], bcc=[blind]
+                )
+                for field in (owner, "To: " + BILLING, "Cc: " + cc, "Bcc: " + blind):
+                    self.assertIn(field, self.t.text)
+                source(owner.lower())
+                await self.t.tap("Approve")
+                self.assertIn("Unavailable", self.t.text)
+                self.assertFalse(smtp.messages if account == "red" else self.google.posts)
+                source(owner)
+                await self.t.open_request(key)
+                await self.t.tap("Approve")
+                self.assertIn("Check result", self.t.buttons())
+                gmail = account == "blue"
+                msg = self.google.posts[0][1] if gmail else message(smtp.messages[0])
+                for field, value in (("From", owner), ("To", BILLING), ("Cc", cc)):
+                    self.assertEqual(msg[field], value)
+                self.assertEqual(msg["Bcc"], blind if gmail else None)
+
+                def sent(name, value):
+                    if gmail:
+                        headers = self.google.sent["payload"]["headers"]
+                        field, = (h for h in headers if h["name"] == name)
+                        field["value"] = value
+                    else:
+                        raw = smtp.messages[0].partition(b"\r\n\r\n")[0]
+                        box.sent = raw.replace(
+                            f"{name}: {msg[name]}".encode(), f"{name}: {value}".encode()
+                        ) + b"\r\n\r\n"
+
+                fields = ("From", "To", "Cc", "Bcc") if gmail else ("From", "To", "Cc")
+                for field in fields:
+                    sent(field, str(msg[field]).lower())
+                    await self.t.tap("Check result")
+                    self.assertIn("Check result", self.t.buttons())
+                    sent(field, str(msg[field]))
+                sent("To", f'"{COPY}" <{BILLING}>')
+                await self.t.tap("Check result")
+                self.assertIn("Check result", self.t.buttons())
+                sent("To", f'"{BILLING}" <Billing@EXAMPLE.invalid>')
+                await self.t.tap("Check result")
+                self.assertFalse(self.t.store.data["pending"])
+        self.assertEqual(smtp.sender, owner)
+        self.assertEqual(smtp.targets, [BILLING, cc, blind])
+        self.assertEqual((len(self.google.posts), len(smtp.messages)), (1, 1))
+
+    async def test_legacy_pending_and_uncertain_case_variants_never_retarget(self):
+        t = self.t
+        key = await self.prepare(to=[AUTHOR, COPY], bcc=[BLIND])
+        t.store.data["pending"][0]["proposal"].pop("builtin")
+        await self.restart()
+        for changes in (
+            {"to": [AUTHOR.upper(), COPY], "bcc": [BLIND]},
+            {"to": [AUTHOR, COPY], "bcc": [BLIND.upper()]},
+        ):
+            with self.assertRaisesRegex(Problem, "unavailable"):
+                await self.prepare(**changes)
+        self.assertEqual(len(t.store.data["pending"]), 1)
+        self.assertEqual(await self.prepare(to=[AUTHOR_DOMAIN, COPY], bcc=[BLIND]), key)
+        self.google.timeout = True
+        await t.tap("Approve")
+        self.assertEqual(self.google.posts[0][1]["To"], f"{COPY}, {AUTHOR}")
+        headers = self.google.sent["payload"]["headers"]
+        to, = (h for h in headers if h["name"] == "To")
+        to["value"] = f'"{AUTHOR}" <{AUTHOR_DOMAIN}>, "Copy, Name" <{COPY}>'
+        t.store.data["pending"][0]["proposal"].pop("builtin")
+        await self.restart()
+        for detached in (False, True):
+            if detached:
+                await t.reload(telegram=t.selection(t.first))
+                t.chat = t.other
+            self.google.calls.clear()
+            with self.assertRaisesRegex(Problem, "uncertain"):
+                await self.prepare(to=[AUTHOR.upper(), COPY], bcc=[BLIND])
+            self.google.owner = OWNER.upper()
+            with self.assertRaisesRegex(Problem, "uncertain"):
+                await self.prepare(to=[COPY, AUTHOR], bcc=[BLIND])
+            self.google.owner = OWNER
+            self.assertFalse(any(path == "messages" for _, path, _ in self.google.calls))
+        self.assertIn(key, t.store.data["unresolved"])
+        with self.assertRaisesRegex(Problem, "applied"):
+            await self.prepare(to=[AUTHOR_DOMAIN, COPY], bcc=[BLIND])
+        self.assertFalse(t.store.data["unresolved"])
+        self.assertEqual(len(self.google.posts), 1)
+
+    async def test_saved_case_variant_cannot_execute_or_survive_sent_confirmation(self):
+        t = self.t
+        key = await self.prepare(to=[BILLING])
+        self.google.timeout = True
+        await t.tap("Approve")
+        other = await self.prepare(to=[BILLING.lower()], body="Separate message")
+        await t.tap("Edit content")
+        code = re.search(r"<code>(sec-[^<]+)</code>", t.text)[1]
+        await t.emit(t.event("telegram_text", text=code + " Line 1\nLine 2"))
+        self.assertIn("Unavailable", t.text)
+        saved = t.store.data["pending"][1]["proposal"]
+        self.assertEqual(saved["content"], "Separate message")
+        # Simulate an older queue that already contains both spellings.
+        saved["content"] = "Line 1\nLine 2"
+        saved.pop("builtin")
+        await self.restart()
+        await t.open_request(other)
+        await t.tap("Approve")
+        self.assertIn("Unavailable", t.text)
+        await t.open_request(key)
+        await t.tap("Check result")
+        self.assertFalse(t.store.data["pending"])
+        self.assertEqual(len(self.google.posts), 1)
+        self.assertEqual(self.google.posts[0][1]["To"], BILLING)
 
     async def test_draft_exact_envelope_edit_one_use_and_restart(self):
         t = self.t
@@ -667,7 +965,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         await self.t.tap("Approve")
         self.assertTrue(self.t.store.data["pending"][0]["uncertain"])
         with self.assertRaisesRegex(Problem, "uncertain"):
-            await self.reply(hit, recipient=AUTHOR.upper())
+            await self.reply(hit, recipient=AUTHOR_DOMAIN)
         self.t.proposer.is_active = False
         await self.restart()
         await self.t.open_request(key)
@@ -858,6 +1156,8 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
             {"to": AUTHOR}, {"to": [AUTHOR], "bcc": [AUTHOR.upper()]},
             {"to": ["Alice <" + AUTHOR + ">"]}, {"cc": [AUTHOR + ", " + COPY]},
             {"to": ["a..b@example.invalid"]}, {"subject": "Foo\nBcc: " + COPY},
+            {"to": ["\u212A@example.invalid"]}, {"to": [BILLING, BILLING.lower()]},
+            {"to": [BILLING], "cc": [COPY], "bcc": [COPY]},
             {"subject": "=?utf-8?q?hidden?="}, {"body": "hide\u202etext"},
         ):
             with self.assertRaises(Problem):
@@ -1002,7 +1302,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         smtp.refuse = None
         await self.restart()
         await self.t.emit(old)
-        retry = await self.prepare("red", to=[AUTHOR.upper(), COPY], bcc=[BLIND])
+        retry = await self.prepare("red", to=[AUTHOR_DOMAIN, COPY], bcc=[BLIND])
         self.assertEqual(retry, key)
         self.assertFalse(smtp.messages)
         self.assertEqual(smtp.closed, 1)
@@ -1244,7 +1544,8 @@ class DatedMailbox(Mailbox):
 
 
 class SMTP:
-    def __init__(self, refuse=None):
+    def __init__(self, refuse=None, *, owner=OWNER):
+        self.owner = owner
         self.refuse = refuse
         self.timeout = False
         self.closed = 0
@@ -1255,7 +1556,7 @@ class SMTP:
         return 250, b""
 
     def auth(self, mechanism, respond):
-        if mechanism != "XOAUTH2" or not respond().startswith("user=" + OWNER):
+        if mechanism != "XOAUTH2" or not respond().startswith("user=" + self.owner):
             raise AssertionError
         return 235, b""
 
@@ -1339,6 +1640,6 @@ class MailModelTest(unittest.TestCase):
                         {"since": DAY, "before": DAY}, {"sender": AUTHOR + " in:trash"}):
             with self.assertRaises(Problem):
                 Query(**options)
-        addresses = Recipients.make([AUTHOR.upper(), OWNER], [COPY], [BLIND])
+        addresses = Recipients.make([AUTHOR_DOMAIN, OWNER], [COPY], [BLIND])
         self.assertEqual(Recipients.parse(addresses.display()), addresses)
         self.assertEqual(addresses, Recipients.make([OWNER, AUTHOR], [COPY], [BLIND]))

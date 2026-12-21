@@ -12,7 +12,7 @@ import ssl
 from threading import Event
 
 from .approvals import Outcome
-from .mail_model import FIELDS, MAX_HEADERS, Message, locator, mailbox
+from .mail_model import FIELDS, MAX_HEADERS, Message, locator
 from .planner import Problem
 
 _MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
@@ -280,12 +280,12 @@ class YandexMail:
             cancelled.set()
 
     async def source(self):
-        return mailbox((await self.gate.authorize()).email)
+        return (await self.gate.authorize()).email
 
     async def _read(self, section, query=None, receipt=None, location=None):
         access = await self.gate.authorize()
         return await self._run(
-            _read, mailbox(access.email), access.credential, section, query, receipt, location
+            _read, access.email, access.credential, section, query, receipt, location
         )
 
     async def search(self, query, section, receipt=None):

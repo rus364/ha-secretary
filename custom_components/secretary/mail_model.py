@@ -33,7 +33,7 @@ _UID = r"[1-9][0-9]{0,9}"
 
 def mailbox(value: str) -> str:
     """An explicit ASCII mailbox, without names, routes, groups or quoting."""
-    value = address(value)
+    address(value)  # Validate the whole literal. Calendar normalization folds both parts.
     local, domain = value.split("@")
     if (
         len(local) > 64 or local.startswith(".") or local.endswith(".") or ".." in local
@@ -41,13 +41,14 @@ def mailbox(value: str) -> str:
                for label in domain.split("."))
     ):
         raise Problem("invalid_email")
-    return value
+    return f"{local}@{domain.lower()}"
 
 
 def _group(values) -> tuple[str, ...]:
     if type(values) not in (tuple, list) or len(values) > 10:
         raise Problem("invalid_email")
-    return tuple(sorted(mailbox(value) for value in values))
+    # Stable across local-part case variants and older, lowercase review records.
+    return tuple(sorted((mailbox(value) for value in values), key=str.lower))
 
 
 @dataclass(frozen=True, repr=False)
@@ -64,7 +65,10 @@ class Recipients:
     def make(cls, to, cc, bcc):
         result = cls(_group(to), _group(cc), _group(bcc))
         targets = result.envelope
-        if not result.to or len(targets) > 10 or len(set(targets)) != len(targets):
+        if (
+            not result.to or len(targets) > 10
+            or len({target.lower() for target in targets}) != len(targets)
+        ):
             raise Problem("invalid_email")
         return result
 
@@ -210,6 +214,14 @@ def _id_header(msg, key):
     return str(header)
 
 
+# Match one wire mailbox at a time, keeping commas inside quoted names.
+# The header registry supplies the decoded name and rejects syntax defects.
+_RAW_ADDRESS = re.compile(
+    r'(?:(?P<name>(?:[^"<>,]|"(?:[^"\\]|\\.)*")*)<(?P<angle>[^<>,]+)>'
+    r'|(?P<bare>[^<>, \t]+))[ \t]*(?=,|\Z)'
+)
+
+
 def _addresses(msg, key):
     header = _single(msg, key)
     if header is None:
@@ -219,15 +231,32 @@ def _addresses(msg, key):
         or len(header.addresses) > 10
     ):
         raise Problem("mail_stale")
-    # Require literal addresses in the wire header too. Encoded words may
-    # supply a display name, never part of the mailbox or a second target.
     raw = next(v for k, v in msg.raw_items() if k.lower() == key.lower())
-    values = _group([a.addr_spec for a in header.addresses])
-    if raw.count("@") != len(values) or any(
-        v not in raw.lower() for v in values
-    ) or any("@" in a.display_name for a in header.addresses):
+    raw = re.sub(r"\r?\n(?=[ \t])", "", raw)
+    values = []
+    for item in header.addresses:
+        raw = raw.lstrip(" \t")
+        match = _RAW_ADDRESS.match(raw)
+        if not match or (match["angle"] or match["bare"]).strip(" \t") != item.addr_spec:
+            raise Problem("mail_stale")
+        name = (match["name"] or "").strip(" \t")
+        if "@" in name or "@" in item.display_name:
+            # Only a literal quoted copy may repeat the address. Encoded
+            # words can supply an ordinary name, never a hidden mailbox.
+            if (
+                name != f'"{item.display_name}"'
+                or mailbox(item.display_name) != mailbox(item.addr_spec)
+            ):
+                raise Problem("mail_stale")
+        values.append(item.addr_spec)
+        raw = raw[match.end():]
+        if raw.startswith(","):
+            raw = raw[1:]
+            if not raw:
+                raise Problem("mail_stale")
+    if raw:
         raise Problem("mail_stale")
-    return values
+    return _group(values)
 
 
 @dataclass(frozen=True, repr=False)

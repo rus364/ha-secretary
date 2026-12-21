@@ -16,6 +16,12 @@ from .settings import PROVIDERS, Settings, _identifier
 MAX_PENDING = 20
 MAX_HISTORY = 20
 LIFETIME = 24 * 60 * 60
+MAIL_SEND = "Send email"
+MAIL_REPLY = "Reply to email"
+BUILTIN_ACTIONS = {
+    "mail": (MAIL_SEND, MAIL_REPLY),
+    "tasks": ("create", "edit", "complete"),
+}
 SECTIONS = {
     "agenda": "calendars",
     "invitations": "calendars",
@@ -78,6 +84,7 @@ class Proposal(ProfileScope):
     list_title: str = ""
     scheduled: str = ""
     deadline: str = ""
+    builtin: bool = False
 
     def __post_init__(self) -> None:
         required = (
@@ -88,7 +95,8 @@ class Proposal(ProfileScope):
             self.revision,
         )
         if (
-            self.provider not in PROVIDERS
+            type(self.builtin) is not bool
+            or self.provider not in PROVIDERS
             or self.feature not in SECTIONS.values()
             or any(not isinstance(s, str) or not s.strip() for s in required)
             or any(
@@ -121,6 +129,10 @@ class Proposal(ProfileScope):
     @classmethod
     def load(cls, row: dict[str, Any]) -> Proposal:
         values = dict(row)
+        # Older stores have no adapter marker. Keep built-in operations
+        # private even if a generic handler loads first after a restart.
+        if "builtin" not in values:
+            values["builtin"] = values["action"] in BUILTIN_ACTIONS.get(values["feature"], ())
         for key in ("binding", "identity"):
             if not _identifier(values.get(key)):
                 values[key] = ""
@@ -138,15 +150,25 @@ class Proposal(ProfileScope):
         """Keep legacy snapshots loadable without authorizing mixed fields."""
         return not any(getattr(self, name) for name in self._foreign_fields())
 
-    def blocks_retry(self, other: Proposal) -> bool:
-        """Ignore stray legacy fields only to block a possible repeat of a write."""
+    def blocks_retry(self, other: Proposal, *, uncertain: bool = True) -> bool:
+        """Block possible duplicates without treating them as interchangeable."""
         if self.feature != other.feature:
             return False
-        if self.fields_match_feature():
-            return self.same_write(other)
-        # The incoming proposal has already passed fields_match_feature.
-        empty = {name: getattr(other, name) for name in self._foreign_fields()}
-        return replace(self, **empty).same_write(other)
+        changes = {}
+        if uncertain and not self.fields_match_feature():
+            # The incoming proposal has already passed fields_match_feature.
+            changes.update({name: getattr(other, name) for name in self._foreign_fields()})
+        if self.builtin != other.builtin:
+            changes["builtin"] = other.builtin
+        if self.feature == "mail":
+            # Canonical recipient groups are sorted case-insensitively, including
+            # in legacy lowercase records. An alias is never proof of a match.
+            for name in ("source", "destination"):
+                value = getattr(other, name)
+                if getattr(self, name).lower() == value.lower():
+                    changes[name] = value
+        candidate = replace(self, **changes) if changes else self
+        return candidate.same_write(other)
 
     def _attendee_key(self) -> set[str]:
         """Compare attendee sets only for calendar retries."""
@@ -233,6 +255,7 @@ class Registration:
     """A new registration invalidates old buttons even for a reused handler."""
 
     handler: Handler
+    builtin: bool = False
 
 
 @dataclass

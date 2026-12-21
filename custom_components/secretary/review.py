@@ -124,7 +124,10 @@ class Reviews:
 
     def _registration(self, request: Request) -> Registration | None:
         p = request.proposal
-        return self._channel.registration(p.account, p.feature)
+        registration = self._channel.registration(p.account, p.feature)
+        if registration and registration.builtin is p.builtin:
+            return registration
+        return None
 
     async def _can_proceed(self, request: Request, registration: Registration) -> bool:
         return (
@@ -134,13 +137,14 @@ class Reviews:
 
     def serving(
         self, account: str, feature: str, handler: Handler | None = None,
-        *, owner: str | None = None,
+        *, owner: str | None = None, builtin: bool | None = None,
     ) -> bool:
         """Check the current channel and registration without acquiring the queue lock."""
-        current = self._channel.handler(account, feature)
+        current = self._channel.registration(account, feature)
         return (
             self._channel.live() and current is not None
-            and (handler is None or current is handler)
+            and (handler is None or current.handler is handler)
+            and (builtin is None or current.builtin is builtin)
             and (owner is None or owner == self._owner)
         )
 
@@ -194,6 +198,7 @@ class Reviews:
             or current.account != proposal.account
             or not current.matches(self._settings)
             or current.feature != proposal.feature
+            or current.builtin != proposal.builtin
             or current.source != proposal.source
             or current.destination != proposal.destination
             or current.resource != proposal.resource
@@ -218,7 +223,7 @@ class Reviews:
     def _discard_retries(self, proposal: Proposal) -> None:
         """Older stores can contain an open retry of a now confirmed write."""
         for key, other in list(self._book.pending.items()):
-            if not other.uncertain and other.proposal.same_write(proposal):
+            if not other.uncertain and other.proposal.blocks_retry(proposal, uncertain=False):
                 self._cards.pop(key, None)
                 del self._book.pending[key]
 
@@ -233,8 +238,11 @@ class Reviews:
         for key, prior in list(self._book.unresolved.items()):
             if not prior.blocks_retry(request.proposal):
                 continue
-            if not prior.identity or not prior.binding or not prior.fields_match_feature():
-                # Never forward an unbound or mixed legacy attempt to an adapter.
+            if (
+                not prior.identity or not prior.binding or not prior.fields_match_feature()
+                or not prior.same_write(request.proposal)
+            ):
+                # Never reconcile a legacy, cross-adapter or case-only near match.
                 raise Problem("uncertain")
             # Never forward another connection's revision or conflict details.
             lookup = (
@@ -280,10 +288,11 @@ class Reviews:
             if not self._channel.menu.can_display(request):
                 raise Problem("too_long")
             for prior in self._book.pending.values():
-                if not prior.proposal.same_write(current):
+                if not prior.proposal.blocks_retry(current, uncertain=prior.uncertain):
                     continue
                 if (
-                    prior.proposer != proposer
+                    not prior.proposal.same_write(current)
+                    or prior.proposer != proposer
                     or prior.proposal.account != current.account
                 ):
                     raise Problem("unavailable")
@@ -477,9 +486,7 @@ class Reviews:
         return any(
             p.blocks_retry(current) for p in self._book.unresolved.values()
         ) or any(
-            r is not request and (
-                r.proposal.blocks_retry(current) if r.uncertain else r.proposal.same_write(current)
-            )
+            r is not request and r.proposal.blocks_retry(current, uncertain=r.uncertain)
             for r in self._book.pending.values()
         )
 

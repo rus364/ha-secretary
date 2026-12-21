@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 from html import escape
 import json
 
-from .approvals import Decision, Proposal, Request
+from .approvals import BUILTIN_ACTIONS, Decision, Proposal, Request
 from .mail_model import Recipients
 from .planner import Problem
 from .settings import Settings
@@ -99,9 +99,9 @@ class Menu:
         return screen
 
     def action(self, item: Proposal | Decision) -> str:
-        if item.feature == "mail" and item.action in ("Send email", "Reply to email"):
+        if item.feature == "mail" and item.action in BUILTIN_ACTIONS["mail"]:
             return self.label(item.action)
-        if item.feature == "tasks" and item.action in ("create", "edit", "complete"):
+        if item.feature == "tasks" and item.action in BUILTIN_ACTIONS["tasks"]:
             return self.label("task_" + item.action)
         return item.action
 

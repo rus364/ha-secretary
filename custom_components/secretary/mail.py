@@ -6,7 +6,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from datetime import date
 
-from .approvals import Handler, Outcome, Proposal
+from .approvals import MAIL_REPLY, MAIL_SEND, Handler, Outcome, Proposal
 from .mail_access import Gate
 from .mail_model import (
     MailHit,
@@ -20,10 +20,7 @@ from .mail_model import (
 )
 from .planner import Problem
 from .settings import Account, Settings
-from .telegram import get_reviews, register_handler
-
-_SEND = "Send email"
-_REPLY = "Reply to email"
+from .telegram import get_reviews, register_builtin
 
 
 @asynccontextmanager
@@ -116,7 +113,8 @@ async def _prepare(hass, account, user_id, targets, title, content, ref):
         source = await gate.client.source()
         proposal = Proposal(
             account=account, provider=profile.provider, binding=profile.binding,
-            identity=profile.identity, feature="mail", action=_REPLY if ref else _SEND,
+            identity=profile.identity, feature="mail", builtin=True,
+            action=MAIL_REPLY if ref else MAIL_SEND,
             source=source, destination=targets.display(), title=title, content=content,
             resource=resource, revision=revision, conflicts=(),
         )
@@ -141,10 +139,10 @@ class _Adapter:
             raise Problem("mail_stale")
         targets = Recipients.parse(p.destination)
         if p.resource:
-            if p.action != _REPLY or len(targets.to) != 1:
+            if p.action != MAIL_REPLY or len(targets.to) != 1:
                 raise Problem("mail_stale")
             locator(p.provider, p.revision.split()[0])
-        elif p.action != _SEND or p.revision != "1":
+        elif p.action != MAIL_SEND or p.revision != "1":
             raise Problem("mail_stale")
         return targets
 
@@ -236,4 +234,4 @@ def setup(hass, entry, profile: Account):
     """Register for this bound profile without contacting the provider."""
     name = entry.data["profile"]
     adapter = _Adapter(hass, name, profile, entry.runtime_data)
-    return register_handler(hass, name, "mail", adapter.handler, profile=profile)
+    return register_builtin(hass, name, "mail", adapter.handler, profile=profile)

@@ -9,12 +9,12 @@ from datetime import UTC, datetime
 from uuid import uuid4
 
 from . import accounts, task_data
-from .approvals import Handler, Outcome, Proposal
+from .approvals import BUILTIN_ACTIONS, Handler, Outcome, Proposal
 from .planner import Problem
 from .providers import permissions
 from .settings import Account, Settings
 from .task_data import Task, day, identifier
-from .telegram import get_reviews, register_handler
+from .telegram import get_reviews, register_builtin
 
 _LOCAL_TASK_LIMIT = 10_000
 
@@ -168,7 +168,8 @@ async def async_propose(
     p = Proposal(
         account=adapter.name, provider=adapter.profile.provider,
         binding=adapter.profile.binding, identity=adapter.profile.identity,
-        feature="tasks", action=action, source=target.source, destination=target.list_id,
+        feature="tasks", builtin=True, action=action,
+        source=target.source, destination=target.list_id,
         title=title, content=notes, scheduled=scheduled, deadline=deadline,
         resource=task_id, revision=current.revision, conflicts=(),
     )
@@ -189,7 +190,7 @@ class TaskAdapter:
         self.profile = self.settings.accounts[self.name]
         self.sources = sources
         self.handler = Handler(self.refresh, self.execute, self.reconcile, self.browse)
-        self.unregister = register_handler(
+        self.unregister = register_builtin(
             hass, self.name, "tasks", self.handler, profile=self.profile
         )
 
@@ -208,7 +209,7 @@ class TaskAdapter:
         self.current()
         reviews = get_reviews(self.hass)
         if not reviews or not reviews.serving(
-            self.name, "tasks", self.handler, owner=self.owner
+            self.name, "tasks", self.handler, owner=self.owner, builtin=True
         ):
             raise Problem("unavailable")
         return reviews
@@ -338,7 +339,7 @@ class TaskAdapter:
     async def _snapshot(self, p, *, data=None):
         if (
             p.feature != "tasks" or p.account != self.name or not p.matches(self.settings)
-            or p.action not in ("create", "edit", "complete")
+            or p.action not in BUILTIN_ACTIONS["tasks"]
             or p.source not in self.sources or p.conflicts or not p.fields_match_feature()
         ):
             raise Problem("invalid_task")
