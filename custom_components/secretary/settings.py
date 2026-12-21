@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -39,30 +38,52 @@ class Account:
     default_task_list: str | None
     read_users: tuple[str, ...]
     propose_users: tuple[str, ...]
+    binding: str = ""
+    identity: str = ""
     published: tuple[str, ...] = ()
+
+    @property
+    def connection(self) -> tuple[str, str, str] | None:
+        """Only a connected profile can own a handler or a review."""
+        if (
+            self.provider in PROVIDERS
+            and _identifier(self.binding)
+            and _identifier(self.identity)
+        ):
+            return self.provider, self.binding, self.identity
+        return None
 
     @classmethod
     def from_options(cls, data: Mapping[str, Any]) -> Account:
         calendars = _identifiers(data.get("calendars"))
         calendar = data.get("default_calendar")
         tasks = data.get("default_task_list")
+        binding = data.get("binding")
+        identity = data.get("identity")
+        if not _identifier(binding):
+            binding = ""
+        if not _identifier(identity):
+            identity = ""
+        features = tuple(
+            feature for feature in _identifiers(data.get("features"))
+            if feature in FEATURES
+        )
+        published = ()
+        if binding and identity and "calendars" in features:
+            published = tuple(
+                cid for cid in _identifiers(data.get("published")) if cid in calendars
+            )
         return cls(
             provider=data["provider"],
-            features=tuple(
-                feature
-                for feature in _identifiers(data.get("features"))
-                if feature in FEATURES
-            ),
+            binding=binding,
+            identity=identity,
+            features=features,
             calendars=calendars,
             default_calendar=calendar if calendar in calendars else None,
             default_task_list=tasks if _identifier(tasks) else None,
             read_users=_identifiers(data.get("read_users")),
             propose_users=_identifiers(data.get("propose_users")),
-            published=tuple(
-                cid for cid in _identifiers(data.get("published"))
-                if cid in calendars and data.get("binding")
-                and "calendars" in _identifiers(data.get("features"))
-            ),
+            published=published,
         )
 
     def includes(self, feature: str, calendar: str | None) -> bool:
@@ -74,31 +95,45 @@ class Account:
         return calendar is None
 
 
+def private_chat_id(chat: ConfigSubentry) -> int | None:
+    """Use the same allowlist check at selection and at delivery."""
+    if getattr(chat, "subentry_type", None) == "allowed_chat_ids":
+        value = chat.data.get("chat_id")
+        if type(value) is int and value > 0:
+            return value
+    return None
+
+
 def private_chats(subentries: Mapping[str, ConfigSubentry]) -> dict[str, str]:
-    """Offer HA references only for positive (private) Telegram chat IDs."""
-    chats = {}
-    for key, chat in subentries.items():
-        if re.fullmatch(r"[1-9][0-9]*", str(chat.data.get("chat_id"))):
-            chats[key] = chat.title
-    return chats
+    """Offer only private chats configured on this bot."""
+    return {
+        key: chat.title
+        for key, chat in subentries.items()
+        if private_chat_id(chat) is not None
+    }
 
 
 @dataclass(frozen=True)
 class TelegramBinding:
-    """References only. Recheck the user, bot and chat before any future delivery."""
+    """The private destination explicitly selected in this options flow."""
 
     owner_id: str
     bot_entry_id: str
     chat_subentry_id: str
+    nonce: str
+    chat_id: int
 
     @classmethod
     def from_options(cls, data: object) -> TelegramBinding | None:
-        keys = ("owner_id", "bot_entry_id", "chat_subentry_id")
+        keys = ("owner_id", "bot_entry_id", "chat_subentry_id", "nonce")
         if not isinstance(data, Mapping) or not all(
             _identifier(data.get(key)) for key in keys
         ):
             return None
-        return cls(*(data[key] for key in keys))
+        chat_id = data.get("chat_id")
+        if type(chat_id) is not int or chat_id <= 0:
+            return None
+        return cls(*(data[key] for key in keys), chat_id=chat_id)
 
 
 @dataclass(frozen=True)

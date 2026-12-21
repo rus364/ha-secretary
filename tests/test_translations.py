@@ -9,6 +9,7 @@ from unittest.mock import patch
 from custom_components.secretary.messages import ENGLISH, LANGUAGES, RUSSIAN
 from custom_components.secretary.providers import OPERATIONS, VERIFY
 from custom_components.secretary.settings import FEATURES, PROVIDERS, Settings
+from custom_components.secretary.telegram_ui import Menu
 
 COMPONENT = Path(__file__).resolve().parents[1] / "custom_components" / "secretary"
 
@@ -75,6 +76,35 @@ class TranslationTest(unittest.TestCase):
                 self.assertEqual(follow.message(key, "de"), text)
                 self.assertEqual(english.message(key, "ru"), text)
                 self.assertEqual(russian.message(key, "en"), RUSSIAN[key])
+
+    def test_telegram_labels_are_distinct_from_account_errors(self):
+        settings = Settings.from_options({})
+        for language, unavailable, expired in (
+            ("en", "Unavailable. Check access and the account connection.", "Expired"),
+            (
+                "ru",
+                "Недоступно. Проверьте права доступа и подключение аккаунта.",
+                "Срок истёк",
+            ),
+        ):
+            menu = Menu(settings, language)
+            for key, label in (("unavailable", unavailable), ("expired", expired)):
+                with self.subTest(language=language, key=key):
+                    self.assertEqual(menu.label(key), label)
+                    self.assertNotEqual(settings.message(key, language), label)
+
+    def test_telegram_sections_keep_their_own_labels(self):
+        settings = Settings.from_options({})
+        for language, agenda, combined, pending in (
+            ("en", "Agenda", "Combined agenda", "Pending requests"),
+            ("ru", "Расписание", "Общее расписание", "Ожидают решения"),
+        ):
+            with self.subTest(language=language):
+                menu = Menu(settings, language)
+                self.assertEqual(menu.label("agenda"), agenda)
+                self.assertEqual(settings.message("agenda", language), combined)
+                self.assertEqual(menu.label("pending"), pending)
+                self.assertNotEqual(settings.message("pending", language), pending)
 
     def test_missing_translation_and_unknown_preference_use_english(self):
         russian = Settings.from_options({"language": "ru"})

@@ -4,7 +4,7 @@
     "step": {
       "user": {
         "title": "Set up Secretary",
-        "description": "Choose the language for Secretary messages, voice responses and menus. Follow Home Assistant uses the system language. This does not change the interface language. You can add account profiles later in Configure.",
+        "description": "Choose the language for Secretary messages, voice responses and menus. Follow Home Assistant uses the system language. This does not change the interface language. After setup, use Configure on the Secretary service to add a profile, then Add entry to sign in. Return to Configure to select calendars, grant access or choose a private Telegram approval chat.",
         "data": {
           "language": "Secretary language"
         }
@@ -132,7 +132,7 @@
           "propose_users": "Users who can propose changes"
         },
         "data_description": {
-          "calendars": "Enter one provider calendar ID per line. An empty list blocks calendar access.",
+          "calendars": "Enter one provider calendar ID per line or use Discover and select calendars after sign-in. An empty list blocks user reads. Publishing calendars to Home Assistant is a separate choice.",
           "default_calendar": "Use an ID from the allowed list or leave blank to choose later.",
           "default_task_list": "Leave blank to choose a list when needed.",
           "read_users": "Allows reading data for enabled features only.",
@@ -148,7 +148,7 @@
       },
       "telegram": {
         "title": "Choose an approval owner and bot",
-        "description": "Select the person responsible for approvals and an existing Telegram bot with an allowed private chat. This saves a preference only. No message will be sent.",
+        "description": "Select the person responsible for approvals and an existing Telegram bot with an allowed private chat. Saving sends no message. The owner needs read access to review requests.",
         "data": {
           "owner_id": "Home Assistant user responsible for approvals",
           "bot_entry_id": "Telegram bot"
@@ -156,18 +156,18 @@
       },
       "chat": {
         "title": "Choose a private chat",
-        "description": "Select the private chat for {owner} with {bot}. Verify ownership before saving. Secretary cannot verify who controls this chat.",
+        "description": "Select the private chat for {owner} with {bot}. Verify the chat ID and recipient before saving. Secretary cannot verify who controls this chat. Every save clears pending requests and recent decisions, even for the same chat. If the destination changes in Telegram bot settings, select it again here.",
         "data": {
           "chat_subentry_id": "Allowed private chat"
         }
       },
       "clear_telegram": {
         "title": "Disconnect approval chat",
-        "description": "Submit to clear the approval owner, bot and chat in Secretary. The Telegram bot configuration stays in Home Assistant."
+        "description": "Submit to clear the approval owner, bot and chat in Secretary. This clears pending requests and recent decisions. The Telegram bot configuration stays in Home Assistant."
       },
       "status": {
         "title": "Account permissions",
-        "description": "Granted — {granted}\n\nMissing — {missing}\n\nUse Reconfigure to renew consent or change permissions. Delete this account entry to disconnect it and clear its user grants."
+        "description": "Granted — {granted}\n\nMissing — {missing}\n\nUse Reconfigure to renew consent or change permissions. Deleting this account entry clears its user grants, published calendars, pending reviews and decision history."
       },
       "discover": {
         "title": "Discover and select calendars",
@@ -206,6 +206,7 @@
     },
     "abort": {
       "options_changed": "Secretary settings changed. Your changes were not saved. Reopen Configure, review the current settings and try again.",
+      "chat_changed": "The private destination changed. Reopen Configure and verify the chat ID before saving.",
       "telegram_unavailable": "Check that the owner is active and the Telegram bot is loaded with an allowed private chat. Add the chat in Telegram bot settings, then reopen Configure. You can leave Telegram disconnected.",
       "app_missing": "Application Credentials are missing or changed. Check the provider prefix and reconnect.",
       "expired": "This session or code expired. Start sign-in again.",

@@ -3,10 +3,14 @@
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
-from custom_components.secretary import async_remove_entry, async_setup_entry
+from custom_components.secretary import (
+    async_remove_entry,
+    async_setup_entry,
+    async_unload_entry,
+)
 from custom_components.secretary.accounts import (
     Connection,
     ReadAccess,
@@ -25,10 +29,11 @@ class AccountTest(unittest.IsolatedAsyncioTestCase):
         self.service = SimpleNamespace(
             unique_id=DOMAIN, entry_id=uuid4().hex,
             options={"accounts": {}, "language": "ru"},
-            data={},
+            data={}, add_update_listener=Mock(), async_on_unload=Mock(),
         )
         self.entries[self.service.entry_id] = self.service
         self.hass = SimpleNamespace(
+            data={},
             config_entries=SimpleNamespace(
                 async_entries=lambda domain: list(self.entries.values()),
                 async_get_entry=self.entries.get,
@@ -78,6 +83,24 @@ class AccountTest(unittest.IsolatedAsyncioTestCase):
         self.entries[entry.entry_id] = entry
         return entry
 
+    async def test_provider_unload_resets_only_its_own_calendar_state(self):
+        self.service.add_update_listener.assert_called_once()
+        current = self.service.runtime_data
+        first, second = self.first.runtime_data, self.second.runtime_data
+        for runtime in (first, second):
+            runtime.calendar_settings = current
+            runtime.calendar_cache[("team",)] = object()
+            runtime.calendar_roles["team"] = object()
+
+        self.assertTrue(await async_unload_entry(self.hass, self.first))
+        self.assertFalse(first.calendar_cache)
+        self.assertFalse(first.calendar_roles)
+        self.assertIsNone(first.calendar_settings)
+        self.assertTrue(second.calendar_cache)
+        self.assertTrue(second.calendar_roles)
+        self.assertIs(second.calendar_settings, current)
+        self.assertIs(self.service.runtime_data, current)
+
     async def test_removing_one_clears_grants_and_stales_open_forms(self):
         old = self.service.options
         first, second = (entry.data["profile"] for entry in (self.first, self.second))
@@ -111,7 +134,11 @@ class AccountTest(unittest.IsolatedAsyncioTestCase):
     async def test_service_removal_cascades_only_to_its_entries(self):
         self.second.data["service_id"] = uuid4().hex
         self.entries.pop(self.service.entry_id)
-        await async_remove_entry(self.hass, self.service)
+        with patch("custom_components.secretary.telegram._store") as store:
+            store.return_value = AsyncMock()
+            await async_remove_entry(self.hass, self.service)
+            store.assert_called_once_with(self.hass, self.service.entry_id)
+            store.return_value.async_remove.assert_awaited_once()
         self.assertEqual(list(self.entries), [self.second.entry_id])
 
     async def test_revocation_is_local_and_diagnostics_are_allowlisted(self):

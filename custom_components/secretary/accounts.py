@@ -51,16 +51,13 @@ def set_binding(hass, service, name: str, **binding: str) -> None:
     """Synchronous with grant invalidation. Replace the mapping for stale dialogs."""
     accounts = dict(service.options["accounts"])
     profile = dict(accounts[name])
-    published = profile.pop("published", None)
-    for key in ("binding", "identity"):
+    for key in ("binding", "identity", "published"):
         profile.pop(key, None)
     accounts[name] = {**profile, "read_users": [], "propose_users": [], **binding}
     options = {**service.options, "accounts": accounts}
     hass.config_entries.async_update_entry(service, options=options)
     if hasattr(service, "runtime_data"):
         service.runtime_data = Settings.from_options(service.options)
-        if published:
-            hass.config_entries.async_schedule_reload(service.entry_id)
 
 
 async def remove(hass, entry) -> None:

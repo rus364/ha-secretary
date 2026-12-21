@@ -6,6 +6,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
+from custom_components.secretary.accounts import bound, set_binding
+from custom_components.secretary.planner import DOMAIN
+from custom_components.secretary.settings import Settings
+
 HAS_HA = find_spec("homeassistant") is not None
 if HAS_HA:
     from homeassistant.config_entries import ConfigEntryState
@@ -75,7 +79,7 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_discovery_and_publication_are_separate_dialogs(self):
         self.entry.options["accounts"]["blue"].update(
-            features=["calendars"], binding=uuid4().hex
+            features=["calendars"], binding=uuid4().hex, identity="google:" + uuid4().hex
         )
         flow = await self.open_dialog()
         selection = {"account": "blue"}
@@ -99,6 +103,65 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         await clear.async_step_publish(selection)
         self.save(await clear.async_step_publish_calendars({}))
         self.assertEqual(self.entry.options["accounts"]["blue"]["published"], [])
+
+    async def test_connected_profile_binding_and_separate_grants_survive_edits(self):
+        self.entry.unique_id = DOMAIN
+        self.entry.data = {}
+        proposer = SimpleNamespace(
+            id=uuid4().hex, name="Proposer", is_active=True, system_generated=False
+        )
+        self.hass.auth.async_get_users.return_value = [self.user, proposer]
+        provider = SimpleNamespace(
+            unique_id="google:" + uuid4().hex,
+            data={
+                "service_id": self.entry.entry_id,
+                "provider": "google",
+                "binding": uuid4().hex,
+                "profile": "blue",
+            },
+        )
+        self.hass.config_entries = SimpleNamespace(
+            async_entries=lambda domain: [self.entry, provider],
+            async_update_entry=lambda entry, **changes: vars(entry).update(changes),
+        )
+        stale = await self.edit_profile()
+        set_binding(
+            self.hass, self.entry, "blue",
+            identity=provider.unique_id, binding=provider.data["binding"],
+        )
+        self.assert_stale(await stale.async_step_account(self.grants))
+        self.assertFalse(self.entry.options["accounts"]["blue"]["read_users"])
+        grants = {
+            **self.grants,
+            "features": ["mail", "calendars"],
+            "calendars": "team\nproject",
+            "default_calendar": "team",
+            "propose_users": [proposer.id],
+        }
+        editor = await self.edit_profile()
+        self.save(await editor.async_step_account(grants))
+        publisher = await self.open_dialog()
+        await publisher.async_step_publish({"account": "blue"})
+        self.save(await publisher.async_step_publish_calendars({"published": ["team"]}))
+        editor = await self.edit_profile()
+        expanded = {**grants, "features": ["mail", "calendars", "tasks"]}
+        self.save(await editor.async_step_account(expanded))
+        language = await self.open_dialog()
+        self.save(await language.async_step_language({"language": "ru"}))
+
+        self.assertTrue(bound(self.entry, provider))
+        profile = Settings.from_options(self.entry.options).accounts["blue"]
+        self.assertEqual(
+            profile.connection, ("google", provider.data["binding"], provider.unique_id)
+        )
+        self.assertEqual(profile.read_users, (self.user.id,))
+        self.assertEqual(profile.propose_users, (proposer.id,))
+        self.assertEqual(profile.calendars, ("team", "project"))
+        self.assertEqual(profile.default_calendar, "team")
+        self.assertEqual(profile.published, ("team",))
+        removal = await self.open_dialog()
+        blocked = await removal.async_step_remove_account({"account": "blue"})
+        self.assertEqual(blocked["reason"], "still_connected")
 
     async def test_removal_invalidates_open_editor_and_both_pickers(self):
         editor = await self.edit_profile()
@@ -169,7 +232,9 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
             state=ConfigEntryState.LOADED,
             subentries={
                 key: SimpleNamespace(
-                    title=label, data={"chat_id": (uuid4().int >> 80) + 1}
+                    subentry_type="allowed_chat_ids",
+                    title=label,
+                    data={"chat_id": (uuid4().int >> 80) + 1},
                 )
                 for key, label in ((first, "First"), (second, "Second"))
             },
@@ -184,8 +249,28 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(form["step_id"], "chat")
             return flow
 
+        profile = {
+            **self.grants, "provider": "google", "features": ["mail", "calendars"],
+            "binding": uuid4().hex, "identity": "google:" + uuid4().hex,
+            "calendars": ["team"], "published": ["team"],
+            "propose_users": [self.user.id],
+        }
+        self.entry.options["accounts"]["blue"] = dict(profile)
         initial = await choose_chat()
-        self.save(await initial.async_step_chat({"chat_subentry_id": first}))
+        pick = {"chat_subentry_id": first}
+        self.save(await initial.async_step_chat(pick))
+        binding = self.entry.options["telegram"]
+        self.assertEqual(binding["chat_id"], bot.subentries[first].data["chat_id"])
+        again = await choose_chat()
+        self.save(await again.async_step_chat(pick))
+        self.assertTrue(binding["nonce"])
+        self.assertNotEqual(binding["nonce"], self.entry.options["telegram"]["nonce"])
+
+        changed = await choose_chat()
+        bot.subentries[first].data["chat_id"] = (uuid4().int >> 80) + 1
+        result = await changed.async_step_chat(pick)
+        self.assertEqual(result["type"], FlowResultType.ABORT)
+        self.assertEqual(result["reason"], "chat_changed")
         disconnect = await self.open_dialog()
         await disconnect.async_step_clear_telegram()
         change = await choose_chat()
@@ -199,3 +284,4 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         self.save_during_user_lookup(await clear.async_step_clear_telegram({}))
         self.assert_stale(await stale.async_step_chat({"chat_subentry_id": first}))
         self.assertIsNone(self.entry.options["telegram"])
+        self.assertEqual(self.entry.options["accounts"]["blue"], profile)

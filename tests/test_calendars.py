@@ -86,6 +86,7 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
         self.user = SimpleNamespace(id=uuid4().hex, is_active=True, system_generated=False)
         self.service = SimpleNamespace(
             unique_id=DOMAIN, entry_id=uuid4().hex, data={},
+            add_update_listener=Mock(), async_on_unload=Mock(),
             options={"language": "ru", "accounts": {}},
         )
         self.entries = {}

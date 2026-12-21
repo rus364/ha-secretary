@@ -27,7 +27,7 @@ async def async_setup_entry(hass, entry, async_add_entities):
     )
     entities = []
     for ref in refs:
-        binding = entry.options["accounts"][ref.account]["binding"]
+        binding = settings.accounts[ref.account].binding
         entities.append(
             PublishedCalendar(
                 entry, (ref,), digest(repr((binding, ref.calendar))),

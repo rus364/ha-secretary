@@ -312,8 +312,15 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         await renewal.async_step_yandex({"application": "test"})
         renewal._challenge.next_poll = 0
         await renewal.async_step_device({})
+        runtime = entry.runtime_data
+        runtime.calendar_cache[("team",)] = object()
+        runtime.calendar_roles["team"] = object()
+        runtime.on_calendar_reset = Mock()
         renewal.async_update_reload_and_abort = Mock()
         await renewal.async_step_confirm({})
+        runtime.on_calendar_reset.assert_called_once_with()
+        self.assertFalse(runtime.calendar_cache)
+        self.assertFalse(runtime.calendar_roles)
         renewed = renewal.async_update_reload_and_abort.call_args.kwargs["data"]
         self.assertEqual(renewed["binding"], entry.data["binding"])
         self.assertEqual(renewed["operations"], ["mail_read"])

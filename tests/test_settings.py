@@ -3,6 +3,7 @@
 import json
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import uuid4
 
 from custom_components.secretary import async_setup_entry, async_unload_entry
@@ -16,21 +17,30 @@ from custom_components.secretary.settings import (
 
 class LifecycleTest(unittest.IsolatedAsyncioTestCase):
     async def test_empty_setup_reload_and_recreate_from_saved_options(self):
-        entry = SimpleNamespace(options={})
-        self.assertTrue(await async_setup_entry(None, entry))
+        def service(options):
+            return SimpleNamespace(
+                entry_id=uuid4().hex, options=options,
+                add_update_listener=Mock(), async_on_unload=Mock(),
+            )
+
+        hass = SimpleNamespace(
+            data={}, config_entries=SimpleNamespace(async_entries=lambda domain: [])
+        )
+        entry = service({})
+        self.assertTrue(await async_setup_entry(hass, entry))
         self.assertEqual(entry.runtime_data.language, "follow")
         self.assertEqual(entry.runtime_data.accounts, {})
         self.assertIsNone(entry.runtime_data.telegram)
-        self.assertTrue(await async_unload_entry(None, entry))
+        self.assertTrue(await async_unload_entry(hass, entry))
 
         entry.options = {"language": "ru"}
-        self.assertTrue(await async_setup_entry(None, entry))
+        self.assertTrue(await async_setup_entry(hass, entry))
         current = entry.runtime_data
         self.assertEqual(current.message("welcome", "en"), "Чем могу помочь?")
-        self.assertTrue(await async_unload_entry(None, entry))
+        self.assertTrue(await async_unload_entry(hass, entry))
 
-        restored = SimpleNamespace(options=json.loads(json.dumps(entry.options)))
-        self.assertTrue(await async_setup_entry(None, restored))
+        restored = service(json.loads(json.dumps(entry.options)))
+        self.assertTrue(await async_setup_entry(hass, restored))
         self.assertEqual(restored.runtime_data, current)
         self.assertIsNot(restored.runtime_data, current)
 
@@ -84,6 +94,27 @@ class AccessTest(unittest.TestCase):
                 expected,
             )
 
+    def test_publication_requires_a_connected_profile_and_allowed_calendar(self):
+        profile = {
+            **self.saved,
+            "binding": uuid4().hex,
+            "identity": "google:" + uuid4().hex,
+            "published": ["team", "other", "team"],
+        }
+
+        def published(**changes):
+            options = {"accounts": {"blue": {**profile, **changes}}}
+            return Settings.from_options(options).accounts["blue"].published
+
+        self.assertEqual(published(), ("team",))
+        self.assertEqual(published(read_users=[], propose_users=[]), ("team",))
+        for change in (
+            {"identity": ""}, {"binding": True}, {"features": ["mail"]},
+            {"calendars": ["project"]}, {"published": []},
+        ):
+            with self.subTest(change=change):
+                self.assertEqual(published(**change), ())
+
     def test_malformed_grants_deny_even_when_they_contain_the_user(self):
         for grant in (
             None,
@@ -101,7 +132,12 @@ class AccessTest(unittest.TestCase):
                 self.assertFalse(settings.can_propose("blue", self.reader, "mail"))
 
     def test_clear_grants_and_targets_without_losing_adapter_settings(self):
-        previous = {**self.saved, "adapter": {"extra": True}}
+        previous = {
+            **self.saved,
+            "adapter": {"extra": True},
+            "binding": uuid4().hex,
+            "identity": "google:" + uuid4().hex,
+        }
         updated = account_options(
             previous, {"features": ["mail"], "read_users": []}, self.users
         )
@@ -112,6 +148,10 @@ class AccessTest(unittest.TestCase):
         self.assertFalse(settings.can_propose("blue", self.proposer, "mail"))
         self.assertIsNone(settings.accounts["blue"].default_calendar)
         self.assertIsNone(settings.accounts["blue"].default_task_list)
+        self.assertEqual(
+            settings.accounts["blue"].connection,
+            ("google", previous["binding"], previous["identity"]),
+        )
 
     def test_bad_default_or_removed_user_cannot_be_saved(self):
         with self.assertRaisesRegex(Problem, "invalid_calendar"):
@@ -136,16 +176,35 @@ class TelegramTest(unittest.TestCase):
     def test_only_private_chats_and_complete_references(self):
         sample = (uuid4().int >> 80) + 1
         reference = uuid4().hex
+
+        def allowed(label, **data):
+            return SimpleNamespace(
+                subentry_type="allowed_chat_ids", title=label, data=data
+            )
+
         chats = {
-            reference: SimpleNamespace(title="Private", data={"chat_id": sample}),
-            uuid4().hex: SimpleNamespace(title="Group", data={"chat_id": -sample}),
-            uuid4().hex: SimpleNamespace(title="Missing", data={}),
-            uuid4().hex: SimpleNamespace(title="Invalid", data={"chat_id": True}),
+            reference: allowed("Private", chat_id=sample),
+            uuid4().hex: allowed("Group", chat_id=-sample),
+            uuid4().hex: allowed("Missing"),
+            uuid4().hex: allowed("Invalid", chat_id=True),
+            uuid4().hex: allowed("String", chat_id=str(sample)),
+            uuid4().hex: SimpleNamespace(
+                subentry_type="other", title="Other", data={"chat_id": sample}
+            ),
         }
         self.assertEqual(private_chats(chats), {reference: "Private"})
         binding = {"bot_entry_id": uuid4().hex, "owner_id": uuid4().hex}
         self.assertIsNone(Settings.from_options({"telegram": binding}).telegram)
         binding["chat_subentry_id"] = reference
+        self.assertIsNone(Settings.from_options({"telegram": binding}).telegram)
+        binding["chat_id"] = sample
+        self.assertIsNone(Settings.from_options({"telegram": binding}).telegram)
+        binding["nonce"] = uuid4().hex
+        for value in (None, True, -sample, 0, str(sample)):
+            invalid = {**binding, "chat_id": value}
+            self.assertIsNone(Settings.from_options({"telegram": invalid}).telegram)
         settings = Settings.from_options({"telegram": binding})
+        self.assertEqual(settings.telegram.chat_id, sample)
+        self.assertEqual(settings.telegram.nonce, binding["nonce"])
         self.assertEqual(settings.telegram.chat_subentry_id, reference)
         self.assertFalse(settings.can_read("blue", binding["owner_id"], "mail"))
