@@ -13,7 +13,7 @@ from custom_components.secretary import accounts, assist, assist_args, review
 from custom_components.secretary.approvals import Book, MAX_HISTORY
 from custom_components.secretary.messages import RUSSIAN
 from custom_components.secretary.planner import DOMAIN, Problem
-from custom_components.secretary.providers import digest
+from custom_components.secretary.providers import digest, scopes
 from custom_components.secretary.telegram_ui import PREFIX, VIEW
 
 if __package__:
@@ -207,6 +207,32 @@ class Scheduling(Calls):
         await self.f.restart()
         error = await self.call("search", **args, error=True)
         self.assertEqual(error["status"], "select_again")
+
+    async def test_calendar_discovery_with_partial_consent(self):
+        entry = self.f.providers["blue"]
+        entry.data["operations"] = ["calendar_list", "calendar_read"]
+        entry.data["token"]["scope"] = " ".join(scopes("google", ["calendar_read"]))
+        runtime = entry.runtime_data
+        await runtime.check(self.hass, entry)
+        self.assertEqual((runtime.status, runtime.granted), ("partial", ("calendar_read",)))
+
+        result = await self.call("search", kind="calendars", account="blue")
+        item, = result["items"]
+        self.assertEqual(item["position"], 1)
+        self.assertNotIn("untrusted_label", item)
+        self.assertFalse(self.f.blue.calls)
+
+        self.f.blue.existing()
+        agenda = await self.call(
+            "search", kind="agenda", account="blue", calendar=item["calendar"], start=START, end=END,
+        )
+        event, = agenda["items"]
+        self.assertEqual(event["untrusted_title"], self.f.blue.row["summary"])
+
+        runtime.granted = ()
+        denied = await self.call("search", kind="calendars", account="blue", error=True)
+        self.assertEqual(denied["status"], "no_access")
+        self.assertNotIn("items", denied)
 
     async def test_permissions_lost_between_calendar_list_results(self):
         self.f.service.options["accounts"]["blue"]["calendars"].append("second")

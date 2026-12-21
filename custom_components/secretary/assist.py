@@ -264,7 +264,7 @@ class _Call:
             self.require("calendars", calendar)
             via = calendars.CalendarRef(self.account, calendar)
             item = {"position": index}
-            if "calendar_list" in self.entry.data["operations"]:
+            if accounts.operation_available(self.entry, "calendar_list"):
                 info = await self.checked(
                     calendars.async_calendar(self.hass, self.user, via), "calendar_list"
                 )

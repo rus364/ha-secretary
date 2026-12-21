@@ -58,7 +58,7 @@ Supply `kind` and the fields in its row. Start with `profiles` and use the chose
 
 ### Profiles and calendars
 
-Profiles list readable connected accounts and their available features. Calendars appear in configured order. If a label is missing or inconclusive, ask the user to confirm the configured position before using its handle. Listing needs **List calendars** or, when that operation was omitted, **Read calendar events**.
+Profiles list readable connected accounts and their available features. Calendars appear in configured order. If a label is missing or inconclusive, ask the user to confirm the configured position before using its handle. Listing needs **List calendars** or, when that operation was omitted or not granted, **Read calendar events**.
 
 ```json
 {"kind":"profiles"}
