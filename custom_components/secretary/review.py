@@ -194,7 +194,7 @@ class Reviews:
             self._dispatch = None
         if (
             type(current) is not Proposal
-            or not current.fields_match_feature()
+            or not current.dispatchable()
             or current.account != proposal.account
             or not current.matches(self._settings)
             or current.feature != proposal.feature
@@ -239,7 +239,7 @@ class Reviews:
             if not prior.blocks_retry(request.proposal):
                 continue
             if (
-                not prior.identity or not prior.binding or not prior.fields_match_feature()
+                not prior.identity or not prior.binding or not prior.dispatchable()
                 or not prior.same_write(request.proposal)
             ):
                 # Never reconcile a legacy, cross-adapter or case-only near match.
@@ -291,7 +291,8 @@ class Reviews:
                 if not prior.proposal.blocks_retry(current, uncertain=prior.uncertain):
                     continue
                 if (
-                    not prior.proposal.same_write(current)
+                    not prior.proposal.dispatchable()
+                    or not prior.proposal.same_write(current)
                     or prior.proposer != proposer
                     or prior.proposal.account != current.account
                 ):
@@ -472,6 +473,9 @@ class Reviews:
         registration = self._registration(request)
         if registration:
             draft = replace(request.proposal, content=content)
+            if draft.feature == "mail" and self._duplicate(request, draft):
+                await self._pending("unavailable")
+                return
             current = await self._refresh(registration, replace(request, proposal=draft))
             if (
                 current is not None

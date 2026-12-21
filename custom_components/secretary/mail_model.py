@@ -9,11 +9,16 @@ from email.message import EmailMessage
 from email.parser import BytesParser, HeaderParser
 from email.utils import format_datetime
 import re
+from typing import TYPE_CHECKING
 
-from .approvals import Proposal
 from .planner import Problem, address
 from .providers import digest
 
+if TYPE_CHECKING:
+    from .approvals import Proposal
+
+MAIL_SEND = "Send email"
+MAIL_REPLY = "Reply to email"
 FIELDS = (
     "From", "Reply-To", "Subject", "Message-ID", "References", "In-Reply-To",
     "To", "Cc", "Bcc",
@@ -80,15 +85,46 @@ class Recipients:
         return " | ".join(f"{label}: {value}" for label, value in self.fields())
 
     @classmethod
-    def parse(cls, value):
-        match = re.fullmatch(r"To: ([^|]+) \| Cc: ([^|]+) \| Bcc: ([^|]+)", value)
+    def _grouped(cls, value):
+        match = re.fullmatch(
+            r"To: ([^|]+) \| Cc: ([^|]+) \| Bcc: ([^|]+)", value, re.ASCII | re.IGNORECASE
+        )
         if not match:
             raise Problem("invalid_email")
-        result = cls.make(*(part.split(", ") if part != "-" else ()
-                            for part in match.groups()))
+        return cls.make(*(part.split(", ") if part != "-" else ()
+                          for part in match.groups()))
+
+    @classmethod
+    def parse(cls, value):
+        result = cls._grouped(value)
         if result.display() != value:
             raise Problem("invalid_email")
         return result
+
+    @classmethod
+    def retry_key(cls, value: str) -> str:
+        """Compare only validated groups or the legacy single To mailbox."""
+        try:
+            recipients = cls._grouped(value)
+        except Problem:
+            recipients = cls.make((value,), (), ())
+        return recipients.display().lower()
+
+
+def envelopes_may_match(first: Proposal, second: Proposal) -> bool:
+    """An opaque field cannot establish a difference or mask a known one."""
+    try:
+        if mailbox(first.source).lower() != mailbox(second.source).lower():
+            return False
+    except Problem:
+        pass
+    try:
+        return (
+            Recipients.retry_key(first.destination)
+            == Recipients.retry_key(second.destination)
+        )
+    except Problem:
+        return True
 
 
 def subject(value: str) -> str:
@@ -172,6 +208,33 @@ def locator(provider: str, value: str) -> tuple[str, str]:
     if not match:
         raise Problem("mail_stale")
     return match[1], match[2]
+
+
+def _check_thread(parent: str, refs: list[str]) -> None:
+    if (
+        not re.fullmatch(_ID, parent) or parent in refs or len(refs) > _MAX_PRIOR_IDS
+        or any(not re.fullmatch(_ID, item) for item in refs)
+    ):
+        raise Problem("mail_stale")
+
+
+def draft_targets(p: Proposal) -> Recipients:
+    """Require the built-in draft format even for snapshots predating adapter markers."""
+    if (
+        p.conflicts or mailbox(p.source) != p.source
+        or subject(p.title) != p.title or body(p.content) != p.content
+    ):
+        raise Problem("mail_stale")
+    targets = Recipients.parse(p.destination)
+    if p.resource:
+        if p.action != MAIL_REPLY or len(targets.to) != 1:
+            raise Problem("mail_stale")
+        location, *refs = p.revision.split(" ")
+        locator(p.provider, location)
+        _check_thread(p.resource, refs)
+    elif p.action != MAIL_SEND or p.revision != "1":
+        raise Problem("mail_stale")
+    return targets
 
 
 def _parse(data: bytes, *, receipt=False) -> EmailMessage:
@@ -293,11 +356,7 @@ class Message:
             raise Problem("mail_stale")
         parent = _id_header(msg, "Message-ID")
         refs = (_id_header(msg, "References") or _id_header(msg, "In-Reply-To")).split()
-        if (
-            not re.fullmatch(_ID, parent) or parent in refs or len(refs) > _MAX_PRIOR_IDS
-            or any(not re.fullmatch(_ID, item) for item in refs)
-        ):
-            raise Problem("mail_stale")
+        _check_thread(parent, refs)
         title = subject(str(_single(msg, "Subject") or ""))
         return title, parent, " ".join([self.location, *refs])
 

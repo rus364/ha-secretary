@@ -628,6 +628,181 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         t.refresh.assert_awaited_once_with(mock)
         self.assertEqual(len(self.google.posts), 1)
 
+    async def test_custom_attempt_blocks_builtin_intake_and_saved_approval(self):
+        t = self.t
+        retry = await self.prepare()
+        saved = t.store.data
+        card, = saved["pending"]
+        draft = card["proposal"]
+        prior = uuid4().hex
+        refresh = self.enterContext(patch.object(mail._Adapter, "refresh"))
+        reconcile = self.enterContext(patch.object(mail._Adapter, "reconcile"))
+        execute = self.enterContext(patch.object(mail._Adapter, "execute"))
+        for changes in (
+            {"destination": AUTHOR},
+            {"destination": draft["destination"], "builtin": False},
+            {"action": draft["action"], "revision": "1", "builtin": False},
+            {"action": "deliver", "resource": "draft-42", "source": OWNER.upper(),
+             "destination": AUTHOR.upper(), "builtin": False},
+            {"action": "submit", "source": "account key", "destination": "contact key"},
+            # A reserved name alone is insufficient proof, even on the same envelope.
+            {"action": draft["action"]},
+            {"action": draft["action"], "resource": "draft-42", "destination": AUTHOR},
+        ):
+            attempt = {**draft, "action": "send mail", "revision": "draft-v1"}
+            del attempt["builtin"]
+            attempt.update(changes)
+            for detached in (False, True):
+                with self.subTest(changes=changes, detached=detached):
+                    # Older stores may already contain an approvable retry.
+                    data = {**saved, "pending": [card], "unresolved": {}}
+                    if detached:
+                        data["unresolved"][prior] = attempt
+                    else:
+                        data["pending"].append({
+                            **card, "id": prior, "uncertain": True, "proposal": attempt,
+                        })
+                    t.store.data = data
+                    await t.reload()
+                    with self.assertRaisesRegex(Problem, "uncertain"):
+                        await self.prepare()
+                    await t.open_request(retry)
+                    await t.tap("Approve")
+                    self.assertIn("Unavailable", t.text)
+                    self.assertEqual(t.store.data, data)
+        refresh.assert_not_awaited()
+        reconcile.assert_not_awaited()
+        execute.assert_not_awaited()
+        self.assertFalse(self.google.posts)
+
+    async def test_custom_timeout_survives_edits_and_unrelated_confirmations(self):
+        t = self.t
+        await self.stop_provider(self.primary)
+        release = t.register(t.profile, t.handler, feature="mail")
+        custom = Proposal(
+            account="blue", provider="google", binding=t.profile["binding"],
+            identity=t.profile["identity"], feature="mail", action="send mail",
+            source=OWNER, destination=AUTHOR, title="Private subject",
+            content="Line 1\nLine 2", revision="draft-v1", conflicts=(),
+        )
+        t.execute.side_effect = TimeoutError
+        key = await t.propose(custom)
+        await t.tap("Approve")
+        await self.start_provider(self.primary)
+        release()
+        await t.open_request(key)
+        await t.tap("Check result")
+        self.assertFalse(self.google.calls)
+        for detached in (False, True):
+            if detached:
+                await t.reload(telegram=t.selection(t.first))
+                t.chat = t.other
+            with self.assertRaisesRegex(Problem, "uncertain"):
+                await self.prepare()
+            other = await self.prepare(body="A different message")
+            await t.tap("Edit content")
+            code = re.search(r"<code>(sec-[^<]+)</code>", t.text)[1]
+            self.google.calls.clear()
+            await t.emit(t.event("telegram_text", text=code + " " + custom.content))
+            self.assertFalse(self.google.calls)
+            self.assertIn("Unavailable", t.text)
+            await t.open_request(other)
+            self.assertIn("A different message", t.text)
+            await t.tap("Approve")
+            await self.prepare(to=[COPY])
+            await t.tap("Approve")
+            if detached:
+                self.assertEqual(Proposal.load(t.store.data["unresolved"][key]), custom)
+            else:
+                unknown, = t.store.data["pending"]
+                self.assertEqual(unknown["id"], key)
+                self.assertTrue(unknown["uncertain"])
+        self.assertEqual(len(self.google.posts), 4)
+        t.check.assert_not_awaited()
+        t.execute.assert_awaited_once_with(key, custom)
+
+    async def test_builtin_timeout_blocks_custom_retry_across_rebinding_and_refresh(self):
+        t = self.t
+        key = await self.prepare()
+        self.google.timeout = True
+        await t.tap("Approve")
+        row = t.store.data["pending"][0]["proposal"]
+        del row["builtin"]
+        await self.stop_provider(self.primary)
+        await t.reload()
+        t.register(t.profile, t.handler, feature="mail")
+        custom = replace(
+            Proposal.load(row), builtin=False, action="deliver draft", resource="opaque",
+            revision="fresh", destination=AUTHOR.upper(),
+        )
+        await t.open_request(key)
+        await t.tap("Check result")
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await t.propose(custom)
+
+        profile = {**t.profile, "binding": uuid4().hex}
+        await t.reload(accounts={"renamed": profile})
+        t.register(profile, t.handler, "renamed", "mail")
+        retry = replace(custom, account="renamed", binding=profile["binding"])
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await t.propose(retry)
+        t.refresh.assert_not_awaited()
+
+        different = replace(retry, title="Other subject")
+        await t.propose(different)
+        t.refresh.side_effect = lambda p: retry
+        await t.tap("Approve")
+        self.assertIn("Unavailable", t.text)
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await t.propose(different)
+        t.check.assert_not_awaited()
+        t.execute.assert_not_awaited()
+
+        # A different verified identity can submit the same message.
+        other = {**profile, "identity": "google:" + uuid4().hex, "binding": uuid4().hex}
+        await t.reload(accounts={"renamed": other})
+        t.register(other, t.handler, "renamed", "mail")
+        t.refresh.side_effect = lambda p: p
+        independent = replace(retry, binding=other["binding"], identity=other["identity"])
+        sent = await t.propose(independent)
+        await t.tap("Approve")
+        t.execute.assert_awaited_once_with(sent, independent)
+        t.check.assert_not_awaited()
+        self.assertIn(key, t.store.data["unresolved"])
+        self.assertEqual(len(self.google.posts), 1)
+
+    async def test_sent_proof_discards_only_open_custom_retries(self):
+        t = self.t
+        key = await self.prepare()
+        self.google.timeout = True
+        await t.tap("Approve")
+        row, = t.store.data["pending"]
+        custom = {
+            **row["proposal"], "builtin": False, "destination": AUTHOR,
+            "action": "deliver draft", "resource": "opaque",
+        }
+        # A legacy store can hold both open retries and independent attempts.
+        retry, unknown, other = (uuid4().hex for _ in range(3))
+        t.store.data["pending"].extend([
+            {**row, "id": retry, "uncertain": False, "proposal": custom},
+            {**row, "id": unknown, "proposal": custom},
+            {**row, "id": other, "uncertain": False,
+             "proposal": {**custom, "destination": COPY}},
+        ])
+        await t.reload()
+        await t.open_request(retry)
+        stale = t.callback(t.buttons()["Approve"])
+        await t.open_request(key)
+        await t.tap("Check result")
+        await t.emit(stale)
+        self.assertEqual(
+            [(item["id"], item["uncertain"]) for item in t.store.data["pending"]],
+            [(unknown, True), (other, False)],
+        )
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await self.prepare()
+        self.assertEqual(len(self.google.posts), 1)
+
     async def test_setup_failure_after_mail_registration_is_visible_and_cleans_up(self):
         t = self.t
         profile = {**t.profile, "local_tasks": True}
@@ -1634,6 +1809,42 @@ class MailModelTest(unittest.TestCase):
         )
         with self.assertRaises(Problem):
             Message("7:42", DAY, True, headers.encode()).reply(AUTHOR)
+
+    def test_mail_retry_uses_known_fields_without_granting_equivalence(self):
+        draft = Proposal(
+            account="blue", provider="google", binding="connection", identity="google:one",
+            feature="mail", builtin=True, action="Send email", revision="1",
+            source=OWNER, destination=Recipients.make([AUTHOR], [COPY], [BLIND]).display(),
+            title="Subject", content="Body", conflicts=(),
+        )
+        custom = replace(
+            draft, builtin=False, action="deliver", resource="draft-1",
+            destination=f"To: {AUTHOR.upper()} | Cc: {COPY.upper()} | Bcc: {BLIND.upper()}",
+        )
+        with self.assertRaises(Problem):
+            Recipients.parse(custom.destination)
+        for possible in (
+            custom, replace(custom, source="opaque"), replace(custom, destination="opaque"),
+            replace(custom, binding="", identity=""),
+        ):
+            self.assertTrue(possible.blocks_retry(draft))
+            self.assertTrue(draft.blocks_retry(possible))
+            self.assertFalse(possible.same_write(draft))
+        for different in (
+            replace(custom, source=COPY, destination="opaque"),
+            replace(custom, source="opaque", destination=AUTHOR),
+            replace(
+                custom, destination=Recipients.make([AUTHOR], [BLIND], [COPY]).display().upper()
+            ),
+            replace(custom, provider="yandex", identity=""),
+            replace(custom, feature="tasks"),
+        ):
+            self.assertFalse(different.blocks_retry(draft))
+            self.assertFalse(draft.blocks_retry(different))
+        reply = replace(draft, action="Reply to email", resource=PARENT, revision="a1:b1")
+        self.assertTrue(custom.blocks_retry(reply))
+        self.assertFalse(draft.blocks_retry(reply))
+        self.assertFalse(reply.blocks_retry(replace(reply, resource=ROOT)))
 
     def test_bounded_search_and_canonical_recipients(self):
         for options in ({"limit": True}, {"limit": 11}, {"unread": 1}, {"since": "today"},

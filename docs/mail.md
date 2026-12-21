@@ -13,6 +13,8 @@ Grant HA users read access individually. For sending, configure the [private Tel
 
 Remove any manual `telegram.register_handler` call for an eligible mail profile and use the preparation APIs below. The built-in adapter takes precedence over a handler already registered for the same account, Mail feature and verified connection. Unload leaves that slot empty. A displaced handler cannot resume or use its old buttons. Use an isolated mock profile for generic adapter tests. See [adapter registration and retained requests](telegram-approvals.md#connect-a-provider-adapter) for the corresponding task rules and recovery limits.
 
+Use **Check result** with the original adapter before switching. An uncertain send can block matching drafts after a switch, rename or reconnection, even if the new adapter formats recipients differently. If the original adapter or a compatible record is unavailable, the replacement cannot check the old receipt or clear the block. Verify submission directly with the provider. There is no manual override.
+
 Earlier versions stored mailboxes in lowercase. Secretary cannot recover the original spelling from those drafts. Recheck every address before approving a retained request. If unsure, reject the unsent draft and prepare a new one with the confirmed spelling. Use **Check result** for uncertain submissions before attempting another send.
 
 ## Python API for Assist and other trusted callers

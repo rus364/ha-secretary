@@ -10,14 +10,13 @@ import re
 from typing import Any
 from uuid import uuid4
 
+from .mail_model import MAIL_REPLY, MAIL_SEND, draft_targets, envelopes_may_match
 from .planner import Problem, address
 from .settings import PROVIDERS, Settings, _identifier
 
 MAX_PENDING = 20
 MAX_HISTORY = 20
 LIFETIME = 24 * 60 * 60
-MAIL_SEND = "Send email"
-MAIL_REPLY = "Reply to email"
 BUILTIN_ACTIONS = {
     "mail": (MAIL_SEND, MAIL_REPLY),
     "tasks": ("create", "edit", "complete"),
@@ -150,6 +149,17 @@ class Proposal(ProfileScope):
         """Keep legacy snapshots loadable without authorizing mixed fields."""
         return not any(getattr(self, name) for name in self._foreign_fields())
 
+    def dispatchable(self) -> bool:
+        """A reserved action name alone cannot establish the built-in mail format."""
+        if not self.fields_match_feature():
+            return False
+        if self.feature == "mail" and self.builtin:
+            try:
+                draft_targets(self)
+            except Problem:
+                return False
+        return True
+
     def blocks_retry(self, other: Proposal, *, uncertain: bool = True) -> bool:
         """Block possible duplicates without treating them as interchangeable."""
         if self.feature != other.feature:
@@ -161,12 +171,18 @@ class Proposal(ProfileScope):
         if self.builtin != other.builtin:
             changes["builtin"] = other.builtin
         if self.feature == "mail":
-            # Canonical recipient groups are sorted case-insensitively, including
-            # in legacy lowercase records. An alias is never proof of a match.
-            for name in ("source", "destination"):
-                value = getattr(other, name)
-                if getattr(self, name).lower() == value.lower():
-                    changes[name] = value
+            if not envelopes_may_match(self, other):
+                return False
+            changes.update(source=other.source, destination=other.destination)
+            # Only two built-in drafts give action and resource a shared meaning
+            # (new message vs reply to a particular parent). Custom IDs are opaque.
+            if self.action != other.action or self.resource != other.resource:
+                if (
+                    self.builtin and other.builtin
+                    and self.dispatchable() and other.dispatchable()
+                ):
+                    return False
+                changes.update(action=other.action, resource=other.resource)
         candidate = replace(self, **changes) if changes else self
         return candidate.same_write(other)
 
@@ -215,7 +231,7 @@ class Proposal(ProfileScope):
 
     def readable(self, settings: Settings, owner: str) -> bool:
         return (
-            self.fields_match_feature()
+            self.dispatchable()
             and self.matches(settings)
             and settings.can_read(
                 self.account, owner, self.feature, calendar=self.calendar

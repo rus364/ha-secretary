@@ -13,6 +13,7 @@ from .mail_model import (
     Query,
     Recipients,
     body,
+    draft_targets,
     locator,
     operation_id,
     subject,
@@ -133,18 +134,10 @@ class _Adapter:
         if (
             p.account != self.name or p.feature != "mail"
             or (p.provider, p.binding, p.identity) != self.connection
-            or p.conflicts or not p.fields_match_feature()
-            or subject(p.title) != p.title or body(p.content) != p.content
+            or not p.fields_match_feature()
         ):
             raise Problem("mail_stale")
-        targets = Recipients.parse(p.destination)
-        if p.resource:
-            if p.action != MAIL_REPLY or len(targets.to) != 1:
-                raise Problem("mail_stale")
-            locator(p.provider, p.revision.split()[0])
-        elif p.action != MAIL_SEND or p.revision != "1":
-            raise Problem("mail_stale")
-        return targets
+        return draft_targets(p)
 
     def _dispatch(self, p, key=None):
         reviews = get_reviews(self.hass)
