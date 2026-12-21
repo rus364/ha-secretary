@@ -330,7 +330,7 @@ async def async_check_local_tasks(hass, name, user_id, *, proposal: bool) -> Non
     )
 
 
-def operation_available(entry, operation: str, *, recovery=False) -> bool:
+def operation_available(entry, operation: str, *, recovery=False, retry_carddav=False) -> bool:
     """Check local consent and known revocations, never grant provider access."""
     runtime = entry.runtime_data
     data = entry.data
@@ -349,6 +349,9 @@ def operation_available(entry, operation: str, *, recovery=False) -> bool:
     elif data["provider"] == "yandex" and operation == "contacts_read":
         if EMAIL not in token["scope"].split() or not data.get("contacts_password"):
             return False
+        # Discovery and search may retry the probe. Only _authorize can release access.
+        if retry_carddav and runtime.status == "partial" and runtime._card_failed:
+            return True
     elif operation not in permissions(data, None):
         return False
     return (

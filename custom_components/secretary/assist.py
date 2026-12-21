@@ -69,7 +69,7 @@ def _calendar_operations(entry, profile, *, recovery=False):
     return tuple(
         op for op in ("calendar_list", "calendar_read", "contacts_read", "directory_read")
         if OPERATIONS[op].feature in profile.features
-        and accounts.operation_available(entry, op, recovery=recovery)
+        and accounts.operation_available(entry, op, recovery=recovery, retry_carddav=recovery)
     )
 
 
@@ -155,7 +155,10 @@ class _Call:
                 if not source.required.issubset(source.entry.data.get("operations") or ()):
                     raise Problem("no_access")
             elif any(
-                not accounts.operation_available(source.entry, op, recovery=recovery)
+                not accounts.operation_available(
+                    source.entry, op, recovery=recovery,
+                    retry_carddav=recovery and self.args.get("kind") == "contact",
+                )
                 for op in source.required
             ):
                 raise Problem("no_access")

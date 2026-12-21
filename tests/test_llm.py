@@ -556,11 +556,99 @@ class Scheduling(Calls):
         fresh = await self.calendar()
         await self.call("search", **fresh, kind="agenda", start=START, end=END)
 
-    async def test_discovery_and_read_matrix_for_google_and_yandex(self):
+    def mock_carddav(self):
         # Keep the real account gates and contact matching without requiring
         # the optional CardDAV HTTP/XML dependencies in the offline suite.
         carddav = NS(contacts=AsyncMock(return_value=[("one", ["Lee"], [schedule.GUEST])]))
         self.enterContext(patch.dict("sys.modules", {"custom_components.secretary.yandex": carddav}))
+        entry = self.f.providers["green"]
+        entry.data.update(contacts_user=digest(schedule.HOST), contacts_password=uuid4().hex)
+        entry.runtime_data._check_card = AsyncMock()
+        return carddav
+
+    async def failed_carddav(self):
+        carddav = self.mock_carddav()
+        entry = self.f.providers["green"]
+        entry.data["operations"] = ["contacts_read"]
+        entry.data["token"]["scope"] = " ".join(scopes("yandex", entry.data["operations"]))
+        # Keep a handle so calendar discovery cannot repair the grant before search.
+        calendar = await self.calendar("green")
+        query = dict(kind="contact", calendar=calendar["calendar"], source="contacts", query="Lee")
+        runtime = entry.runtime_data
+        runtime._check_card.side_effect = Problem("contact_server")
+        await runtime.check(self.hass, entry)
+        self.assertEqual((runtime.status, runtime.granted), ("partial", ()))
+        self.assertTrue(runtime._card_failed)
+        runtime._verify.reset_mock()
+        runtime._check_card.reset_mock()
+        return entry, carddav, query
+
+    async def test_yandex_contact_search_retries_failed_carddav_probe(self):
+        entry, carddav, query = await self.failed_carddav()
+        runtime = entry.runtime_data
+        profiles = await self.call("search", kind="profiles")
+        features = {p["account"]: p["features"] for p in profiles["items"]}
+        self.assertEqual(features["green"], ["contacts"])
+        runtime._check_card.assert_not_awaited()
+
+        failed = await self.call("search", account="green", error=True, **query)
+        self.assertEqual(failed["status"], "no_access")
+        self.assertEqual(set(failed), {"status", "message"})
+        runtime._check_card.assert_awaited_once()
+        carddav.contacts.assert_not_awaited()
+        self.assertTrue(runtime._card_failed)
+
+        runtime._check_card.side_effect = None
+        result = await self.call("search", account="green", **query)
+        self.assertEqual(result["email"], schedule.GUEST)
+        self.assertIn("person", result)
+        self.assertFalse(runtime._card_failed)
+        self.assertEqual(runtime.granted, ("contacts_read",))
+
+    async def test_yandex_carddav_recovery_rechecks_grant_after_lookup(self):
+        entry, carddav, _ = await self.failed_carddav()
+        runtime = entry.runtime_data
+        runtime._check_card.side_effect = None
+        calendar = await self.calendar("green")
+        runtime._check_card.assert_awaited_once()
+        self.assertFalse(runtime._card_failed)
+
+        async def lose_grant(*args, **kwargs):
+            runtime._check_card.side_effect = Problem("contact_server")
+            await runtime.check(self.hass, entry)
+            return carddav.contacts.return_value
+
+        carddav.contacts.side_effect = lose_grant
+        denied = await self.call(
+            "search", **calendar, kind="contact", source="contacts", query="Lee", error=True,
+        )
+        carddav.contacts.assert_awaited_once()
+        self.assertTrue(runtime._card_failed)
+        self.assertEqual(denied["status"], "no_access")
+        self.assertEqual(set(denied), {"status", "message"})
+        self.assertFalse(any(c.kind == "person" for c in runtime.assist_choices.values()))
+
+    async def test_yandex_carddav_retry_requires_consent_and_password(self):
+        entry, carddav, query = await self.failed_carddav()
+        await self.check_blocked_discovery(entry, **query)
+        for reason, change in (
+            ("missing password", patch.dict(entry.data, contacts_password=None)),
+            ("missing consent", patch.dict(entry.data["token"], scope="login:info")),
+            ("disabled operation", patch.dict(entry.data, operations=[])),
+            ("invalid connection", patch.object(entry.runtime_data, "_invalid", True)),
+            ("unrelated partial grant", patch.object(entry.runtime_data, "_card_failed", False)),
+        ):
+            with self.subTest(reason=reason), change:
+                profiles = await self.call("search", kind="profiles")
+                self.assertNotIn("green", [p["account"] for p in profiles["items"]])
+                denied = await self.call("search", account="green", error=True, **query)
+                self.assertEqual(denied["status"], "no_access")
+                self.assertEqual(set(denied), {"status", "message"})
+        entry.runtime_data._verify.assert_not_awaited()
+        carddav.contacts.assert_not_awaited()
+
+    async def test_discovery_and_read_matrix_for_google_and_yandex(self):
+        carddav = self.mock_carddav()
         operations = ("calendar_list", "calendar_read", "free_busy", "contacts_read")
         subsets = [
             ops for size in range(len(operations) + 1) for ops in combinations(operations, size)
@@ -583,9 +671,6 @@ class Scheduling(Calls):
             previous = await self.calendar(account)
             provider = entry.data["provider"]
             runtime = entry.runtime_data
-            if provider == "yandex":
-                entry.data.update(contacts_user=digest(schedule.HOST), contacts_password=uuid4().hex)
-                runtime._check_card = AsyncMock()
             for grants in subsets:
                 entry.data["token"]["scope"] = " ".join(scopes(provider, list(grants)))
                 listing = "calendar_list" in grants
