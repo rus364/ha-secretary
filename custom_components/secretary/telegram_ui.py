@@ -99,6 +99,10 @@ class Menu:
     def action(self, record) -> str:
         if record.feature == "tasks" and record.action in ("create", "edit", "complete"):
             return self.label("task_" + record.action)
+        if record.feature == "calendars" and record.action in (
+            "create", "cancel", "reschedule", "accept", "tentative", "decline"
+        ):
+            return self.label("meeting_" + record.action)
         return record.action
 
     def pending(self, requests: list[Request], notice: str = "") -> Screen:
@@ -178,7 +182,40 @@ class Menu:
                     value = self.action(p)
                 elif key in ("scheduled", "deadline") and not value:
                     value = self.label("task_no_date")
-            if value or key in ("content", "conflicts"):
+            if p.meeting:
+                if key == "action":
+                    value = self.action(p)
+                elif key == "source":
+                    key = "meeting_source"
+                elif key == "destination":
+                    key = "meeting_calendar"
+                elif key == "content":
+                    key = "meeting_location"
+                elif key == "conflicts" and not value:
+                    value = self.label(
+                        "meeting_release" if p.action in ("cancel", "decline") else "meeting_clear"
+                    )
+            if value or key in ("content", "meeting_location", "conflicts"):
                 lines.append(f"{self.label(key)} · {quoted(value)}")
+        if m := p.meeting:
+            elapsed = datetime.fromisoformat(p.end) - datetime.fromisoformat(p.start)
+            for key, value in (
+                ("meeting_duration", int(elapsed.total_seconds() // 60)),
+                ("meeting_scope", self.label("meeting_" + m.scope)),
+                ("meeting_original", m.original),
+                ("meeting_as", m.responding_as),
+                ("meeting_notification", self.label("meeting_" + m.notification)),
+            ):
+                if value:
+                    lines.append(f"{self.label(key)} · {quoted(value)}")
+            if m.previous_start and p.action == "reschedule":
+                lines.append(
+                    f"{self.label('meeting_previous')} · {quoted(m.previous_start)}"
+                    f" → {quoted(m.previous_end)}"
+                )
+            for email, source, query, _ in m.proofs:
+                label = self.label("meeting_" + source)
+                text = quoted(email) if source == "email" else f"{quoted(query)} → {quoted(email)}"
+                lines.append(f"{label} · {text}")
         lines.append(f"{self.label('expires')} · {timestamp(request.expires)}")
         return self.back("\n".join(lines))

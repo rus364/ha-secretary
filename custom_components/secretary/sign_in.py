@@ -319,8 +319,11 @@ class SignIn:
                     await verify_contacts(
                         async_get_clientsession(self.hass), self._email, password
                     )
-                except Problem:
-                    errors["base"] = "invalid_app_password"
+                except Problem as err:
+                    errors["base"] = (
+                        "invalid_app_password" if str(err) == "invalid_app_password"
+                        else "contact_server"
+                    )
                 else:
                     self._data["contacts_password"] = password
                     self._data["contacts_user"] = digest(self._email)
@@ -360,7 +363,7 @@ class SignIn:
         if self._target:
             runtime = getattr(self._target, "runtime_data", None)
             if isinstance(runtime, Connection):
-                async with runtime.task_lock, runtime.lock:
+                async with runtime.task_lock, runtime.meeting_lock, runtime.lock:
                     return self._replace()
             return self._replace()
         if not self._current():
@@ -381,6 +384,7 @@ class SignIn:
         runtime = getattr(self._target, "runtime_data", None)
         if isinstance(runtime, Connection):
             runtime.detach_tasks()
+            runtime.detach_meetings()
             runtime.reset_calendars()
         self._data["binding"] = self._previous["binding"]
         return self.async_update_reload_and_abort(

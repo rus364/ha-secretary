@@ -99,9 +99,17 @@ class Connection:
         self.granted = ()
         self._card_failed = False
         self._invalid = False
+        self.meetings = None
+        self.meeting_hook = False
+        self.meeting_lock = asyncio.Lock()
         self.tasks = None
         self.task_hook = False
         self.task_lock = asyncio.Lock()
+
+    def detach_meetings(self):
+        if self.meetings is not None:
+            self.meetings.unregister()
+            self.meetings = None
 
     def detach_tasks(self):
         """Release only the registration owned by this connection."""

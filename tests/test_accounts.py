@@ -28,6 +28,10 @@ class AccountTest(unittest.IsolatedAsyncioTestCase):
         self.enterContext(
             patch("custom_components.secretary.task_data.store", return_value=AsyncMock())
         )
+        self.meeting_store = AsyncMock()
+        self.enterContext(
+            patch("custom_components.secretary.meetings.receipt_store", return_value=self.meeting_store)
+        )
         self.entries = {}
         self.service = SimpleNamespace(
             unique_id=DOMAIN, entry_id=uuid4().hex, state=SimpleNamespace(value="loaded"),
@@ -110,6 +114,7 @@ class AccountTest(unittest.IsolatedAsyncioTestCase):
         first, second = (entry.data["profile"] for entry in (self.first, self.second))
         self.entries.pop(self.first.entry_id)
         await async_remove_entry(self.hass, self.first)
+        self.meeting_store.async_remove.assert_awaited_once()
         self.assertIsNot(self.service.options, old)
         self.assertTrue(old["accounts"][first]["read_users"])
         current = self.service.runtime_data

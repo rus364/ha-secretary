@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from . import accounts, task_data
 from .approvals import Handler, Outcome, Proposal
-from .planner import DOMAIN, Problem
+from .planner import Problem
 from .providers import permissions
 from .settings import Settings
 from .task_data import Task, day, identifier
@@ -513,14 +513,3 @@ def setup_provider(hass, entry, *, service=None):
         if not runtime.task_hook:
             entry.async_on_unload(runtime.detach_tasks)
             runtime.task_hook = True
-
-
-def setup_service(hass, service):
-    for entry in hass.config_entries.async_entries(DOMAIN):
-        if (
-            entry.data.get("service_id") == service.entry_id
-            and isinstance(getattr(entry, "runtime_data", None), accounts.Connection)
-            and "operations" in entry.data
-            and entry.state.value in ("loaded", "setup_in_progress")
-        ):
-            setup_provider(hass, entry, service=service)

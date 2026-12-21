@@ -80,6 +80,7 @@
       "add_credential": "Add a correctly named credential in another tab, then submit here.",
       "pending": "Authorization pending. Wait before checking again.",
       "temporary": "No refresh token was issued. Reconnect when this session expires.",
+      "contact_server": "Could not verify Contacts access. Try again later or leave blank to skip.",
       "invalid_app_password": "Check the generated Contacts password or leave blank to skip."
     }
   },
@@ -258,6 +259,7 @@
         "calendar_read": "Read calendar events",
         "free_busy": "Check availability",
         "calendar_write": "Change calendar events",
+        "directory_read": "Search Google Workspace directory (optional)",
         "contacts_read": "Read contacts",
         "mail_read": "Read mail",
         "mail_send": "Send mail",

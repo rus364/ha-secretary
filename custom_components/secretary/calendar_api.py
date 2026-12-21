@@ -10,7 +10,8 @@ from .planner import Problem, gdate, instance, instant, local, provider_datetime
 
 GOOGLE = "https://www.googleapis.com/calendar/v3"
 YANDEX = "https://cloud-api.yandex.net/v1/calendar"
-GOOGLE_EVENT_ROLES = ("owner", "writer", "reader")
+GOOGLE_WRITERS = ("owner", "writer", "writerWithoutPrivateAccess")
+GOOGLE_EVENT_ROLES = (*GOOGLE_WRITERS, "reader")
 RATE_LIMIT_REASONS = ("rateLimitExceeded", "userRateLimitExceeded")
 PAGE_SIZE = 100
 MAX_PAGES = 20
@@ -145,7 +146,9 @@ async def calendars(request, google, selected=None, observe=None):
             if google:
                 name = item.get("summaryOverride") or item.get("summary")
                 role = _id(item["accessRole"])
-                create = edit = role in ("owner", "writer")
+                if role not in (*GOOGLE_EVENT_ROLES, "freeBusyReader", "none"):
+                    raise Problem("denied")
+                create = edit = role in GOOGLE_WRITERS
             else:
                 name = item.get("name")
                 role = _id(item.get("relation_type"))
@@ -221,6 +224,10 @@ def _event(item, google, ref, tz, role):
     title = item.get("summary") or ""
     if not isinstance(title, str):
         raise Problem("partial")
+    obscured = (
+        google and role == "writerWithoutPrivateAccess"
+        and visibility in ("private", "confidential")
+    )
     return {
         "provider": "google" if google else "yandex",
         "account": ref.account,
@@ -228,12 +235,18 @@ def _event(item, google, ref, tz, role):
         "id": eid,
         "uid": _id(uid) if uid else None,
         "instance": original,
+        "recurrence_id": None if google else item.get("recurrence_id"),
+        "invitation": (
+            any(a.get("self") is True and a.get("responseStatus") == "needsAction"
+                for a in item.get("attendees", []))
+            if google else role == "ATTENDEE"
+        ),
         "recurring": bool(series) or original is not None,
         "series_id": series,
-        "organizer": item.get("organizer"),
+        "organizer": None if obscured else item.get("organizer"),
         "access": role,
         "visibility": visibility,
-        "title": title,
+        "title": "" if obscured else title,
         "start": start,
         "end": end,
         "sequence": int(item.get("sequence") or 0),
@@ -355,7 +368,18 @@ def _interval(item, first, last):
     return a, b
 
 
-async def busy(request, google, email, start, end):
+@dataclass(frozen=True)
+class Occurrence:
+    """Exclude only this verified source at its exact previous interval."""
+
+    ref: CalendarRef
+    event_id: str
+    instance: str | None
+    start: datetime
+    end: datetime
+
+
+async def busy(request, google, email, start, end, replacing=None):
     """A successful, complete response for exactly one person. No event titles."""
     if google:
         start, end = instant(start), instant(end)
@@ -396,11 +420,13 @@ async def busy(request, google, email, start, end):
             if item.get("user_email", email) != email:
                 raise Problem("partial")
             _complete(item)
-            _id(item.get("event_id"))
+            event_id = _id(item.get("event_id"))
             first, last = _bounds(item, False, tz)
-            _original(item, False, tz)
+            original = _original(item, False, tz)
             a, b = instant(local(first, tz)), instant(local(last, tz))
             if b <= start or a >= end:
                 raise Problem("partial")
+            if replacing and Occurrence(replacing.ref, event_id, original, a, b) == replacing:
+                continue
             intervals.append((a, b))
     return intervals

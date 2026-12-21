@@ -1,0 +1,81 @@
+# People and meeting invitations
+
+## Set up and review
+
+1. [Connect a profile](accounts.md) and enable Calendars. Select List calendars, Read calendar events, Check availability and Change events for scheduling. [Allow the exact calendar](calendars.md). The calendar must also grant the appropriate create or edit permission. Publishing a calendar is optional.
+2. To resolve names, enable Contacts and select Read contacts. Google uses personal contacts by default. Yandex needs an authenticated Contacts app password. Only select the separate Workspace directory operation if your organization permits directory searches. Secretary never requests administrator access or switches address books after an unsuccessful search.
+3. Grant the requester read and proposal access. [Bind the private Telegram chat](telegram-approvals.md) and give its owner read access. Both users need access to any contact source used. A confirmed literal email works without a contact lookup. Free/busy authorization is still required for scheduling with guests.
+4. Open `/secretary`. Agenda shows the next seven days. Invitations shows Google invitations awaiting your response and Yandex events where the account is an attendee. The latter relation alone cannot tell you whether an answer is pending. Use the navigation buttons for other allowed calendars. A failed or oversized view is reported separately.
+5. Under Pending requests, inspect the account, calendar, organizer, attendees, location or link, interval, duration, time zone, scope and notification behavior. On creation, Edit content replaces the location or link. Reject and prepare again to change any other field. A stale request cannot submit. Check result only reads provider state.
+
+The integration supplies Python calls for preparation. Natural-language Assist operations are pending. Telegram is the only approval path. The integration language setting controls review messages, including Russian on an English HA installation.
+
+## Trusted Python API
+
+Derive the user ID from Home Assistant's authenticated context. Ask for clarification when a name, account, calendar, address, event or scope has multiple interpretations. Keep the selected objects inside trusted code. Never construct a person or event from a model-provided object. Do not pass raw provider records, contact identifiers, credentials, contact proofs or other attendees' calendars to a model.
+
+```python
+from custom_components.secretary import meetings, people
+from custom_components.secretary.calendars import CalendarRef
+
+via = CalendarRef(selected_profile, allowed_calendar_id)
+person = await people.async_resolve(hass, user_id, via, "Lee")
+result = await people.async_openings(
+    hass, user_id, via, [person], start, end, 45, hours=(9, 17)
+)
+if result.status != "ok":
+    return settings.message(result.status, hass.config.language)
+return result.slots
+```
+
+- Supply one account and one allowed calendar. The caller explicitly chooses a permitted address book. The default `source="contacts"` looks up an exact name or nickname on that profile. Use `source="directory"` only for an explicit Google Workspace profile search. [Google contact search](https://developers.google.com/people/api/rest/v1/people/searchContacts) warms its cache with an empty query. [Directory search](https://developers.google.com/people/api/rest/v1/people/searchDirectoryPeople) uses its own scope. A name must match one returned identity with one canonical address. Cap-sized or incomplete results require clarification.
+- If lookup is restricted or inconclusive, ask for the literal email and a separate confirmation. Pass the original address as the query with `source="email", confirmed_email=confirmed_address`. Never fill confirmation from an inferred address. This verifies an explicit selection, not mailbox ownership.
+- Handle `planner.Problem` using `settings.message(str(error), hass.config.language)`. In particular, `clarify_person`, `clarify_address`, `unknown_person` and `choose_calendar` require a new selection. No error supplies candidates or unrelated personal details.
+- [Common openings](calendars.md#trusted-integration-api-for-tasks-6-and-9) require complete live coverage. A guest need not be a subscribed calendar. The provider must permit a lookup through the selected calendar. A failed check cannot confirm free time.
+
+After the user chooses an exact time, prepare the invitation. Use a timezone-aware start, an IANA time zone and 1–1440 elapsed whole minutes. Only timed events are supported.
+
+```python
+target = await meetings.async_select(hass, user_id, via, scope="single")
+prepared = await meetings.async_prepare(
+    hass, user_id, target, action="create", notification="all",
+    attendees=[person], title="Design review", location="Room A",
+    start=chosen_start, minutes=45, time_zone="Europe/Istanbul",
+)
+```
+
+Use `notification="all"` for Google, which requests updates for all guests, and `notification="provider"` for Yandex, which controls delivery itself. No other notification mode is supported. A meeting link can be supplied as the location. Secretary does not generate conferencing details. The calendar ID identifies the organizing calendar for creation. Yandex assigns the organizer when it processes the request.
+
+A `Preparation` with status `meeting_conflict` has no request ID. Its `alternatives` contains up to three verified continuous openings in the following week. Ask for another choice. `pending` returns a private review ID. Keep it with the original caller and calendar. Use `await meetings.async_status(hass, user_id, via, request_id)` for `pending`, `uncertain`, `applied`, `rejected`, `expired` or `not_applied`. Status is limited to that authorized requester, the active binding and the retained queue or history. A missing status gives no evidence of delivery or absence. For display use the Telegram labels for pending and expired, and `meeting_applied` for applied.
+
+### Existing meetings
+
+Read a fresh `calendars.async_agenda(..., refresh=True)` and verify `status == "ok"`. Let the user select one exact source, including the account and calendar. Never use the combined event's title or iCalendar UID as a target. Pass `event_id=source["id"]` to `async_select`. For a non-recurring event use `scope="single"`. For one explicitly selected occurrence use `scope="instance"` and supply the original occurrence identifier.
+
+```python
+target = await meetings.async_select(
+    hass, user_id, via, scope="instance", event_id=source["id"],
+    original=source["instance"] if google else source["recurrence_id"],
+)
+prepared = await meetings.async_prepare(
+    hass, user_id, target, action="reschedule",
+    notification="all" if google else "provider",
+    start=chosen_start, minutes=45, time_zone="Europe/Istanbul",
+)
+```
+
+For `cancel`, `accept`, `decline` or `tentative`, pass only the target, action and notification policy after the caller arguments. Only the organizer can move or cancel an event. Responses change the selected account's own decision. Existing recipients, title and location come from the verified event. No series creation, series-wide mutation, participant editing or implicit master fallback is available. Ambiguous times, missing identities, obscured private events and unsupported capabilities stop preparation.
+
+Create and move operations check all guests. Acceptance and tentative responses check the selected calendar. Declining or cancelling reserves no new time. Only an exact occurrence with matching old bounds can be excluded from owner availability or identified Yandex busy records. Google guest free/busy intervals lack event IDs. An overlapping block there remains busy even if it may belong to this meeting.
+
+## Provider and recovery limits
+
+The handler refreshes identity, roles, event revision, participants and availability, then checks the live private reservation immediately before sending. Google uses a [stable insert ID](https://developers.google.com/workspace/calendar/api/v3/reference/events/insert), [If-Match](https://developers.google.com/workspace/calendar/api/guides/version-resources) on edits and deletion, and the exact instance ID. A rejected precondition cannot apply the old revision. Yandex uses [Calendar events](https://yandex.ru/dev/yandex-360/calendar/ru/api/events/post-event), local original start for one occurrence and [participants/me](https://yandex.ru/dev/yandex-360/calendar/ru/api/participants/patch-my-participation) for responses. No Yandex atomic revision precondition is assumed. Concurrent provider changes after the last read remain possible.
+
+Secretary checks the saved event and participant set or verifies deletion. Confirmation concerns provider state. Email delivery is unverified. The private review store contains contact queries, selected addresses and verification digests until resolution. A separate private per-connection HA Store retains up to 100 acknowledged request IDs with snapshot digests and event IDs for readback, including a rejection marker for Google precondition failures. Account removal erases those receipts. Protect HA storage, backups and Telegram history.
+
+A lost Google insert reply can be checked by deterministic ID. Without authoritative evidence, a lost Yandex creation reply or other ambiguous change can remain unresolved indefinitely. No automatic retry or resend is available. Verify uncertain outcomes directly before disconnecting or changing the approval chat.
+
+## Validation
+
+Run `python3 -m unittest discover -s tests` without provider access. Repeat under Core with integration dependencies for the sign-in and CardDAV cases. For controlled acceptance, use only isolated accounts and synthetic recipients. Confirm one invitation, one moved occurrence with its siblings unchanged, one cancellation, a self-only response and actual notification counts per provider. Reject another request and change availability, roles and participants during review. Verify zero sends in those cases. Interrupt a response and check recovery across restart. Live provider behavior remains unverified.

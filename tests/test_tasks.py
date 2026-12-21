@@ -15,6 +15,7 @@ from custom_components.secretary import (
     async_remove_entry,
     async_setup_entry,
     async_unload_entry,
+    meetings,
     task_data,
     tasks,
     telegram,
@@ -122,6 +123,7 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
             task_data, "store",
             side_effect=lambda hass, e: self.stores.setdefault(e.entry_id, MemoryStore()),
         ))
+        self.enterContext(patch.object(meetings, "receipt_store", return_value=MemoryStore()))
         self.book = MemoryStore()
         self.enterContext(patch.object(telegram, "_store", return_value=self.book))
         self.enterContext(patch.object(telegram, "_schedule_expiry", return_value=lambda: None))

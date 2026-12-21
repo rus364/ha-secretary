@@ -11,6 +11,7 @@ from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from . import accounts, calendar_api
+from .bounded import read_json
 from .calendar_api import CalendarInfo, CalendarRef
 from .planner import Problem, address, free, instant, local, merge, window
 
@@ -71,12 +72,12 @@ async def _http(hass, access, url, params, body, on_denied=None):
             ) as response:
                 status = response.status
                 if status == 200:
-                    return await response.json()
+                    return await read_json(response)
                 if status in (401, 403, 404):
                     # Keep the denial even if decoding or the outer timeout interrupts us.
                     failure = "denied"
                     if status == 403 and access.provider == "google":
-                        errors = (await response.json())["error"]["errors"]
+                        errors = (await read_json(response))["error"]["errors"]
                         if isinstance(errors, list) and errors and all(
                             isinstance(e, dict)
                             and e.get("reason") in calendar_api.RATE_LIMIT_REASONS
@@ -337,7 +338,7 @@ async def async_calendar(hass, user_id: str, ref: CalendarRef) -> CalendarInfo:
 
 async def _read(
     hass, user_id, refs, start, end, *, managed=False, refresh=False, people=(),
-    minutes=None, hours=None,
+    minutes=None, hours=None, replacing=None,
 ):
     tz = ZoneInfo(hass.config.time_zone)
     start, end = window({"start": instant(start), "end": instant(end)}, start)
@@ -372,7 +373,10 @@ async def _read(
             reader = _Reader(hass, ref.account, ref.calendar, "free_busy", user_id)
             readers.append(reader)
             busy.extend(
-                await reader.run(calendar_api.busy, address(person.email), start, end)
+                await reader.run(
+                    calendar_api.busy, address(person.email), start, end,
+                    replacing if replacing and replacing.ref == ref else None,
+                )
             )
         if not managed:
             await accounts.active_user(hass, user_id)
@@ -393,6 +397,10 @@ async def _read(
     busy.extend(
         (local(row["start"], tz), local(row["end"], tz))
         for row in events if not row["declined"] and not row["transparent"]
+        and (not replacing or replacing != calendar_api.Occurrence(
+            CalendarRef(row["account"], row["calendar"]), row["id"], row["instance"],
+            instant(local(row["start"], tz)), instant(local(row["end"], tz)),
+        ))
     )
     slots = free(start, end, busy, minutes, hours)
     return Result("ok", checked, slots=tuple((a, b) for a, b in slots))
@@ -404,12 +412,12 @@ async def async_agenda(hass, user_id, refs, start, end, *, refresh=False) -> Res
 
 
 async def async_common_slots(
-    hass, user_id, refs, people, start, end, minutes, *, hours=None,
+    hass, user_id, refs, people, start, end, minutes, *, hours=None, replacing=None,
 ) -> Result:
     """Refresh owner calendars and query each authorized person without event reads."""
     if type(minutes) is not int or not 1 <= minutes <= 1440:
         raise Problem("bad_interval")
     return await _read(
         hass, user_id, refs, start, end, refresh=True, people=tuple(people),
-        minutes=minutes, hours=hours,
+        minutes=minutes, hours=hours, replacing=replacing,
     )

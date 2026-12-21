@@ -274,6 +274,17 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         flow._abort_if_unique_id_configured = Mock()
         contacts = await flow.async_step_device({})
         self.assertEqual(contacts["step_id"], "contacts")
+        with patch("custom_components.secretary.sign_in.async_get_clientsession", return_value=session):
+            for error in ("contact_server", "invalid_app_password"):
+                with patch(
+                    "custom_components.secretary.sign_in.verify_contacts",
+                    side_effect=Problem(error),
+                ):
+                    failed = await flow.async_step_contacts({
+                        "app_password": "a" * 16, "generated": True,
+                    })
+                    self.assertEqual(failed["errors"]["base"], error)
+                    self.assertNotIn("contacts_password", flow._data)
         review = await flow.async_step_contacts({})
         self.assertEqual(
             review["description_placeholders"],

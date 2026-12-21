@@ -11,6 +11,7 @@ from typing import Any
 from uuid import uuid4
 
 from .planner import Problem, address
+from .providers import digest
 from .settings import PROVIDERS, Settings, _identifier
 
 MAX_PENDING = 20
@@ -60,6 +61,20 @@ def _time_key(value: str) -> str | tuple[datetime, str]:
 
 
 @dataclass(frozen=True, kw_only=True)
+class Meeting:
+    """Calendar-only review details. Lookup proofs never select a write target."""
+
+    scope: str
+    original: str
+    notification: str
+    organizer: str
+    responding_as: str = ""
+    previous_start: str = ""
+    previous_end: str = ""
+    proofs: tuple[tuple[str, str, str, str], ...] = ()
+
+
+@dataclass(frozen=True, kw_only=True)
 class Proposal(ProfileScope):
     """The complete, immutable write. All identifiers must be non-secret."""
 
@@ -78,6 +93,7 @@ class Proposal(ProfileScope):
     list_title: str = ""
     scheduled: str = ""
     deadline: str = ""
+    meeting: Meeting | None = None
 
     def __post_init__(self) -> None:
         required = (
@@ -126,6 +142,10 @@ class Proposal(ProfileScope):
                 values[key] = ""
         for key in ("attendees", "conflicts"):
             values[key] = tuple(values[key])
+        if values.get("meeting") is not None:
+            details = dict(values["meeting"])
+            details["proofs"] = tuple(tuple(row) for row in details["proofs"])
+            values["meeting"] = Meeting(**details)
         return cls(**values)
 
     def _attendee_key(self) -> set[str]:
@@ -154,7 +174,10 @@ class Proposal(ProfileScope):
             ):
                 return False
             candidate = replace(
-                self, start=other.start, end=other.end, attendees=other.attendees
+                self, start=other.start, end=other.end, attendees=other.attendees,
+                # The resource already includes the exact occurrence. A different
+                # contact lookup or earlier event snapshot cannot permit a resend.
+                meeting=other.meeting,
             )
         elif self.feature == "tasks":
             candidate = replace(self, list_title=other.list_title)
@@ -172,7 +195,7 @@ class Proposal(ProfileScope):
         if self.feature != "tasks" and (self.list_title or self.scheduled or self.deadline):
             return False
         if self.feature != "calendars" and (
-            self.attendees or self.start or self.end or self.time_zone
+            self.attendees or self.start or self.end or self.time_zone or self.meeting is not None
         ):
             return False
         return True
@@ -187,6 +210,13 @@ class Proposal(ProfileScope):
         )
 
     def permitted(self, settings: Settings, proposer: str, owner: str) -> bool:
+        if self.meeting:
+            if not self.readable(settings, proposer):
+                return False
+            if any(row[1] != "email" for row in self.meeting.proofs) and not all(
+                settings.can_read(self.account, user, "contacts") for user in (owner, proposer)
+            ):
+                return False
         return self.valid_fields() and self.readable(settings, owner) and settings.can_propose(
             self.account, proposer, self.feature, calendar=self.calendar
         )
@@ -225,6 +255,7 @@ class Decision(ProfileScope):
     action: str
     status: str
     when: int
+    meeting_key: str = ""
 
 
 @dataclass
@@ -287,6 +318,7 @@ class Book:
                 action=p.action,
                 status=status,
                 when=now,
+                meeting_key=digest(request.id + request.proposer) if p.meeting else "",
             ),
         )
         del self.history[MAX_HISTORY:]

@@ -19,6 +19,7 @@ from .approvals import (
     Request,
 )
 from .planner import Problem
+from .providers import digest
 from .telegram_ui import COMMAND, DECIDE, PAGE, PREFIX, VIEW
 
 if TYPE_CHECKING:
@@ -60,11 +61,58 @@ class Reviews:
         self._page: Page | None = None
         self._lock = asyncio.Lock()
         self._executing: Request | None = None
+        self._execution = None
 
     @property
     def executing(self) -> Request | None:
         """Expose the current reservation only while the selected chat is live."""
         return self._executing if self._channel.live() else None
+
+    async def claim_execution(self, key, proposal, execute):
+        """Consume the current registration's write permission after adapter I/O."""
+        request = self.executing
+        users = await self._channel.users()
+        handler = self._handler(request) if request else None
+        if (
+            not request or request is not self.executing or not self._execution
+            or self._execution[0] is not asyncio.current_task()
+            or self._execution[1] is not handler or not handler or handler.execute != execute
+            or self._book.pending.get(key) is not request or request.id != key
+            or request.proposer != self._execution[2] or request.proposal != proposal
+            or proposal != self._execution[3] or not request.uncertain
+            or request.expires <= _now() or not self._allowed(request, users)
+        ):
+            raise Problem("no_access")
+        self._execution = None
+
+    async def meeting_status(self, account, calendar, proposer, key):
+        """Return only the authenticated proposer's decision on this connection."""
+        async with self._lock:
+            users = await self._channel.users()
+            if (
+                self._owner not in users or proposer not in users
+                or not self._settings.can_read(account, proposer, "calendars", calendar=calendar)
+                or not self._settings.can_read(account, self._owner, "calendars", calendar=calendar)
+                or not self._settings.can_propose(account, proposer, "calendars", calendar=calendar)
+            ):
+                raise Problem("no_access")
+            if request := self._book.pending.get(key):
+                p = request.proposal
+                if (
+                    p.meeting and request.proposer == proposer and p.account == account
+                    and p.calendar == calendar and p.matches(self._settings)
+                ):
+                    if request.uncertain:
+                        return "uncertain"
+                    return "expired" if request.expires <= _now() else "pending"
+            for decision in self._book.history:
+                if (
+                    decision.meeting_key == digest(key + proposer)
+                    and decision.account == account and decision.calendar == calendar
+                    and decision.matches(self._settings)
+                ):
+                    return decision.status
+            raise Problem("no_access")
 
     async def close(self) -> None:
         self._channel.closed = True
@@ -252,7 +300,10 @@ class Reviews:
             await self._channel.send(menu.back(menu.label("too_long")))
             return
         verbs = (
-            ("check",) if request.uncertain else ("approve", "reject", "edit", "defer")
+            ("check",) if request.uncertain
+            else ("approve", "reject", "defer")
+            if request.proposal.meeting and request.proposal.action != "create"
+            else ("approve", "reject", "edit", "defer")
         )
         buttons = {DECIDE + secrets.token_urlsafe(18): verb for verb in verbs}
         screen.rows[:0] = [
@@ -461,12 +512,14 @@ class Reviews:
             return
         # Let adapters recheck the authenticated requester after provider I/O.
         self._executing = request
+        self._execution = (asyncio.current_task(), handler, request.proposer, request.proposal)
         try:
             result = await handler.execute(request.id, request.proposal)
         except Exception:
             result = Outcome.UNKNOWN
         finally:
             self._executing = None
+            self._execution = None
         await self._result(request, result)
 
     async def _reconcile(self, request: Request) -> None:
@@ -485,7 +538,7 @@ class Reviews:
             self._book.finish(request, "applied", _now())
             self._discard_retries(request.proposal)
             await self._channel.save(self._book)
-            await self._pending("applied")
+            await self._pending("meeting_applied" if request.proposal.meeting else "applied")
         elif checked_users is not None and result is Outcome.NOT_APPLIED:
             if self._allowed(request, checked_users):
                 request.uncertain = False

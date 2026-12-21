@@ -4,10 +4,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from . import meetings, tasks
 from .accounts import Connection, remove
 from .planner import DOMAIN
 from .settings import Settings
-from .tasks import setup_provider, setup_service
 
 _TODO = f"{DOMAIN}.todo"
 TODO_STOP = f"{DOMAIN}.todo_stop"
@@ -28,6 +28,18 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     return True
 
 
+def setup_service(hass, service):
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        if (
+            entry.data.get("service_id") == service.entry_id
+            and isinstance(getattr(entry, "runtime_data", None), Connection)
+            and "operations" in entry.data
+            and entry.state.value in ("loaded", "setup_in_progress")
+        ):
+            tasks.setup_provider(hass, entry, service=service)
+            meetings.setup_provider(hass, entry, service=service)
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Load one service policy or an independent, lazy provider session."""
     if getattr(entry, "unique_id", DOMAIN) != DOMAIN:
@@ -40,7 +52,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 async_dispatcher_send(hass, CALENDAR_RESET, entry.data["profile"], calendar)
 
         entry.runtime_data.on_calendar_reset = invalidate
-        setup_provider(hass, entry)
+        tasks.setup_provider(hass, entry)
+        meetings.setup_provider(hass, entry)
         return True
 
     # A failed rollback must be drained before forwarding another snapshot.
@@ -138,6 +151,7 @@ async def _async_stop_service(hass: HomeAssistant, entry: ConfigEntry) -> None:
             getattr(child, "runtime_data", None), Connection
         ):
             child.runtime_data.detach_tasks()
+            child.runtime_data.detach_meetings()
             child.runtime_data.reset_calendars()
 
 
@@ -145,8 +159,9 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Drain only the work owned by this entry."""
     runtime = getattr(entry, "runtime_data", None)
     if isinstance(runtime, Connection):
-        async with runtime.task_lock, runtime.lock:
+        async with runtime.task_lock, runtime.meeting_lock, runtime.lock:
             runtime.detach_tasks()
+            runtime.detach_meetings()
             runtime.reset_calendars()
     elif isinstance(runtime, Settings):
         if not await _async_unload_platforms(hass, entry):
@@ -166,3 +181,4 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
         from .task_data import store
 
         await store(hass, entry).async_remove()
+        await meetings.receipt_store(hass, entry).async_remove()

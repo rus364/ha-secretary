@@ -1,6 +1,7 @@
 """Offline transport, account authorization, agenda and availability tests."""
 
 import asyncio
+import json
 import unittest
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
@@ -150,11 +151,15 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
             response = response()
         if isinstance(response, Exception):
             raise response
-        if isinstance(response, SimpleNamespace):
-            yield response
-            return
-        status = response if isinstance(response, int) else 200
-        yield SimpleNamespace(status=status, json=AsyncMock(return_value=response))
+        if not isinstance(response, SimpleNamespace):
+            status = response if isinstance(response, int) else 200
+            response = SimpleNamespace(status=status, json=AsyncMock(return_value=response))
+
+        async def chunks(size):
+            yield json.dumps(await response.json()).encode()
+
+        response.content = SimpleNamespace(iter_chunked=chunks)
+        yield response
 
     def agenda(self, *refs, refresh=False):
         return async_agenda(
@@ -745,6 +750,25 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.agenda(other)).status, "denied")
         self.assertEqual((await self.agenda()).events[0]["title"], "Restored")
         self.assertFalse(runtime.calendar_roles[other.calendar].readable)
+
+    async def test_restricted_writer_downgrade_discards_private_data(self):
+        role = "writerWithoutPrivateAccess"
+        self.responses.extend([
+            {"accessRole": "writer", "items": [event(visibility="private")],
+             "nextSyncToken": "old"},
+            listing(role), {"accessRole": role, "items": []},
+            {"accessRole": role, "items": [], "nextSyncToken": "new"},
+        ])
+        self.assertEqual((await self.agenda()).events[0]["title"], "Review")
+        runtime = self.entries["blue"].runtime_data
+        runtime.on_calendar_reset = Mock()
+        info = await async_calendar(self.hass, self.user.id, BLUE)
+        self.assertEqual((info.relation, info.can_create, info.can_edit), (role, True, True))
+        runtime.on_calendar_reset.assert_called_once_with(BLUE.calendar)
+        self.assertFalse(runtime.calendar_cache)
+        self.assertEqual((await self.agenda()).events, ())
+        self.assertNotIn("syncToken", self.calls[-1][3]["params"])
+        self.assertEqual((await self.agenda(refresh=True)).status, "ok")
 
     async def test_google_empty_range_downgrade_discards_more_privileged_projection(self):
         self.responses.extend([

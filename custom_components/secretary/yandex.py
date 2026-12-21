@@ -1,5 +1,6 @@
 """CardDAV app password and mail OAuth. TLS only, fixed service endpoints."""
 
+import asyncio
 import email
 import imaplib
 import re
@@ -7,106 +8,153 @@ import smtplib
 import ssl
 from email.message import EmailMessage
 from email.policy import default
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 from xml.sax.saxutils import escape
 
 from aiohttp import BasicAuth, ClientTimeout
 from defusedxml.ElementTree import fromstring
 
+from .bounded import read_bytes
 from .planner import Problem, address
 
 DAV = "https://carddav.yandex.ru/"
 
 
 def safe_path(base, href):
-    target = urljoin(base, href)
-    if not target.startswith(DAV):
+    if not href or not href.isprintable() or "\\" in href:
+        raise Problem("contact_server")
+    try:
+        target = urljoin(base, href)
+        parts = urlsplit(target)
+    except ValueError:
+        raise Problem("contact_server") from None
+    if (
+        parts.scheme != "https" or parts.netloc != "carddav.yandex.ru"
+        or parts.fragment or parts.query
+    ):
         raise Problem("contact_server")
     return target
 
 
-async def verify_contacts(session, user, password):
-    """Only retain an app password after checking the authenticated principal."""
+async def _dav(session, user, password, method, url, body, depth="0"):
     try:
         async with session.request(
-            "PROPFIND",
-            DAV,
-            data=b'<propfind xmlns="DAV:"><prop><current-user-principal/></prop></propfind>',
-            headers={"Depth": "0", "Content-Type": "application/xml; charset=utf-8"},
-            auth=BasicAuth(user, password, encoding="utf-8"),
-            allow_redirects=False,
-            timeout=ClientTimeout(total=15),
-        ) as response:
-            if response.status == 207:
-                root = fromstring(await response.read())
-                if root.findtext(".//{DAV:}current-user-principal/{DAV:}href"):
-                    return
-    except Exception:
-        pass
-    raise Problem("invalid_app_password")
-
-
-async def contacts(session, user, password, query):
-    async def request(url, method, body, depth="0"):
-        async with session.request(
-            method,
-            url,
-            data=body.encode(),
+            method, safe_path(DAV, url), data=body.encode(),
             headers={"Depth": depth, "Content-Type": "application/xml; charset=utf-8"},
             auth=BasicAuth(user, password, encoding="utf-8"),
-            allow_redirects=False,
-            timeout=ClientTimeout(total=15),
+            allow_redirects=False, timeout=ClientTimeout(total=15),
         ) as response:
-            if response.status not in (200, 207):
+            if response.status == 401:
+                raise Problem("invalid_app_password")
+            if response.status != 207:
                 raise Problem("contact_server")
-            return fromstring(await response.read())
+            root = fromstring(await read_bytes(response), forbid_dtd=True)
+            if root.tag != "{DAV:}multistatus" or root.find(".//{DAV:}error") is not None:
+                raise Problem("contact_server")
+            for status in root.iter("{DAV:}status"):
+                if (status.text or "").split()[1:2] != ["200"]:
+                    raise Problem("contact_server")
+            return root
+    except Problem:
+        raise
+    except Exception:
+        raise Problem("contact_server") from None
 
-    async def discover(base, prop):
-        xml = await request(
-            base,
-            "PROPFIND",
-            f'<propfind xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav"><prop><{prop}/></prop></propfind>',
-        )
-        return safe_path(
-            base, xml.findtext(".//{*}" + prop.split(":")[-1] + "/{DAV:}href") or ""
-        )
 
-    principal = await discover(DAV, "current-user-principal")
-    home = await discover(principal, "c:addressbook-home-set")
-    xml = await request(
-        home,
-        "PROPFIND",
-        '<propfind xmlns="DAV:"><prop><resourcetype/></prop></propfind>',
-        "1",
+async def _discover(session, user, password, base, prop):
+    xml = await _dav(
+        session, user, password, "PROPFIND", base,
+        '<propfind xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav">'
+        f'<prop><{prop}/></prop></propfind>',
     )
-    found = []
-    for item in xml.findall("{DAV:}response"):
-        if item.find(".//{*}addressbook") is None:
+    links = xml.findall(".//{*}" + prop.split(":")[-1] + "/{DAV:}href")
+    if len(links) != 1:
+        raise Problem("contact_server")
+    return safe_path(base, links[0].text)
+
+
+async def verify_contacts(session, user, password):
+    """Only an authentication rejection is evidence of a bad password."""
+    await _discover(session, user, password, DAV, "current-user-principal")
+
+
+def _card(text):
+    """Unfold vCard lines. Preserve card boundaries and every address."""
+    lines = re.sub(r"\r?\n[ \t]", "", text or "").splitlines()
+    if not lines or lines[0].upper() != "BEGIN:VCARD" or lines[-1].upper() != "END:VCARD":
+        raise Problem("contact_server")
+    names, emails = [], []
+    for line in lines[1:-1]:
+        head, sep, value = line.partition(":")
+        field = head.partition(";")[0].split(".")[-1].upper()
+        if field in ("BEGIN", "END"):
+            raise Problem("contact_server")
+        if field not in ("FN", "NICKNAME", "EMAIL"):
             continue
-        url = safe_path(home, item.findtext("{DAV:}href"))
+        if not sep or "ENCODING=" in head.upper() or head.count('"') % 2:
+            raise Problem("contact_server")
+        parts = [""]
+        escaped = False
+        for char in value:
+            if escaped:
+                parts[-1] += "\n" if char in "nN" else char
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif field == "NICKNAME" and char == ",":
+                parts.append("")
+            else:
+                parts[-1] += char
+        if escaped:
+            raise Problem("contact_server")
+        (emails if field == "EMAIL" else names).extend(p.strip() for p in parts)
+    return names, emails
+
+
+async def contacts(session, user, password, query, *, authorize=None):
+    """Return one row per card. Contact URLs are used only as local identity evidence."""
+    async def check():
+        if authorize:
+            await authorize()
+
+    async with asyncio.timeout(35):
+        await check()
+        principal = await _discover(session, user, password, DAV, "current-user-principal")
+        await check()
+        home = await _discover(session, user, password, principal, "c:addressbook-home-set")
+        await check()
+        xml = await _dav(
+            session, user, password, "PROPFIND", home,
+            '<propfind xmlns="DAV:"><prop><resourcetype/></prop></propfind>', "1",
+        )
+        books = [
+            safe_path(home, item.findtext("{DAV:}href"))
+            for item in xml.findall("{DAV:}response")
+            if item.find(".//{urn:ietf:params:xml:ns:carddav}addressbook") is not None
+        ]
+        if not 1 <= len(books) <= 10:
+            raise Problem("contact_server")
         fields = "".join(
-            f'<c:prop-filter name="{field}"><c:text-match match-type="contains">{escape(query)}</c:text-match></c:prop-filter>'
-            for field in ("FN", "EMAIL")
+            f'<c:prop-filter name="{field}"><c:text-match match-type="contains">'
+            f'{escape(query)}</c:text-match></c:prop-filter>'
+            for field in ("FN", "NICKNAME", "EMAIL")
         )
-        book = await request(
-            url,
-            "REPORT",
-            f'<c:addressbook-query xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav"><prop><c:address-data/></prop><c:filter test="anyof">{fields}</c:filter></c:addressbook-query>',
-            "1",
-        )
-        for record in book.iter("{urn:ietf:params:xml:ns:carddav}address-data"):
-            card = re.sub(r"\r?\n[ \t]", "", record.text or "")
-            name = re.search(r"(?im)^FN(?:;[^:]*)?:(.+)$", card)
-            for value in re.findall(
-                r"(?im)^(?:item\d+\.)?EMAIL(?:;[^:]*)?:(.+)$", card
-            ):
-                found.append(
-                    {
-                        "name": name[1].strip() if name else value.strip(),
-                        "email": value.strip(),
-                    }
-                )
-    return found
+        found = []
+        for url in books:
+            await check()
+            book = await _dav(
+                session, user, password, "REPORT", url,
+                '<c:addressbook-query xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav">'
+                f'<prop><c:address-data/></prop><c:filter test="anyof">{fields}</c:filter>'
+                '</c:addressbook-query>', "1",
+            )
+            for item in book.findall("{DAV:}response"):
+                records = item.findall(".//{urn:ietf:params:xml:ns:carddav}address-data")
+                if len(records) != 1 or len(found) >= 100:
+                    raise Problem("contact_server")
+                key = safe_path(url, item.findtext("{DAV:}href"))
+                found.append((key, *_card(records[0].text)))
+        return found
 
 
 def _xoauth(user, token):

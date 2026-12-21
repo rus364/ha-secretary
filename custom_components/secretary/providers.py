@@ -46,6 +46,7 @@ OPERATIONS = {
         "calendars", GOOGLE + "calendar.events", "calendar:events.write", True
     ),
     "contacts_read": Operation("contacts", GOOGLE + "contacts.readonly", CARD),
+    "directory_read": Operation("contacts", GOOGLE + "directory.readonly", None),
     "mail_read": Operation("mail", GOOGLE + "gmail.readonly", "mail:imap_ro"),
     "mail_send": Operation("mail", GOOGLE + "gmail.send", "mail:smtp", True),
     "tasks_read": Operation("tasks", GOOGLE + "tasks.readonly", None),
