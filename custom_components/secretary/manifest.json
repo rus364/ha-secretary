@@ -1,0 +1,20 @@
+{
+  "domain": "secretary",
+  "name": "Secretary",
+  "after_dependencies": [
+    "telegram_bot"
+  ],
+  "codeowners": [
+    "@rus364"
+  ],
+  "config_flow": true,
+  "dependencies": [
+    "application_credentials"
+  ],
+  "documentation": "https://github.com/rus364/ha-secretary",
+  "integration_type": "service",
+  "iot_class": "cloud_polling",
+  "requirements": [],
+  "version": "0.1.0",
+  "issue_tracker": "https://github.com/rus364/ha-secretary/issues"
+}

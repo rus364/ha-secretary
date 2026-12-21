@@ -1,0 +1,13 @@
+{
+  "tracker": {
+    "connections": {
+      "github": {
+        "url": "https://api.github.com"
+      }
+    },
+    "project": "rus364/5",
+    "provider": "github",
+    "recursive": false
+  },
+  "version": 2
+}
