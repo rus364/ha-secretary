@@ -136,7 +136,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             content="Discuss <b>budget</b> & costs\nApprove:/forged",
             revision="v1",
             title="Planning",
-            attendees=("guest@example.invalid",),
+            attendees=("guest@example.invalid", "other@example.invalid"),
             start="2026-06-09T09:00:00+00:00",
             end="2026-06-09T09:45:00+00:00",
             time_zone="Etc/UTC",
@@ -562,12 +562,14 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         await self.tap("Decide later")
         self.assertIn("Pending requests", self.text)
         self.assertIn(VIEW + key, self.buttons().values())
+        view = self.callback(VIEW + key)
         await self.emit(old)
-        await self.emit(self.callback(VIEW + key))
+        await self.emit(view)
         second = self.callback(self.buttons()["Approve"])
         await self.reload()
         await self.emit(second)
-        await self.open_request(key)
+        await self.emit(view)
+        self.assertNotEqual(self.buttons()["Approve"], second.data["data"])
         third = self.callback(self.buttons()["Approve"])
         await self.open_request(key)
         await self.emit(third)
@@ -1014,6 +1016,8 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             {"start": "2026-06-09T09:00:00.0000001Z"},
             {"end": "2026-06-09T09:45:01Z"},
             {"action": "delete"}, {"destination": "other"}, {"resource": "item"},
+            {"source": self.proposal.source.upper()}, {"title": "planning"},
+            {"provider": "yandex"}, {"attendees": self.proposal.attendees[:1]},
             {"identity": "google:" + uuid4().hex}, {"time_zone": "Europe/London"},
             {"content": self.proposal.content + " "},
         ):
@@ -1021,8 +1025,31 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
                 other = replace(self.proposal, **change)
                 self.assertFalse(self.proposal.same_write(other))
 
+    def test_calendar_retry_keeps_opaque_identifiers_and_other_features_exact(self):
+        guest, other = self.proposal.attendees
+        opaque = "Room@Local"
+        mixed = replace(self.proposal, attendees=(guest, opaque))
+        retry = replace(mixed, attendees=(opaque, guest.upper(), guest))
+        self.assertTrue(mixed.same_write(retry))
+        for value in (opaque.lower(), opaque + " ", other):
+            with self.subTest(value=value):
+                changed = replace(mixed, attendees=(value, guest))
+                self.assertFalse(mixed.same_write(changed))
+        for feature in ("mail", "tasks"):
+            proposal = replace(self.proposal, feature=feature)
+            for attendees in (
+                (other, guest), (guest.upper(), other), (guest, other, guest)
+            ):
+                with self.subTest(feature=feature, attendees=attendees):
+                    changed = replace(proposal, attendees=attendees)
+                    self.assertFalse(proposal.same_write(changed))
+
     async def test_equivalent_intervals_stay_blocked_after_reload_and_rebinding(self):
+        guest, other = self.proposal.attendees
         retries = (
+            replace(self.proposal, attendees=(other, guest)),
+            replace(self.proposal, attendees=(guest, other, guest)),
+            replace(self.proposal, attendees=(guest.upper(), other)),
             replace(self.proposal, start="2026-06-09T09:00:00.000+00:00"),
             replace(self.proposal, end="2026-06-09T09:45:00Z"),
             replace(
@@ -1053,7 +1080,53 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         await self.tap("Approve")
         self.assertEqual(self.execute.await_count, 2)
         self.execute.assert_awaited_with(new, later)
+        changed = replace(self.proposal, attendees=(other, "third@example.invalid"))
+        distinct = await self.propose(changed)
+        await self.tap("Approve")
+        self.assertEqual(self.execute.await_count, 3)
+        self.execute.assert_awaited_with(distinct, changed)
         self.assertIn(key, self.store.data["unresolved"])
+
+    async def test_reordered_retry_after_confirmed_absence_needs_exact_review(self):
+        self.execute.side_effect = TimeoutError
+        key = await self.propose()
+        await self.tap("Approve")
+        await self.reload(telegram=self.selection(self.first))
+        self.chat = self.other
+        self.check.return_value = Outcome.NOT_APPLIED
+        guest, other = self.proposal.attendees
+        retry = replace(self.proposal, attendees=(other, guest))
+        new = await self.propose(retry)
+        self.assertNotEqual(new, key)
+        self.check.assert_awaited_once_with(key, self.proposal)
+        self.assertFalse(self.store.data["unresolved"])
+        self.assertIn(json.dumps([other, guest]), self.text)
+        stale = self.callback(self.buttons()["Approve"])
+        self.assertEqual(await self.propose(), new)
+        await self.emit(stale)
+        self.assertIn(json.dumps([guest, other]), self.text)
+
+        # An equivalent attendee set cannot authorize a refreshed snapshot.
+        attendees = (other.upper(), guest, other)
+        revised = replace(retry, attendees=attendees)
+        self.refresh.side_effect = lambda p: revised
+        old = self.callback(self.buttons()["Approve"])
+        await self.emit(old)
+        await self.emit(old)
+        self.execute.assert_awaited_once_with(key, self.proposal)
+        self.assertIn(json.dumps(attendees), self.text)
+        saved = self.store.data["pending"][0]["proposal"]
+        self.assertEqual(saved["attendees"], list(attendees))
+        self.assertEqual(Proposal.load(saved), revised)
+
+        await self.reload()
+        await self.open_request(new)
+        self.assertIn(json.dumps(attendees), self.text)
+        self.execute.side_effect = self.write
+        await self.tap("Approve")
+        self.assertEqual(self.execute.await_count, 2)
+        self.execute.assert_awaited_with(new, revised)
+        self.assertEqual(self.writes[0][:2], (new, revised))
 
     async def test_equivalent_refresh_still_needs_exact_review(self):
         key = await self.propose()
@@ -1071,7 +1144,10 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.execute.side_effect = TimeoutError
         key = await self.propose()
         await self.tap("Approve")
-        retry = replace(self.proposal, start="2026-06-09T09:00:00Z")
+        retry = replace(
+            self.proposal, start="2026-06-09T09:00:00Z",
+            attendees=self.proposal.attendees[::-1],
+        )
         for detached in (False, True):
             if detached:
                 await self.reload(telegram=self.selection(self.first))
@@ -1101,8 +1177,10 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         key = await self.propose()
         await self.tap("Approve")
         retry = await self.propose(replace(self.proposal, start="2026-06-09T09:01Z"))
-        # An older release could already have saved both spellings.
-        self.store.data["pending"][1]["proposal"]["start"] = "2026-06-09T09:00Z"
+        # An older release could already have saved both representations.
+        saved = self.store.data["pending"][1]["proposal"]
+        saved["start"] = "2026-06-09T09:00Z"
+        saved["attendees"].reverse()
         await self.reload()
         await self.open_request(retry)
         await self.tap("Approve")
@@ -1268,7 +1346,9 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.chat = self.other
         await self.emit(self.callback(PREFIX + "pending"))
         self.assertNotIn(VIEW + key, self.buttons().values())
-        changed = replace(self.proposal, revision="v2")
+        changed = replace(
+            self.proposal, revision="v2", attendees=self.proposal.attendees[::-1]
+        )
         with self.assertRaisesRegex(Problem, "uncertain"):
             await self.propose(changed)
         self.check.assert_awaited_once_with(key, self.proposal)

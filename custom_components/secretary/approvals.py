@@ -10,6 +10,7 @@ import re
 from typing import Any
 from uuid import uuid4
 
+from .planner import Problem, address
 from .settings import PROVIDERS, Settings, _identifier
 
 MAX_PENDING = 20
@@ -121,6 +122,18 @@ class Proposal(ProfileScope):
             values[key] = tuple(values[key])
         return cls(**values)
 
+    def _attendee_key(self) -> set[str] | tuple[str, ...]:
+        """Compare attendee sets only for calendar retries."""
+        if self.feature != "calendars":
+            return self.attendees
+        attendees = set()
+        for value in self.attendees:
+            try:
+                attendees.add(address(value))
+            except Problem:
+                attendees.add(value)  # Keep opaque identifiers verbatim.
+        return attendees
+
     def same_write(self, other: Proposal) -> bool:
         """A new local name, connection or revision cannot undo a provider write."""
         # An older attempt with no identity proof must still block a possible retry.
@@ -129,12 +142,14 @@ class Proposal(ProfileScope):
         if (
             _time_key(self.start) != _time_key(other.start)
             or _time_key(self.end) != _time_key(other.end)
+            or self._attendee_key() != other._attendee_key()
         ):
             return False
         return replace(
             self,
             start=other.start,
             end=other.end,
+            attendees=other.attendees,
             account=other.account,
             binding=other.binding,
             identity=other.identity,
