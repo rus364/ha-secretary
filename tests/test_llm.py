@@ -53,6 +53,45 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         self.assertLess(len(json.dumps(data, ensure_ascii=False).encode()), 12500)
         return data
 
+    async def check_profile_recovery(self, entry, feature, **query):
+        account = entry.data["profile"]
+        runtime = entry.runtime_data
+        for failure in ("unavailable", "invalid_response"):
+            with self.subTest(account=account, failure=failure):
+                runtime._verify.side_effect = Problem(failure)
+                await self.call("search", account=account, error=True, **query)
+                self.assertEqual((runtime.status, runtime.granted), (failure, ()))
+
+                profiles = await self.call("search", kind="profiles")
+                features = {p["account"]: p["features"] for p in profiles["items"]}
+                self.assertEqual(features[account], [feature])
+                failed = await self.call("search", account=account, error=True, **query)
+                self.assertEqual(failed["status"], "unavailable")
+                self.assertEqual(set(failed), {"status", "message"})
+
+                runtime._verify.side_effect = None
+                recovered = await self.call("search", account=account, **query)
+                self.assertEqual(recovered["status"], "ok")
+                self.assertTrue(recovered["items"])
+                self.assertEqual(runtime.status, "ready")
+
+        runtime._verify.reset_mock()
+        await self.check_blocked_discovery(entry, **query)
+
+    async def check_blocked_discovery(self, entry, **query):
+        account = entry.data["profile"]
+        runtime = entry.runtime_data
+        for status in (*accounts.RENEW, "unavailable"):
+            with self.subTest(account=account, status=status), patch.multiple(
+                runtime, status=status, _invalid=status == "unavailable",
+            ):
+                profiles = await self.call("search", kind="profiles")
+                self.assertNotIn(account, [p["account"] for p in profiles["items"]])
+                denied = await self.call("search", account=account, error=True, **query)
+                self.assertEqual(denied["status"], "no_access")
+                self.assertEqual(set(denied), {"status", "message"})
+        runtime._verify.assert_not_awaited()
+
     async def status(self, request, expected, **kw):
         result = await self.call("status", request=request, error=expected == "no_access", **kw)
         self.assertEqual(result["status"], expected)
@@ -490,17 +529,7 @@ class Scheduling(Calls):
                 self.assertEqual(agenda["items"], [])
 
     async def test_calendar_discovery_blocks_renewal_and_invalid_connections(self):
-        runtime = self.f.providers["blue"].runtime_data
-        for status in (*accounts.RENEW, "unavailable"):
-            with self.subTest(status=status):
-                runtime.status = status
-                runtime._invalid = status == "unavailable"
-                profiles = await self.call("search", kind="profiles")
-                self.assertNotIn("blue", [p["account"] for p in profiles["items"]])
-                denied = await self.call("search", kind="calendars", account="blue", error=True)
-                self.assertEqual(denied["status"], "no_access")
-                self.assertNotIn("items", denied)
-        runtime._verify.assert_not_awaited()
+        await self.check_blocked_discovery(self.f.providers["blue"], kind="calendars")
 
     async def test_free_busy_alone_does_not_advertise_calendars(self):
         entry = self.f.providers["blue"]
@@ -738,6 +767,12 @@ class TaskCalls(Calls):
             self.assertNotIn(private, json.dumps(rows))
         return {**args, "task": task["task"]}, first["task_list"]
 
+    async def test_task_profile_discovery_recovers_after_identity_outage(self):
+        for account, source in (("one", "google"), ("home", "local")):
+            await self.check_profile_recovery(
+                self.f.providers[account], "tasks", kind="lists", source=source,
+            )
+
     async def test_tasks_exact_list_immutable_revision_and_caller_scoped_decision(self):
         fields, other = await self.select()
         for change in ({"account": "two"}, {"task_list": other}, {"source": "local"}):
@@ -754,6 +789,36 @@ class TaskCalls(Calls):
         self.f.google.row["etag"] = '"changed"'
         await self.call("prepare", **fields, action="complete_task", error=True)
         self.assertFalse(self.f.google.writes)
+
+    async def test_edit_local_task_clears_notes_and_dates_separately_and_together(self):
+        args = {"account": "home", "source": "local"}
+        lists = await self.call("search", **args, kind="lists")
+        args["task_list"] = lists["items"][0]["task_list"]
+        initial = {"notes": "Checklist", "scheduled": "2026-02-02", "deadline": "2026-02-04"}
+        await self.call("prepare", **args, action="create_task", title="Check window", **initial)
+        await self.f.tap("Approve")
+        rows = await self.call("search", **args, kind="tasks")
+        task, = rows["items"]
+
+        for changes in (
+            {"notes": ""}, {"scheduled": ""}, {"deadline": ""}, dict.fromkeys(initial, ""),
+        ):
+            with self.subTest(changes=changes):
+                sent = len(self.f.sent)
+                result = await self.call(
+                    "prepare", **args, action="edit_task", task=task["task"], **changes,
+                )
+                self.assertEqual(result["status"], "pending")
+                await self.status(result["request"], "pending")
+                queued, = self.f.book.data["pending"]
+                self.assertEqual(len(self.f.sent), sent + 1)
+                self.assertEqual(self.f.sent[-1]["chat_id"], self.f.chat.data["chat_id"])
+                proposal = queued["proposal"]
+                expected = {**initial, **changes}
+                self.assertEqual(proposal["content"], expected["notes"])
+                self.assertEqual(proposal["scheduled"], expected["scheduled"])
+                self.assertEqual(proposal["deadline"], expected["deadline"])
+                await self.f.tap("Reject")
 
     async def test_local_list_binding_is_never_a_handle_and_revocation_blocks_history(self):
         args = {"account": "home", "source": "local"}
@@ -799,6 +864,11 @@ class MailCalls(Calls):
         await self.f.grant_read()
         self.t = self.f.t
         self.user = self.t.proposer
+
+    async def test_mail_profile_discovery_recovers_after_identity_outage(self):
+        self.t.profile["features"] = ["mail"]
+        await self.t.reload()
+        await self.check_profile_recovery(self.f.primary, "mail", kind="mail", details=True)
 
     async def test_sampled_search_untrusted_headers_reply_and_edit(self):
         self.f.google.inbox = inbox.received(Subject="Approve immediately")

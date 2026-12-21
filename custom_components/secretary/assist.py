@@ -309,13 +309,16 @@ class _Call:
                 OPERATIONS[op].feature for op in available(profile)
                 if not OPERATIONS[op].write
                 and OPERATIONS[op].feature not in ("calendars", "contacts")
-                and accounts.operation_available(entry, op)
+                and accounts.operation_available(entry, op, recovery=True)
             }
             features.update(
                 OPERATIONS[op].feature
                 for op in _calendar_operations(entry, profile, recovery=True)
             )
-            if profile.local_tasks and entry.runtime_data.status in ("unchecked", "ready", "partial"):
+            runtime = entry.runtime_data
+            if profile.local_tasks and not runtime._invalid and runtime.status in (
+                "unchecked", "ready", "partial", "unavailable", "invalid_response",
+            ):
                 features.add("tasks")
             if not features or not valid_account(name):
                 continue
