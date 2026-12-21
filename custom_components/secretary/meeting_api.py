@@ -10,7 +10,6 @@ from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 from . import calendar_api as api
-from .bounded import read_json
 from .planner import Problem, address, instant, provider_datetime, ydate
 from .providers import digest
 
@@ -70,51 +69,6 @@ def endpoint(google, calendar, eid="", original="", suffix=""):
     return path + suffix, params
 
 
-async def request(session, provider, token, method, url, params, *, body=None, etag=None):
-    """Never follow redirects or release a provider error, email or URL."""
-    google = provider == "google"
-    headers = {"Authorization": ("Bearer " if google else "OAuth ") + token}
-    if etag is not None:
-        headers["If-Match"] = etag
-    expected = 204 if method == "DELETE" else 201 if not google and method == "POST" else 200
-    # aiohttp can internally retry an idempotent DELETE on a broken connection.
-    # Even a cancellation can notify people, so guard the actual transport call.
-    sent = False
-
-    async def once(req, handler):
-        nonlocal sent
-        if sent:
-            raise Problem("unavailable")
-        sent = True
-        return await handler(req)
-
-    options = {"middlewares": (once,)} if method == "DELETE" else {}
-    try:
-        async with session.request(
-            method, url, headers=headers, params=params, json=body,
-            allow_redirects=False, timeout=12, **options,
-        ) as response:
-            if response.status == 412:
-                raise Problem("stale")
-            if response.status in (401, 403):
-                raise Problem("denied")
-            if response.status in (404, 410):
-                raise Problem("missing_event")
-            if response.status == 429:
-                raise Problem("rate_limited")
-            if response.status != expected:
-                raise Problem("unavailable")
-            if expected == 204:
-                return None
-            row = await read_json(response)
-            api._complete(row)
-            return row
-    except Problem:
-        raise
-    except Exception:
-        raise Problem("unavailable") from None
-
-
 @dataclass(frozen=True, repr=False)
 class Event:
     event_id: str
@@ -144,8 +98,7 @@ def _google(row, role):
         or row.get("eventType", "default") != "default"
         or row.get("locked") or row.get("attendeesOmitted") or row.get("privateCopy")
         or row.get("recurrence") is not None
-        or (role == "writerWithoutPrivateAccess" and
-            row.get("visibility", "default") not in ("public", "default"))
+        or api.google_obscured(row, role)
     ):
         raise Problem("denied")
     etag = identifier(row.get("etag"))

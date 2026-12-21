@@ -228,6 +228,7 @@ class Outcome(Enum):
     APPLIED = "applied"
     NOT_APPLIED = "not_applied"
     UNKNOWN = "unknown"
+    NOT_DISPATCHED = "not_dispatched"
 
 
 @dataclass(frozen=True)
@@ -265,6 +266,7 @@ class Book:
     pending: dict[str, Request] = field(default_factory=dict)
     history: list[Decision] = field(default_factory=list)
     unresolved: dict[str, Proposal] = field(default_factory=dict)
+    meeting_callers: dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def load(cls, data: dict[str, Any]) -> Book:
@@ -276,6 +278,10 @@ class Book:
         book.unresolved = {
             key: Proposal.load(p) for key, p in data.get("unresolved", {}).items()
         }
+        book.meeting_callers = {
+            key: value for key, value in data.get("meeting_callers", {}).items()
+            if key in book.unresolved and book.unresolved[key].meeting
+        }
         return book
 
     def prune(self, settings: Settings | None) -> bool:
@@ -286,6 +292,8 @@ class Book:
                 continue
             if request.uncertain:
                 self.unresolved[key] = request.proposal
+                if request.proposal.meeting:
+                    self.meeting_callers[key] = digest(key + request.proposer)
             del self.pending[key]
             changed = True
         history = [
@@ -301,6 +309,7 @@ class Book:
             "pending": [asdict(r) for r in self.pending.values()],
             "history": [asdict(d) for d in self.history],
             "unresolved": {key: asdict(p) for key, p in self.unresolved.items()},
+            **({"meeting_callers": dict(self.meeting_callers)} if self.meeting_callers else {}),
         }
 
     def finish(self, request: Request, status: str, now: int) -> None:

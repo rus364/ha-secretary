@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 import json
+import re
 
 from . import accounts, calendar_api, calendars, meeting_api as api, people
 from .approvals import Handler, Meeting, Outcome, Proposal
@@ -186,9 +187,13 @@ async def async_prepare(
     await accounts.async_check_proposal(
         hass, via.account, "calendar_write", user_id, calendar=via.calendar
     )
-    adapter.current()
     async with _deadline():
-        before, verified = await adapter.snapshot(user_id, p)
+        info, verified = await adapter.verify_selection(user_id, p)
+    if reviews is not get_reviews(hass):
+        raise Problem("unavailable")
+    await reviews.check_meeting(user_id, p, adapter.execute)
+    async with _deadline():
+        before = await adapter.snapshot(user_id, p, info)
         result = await adapter.availability(user_id, p, before, verified)
         if result is not None and not result.slots:
             alternatives = await adapter.availability(
@@ -198,7 +203,7 @@ async def async_prepare(
     adapter.current()
     if reviews is not get_reviews(hass):
         raise Problem("unavailable")
-    return Preparation("pending", await reviews.propose(user_id, p))
+    return Preparation("pending", await reviews.propose(user_id, p, execute=adapter.execute))
 
 
 async def async_status(hass, user_id: str, via: CalendarRef, request_id: str) -> str:
@@ -255,51 +260,49 @@ class MeetingAdapter:
         return self.settings.telegram.owner_id
 
     async def calendar(self, user, via, *, create):
+        """None requests readback only. All mutation paths specify create or edit."""
         self.current()
         api.endpoint(self.google, via.calendar)
         info = await calendars.async_calendar(self.hass, user, via)
         self.current()
+        roles = calendar_api.GOOGLE_EVENT_ROLES if create is None else calendar_api.GOOGLE_WRITERS
         if (
-            info.id != via.calendar or not (info.can_create if create else info.can_edit)
-            or (self.google and info.relation not in calendar_api.GOOGLE_WRITERS)
+            info.id != via.calendar
+            or (self.google and info.relation not in roles)
             or (not self.google and info.relation not in ("OWNER", "SHARED"))
+            or (create is not None and not (info.can_create if create else info.can_edit))
         ):
             raise Problem("denied")
         return info
 
-    def _reader(self, user, via):
-        async def get(url, *, params, body=None):
-            self.current()
-            access = await accounts.async_read_access(
-                self.hass, self.name, "calendar_read", user, calendar=via.calendar
-            )
-            self.current()
-            verified = self.entry.data
+    async def read(self, user, via, eid, original, role, *, deleted=False):
+        self.current()
+        reader = calendars._Reader(
+            self.hass, self.name, via.calendar, "calendar_read", user, event_role=role
+        )
+
+        async def fetch(get, google):
+            if not deleted:
+                return await api.read_event(get, google, via, eid, original, role)
+            url, params = api.endpoint(google, via.calendar, eid, original)
             try:
-                result = await api.request(
-                    calendars._session(self.hass), access.provider, access.credential,
-                    "GET", url, params,
-                )
+                row = await get(url, params=params)
             except Problem as err:
-                if str(err) == "denied":
-                    self.runtime.invalidate_calendar(via.calendar)
+                if str(err) == "missing_event":
+                    return True
                 raise
-            await accounts.active_user(self.hass, user)
-            self.current()
-            if verified is not self.entry.data or "calendar_read" not in self.runtime.granted:
-                raise Problem("no_access")
-            return result
-        return get
+            return google and row.get("id") == eid and row.get("status") == "cancelled"
 
-    async def read(self, user, via, eid, original, role):
-        try:
-            return await api.read_event(
-                self._reader(user, via), self.google, via, eid, original, role
-            )
-        except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
-            raise Problem("partial") from None
+        result = await reader.run(fetch)
+        await accounts.active_user(self.hass, user)
+        reader.check()
+        self.current()
+        if "calendar_read" not in self.runtime.granted:
+            raise Problem("no_access")
+        return result
 
-    async def snapshot(self, user, p):
+    async def verify_selection(self, user, p):
+        """Verify this caller's source and contact proofs even for a matching retry."""
         self.current()
         if (
             p.feature != "calendars" or p.account != self.name or not p.meeting
@@ -309,6 +312,18 @@ class MeetingAdapter:
             raise Problem("invalid_meeting")
         via = CalendarRef(self.name, p.destination)
         info = await self.calendar(user, via, create=p.action == "create")
+        verified = []
+        if p.action == "create":
+            for proof in p.meeting.proofs:
+                verified.append(await people.verify(self.hass, user, via, p.binding, proof))
+        self.current()
+        if not {"calendar_read", "calendar_write"}.issubset(self.runtime.granted):
+            raise Problem("no_access")
+        return info, verified
+
+    async def snapshot(self, user, p, info):
+        self.current()
+        via = CalendarRef(self.name, p.destination)
         before = None
         if p.action != "create":
             before = await self.read(user, via, api.event_id(p), p.meeting.original, info.relation)
@@ -324,17 +339,9 @@ class MeetingAdapter:
         )
         if current != p:
             raise Problem("stale")
-        verified = []
-        if p.action == "create":
-            for proof in p.meeting.proofs:
-                verified.append(await people.verify(self.hass, user, via, p.binding, proof))
-        elif p.action == "reschedule":
-            # Existing attendees come from the fully read selected event.
-            verified = [calendars.VerifiedPerson(user, via, a) for a in before.attendees]
-        self.current()
         if "calendar_write" not in self.runtime.granted:
             raise Problem("no_access")
-        return before, verified
+        return before
 
     async def availability(self, user, p, before, verified, *, alternatives=False):
         if p.action in ("cancel", "decline"):
@@ -345,6 +352,9 @@ class MeetingAdapter:
         minutes = _duration(start, end)
         replacing = None
         if before:
+            if p.action == "reschedule":
+                # Existing attendees come from the fully read selected event.
+                verified = [calendars.VerifiedPerson(user, via, a) for a in before.attendees]
             replacing = Occurrence(
                 via, before.event_id, before.instance, instant(before.start), instant(before.end)
             )
@@ -363,7 +373,8 @@ class MeetingAdapter:
         return result
 
     async def _check(self, p):
-        before, verified = await self.snapshot(self.owner, p)
+        info, verified = await self.verify_selection(self.owner, p)
+        before = await self.snapshot(self.owner, p, info)
         result = await self.availability(self.owner, p, before, verified)
         if result is not None and not result.slots:
             raise Problem("meeting_conflict")
@@ -377,6 +388,7 @@ class MeetingAdapter:
         except (Problem, TimeoutError):
             return None
 
+    @asynccontextmanager
     async def _authorize(self, reviews, request, key, p, before):
         via = CalendarRef(self.name, p.destination)
         user = request.proposer
@@ -400,20 +412,28 @@ class MeetingAdapter:
         for _, source, _, _ in p.meeting.proofs:
             if source != "email":
                 required.add("directory_read" if source == "directory" else "contacts_read")
-        await reviews.claim_execution(key, p, self.execute)
-        self.current()
+        # Finish all calendar reads before taking the transport lock. Check the
+        # same projection and consume the private reservation inside that lock.
         projection = self.runtime.calendar_roles.get(via.calendar)
-        if (
-            reviews is not get_reviews(self.hass) or reviews.executing is not request
-            or data is not self.entry.data or self.runtime.status not in ("ready", "partial")
-            or not required.issubset(self.runtime.granted)
-            or not {"calendar_list", "calendar_read", "calendar_write"}.issubset(
-                permissions(data, None)
-            )
-            or (self.google and (not projection or projection.role != info.relation))
-        ):
-            raise Problem("no_access")
-        return data["token"]["access_token"]
+        async with self.runtime.calendar_lock:
+            await reviews.claim_execution(key, p, self.execute)
+            self.current()
+            calendars.check_cooldown(self.runtime)
+            if (
+                reviews is not get_reviews(self.hass) or reviews.executing is not request
+                or data is not self.entry.data or self.runtime.status not in ("ready", "partial")
+                or not required.issubset(self.runtime.granted)
+                or not {"calendar_list", "calendar_read", "calendar_write"}.issubset(
+                    permissions(data, None)
+                )
+                or self.runtime.calendar_settings is not self.settings
+                or (self.google and (
+                    not projection or projection.role != info.relation
+                    or projection is not self.runtime.calendar_roles.get(via.calendar)
+                ))
+            ):
+                raise Problem("no_access")
+            yield data["token"]["access_token"], info.relation
 
     async def _acknowledged(self, p, key, before, reply, role):
         """Validate the actual write response before retaining a recovery handle."""
@@ -463,7 +483,7 @@ class MeetingAdapter:
 
     async def _confirmed(self, p, eid):
         via = CalendarRef(self.name, p.destination)
-        info = await self.calendar(self.owner, via, create=p.action == "create")
+        info = await self.calendar(self.owner, via, create=None)
         if p.action != "cancel":
             event = await self.read(self.owner, via, eid, p.meeting.original, info.relation)
             return self._matches(p, event)
@@ -481,51 +501,80 @@ class MeetingAdapter:
             for event in agenda.events for row in event["sources"]
         ):
             return False
-        url, params = api.endpoint(self.google, via.calendar, eid, p.meeting.original)
-        try:
-            row = await self._reader(self.owner, via)(url, params=params)
-        except Problem as err:
-            return str(err) == "missing_event"
-        return self.google and row.get("id") == eid and row.get("status") == "cancelled"
+        return await self.read(
+            self.owner, via, eid, p.meeting.original, info.relation, deleted=True
+        )
 
     @staticmethod
     def _signature(p):
         return digest(json.dumps(asdict(p), sort_keys=True))
 
+    def _negative(self, p, receipt) -> bool:
+        # Only Google edits with If-Match have a definitive negative receipt.
+        # The review ID survives a revised snapshot, whose digest can differ.
+        return (
+            self.google and p.action in ("reschedule", "cancel", *api.RESPONSES)
+            and isinstance(receipt, list) and len(receipt) == 2 and receipt[1] is None
+            and isinstance(receipt[0], str) and re.fullmatch("[0-9a-f]{64}", receipt[0]) is not None
+        )
+
+    async def _save_receipts(self, receipts):
+        saved = dict(list(receipts.items())[-100:])
+        await receipt_store(self.hass, self.entry).async_save(saved)
+        if await receipt_store(self.hass, self.entry).async_load() != saved:
+            raise Problem("unavailable")
+
     async def execute(self, key, p):
         """Only the currently dispatching private approval can consume this write."""
         reviews = get_reviews(self.hass)
-        request = reviews.executing if reviews else None
-        if not request or request.id != key or not request.uncertain or request.proposal != p:
+        if not reviews:
             raise Problem("no_access")
+        request = reviews.execution_request(key, p, self.execute)
         async with self.runtime.meeting_lock, asyncio.timeout(60):
-            store = receipt_store(self.hass, self.entry)
-            receipts = await store.async_load() or {}
-            if key in receipts:
+            receipts = await receipt_store(self.hass, self.entry).async_load()
+            if receipts is None:
+                receipts = {}
+            if not isinstance(receipts, dict):
                 return Outcome.UNKNOWN
-            before = await self._check(p)
-            method, url, params, body = api.mutation(p, key, before)
-            token = await self._authorize(reviews, request, key, p, before)
-            role = self.runtime.calendar_roles[p.destination].role if self.google else None
+            if key in receipts:
+                if not self._negative(p, receipts[key]):
+                    return Outcome.UNKNOWN
+                # A fresh private decision reached execution. Remove the previous
+                # rejection durably before it could mask a lost second response.
+                del receipts[key]
+                await self._save_receipts(receipts)
+
+            dispatched = False
             try:
-                reply = await api.request(
-                    calendars._session(self.hass), p.provider, token, method, url, params,
-                    body=body, etag=before.etag if before else None,
-                )
-            except Problem as err:
-                if str(err) == "stale" and self.google and before:
-                    # A rejected If-Match guarantees this attempt changed nothing.
+                async with asyncio.timeout(55):
+                    before = await self._check(p)
+                    method, url, params, body = api.mutation(p, key, before)
+                    async with self._authorize(reviews, request, key, p, before) as (token, role):
+                        dispatched = True
+                        try:
+                            reply = await calendars._transport(
+                                self.hass, p.provider, token, url, params, body,
+                                event_method=method, etag=before.etag if before else None,
+                            )
+                            if method != "DELETE":
+                                calendar_api._complete(reply)
+                        finally:
+                            self.runtime.reset_calendars()
+            except (Problem, TimeoutError) as err:
+                if not dispatched:
+                    return Outcome.NOT_DISPATCHED
+                if str(err) == "rate_limited":
+                    calendars.rate_limited(self.runtime)
+                if str(err) == "precondition_failed":
                     receipts[key] = [self._signature(p), None]
-                    await store.async_save(dict(list(receipts.items())[-100:]))
-                raise
-            finally:
-                self.runtime.reset_calendars()
+                    await self._save_receipts(receipts)
+                return Outcome.UNKNOWN
             self.current()
             eid = await self._acknowledged(p, key, before, reply, role)
             # Store only authenticated acknowledgements. A missing or evicted
             # receipt never allows a second send.
             receipts[key] = [self._signature(p), eid]
-            await store.async_save(dict(list(receipts.items())[-100:]))
+            await self._save_receipts(receipts)
             if await self._confirmed(p, eid):
                 return Outcome.APPLIED
             return Outcome.UNKNOWN
@@ -545,13 +594,13 @@ class MeetingAdapter:
             self.current()
             data = await receipt_store(self.hass, self.entry).async_load() or {}
             receipt = data.get(key)
+            if self._negative(p, receipt):
+                await self.calendar(self.owner, CalendarRef(self.name, p.destination), create=None)
+                if "calendar_read" not in self.runtime.granted:
+                    return Outcome.UNKNOWN
+                return Outcome.NOT_APPLIED
             if receipt and receipt[0] == self._signature(p):
-                eid = receipt[1]
-                if eid is None:
-                    await self.calendar(
-                        self.owner, CalendarRef(self.name, p.destination), create=False
-                    )
-                    return Outcome.NOT_APPLIED
+                eid = api.identifier(receipt[1])
             elif self.google and p.action == "create":
                 eid = api.insert_id(key)
             else:

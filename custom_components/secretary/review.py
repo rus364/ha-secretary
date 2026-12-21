@@ -68,20 +68,26 @@ class Reviews:
         """Expose the current reservation only while the selected chat is live."""
         return self._executing if self._channel.live() else None
 
-    async def claim_execution(self, key, proposal, execute):
-        """Consume the current registration's write permission after adapter I/O."""
+    def execution_request(self, key, proposal, execute) -> Request:
+        """Only the original dispatch task can act on this reservation."""
         request = self.executing
-        users = await self._channel.users()
         handler = self._handler(request) if request else None
         if (
-            not request or request is not self.executing or not self._execution
+            not request or not self._execution
             or self._execution[0] is not asyncio.current_task()
             or self._execution[1] is not handler or not handler or handler.execute != execute
             or self._book.pending.get(key) is not request or request.id != key
             or request.proposer != self._execution[2] or request.proposal != proposal
             or proposal != self._execution[3] or not request.uncertain
-            or request.expires <= _now() or not self._allowed(request, users)
         ):
+            raise Problem("no_access")
+        return request
+
+    async def claim_execution(self, key, proposal, execute):
+        """Consume the current registration's write permission after adapter I/O."""
+        users = await self._channel.users()
+        request = self.execution_request(key, proposal, execute)
+        if request.expires <= _now() or not self._allowed(request, users):
             raise Problem("no_access")
         self._execution = None
 
@@ -215,18 +221,23 @@ class Reviews:
 
     async def _check_previous(self, handler: Handler, request: Request) -> None:
         """A binding change cannot turn an ambiguous attempt into a safe retry."""
-        if any(
-            r.uncertain and r.proposal.same_write(request.proposal)
-            for r in self._book.pending.values()
-        ):
-            # Active attempts belong to the owner's Check result flow.
-            raise Problem("uncertain")
+        for other in self._book.pending.values():
+            if not other.proposal.same_write(request.proposal):
+                continue
+            if request.proposal.meeting and other.proposer != request.proposer:
+                raise Problem("unavailable")
+            if other.uncertain:
+                # Active attempts belong to the owner's Check result flow.
+                raise Problem("uncertain")
         for key, prior in list(self._book.unresolved.items()):
             if not prior.same_write(request.proposal):
                 continue
+            private = request.proposal.meeting is not None and (
+                self._book.meeting_callers.get(key) != digest(key + request.proposer)
+            )
             if not prior.identity or not prior.binding:
                 # No evidence that the current adapter owns this legacy attempt.
-                raise Problem("uncertain")
+                raise Problem("unavailable" if private else "uncertain")
             # Never forward another connection's revision or conflict details.
             lookup = (
                 prior
@@ -238,30 +249,40 @@ class Reviews:
             if not self._allowed(request, users):
                 raise Problem("unavailable")
             if result is not Outcome.APPLIED and result is not Outcome.NOT_APPLIED:
-                raise Problem("uncertain")
+                raise Problem("unavailable" if private else "uncertain")
             del self._book.unresolved[key]
+            self._book.meeting_callers.pop(key, None)
             if result is Outcome.APPLIED:
                 self._discard_retries(prior)
             await self._channel.save(self._book)
             if not await self._can_proceed(request, handler):
                 raise Problem("unavailable")
             if result is Outcome.APPLIED:
-                raise Problem("applied")
+                raise Problem("unavailable" if private else "applied")
 
-    async def propose(self, proposer: str, proposal: Proposal) -> str:
+    async def _intake(self, proposer, proposal, execute):
+        if self._channel.closed:
+            raise Problem("unavailable")
+        await self._expire()
+        request = Request(proposer, proposal, _now() + LIFETIME)
+        if not self._allowed(request, await self._channel.users()):
+            raise Problem("no_access")
+        handler = self._handler(request)
+        if handler is None or (execute is not None and handler.execute != execute):
+            raise Problem("unavailable")
+        # A successful deletion or insert can invalidate the original selection.
+        await self._check_previous(handler, request)
+        return request, handler
+
+    async def check_meeting(self, proposer: str, proposal: Proposal, execute) -> None:
+        """Check before availability. Enqueue repeats intake under the same lock."""
+        async with self._lock:
+            await self._intake(proposer, proposal, execute)
+
+    async def propose(self, proposer: str, proposal: Proposal, *, execute=None) -> str:
         """Persist a proposal from a trusted HA caller. Never execute at intake."""
         async with self._lock:
-            if self._channel.closed:
-                raise Problem("unavailable")
-            await self._expire()
-            request = Request(proposer, proposal, _now() + LIFETIME)
-            if not self._allowed(request, await self._channel.users()):
-                raise Problem("no_access")
-            handler = self._handler(request)
-            if handler is None:
-                raise Problem("unavailable")
-            # A successful deletion can make refresh impossible. Check its ID first.
-            await self._check_previous(handler, request)
+            request, handler = await self._intake(proposer, proposal, execute)
             current = await self._refresh(handler, proposal)
             if current is None or not await self._can_proceed(request, handler):
                 raise Problem("unavailable")
@@ -520,7 +541,11 @@ class Reviews:
         finally:
             self._executing = None
             self._execution = None
-        await self._result(request, result)
+        if request.proposal.meeting and result is Outcome.NOT_DISPATCHED:
+            users = await self._channel.users()
+            await self._result(request, Outcome.NOT_APPLIED, checked_users=users)
+        else:
+            await self._result(request, result)
 
     async def _reconcile(self, request: Request) -> None:
         handler = self._handler(request)

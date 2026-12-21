@@ -197,6 +197,13 @@ def _bounds(item, google, tz):
     return start, end
 
 
+def google_obscured(item, role):
+    return (
+        role in ("reader", "writerWithoutPrivateAccess")
+        and item.get("visibility", "default") not in ("public", "default")
+    )
+
+
 def _event(item, google, ref, tz, role):
     """Map an expanded instance, retaining the provider's own identity and ACL."""
     eid = _id(item.get("id" if google else "event_id"))
@@ -224,10 +231,7 @@ def _event(item, google, ref, tz, role):
     title = item.get("summary") or ""
     if not isinstance(title, str):
         raise Problem("partial")
-    obscured = (
-        google and role == "writerWithoutPrivateAccess"
-        and visibility in ("private", "confidential")
-    )
+    obscured = google and google_obscured(item, role)
     return {
         "provider": "google" if google else "yandex",
         "account": ref.account,

@@ -57,26 +57,69 @@ def _session(hass):
     return async_get_clientsession(hass)
 
 
-async def _http(hass, access, url, params, body, on_denied=None):
-    scheme = "Bearer" if access.provider == "google" else "OAuth"
+def check_cooldown(runtime):
+    if time.monotonic() < runtime.retry_at:
+        raise Problem("rate_limited")
+
+
+def rate_limited(runtime):
+    if time.monotonic() >= runtime.retry_at:
+        runtime.retry_at = time.monotonic() + 60
+
+
+async def _http(hass, access, url, params, body, on_denied=None, *, event=False):
+    return await _transport(
+        hass, access.provider, access.credential, url, params, body,
+        on_denied=on_denied, event_method="GET" if event else None,
+    )
+
+
+async def _transport(
+    hass, provider, token, url, params, body, *, event_method=None, etag=None, on_denied=None,
+):
+    """Use one bounded, non-redirecting transport for calendar and event calls."""
+    google = provider == "google"
+    headers = {"Authorization": ("Bearer " if google else "OAuth ") + token}
+    if etag is not None:
+        headers["If-Match"] = etag
+    expected = 204 if event_method == "DELETE" else (
+        201 if event_method == "POST" and not google else 200
+    )
+    # aiohttp may retry DELETE on a broken connection. Even a cancellation
+    # can notify guests, so allow just one actual transport call.
+    sent = False
+
+    async def once(req, handler):
+        nonlocal sent
+        if sent:
+            raise Problem("unavailable")
+        sent = True
+        return await handler(req)
+
+    options = {"middlewares": (once,)} if event_method == "DELETE" else {}
     failure = "unavailable"
     try:
-        async with asyncio.timeout(20):
+        async with asyncio.timeout(12 if event_method else 20):
             async with _session(hass).request(
-                "GET" if body is None else "POST",
+                event_method or ("GET" if body is None else "POST"),
                 url,
-                headers={"Authorization": f"{scheme} {access.credential}"},
+                headers=headers,
                 params=params,
                 json=body,
                 allow_redirects=False,
+                **options,
             ) as response:
                 status = response.status
-                if status == 200:
-                    return await read_json(response)
-                if status in (401, 403, 404):
+                if status == expected:
+                    return None if expected == 204 else await read_json(response)
+                if event_method and status in (404, 410):
+                    failure = "missing_event"
+                elif status == 412 and google and etag is not None:
+                    failure = "precondition_failed"
+                elif status in (401, 403, 404):
                     # Keep the denial even if decoding or the outer timeout interrupts us.
                     failure = "denied"
-                    if status == 403 and access.provider == "google":
+                    if status == 403 and google:
                         errors = (await read_json(response))["error"]["errors"]
                         if isinstance(errors, list) and errors and all(
                             isinstance(e, dict)
@@ -115,7 +158,9 @@ class _Projection:
 class _Reader:
     """One operation on one binding. Recheck after awaits and before releasing data."""
 
-    def __init__(self, hass, name, calendar, operation, user_id, *, managed=False):
+    def __init__(
+        self, hass, name, calendar, operation, user_id, *, managed=False, event_role=None,
+    ):
         if (not managed and not user_id) or (
             not calendar and not (managed and operation == "calendar_list")
         ):
@@ -126,6 +171,7 @@ class _Reader:
         self.operation = operation
         self.user_id = user_id
         self.managed = managed
+        self.event_role = event_role
         service, self.entry = accounts.connection(hass, name)
         self.options = service.options
         self.settings = service.runtime_data
@@ -223,14 +269,27 @@ class _Reader:
         return access
 
     async def request(self, url, *, params=None, body=None):
-        if time.monotonic() < self.runtime.retry_at:
-            raise Problem("rate_limited")
+        check_cooldown(self.runtime)
         data = self.data
         access = await self.access()
         if data is not self.data and params and "syncToken" in params:
             # Token rotation discarded the base snapshot. Restart this range.
             raise Problem("reset_sync")
         self.requested = True
+        if self.event_role is not None:
+            # Events.get has no accessRole. Require the exact readable projection
+            # established by CalendarList, even after waiting for another reader.
+            if self.google and (
+                not self.projection or not self.projection.readable
+                or self.projection.role != self.event_role
+            ):
+                raise Problem("denied")
+            result = await _http(
+                self.hass, access, url, params, body, self.denied, event=True
+            )
+            self.check()
+            calendar_api._complete(result)
+            return result
         result = await _http(self.hass, access, url, params, body, self.denied)
         self.check()
         if self.google and self.operation == "calendar_read" and isinstance(result, dict):
@@ -256,8 +315,8 @@ class _Reader:
             except Problem as err:
                 if str(err) == "denied":
                     self.denied()
-                if str(err) == "rate_limited" and time.monotonic() >= self.runtime.retry_at:
-                    self.runtime.retry_at = time.monotonic() + 60
+                if str(err) == "rate_limited":
+                    rate_limited(self.runtime)
                 if str(err) in ("missing_time", "bad_interval"):
                     raise Problem("partial") from None
                 raise
