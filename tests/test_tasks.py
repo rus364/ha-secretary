@@ -65,7 +65,6 @@ class Google:
 
     def request(self, method, url, *, headers, params, json, allow_redirects, timeout):
         assert not allow_redirects and timeout > 0
-        assert headers["Authorization"].startswith("Bearer ")
         self.calls.append((method, url, params))
         if method == "GET":
             if url == LISTS:
@@ -118,8 +117,6 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
         self.owner, self.writer = user(), user()
         self.users = {u.id: u for u in (self.owner, self.writer)}
         self.sent = []
-        self.google = Google()
-        self.enterContext(patch.object(task_data, "_session", return_value=self.google))
         self.stores = {}
         self.enterContext(patch.object(
             task_data, "store",
@@ -144,6 +141,19 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
         self.add_profile("one")
         self.add_profile("two")
         self.add_profile("home", "yandex", local=True)
+        self.google = Google()
+        self.other_google = Google()
+        self.other_google.row["title"] = "Second account"
+        backends = {
+            "Bearer " + self.providers["one"].data["token"]["access_token"]: self.google,
+            "Bearer " + self.providers["two"].data["token"]["access_token"]: self.other_google,
+        }
+
+        def request(method, url, **kwargs):
+            backend = backends[kwargs["headers"]["Authorization"]]
+            return backend.request(method, url, **kwargs)
+
+        self.enterContext(patch.object(task_data, "_session", return_value=NS(request=request)))
         self.hass = NS(
             data={}, config=NS(language="en"),
             auth=NS(
@@ -165,6 +175,7 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
         for e in self.providers.values():
             await self.start(e)
         self.assertFalse(self.google.calls)
+        self.assertFalse(self.other_google.calls)
         self.hass.config_entries.async_forward_entry_setups.assert_not_awaited()
 
     def add_profile(self, name, provider="google", local=False):
@@ -266,6 +277,31 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.search(a, view="overdue", on="2026-02-05"), [hit])
         self.assertEqual((await self.search(a, view="done"))[0].title, "Closed")
         self.assertFalse(self.google.writes)
+
+    async def test_approved_edit_uses_selected_account_with_identical_ids(self):
+        _, one = await self.lists("one")
+        _, two = await self.lists("two")
+        self.assertEqual((one.label, one.list_id), (two.label, two.list_id))
+        first, = await self.search(one)
+        second, = await self.search(two)
+        self.assertEqual((first.task_id, first.revision), (second.task_id, second.revision))
+        self.assertEqual((first.title, second.title), ("Open", "Second account"))
+
+        await self.propose(
+            two, action="edit", task_id=second.task_id, revision=second.revision,
+            notes="Changed only here",
+        )
+        self.assertIn("Second account", self.sent[-1]["message"])
+        self.assertFalse(self.google.writes or self.other_google.writes)
+        await self.tap("Approve")
+        self.assertEqual(self.other_google.writes, [
+            ("PATCH", ITEM, {"notes": "Changed only here"}),
+        ])
+        self.assertFalse(self.google.writes)
+        self.assertEqual(await self.search(one), [first])
+        edited, = await self.search(two)
+        self.assertEqual(edited.notes_preview, "Changed only here")
+        self.assertFalse(self.book.data["pending"])
 
     async def test_reject_edit_clear_dates_complete_and_replay(self):
         _, target = await self.lists()
@@ -405,6 +441,61 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(new.list_id, target.list_id)
         self.assertEqual(await self.search(new), [])
 
+    @patch.object(tasks, "_LOCAL_TASK_LIMIT", 1)
+    async def test_local_capacity_checked_before_reservation_and_at_intake(self):
+        target, = await self.lists("home", "local")
+        first = await self.propose(target, action="create", title="Last slot")
+        blocked = await self.propose(target, action="create", title="No room")
+        await self.click(VIEW + first)
+        await self.tap("Approve")
+        store = self.stores[self.providers["home"].entry_id]
+        self.assertEqual(list(store.data["receipts"]), [first])
+
+        with patch.object(store, "async_save", wraps=store.async_save) as save:
+            await self.click(VIEW + blocked)
+            await self.tap("Approve")
+            pending, = self.book.data["pending"]
+            self.assertEqual(pending["id"], blocked)
+            self.assertFalse(pending["uncertain"])
+            await self.click(VIEW + blocked)
+            await self.tap("Reject")
+            self.assertFalse(self.book.data["pending"])
+
+            await self.restart()
+            with self.assertRaisesRegex(Problem, "unavailable"):
+                await self.propose(target, action="create", title="Still full")
+            self.assertFalse(self.book.data["pending"])
+            save.assert_not_awaited()
+
+        hit, = await self.search(target)
+        self.assertEqual(hit.title, "Last slot")
+        await self.propose(target, action="edit", task_id=hit.task_id,
+                           revision=hit.revision, title="Edited")
+        await self.tap("Approve")
+        edited, = await self.search(target)
+        self.assertEqual(edited.title, "Edited")
+        await self.propose(target, action="complete", task_id=edited.task_id,
+                           revision=edited.revision)
+        await self.tap("Approve")
+        done, = await self.search(target, view="done")
+        self.assertEqual(done.task_id, hit.task_id)
+        self.assertEqual(len(store.data["items"]), 1)
+
+    async def test_local_missing_receipt_stays_blocked_after_restart(self):
+        target, = await self.lists("home", "local")
+        key = await self.propose(target, action="create", title="Unconfirmed")
+        store = self.stores[self.providers["home"].entry_id]
+        store.drop = True
+        await self.tap("Approve")
+        store.drop = False
+        await self.restart()
+        await self.click(VIEW + key)
+        await self.tap("Check result")
+        self.assertTrue(self.book.data["pending"][0]["uncertain"])
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await self.propose(target, action="create", title="Unconfirmed")
+        self.assertEqual(await self.search(target), [])
+
     async def test_disable_enable_revoke_and_language(self):
         e = self.providers["one"]
         profile = self.service.options["accounts"]["one"]
@@ -472,13 +563,12 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
         }, {self.owner.id: "Reader"})
         self.assertIsNone(updated["task_reader"])
 
-    @unittest.skipUnless(find_spec("homeassistant"), "Requires Home Assistant Core")
-    async def test_read_only_dashboard_refresh_and_revocation(self):
-        from homeassistant.components.todo import TodoItemStatus, TodoListEntity
+    async def dashboard(self, *accounts):
         from custom_components.secretary import todo
 
         await self.stop(self.service)
-        self.service.options["accounts"]["one"]["task_reader"] = self.owner.id
+        for name in accounts:
+            self.service.options["accounts"][name]["task_reader"] = self.owner.id
         await self.start(self.service)
         entities = []
         with (
@@ -486,7 +576,43 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
             patch.object(todo, "async_track_time_interval", return_value=lambda: None),
         ):
             await todo.async_setup_entry(self.hass, self.service, entities.extend)
-            await timer.call_args.args[2]()
+        return entities, timer.call_args.args[2]
+
+    @unittest.skipUnless(find_spec("homeassistant"), "Requires Home Assistant Core")
+    async def test_dashboard_timeout_does_not_starve_later_lists_or_accounts(self):
+        from custom_components.secretary import todo
+
+        entities, refresh = await self.dashboard("one", "two")
+        adapter = self.providers["one"].runtime_data.tasks
+        read = adapter.items
+        attempts = []
+
+        async def slow_first(user, target):
+            attempts.append(target.list_id)
+            if target.list_id == "another":
+                await asyncio.sleep(0.1)
+            return await read(user, target)
+
+        with (
+            patch.object(todo, "_READ_TIMEOUT", 0.01),
+            patch.object(adapter, "items", slow_first),
+        ):
+            for title in ("Open", "Updated"):
+                self.google.row["title"] = title
+                await asyncio.gather(refresh(), refresh())
+                self.assertEqual(len(entities), 3)
+                self.assertEqual(
+                    {e.todo_items[-1].summary for e in entities if e.todo_items},
+                    {title, "Second account"},
+                )
+        self.assertEqual(attempts, ["another", "a/b?"] * 2)
+
+    @unittest.skipUnless(find_spec("homeassistant"), "Requires Home Assistant Core")
+    async def test_read_only_dashboard_refresh_and_revocation(self):
+        from homeassistant.components.todo import TodoItemStatus, TodoListEntity
+
+        entities, refresh = await self.dashboard("one")
+        await refresh()
         self.assertEqual(len(entities), 2)
         entity = entities[1]
         self.assertIsInstance(entity, TodoListEntity)

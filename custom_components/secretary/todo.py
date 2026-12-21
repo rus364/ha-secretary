@@ -13,6 +13,8 @@ from .providers import digest
 from .task_data import day
 from .tasks import _adapter
 
+_READ_TIMEOUT = 45
+
 
 def _item(task, label):
     description = task.notes
@@ -90,9 +92,12 @@ async def async_setup_entry(hass, entry, async_add_entities):
     running = False
     stopped = False
 
+    def active():
+        return not stopped and entry.options is options
+
     async def refresh(_now=None):
         nonlocal running
-        if running or stopped or entry.options is not options:
+        if running or not active():
             return
         running = True
         try:
@@ -105,31 +110,37 @@ async def async_setup_entry(hass, entry, async_add_entities):
                 if not reader or not reader.is_active or reader.system_generated:
                     continue
                 for source in ("local", "google"):
+                    if not active():
+                        return
                     try:
-                        async with asyncio.timeout(45):
-                            adapter = _adapter(hass, account, source, user)
-                            for target in await adapter.lists(user, source):
-                                try:
-                                    items = await adapter.items(user, target)
-                                except Problem:
-                                    continue
-                                if stopped or entry.options is not options:
-                                    return
-                                key = target.binding, target.source, target.list_id
-                                entity = entities.get(key)
-                                if entity is None:
-                                    entity = TaskEntity(target, refresh)
-                                    entity.publish(adapter, reader, target, items)
-                                    entities[key] = entity
-                                    async_add_entities([entity])
-                                else:
-                                    entity.publish(adapter, reader, target, items)
-                                    if getattr(entity, "hass", None):
-                                        entity.async_write_ha_state()
-                                missing.discard(key)
+                        adapter = _adapter(hass, account, source, user)
+                        async with asyncio.timeout(_READ_TIMEOUT):
+                            targets = await adapter.lists(user, source)
                     except (Problem, TimeoutError):
                         continue
-            if stopped or entry.options is not options:
+                    for target in targets:
+                        if not active():
+                            return
+                        try:
+                            async with asyncio.timeout(_READ_TIMEOUT):
+                                items = await adapter.items(user, target)
+                        except (Problem, TimeoutError):
+                            continue
+                        if not active():
+                            return
+                        key = target.binding, target.source, target.list_id
+                        entity = entities.get(key)
+                        if entity is None:
+                            entity = TaskEntity(target, refresh)
+                            entity.publish(adapter, reader, target, items)
+                            entities[key] = entity
+                            async_add_entities([entity])
+                        else:
+                            entity.publish(adapter, reader, target, items)
+                            if getattr(entity, "hass", None):
+                                entity.async_write_ha_state()
+                        missing.discard(key)
+            if not active():
                 return
             for key in missing:
                 entity = entities[key]

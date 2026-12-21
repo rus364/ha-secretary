@@ -17,6 +17,8 @@ from .settings import Settings
 from .task_data import Task, day, identifier
 from .telegram import get_reviews, register_handler
 
+_LOCAL_TASK_LIMIT = 10_000
+
 
 @dataclass(frozen=True, repr=False)
 class TaskList:
@@ -312,7 +314,7 @@ class TaskAdapter:
             raise Problem("stale_task")
         return Task.parse(row)
 
-    async def _snapshot(self, p):
+    async def _snapshot(self, p, *, data=None):
         if (
             p.feature != "tasks" or p.account != self.name or not p.matches(self.settings)
             or p.action not in ("create", "edit", "complete")
@@ -326,6 +328,13 @@ class TaskAdapter:
         if p.action == "create":
             if p.resource or p.revision != "new":
                 raise Problem("invalid_task")
+            if p.source == "local":
+                # Refresh before reservation. Execution supplies its locked store snapshot.
+                if data is None:
+                    data = await task_data.load(self.hass, self.entry)
+                    await self._active(self.owner)
+                if len(data["items"]) >= _LOCAL_TASK_LIMIT:
+                    raise Problem("unavailable")
         else:
             before = await self.item(
                 self.owner, p.source, target.list_id, identifier(p.resource)
@@ -384,10 +393,8 @@ class TaskAdapter:
             data = await task_data.load(self.hass, self.entry)
             if key in data["receipts"]:
                 return Outcome.UNKNOWN
-            current, before, after = await self._snapshot(p)
+            current, before, after = await self._snapshot(p, data=data)
             if current != p:
-                return Outcome.UNKNOWN
-            if p.source == "local" and len(data["items"]) >= 10000 and not before:
                 return Outcome.UNKNOWN
             token = await self._authorize_write(key, p)
             if p.source == "local":
