@@ -61,6 +61,7 @@ class Provider:
         self.guests = []
         self.original = ""
         self.on_read = None
+        self.on_write = None
 
     def use_primary_calendar(self):
         self.role = "owner"
@@ -176,6 +177,8 @@ class Provider:
             return 200, self.row
 
         self.writes.append((method, url, params, body, headers.get("If-Match")))
+        if self.on_write:
+            self.on_write()
         if isinstance(self.failure, tuple):
             return self.failure
         if self.failure == "race":
@@ -569,6 +572,92 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(Problem, "partial"):
             await self.prepare(self.blue)
         self.assertFalse(self.blue.writes)
+
+    async def test_untitled_review_preserves_empty_subject_through_restart_and_write(self):
+        self.blue.use_primary_calendar()
+        for backend, language, fallback, approve in (
+            (self.blue, "en", "Untitled event", "Approve"),
+            (self.green, "ru", "Событие без названия", "Подтвердить"),
+        ):
+            self.service.options = {**self.service.options, "language": language}
+            await self.restart()
+            for count, action in enumerate(("reschedule", "cancel", "accept")):
+                backend.existing(invited=action == "accept")
+                if action == "cancel":
+                    backend.row["summary"] = ""
+                else:
+                    del backend.row["summary"]
+                agenda = await calendars.async_agenda(
+                    self.hass, self.writer.id, [backend.ref], START, END, refresh=True
+                )
+                self.assertEqual(agenda.events[0]["title"], "")
+                result = await self.prepare(backend, action)
+                saved = self.book.data["pending"][0]["proposal"]
+                self.assertEqual(saved["title"], "")
+                self.assertIn(fallback, self.sent[-1]["message"])
+                self.assertEqual(len(backend.writes), count)
+                await self.restart()
+                await self.click(VIEW + result.request_id)
+                self.assertIn(fallback, self.sent[-1]["message"])
+                request = telegram.get_reviews(self.hass)._book.pending[result.request_id]
+                self.assertEqual(request.proposal, Proposal.load(saved))
+                renamed = replace(request.proposal, title=fallback)
+                self.assertFalse(request.proposal.same_write(renamed))
+                await self.tap(approve)
+                self.assertEqual(self.book.data["history"][0]["status"], "applied")
+                self.assertNotIn("summary", backend.writes[-1][3] or {})
+                if action != "cancel":
+                    self.assertNotIn("summary", backend.row)
+            self.assertEqual([w[0] for w in backend.writes], ["PATCH", "DELETE", "PATCH"])
+            self.assertEqual(backend.notifications, [GUEST] * 3)
+
+    async def test_display_fallback_is_never_a_matching_provider_title(self):
+        self.blue.existing()
+        del self.blue.row["summary"]
+        await self.prepare(self.blue, "cancel")
+        self.blue.row["summary"] = "Untitled event"
+        await self.tap("Approve")
+        self.assertFalse(self.blue.writes)
+
+        self.green.existing()
+        self.green.row["summary"] = ""
+        result = await self.prepare(self.green, "reschedule")
+
+        def rename():
+            self.green.row["summary"] = "Untitled event"
+
+        with patch.object(self.green, "on_write", rename):
+            await self.tap("Approve")
+        await self.tap("Check result")
+        self.assertEqual(await meetings.async_status(
+            self.hass, self.writer.id, self.green.ref, result.request_id
+        ), "uncertain")
+        self.assertNotIn("Untitled event", self.sent[-1]["message"])
+        del self.green.row["summary"]
+        await self.tap("Check result")
+        self.assertEqual(self.book.data["history"][0]["status"], "applied")
+        self.assertEqual(len(self.green.writes), 1)
+
+    async def test_reject_malformed_event_titles_and_blank_creation(self):
+        for backend in (self.blue, self.green):
+            backend.existing()
+            for value in (None, False, 0, [], {}):
+                backend.row["summary"] = value
+                with self.assertRaisesRegex(Problem, "invalid_meeting"):
+                    await self.select(backend)
+            target = await self.select(backend, new=True)
+            person = await people.async_resolve(
+                self.hass, self.writer.id, backend.ref, GUEST, source="email", confirmed_email=GUEST
+            )
+            for title in (None, "", "   ", False):
+                with self.assertRaisesRegex(Problem, "invalid_meeting"):
+                    await meetings.async_prepare(
+                        self.hass, self.writer.id, target, action="create",
+                        notification=backend.notify, title=title, location="Room",
+                        attendees=[person], start=START, minutes=60, time_zone="UTC",
+                    )
+            self.assertFalse(backend.writes)
+        self.assertFalse(self.sent)
 
     async def test_cross_zone_agenda_to_cancellation_in_both_languages(self):
         start = datetime(2026, 1, 15, 14, tzinfo=UTC)
@@ -1322,6 +1411,70 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         custom.execute.assert_not_awaited()
         self.assertEqual(self.blue.notifications, [GUEST])
 
+    async def test_language_change_during_write_keeps_receipt_for_fresh_readback(self):
+        for backend, action, method in (
+            (self.blue, "cancel", "DELETE"),
+            (self.green, "create", "POST"),
+            (self.blue, "reschedule", "PATCH"),
+            (self.green, "accept", "PATCH"),
+        ):
+            if action != "create":
+                backend.existing(invited=action == "accept")
+            result = await self.prepare(backend, action)
+            entry = self.providers[backend.ref.account]
+            adapter = entry.runtime_data.meetings
+            approval = self.decision(self.service.runtime_data.message("approve", "en"))
+            count = len(backend.writes)
+
+            def change_language():
+                language = "en" if self.service.options.get("language") == "ru" else "ru"
+                self.service.options = {**self.service.options, "language": language}
+
+            with patch.object(backend, "on_write", change_language):
+                await self.click(*approval)
+            self.assertEqual(backend.calls[-1][0], method)  # No read through the stale adapter.
+            pending, = self.book.data["pending"]
+            self.assertTrue(pending["uncertain"])
+            self.assertEqual(self.receipts[entry.entry_id].data[result.request_id], [
+                adapter._signature(Proposal.load(pending["proposal"])), backend.key,
+            ])
+
+            await self.stop(self.service)
+            await self.start(self.service)
+            self.assertIsNot(entry.runtime_data.meetings, adapter)
+            await self.click(*approval)
+            await self.click(VIEW + result.request_id)
+            entry.runtime_data._verify.reset_mock()
+            await self.tap(self.service.runtime_data.message("check", "en"))
+            entry.runtime_data._verify.assert_awaited()
+            self.assertFalse(self.book.data["pending"])
+            self.assertEqual(self.book.data["history"][0]["status"], "applied")
+            self.assertEqual(len(backend.writes), count + 1)
+            self.assertEqual(backend.notifications, [GUEST] * (count + 1))
+
+    async def test_removed_or_rebound_entry_cannot_receive_write_evidence(self):
+        self.blue.failure = "race"  # Even an authenticated HTTP 412 is connection-specific.
+        for backend in (self.blue, self.green):
+            backend.existing()
+            result = await self.prepare(backend, "cancel")
+            entry = self.providers[backend.ref.account]
+
+            def disconnect():
+                if backend.google:
+                    self.entries.pop(entry.entry_id)
+                else:
+                    entry.unique_id = "yandex:" + uuid4().hex
+                    self.service.options["accounts"]["green"]["identity"] = entry.unique_id
+
+            with patch.object(backend, "on_write", disconnect):
+                await self.tap("Approve")
+            self.assertIsNone(self.receipts[entry.entry_id].data)
+            first = len(self.sent)
+            await self.click(VIEW + result.request_id)
+            await self.click(PREFIX + "pending")
+            self.assertNotIn(result.request_id, str(self.sent[first:]))
+            self.assertEqual(len(backend.writes), 1)
+
     async def test_registration_replaced_mid_execution(self):
         self.blue.existing()
         await self.prepare(self.blue, "cancel")
@@ -1658,6 +1811,54 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(result.request_id, str(self.sent[first:]))
         self.assertEqual(self.book.data["pending"][0]["id"], result.request_id)
         self.assertFalse(self.green.writes)
+
+    async def test_malformed_identity_reply_allows_only_redacted_recovery(self):
+        result = await self.prepare(self.blue, person=await self.resolve("Lee"))
+        await self.click(PREFIX + "pending")
+        link = self.decision("1. Calendars")
+        runtime = self.providers["blue"].runtime_data
+        verify = runtime._verify
+        verify.side_effect = Problem("invalid_response")
+        calls = len(self.blue.calls)
+        await self.click(*link)
+        self.assert_redacted()
+        await self.tap("Decide later")
+        self.assertEqual(self.decision("1. Calendars")[0], link[0])
+        with self.assertRaisesRegex(Problem, "no_access"):
+            await meetings.async_status(self.hass, self.writer.id, self.blue.ref, result.request_id)
+        self.assertEqual(len(self.blue.calls), calls)
+
+        def fail_after_dispatch(*args):
+            if self.blue.writes:
+                raise Problem("invalid_response")
+
+        verify.side_effect = fail_after_dispatch
+        await self.click(*link)
+        self.assertIn(GUEST, self.sent[-1]["message"])
+        first = len(self.sent)
+        await self.tap("Approve")
+        self.assertEqual((runtime.status, runtime.granted), ("invalid_response", ()))
+        check = self.decision("Check result")
+        calls = len(self.blue.calls)
+        verify.reset_mock()
+        await self.click(*check)
+        verify.assert_awaited_once()
+        await self.click(PREFIX + "pending")
+        self.assertEqual(self.decision("1. Check result")[0], link[0])
+        await self.click(*link)
+        self.decision("Check result")
+        self.assertEqual(len(self.blue.calls), calls)
+        for screen in self.sent[first:]:
+            for detail in ("blue", "Design", "Room", HOST, GUEST, "Lee"):
+                self.assertNotIn(detail, screen["message"])
+            labels = {row.split(":", 1)[0] for row in screen["inline_keyboard"]}
+            self.assertFalse(labels.intersection({"Approve", "Edit content"}))
+
+        verify.side_effect = None
+        await self.tap("Check result")
+        self.assertEqual(self.book.data["history"][0]["status"], "applied")
+        self.assertEqual(len(self.blue.writes), 1)
+        self.assertEqual(self.blue.notifications, [GUEST])
 
     async def test_transient_identity_failure_keeps_only_redacted_recovery(self):
         entry = self.providers["blue"]

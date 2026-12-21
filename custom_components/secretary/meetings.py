@@ -144,8 +144,8 @@ def _proposal(
         else:
             _duration(start, end)
     if (
-        not isinstance(title, str) or not title.strip() or not isinstance(location, str)
-        or (action == "create" and not location.strip())
+        not isinstance(title, str) or not isinstance(location, str)
+        or (action == "create" and (not title.strip() or not location.strip()))
         or (not release and len(attendees) > 25)
         or tuple(sorted({address(a) for a in attendees})) != attendees
     ):
@@ -257,17 +257,23 @@ class MeetingAdapter:
             profile=self.profile,
         )
 
+    def _check_profile(self, service):
+        data = self.entry.data
+        if (
+            service is not self.service or data["profile"] != self.name
+            or self.profile.connection != (data["provider"], data["binding"], self.entry.unique_id)
+        ):
+            raise Problem("detached")
+
     def current(self):
         service, entry = accounts.connection(self.hass, self.name)
         if (
-            service is not self.service or service.options is not self.options
-            or service.runtime_data is not self.settings or entry is not self.entry
-            or entry.runtime_data is not self.runtime or self.runtime.meetings is not self
-            or self.profile.connection != (
-                entry.data["provider"], entry.data["binding"], entry.unique_id
-            )
+            service.options is not self.options or service.runtime_data is not self.settings
+            or entry is not self.entry or entry.runtime_data is not self.runtime
+            or self.runtime.meetings is not self
         ):
             raise Problem("detached")
+        self._check_profile(service)
 
     @property
     def owner(self):
@@ -588,6 +594,9 @@ class MeetingAdapter:
         )
 
     async def _save_receipts(self, receipts):
+        # A service reload can retire the review while the provider is replying.
+        # The meeting lock protects the original entry through provider unload.
+        self._check_profile(self.runtime._current(self.hass, self.entry))
         saved = dict(list(receipts.items())[-100:])
         await receipt_store(self.hass, self.entry).async_save(saved)
         if await receipt_store(self.hass, self.entry).async_load() != saved:
@@ -638,10 +647,9 @@ class MeetingAdapter:
                     receipts[key] = [self._signature(p), None]
                     await self._save_receipts(receipts)
                 return Outcome.UNKNOWN
-            self.current()
             eid = await self._acknowledged(p, key, before, reply, role)
-            # Store only authenticated acknowledgements. A missing or evicted
-            # receipt never allows a second send.
+            # Retain authenticated evidence before readback checks the current
+            # adapter, settings and live read grants. A missing receipt cannot authorize a resend.
             receipts[key] = [self._signature(p), eid]
             await self._save_receipts(receipts)
             if await self._confirmed(p, eid):

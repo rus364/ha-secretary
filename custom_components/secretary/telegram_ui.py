@@ -203,6 +203,8 @@ class Menu:
                     key = "meeting_source"
                 elif key == "destination":
                     key = "meeting_calendar"
+                elif key == "title" and not value:
+                    value = self.label("untitled")
                 elif key == "content":
                     key = "meeting_location"
                 elif key == "conflicts" and not value:

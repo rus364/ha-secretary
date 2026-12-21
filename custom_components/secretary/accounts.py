@@ -343,7 +343,7 @@ def calendar_review_available(hass, settings, name: str, *, recovery=False) -> b
             runtime.status == "unchecked"
             or (runtime.status in ("ready", "partial") and "calendar_read" in runtime.granted)
             # A temporary failure clears grants. Reopening must verify them live.
-            or (recovery and runtime.status == "unavailable")
+            or (recovery and runtime.status in ("unavailable", "invalid_response"))
         )
     )
 

@@ -206,15 +206,15 @@ async def read_event(get, google, ref, eid, original, role):
     name = row["start"].get(key, "UTC" if google else None)
     end_name = row["end"].get(key, name)
     start, end = api._bounds(row, google, zone(name))
+    title = row.get("summary", "")
     if (
-        not isinstance(start, datetime)
-        or not isinstance(row.get("summary"), str) or not row["summary"].strip()
+        not isinstance(start, datetime) or not isinstance(title, str)
         or not isinstance(row.get("location", ""), str)
     ):
         raise Problem("invalid_meeting")
     revision = digest(json.dumps([row, guests, mine], sort_keys=True))
     return Event(
-        eid, original, revision, etag, row["summary"], row.get("location", ""),
+        eid, original, revision, etag, title, row.get("location", ""),
         organizer, host, tuple(sorted(set(emails) - {organizer})),
         responding_as, decision.lower(),
         start, end.astimezone(zone(end_name)), name, end_name, instance,
