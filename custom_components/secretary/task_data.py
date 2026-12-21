@@ -34,6 +34,27 @@ def day(value: str) -> date | None:
     raise Problem("invalid_task")
 
 
+def validate_fields(title, notes, scheduled, deadline):
+    if (
+        not isinstance(title, str) or not title.strip() or len(title) > 1024
+        or not isinstance(notes, str) or len(notes) > 8192
+    ):
+        raise Problem("invalid_task")
+    day(scheduled)
+    day(deadline)
+
+
+def etag(value: str) -> str:
+    revision = identifier(value)
+    if "*" in revision or "," in revision or revision.startswith("W/"):
+        raise Problem("invalid_response")
+    return revision
+
+
+def local_list_id(binding: str) -> str:
+    return "ha-" + binding
+
+
 def _timestamp(value: str) -> datetime:
     try:
         stamp = datetime.fromisoformat(value)
@@ -84,9 +105,7 @@ class Task:
                 _timestamp(completed)
                 if status != "completed":
                     raise Problem("invalid_response")
-            revision = identifier(row["etag"])
-            if "*" in revision or "," in revision or revision.startswith("W/"):
-                raise Problem("invalid_response")
+            revision = etag(row["etag"])
             return cls(
                 identifier(row["id"]), revision, title, notes,
                 scheduled, deadline, status == "completed", completed,
@@ -173,6 +192,16 @@ async def pages(get, list_id: str = "") -> list[dict]:
         tokens.add(token)
         params = {**params, "pageToken": token}
     raise Problem("invalid_response")
+
+
+def has_receipt(data: dict, key: str, proposal) -> bool:
+    """Match the original connection and exact target of a recorded operation."""
+    return (
+        data["identity"] == proposal.identity and data["binding"] == proposal.binding
+        and data["receipts"].get(key) == [
+            proposal.source, proposal.destination, proposal.resource,
+        ]
+    )
 
 
 def store(hass, entry):

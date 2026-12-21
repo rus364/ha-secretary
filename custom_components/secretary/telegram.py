@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Mapping
 from dataclasses import asdict
 from datetime import timedelta
 import logging
 from typing import TYPE_CHECKING
 
-from .approvals import BUILTIN_ACTIONS, SECTIONS, Book, Handler, Registration
+from . import accounts, task_data
+from .approvals import BUILTIN_ACTIONS, SECTIONS, Book, Handler, Proposal, Registration
 from .planner import DOMAIN
 from .review import Reviews
 from .settings import Account, Settings, private_chat_id
@@ -164,6 +166,18 @@ class Telegram:
     def handler(self, account: str, feature: str) -> Handler | None:
         registration = self.registration(account, feature)
         return registration.handler if registration else None
+
+    async def has_task_receipt(self, key: str, p: Proposal) -> bool:
+        """Check local ownership evidence before exposing an old task to a handler."""
+        try:
+            service, entry = accounts.connection(self.hass, p.account)
+            if service is not self.entry or not p.matches(self.settings):
+                return False
+            async with asyncio.timeout(20), entry.runtime_data.task_lock:
+                data = await task_data.load(self.hass, entry)
+            return task_data.has_receipt(data, key, p)
+        except Exception:
+            return False
 
     async def users(self) -> set[str]:
         users = {

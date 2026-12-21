@@ -111,7 +111,9 @@ class Recipients:
         return recipients.display()
 
 
-def envelope_match(first: Proposal, second: Proposal) -> bool | None:
+def envelope_match(
+    first: Proposal, second: Proposal, *, compare_opaque: bool = False
+) -> bool | None:
     """Case variants may alias, but only exact local parts prove equality."""
     match = True
     for left, right, normalize in (
@@ -121,7 +123,9 @@ def envelope_match(first: Proposal, second: Proposal) -> bool | None:
         try:
             left, right = normalize(left), normalize(right)
         except Problem:
-            # An opaque field cannot prove a match or rule one out.
+            # Different custom keys can coexist before either write is attempted.
+            if compare_opaque and left.lower() != right.lower():
+                return False
             match = None
             continue
         if left.lower() != right.lower():

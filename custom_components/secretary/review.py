@@ -20,6 +20,7 @@ from .approvals import (
     Registration,
     Request,
 )
+from .mail_model import body
 from .planner import Problem
 from .telegram_ui import COMMAND, DECIDE, PAGE, PREFIX, VIEW
 
@@ -116,14 +117,14 @@ class Reviews:
         )
 
     def _visible(self, request: Request, users: set[str]) -> bool:
-        if request.uncertain:
+        if request.uncertain or request.proposal.builtin is None:
             return self._owner in users and request.proposal.readable(
                 self._settings, self._owner
             )
         return self._allowed(request, users)
 
-    def _registration(self, request: Request) -> Registration | None:
-        p = request.proposal
+    def _registration(self, p: Proposal) -> Registration | None:
+        """Only a known owner can receive a proposal, even for read-only lookup."""
         registration = self._channel.registration(p.account, p.feature)
         if registration and registration.builtin is p.builtin:
             return registration
@@ -132,7 +133,7 @@ class Reviews:
     async def _can_proceed(self, request: Request, registration: Registration) -> bool:
         return (
             self._allowed(request, await self._channel.users())
-            and self._registration(request) is registration
+            and self._registration(request.proposal) is registration
         )
 
     def serving(
@@ -172,7 +173,7 @@ class Reviews:
             if (
                 self._dispatch is not dispatch or request.proposal is not proposal
                 or request.expires <= _now() or not self._channel.live()
-                or self._registration(request) is not dispatch.registration
+                or self._registration(request.proposal) is not dispatch.registration
                 or (request.uncertain if key is None else not self._reserved(request, key))
             ):
                 raise Problem("no_access")
@@ -207,6 +208,22 @@ class Reviews:
             return None
         return current
 
+    async def _receipt_owner(self, key: str, proposal: Proposal) -> Proposal:
+        """Only a receipt on the original connection can identify a legacy task."""
+        if proposal.builtin is not None:
+            return proposal
+        registration = self._channel.registration(proposal.account, proposal.feature)
+        if (
+            registration and registration.builtin
+            and proposal.readable(self._settings, self._owner)
+            and await self._channel.has_task_receipt(key, proposal)
+            and self._owner in await self._channel.users()
+            and self._channel.registration(proposal.account, proposal.feature) is registration
+        ):
+            # Still require the adapter's normal authorized readback.
+            return replace(proposal, builtin=True)
+        return proposal
+
     async def _lookup(
         self, registration: Registration, key: str, proposal: Proposal
     ) -> tuple[Outcome, set[str]]:
@@ -240,15 +257,26 @@ class Reviews:
         ):
             # Active attempts belong to the owner's Check result flow.
             raise Problem("uncertain")
+        ambiguous = False
         for key, prior in list(self._book.unresolved.items()):
             if not prior.blocks_retry(request.proposal):
                 continue
+            unknown_owner = prior.builtin is None
+            if (
+                unknown_owner and registration.builtin
+                and prior.account == request.proposal.account
+            ):
+                prior = await self._receipt_owner(key, prior)
+                if not await self._can_proceed(request, registration):
+                    raise Problem("unavailable")
             if (
                 not prior.identity or not prior.binding or not prior.dispatchable()
                 or not prior.same_write(request.proposal)
             ):
-                # Never reconcile a legacy, cross-adapter or case-only near match.
-                raise Problem("uncertain")
+                # A near match blocks resubmission but must not hide a later
+                # exact receipt. Never forward this record to the adapter.
+                ambiguous = True
+                continue
             # Never forward another connection's revision or conflict details.
             lookup = (
                 prior
@@ -259,7 +287,9 @@ class Reviews:
             result, users = await self._lookup(registration, key, lookup)
             if not self._allowed(request, users):
                 raise Problem("unavailable")
-            if result is not Outcome.APPLIED and result is not Outcome.NOT_APPLIED:
+            if result is not Outcome.APPLIED and (
+                unknown_owner or result is not Outcome.NOT_APPLIED
+            ):
                 raise Problem("uncertain")
             del self._book.unresolved[key]
             if result is Outcome.APPLIED:
@@ -269,6 +299,8 @@ class Reviews:
                 raise Problem("unavailable")
             if result is Outcome.APPLIED:
                 raise Problem("applied")
+        if ambiguous:
+            raise Problem("uncertain")
 
     async def propose(self, proposer: str, proposal: Proposal) -> str:
         """Persist a proposal from a trusted HA caller. Never execute at intake."""
@@ -279,7 +311,7 @@ class Reviews:
             request = Request(proposer, proposal, _now() + LIFETIME)
             if not self._allowed(request, await self._channel.users()):
                 raise Problem("no_access")
-            registration = self._registration(request)
+            registration = self._registration(request.proposal)
             if registration is None:
                 raise Problem("unavailable")
             # A successful deletion can make refresh impossible. Check its ID first.
@@ -323,14 +355,19 @@ class Reviews:
         if not screen.fits():
             await self._channel.send(menu.back(menu.label("too_long")))
             return
-        verbs = (
-            ("check",) if request.uncertain else ("approve", "reject", "edit", "defer")
-        )
+        if request.uncertain:
+            verbs = ("check",)
+        elif request.proposal.builtin is None:
+            verbs = ("reject", "defer")
+        else:
+            verbs = ("approve", "reject", "edit", "defer")
         buttons = {DECIDE + secrets.token_urlsafe(18): verb for verb in verbs}
         screen.rows[:0] = [
             f"{menu.label(verb)}:{data}" for data, verb in buttons.items()
         ]
-        registration = self._registration(request)
+        # Even a reject-only card expires when the registration changes.
+        p = request.proposal
+        registration = self._channel.registration(p.account, p.feature)
         if message_id := await self._channel.send(screen):
             self._cards[request.id] = Card(message_id, buttons, registration)
 
@@ -446,7 +483,8 @@ class Reviews:
             if not self._visible(request, users):
                 return
             del self._cards[key]
-            if card.registration is not self._registration(request):
+            p = request.proposal
+            if card.registration is not self._channel.registration(p.account, p.feature):
                 return
             if request.uncertain:
                 if verb == "check":
@@ -470,13 +508,20 @@ class Reviews:
         code = "sec-" + secrets.token_urlsafe(18)
         menu = self._channel.menu
         prompt = menu.back(f"{menu.label('edit_prompt')}\n<code>{code}</code>")
-        registration = self._registration(request)
+        p = request.proposal
+        registration = self._channel.registration(p.account, p.feature)
         if message_id := await self._channel.send(prompt):
             self._cards[request.id] = Card(message_id, {}, registration, code)
 
     async def _edit(self, request: Request, content: str) -> None:
-        registration = self._registration(request)
+        registration = self._registration(request.proposal)
         if registration:
+            if request.proposal.feature == "mail" and request.proposal.builtin:
+                try:
+                    content = body(content)
+                except Problem:
+                    await self._pending("mail_content")
+                    return
             draft = replace(request.proposal, content=content)
             if draft.feature == "mail" and self._duplicate(request, draft):
                 await self._pending("unavailable")
@@ -512,7 +557,7 @@ class Reviews:
         await self._show(revised, "changed")
 
     async def _approve(self, request: Request) -> None:
-        registration = self._registration(request)
+        registration = self._registration(request.proposal)
         if registration is None or self._duplicate(request, request.proposal):
             await self._pending("unavailable")
             return
@@ -555,12 +600,18 @@ class Reviews:
         await self._pending(notice)
 
     async def _reconcile(self, request: Request) -> None:
-        registration = self._registration(request)
+        proposal = await self._receipt_owner(request.id, request.proposal)
+        registration = self._registration(proposal)
         if registration is None:
             await self._pending("unavailable")
             return
-        result, users = await self._lookup(registration, request.id, request.proposal)
+        result, users = await self._lookup(registration, request.id, proposal)
         if self._visible(request, users):
+            if request.proposal.builtin is None:
+                if result is not Outcome.APPLIED:
+                    await self._show(request)
+                    return
+                request.proposal = proposal
             await self._result(request, result, checked_users=users)
 
     async def _result(

@@ -754,16 +754,29 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         task_id = await tasks.async_propose(
             self.hass, t.proposer.id, target, action="create", title="Separate task"
         )
-        # The pre-mail Store already contained built-in Tasks without a marker.
-        task_row = t.store.data["pending"][1]["proposal"]
-        self.assertTrue(task_row.pop("builtin"))
+        self.assertIs(t.store.data["pending"][1]["proposal"]["builtin"], True)
+        legacy_id = await tasks.async_propose(
+            self.hass, t.proposer.id, target, action="create", title="Private legacy task"
+        )
+        legacy_button = t.callback(t.buttons()["Approve"])
+        # The same pre-marker record could have come from a custom handler.
+        self.assertTrue(t.store.data["pending"][2]["proposal"].pop("builtin"))
         old_mail = self.primary.runtime_data.unregister_mail
         old_tasks = self.primary.runtime_data.tasks.unregister
         await t.reload()
         for release in (release_mail, release_tasks, old_mail, old_tasks):
             release()
         await t.emit(old)
+        await t.emit(legacy_button)
         self.assertFalse(self.google.posts)
+        await t.open_request(legacy_id)
+        self.assertNotIn("Private legacy task", t.text)
+        self.assertNotIn("Approve", t.buttons())
+        self.assertNotIn("Edit content", t.buttons())
+        await t.tap("Decide later")
+        await t.open_request(legacy_id)
+        await t.tap("Reject")
+        self.assertIsNone(store.data)
         await t.open_request(task_id)
         await t.tap("Approve")
         self.assertEqual(list(store.data["receipts"]), [task_id])
@@ -963,6 +976,86 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         await t.tap("Approve")
         t.execute.assert_awaited_once_with(other["id"], Proposal.load(other["proposal"]))
 
+    async def test_old_replies_to_different_parents_survive_confirmation(self):
+        t = self.t
+        await self.stop_provider(self.primary)
+        t.register(t.profile, t.handler, feature="mail")
+        sent = self.old_mail(uncertain=True, action="reply", resource=PARENT)
+        other = self.old_mail(action="reply", resource=ROOT)
+        action = self.old_mail(action="forward", resource=PARENT)
+        duplicate = self.old_mail(
+            action="reply", resource=PARENT, revision="v2", content="Line 1\r\nLine 2"
+        )
+        await self.load_old_mail(sent, other, action, duplicate)
+        await t.open_request(other["id"])
+        await t.tap("Approve")
+        self.assertIn("Unavailable", t.text)
+        await t.open_request(other["id"])
+        stale = t.callback(t.buttons()["Approve"])
+        await t.open_request(action["id"])
+        await t.tap("Edit content")
+        code = re.search(r"<code>(sec-[^<]+)</code>", t.text)[1]
+        await t.open_request(sent["id"])
+        t.check.return_value = Outcome.APPLIED
+        await t.tap("Check result")
+        t.check.assert_awaited_once_with(sent["id"], Proposal.load(sent["proposal"]))
+        before = t.mid
+        await t.emit(stale)
+        await t.emit(t.event("telegram_text", text=code + " replacement"))
+        self.assertEqual(before, t.mid)
+        t.refresh.assert_not_awaited()
+        t.execute.assert_not_awaited()
+        await t.reload()
+        self.assertEqual(
+            [(r["id"], Proposal.load(r["proposal"])) for r in t.store.data["pending"]],
+            [(r["id"], Proposal.load(r["proposal"])) for r in (other, action)],
+        )
+        for row in (other, action):
+            await t.open_request(row["id"])
+            await t.tap("Approve")
+            t.execute.assert_awaited_with(row["id"], Proposal.load(row["proposal"]))
+        self.assertEqual(t.execute.await_count, 2)
+
+    async def test_detached_custom_confirmation_requires_the_exact_parent(self):
+        t = self.t
+        await self.stop_provider(self.primary)
+        first = self.old_mail(uncertain=True, action="reply", resource="opaque-0")
+        sent = self.old_mail(uncertain=True, action="reply", resource="opaque-1")
+        other = self.old_mail(action="reply", resource="opaque-2")
+        retry = self.old_mail(action="reply", resource="opaque-1", revision="fresh")
+        sent["proposal"]["binding"] = uuid4().hex
+        t.register(t.profile, t.handler, feature="mail")
+        await self.load_old_mail(other, retry, unresolved={
+            first["id"]: first["proposal"], sent["id"]: sent["proposal"],
+        })
+        await t.open_request(other["id"])
+        stale = t.callback(t.buttons()["Approve"])
+        t.check.return_value = Outcome.APPLIED
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await t.propose(Proposal.load(other["proposal"]))
+        t.check.assert_not_awaited()
+        current = Proposal.load(retry["proposal"])
+        with self.assertRaisesRegex(Problem, "applied"):
+            await t.propose(current)
+        t.check.assert_awaited_once_with(sent["id"], current)
+        self.assertEqual(list(t.store.data["unresolved"]), [first["id"]])
+        before = t.mid
+        await t.emit(stale)
+        self.assertEqual(t.mid, before)
+        t.execute.assert_not_awaited()
+        remaining, = t.store.data["pending"]
+        self.assertEqual(remaining["id"], other["id"])
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await t.propose(current)
+        first_proposal = Proposal.load(first["proposal"])
+        with self.assertRaisesRegex(Problem, "applied"):
+            await t.propose(first_proposal)
+        t.check.assert_awaited_with(first["id"], first_proposal)
+        self.assertFalse(t.store.data["unresolved"])
+        await t.open_request(other["id"])
+        await t.tap("Approve")
+        t.execute.assert_awaited_once_with(other["id"], Proposal.load(other["proposal"]))
+
     async def test_custom_attempt_blocks_builtin_intake_and_saved_approval(self):
         t = self.t
         retry = await self.prepare()
@@ -1031,12 +1124,14 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(Problem, "uncertain"):
                 await self.prepare()
             other = await self.prepare(body="A different message")
-            await t.tap("Edit content")
-            code = re.search(r"<code>(sec-[^<]+)</code>", t.text)[1]
-            self.google.calls.clear()
-            await t.emit(t.event("telegram_text", text=code + " " + custom.content))
-            self.assertFalse(self.google.calls)
-            self.assertIn("Unavailable", t.text)
+            for content in (custom.content, "Line 1\r\nLine 2"):
+                await t.open_request(other)
+                await t.tap("Edit content")
+                code = re.search(r"<code>(sec-[^<]+)</code>", t.text)[1]
+                self.google.calls.clear()
+                await t.emit(t.event("telegram_text", text=code + " " + content))
+                self.assertFalse(self.google.calls)
+                self.assertIn("Unavailable", t.text)
             await t.open_request(other)
             self.assertIn("A different message", t.text)
             await t.tap("Approve")
@@ -1146,6 +1241,38 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(key, t.store.data["unresolved"])
         self.assertEqual(len(self.google.posts), 1)
 
+    async def test_custom_opaque_targets_coexist_until_one_send_is_uncertain(self):
+        t = self.t
+        await self.stop_provider(self.primary)
+        t.register(t.profile, t.handler, feature="mail")
+        first = replace(self.custom_mail(), source="sender A", destination="group A")
+        second = replace(first, destination="group B")
+        third = replace(first, source="sender B")
+        key = await t.propose(first)
+        other = await t.propose(second)
+        stale = t.callback(t.buttons()["Approve"])
+        await t.propose(third)
+        await t.open_request(key)
+        t.execute.side_effect = TimeoutError
+        await t.tap("Approve")
+        await t.emit(stale)
+        self.assertIn("Unavailable", t.text)
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await t.propose(third)
+        await t.open_request(key)
+        t.check.return_value = Outcome.APPLIED
+        await t.tap("Check result")
+        t.execute.assert_awaited_once_with(key, first)
+        self.assertEqual(len(t.store.data["pending"]), 2)
+        await t.open_request(other)
+        await t.tap("Edit content")
+        code = re.search(r"<code>(sec-[^<]+)</code>", t.text)[1]
+        await t.emit(t.event("telegram_text", text=code + " First\r\nSecond"))
+        self.assertIn(r"First\r\nSecond", t.text)
+        t.execute.side_effect = t.write
+        await t.tap("Approve")
+        t.execute.assert_awaited_with(other, replace(second, content="First\r\nSecond"))
+
     async def test_confirmation_keeps_other_opaque_draft_for_fresh_review(self):
         t = self.t
         await self.stop_provider(self.primary)
@@ -1185,7 +1312,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         t.execute.assert_awaited_with(second, other)
         self.assertFalse(t.store.data["pending"])
 
-    async def test_sent_proof_discards_only_open_custom_retries(self):
+    async def test_sent_proof_preserves_custom_drafts_and_independent_attempts(self):
         t = self.t
         key = await self.prepare()
         self.google.timeout = True
@@ -1215,7 +1342,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         await t.emit(stale)
         self.assertEqual(
             [(item["id"], item["uncertain"]) for item in t.store.data["pending"]],
-            [(variant, False), (unknown, True), (other, False)],
+            [(retry, False), (variant, False), (unknown, True), (other, False)],
         )
         with self.assertRaisesRegex(Problem, "uncertain"):
             await self.prepare()
@@ -1469,6 +1596,64 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         await t.tap("Approve")
         self.assertEqual(self.google.posts[1][1]["To"], BILLING.lower())
         self.assertFalse(t.store.data["pending"])
+
+    async def test_telegram_crlf_edit_validates_before_refresh_and_reviews_lf(self):
+        t = self.t
+        await self.prepare(body="First\r\nSecond", cc=[COPY], bcc=[BLIND])
+        key = await self.prepare(body="Original", cc=[COPY], bcc=[BLIND])
+        original = await t.store.async_load()
+        self.assertEqual(original["pending"][0]["proposal"]["content"], "First\nSecond")
+        for invalid in (
+            "First\r\nSecond", "Bare\rreturn", "Hidden\ttext", "x" * 3199 + "\r\n",
+        ):
+            with self.subTest(length=len(invalid)):
+                await t.open_request(key)
+                await t.tap("Edit content")
+                code = re.search(r"<code>(sec-[^<]+)</code>", t.text)[1]
+                self.google.calls.clear()
+                await t.emit(t.event("telegram_text", text=code + " " + invalid))
+                self.assertFalse(self.google.calls)
+                self.assertEqual(t.store.data, original)
+                self.assertNotIn("Approve", t.buttons())
+                await t.emit(t.event("telegram_text", text=code + " retry"))
+                self.assertEqual(t.store.data, original)
+
+        await t.open_request(key)
+        stale = t.callback(t.buttons()["Approve"])
+        await t.tap("Edit content")
+        code = re.search(r"<code>(sec-[^<]+)</code>", t.text)[1]
+        await t.emit(t.event("telegram_text", text=code + " First\r\nSecond "))
+        self.assertIn(r'"First\nSecond "', t.text)
+        self.assertIn("Approve", t.buttons())
+        expected = original["pending"][1]["proposal"]
+        expected["content"] = "First\nSecond "
+        self.assertEqual(t.store.data, original)
+        await t.emit(stale)
+        self.assertFalse(self.google.posts)
+        await t.tap("Approve")
+        (_, sent), = self.google.posts
+        self.assertEqual(sent.get_content().replace("\r\n", "\n"), expected["content"])
+        self.assertEqual((sent["To"], sent["Cc"], sent["Bcc"]), (AUTHOR, COPY, BLIND))
+
+    async def test_crlf_reply_edit_preserves_the_selected_thread(self):
+        await self.grant_read()
+        hit, = await self.search()
+        await self.reply(hit)
+        t = self.t
+        before = Proposal.load(t.store.data["pending"][0]["proposal"])
+        await t.tap("Edit content")
+        code = re.search(r"<code>(sec-[^<]+)</code>", t.text)[1]
+        await t.emit(t.event("telegram_text", text=code + " First\r\nSecond"))
+        self.assertIn(r'"First\nSecond"', t.text)
+        self.assertEqual(
+            Proposal.load(t.store.data["pending"][0]["proposal"]),
+            replace(before, content="First\nSecond"),
+        )
+        self.assertFalse(self.google.posts)
+        await t.tap("Approve")
+        (payload, sent), = self.google.posts
+        self.assertEqual(payload["threadId"], "b1")
+        self.assertEqual(sent["In-Reply-To"], PARENT)
 
     async def test_draft_exact_envelope_edit_one_use_and_restart(self):
         t = self.t
@@ -2285,6 +2470,11 @@ class MailModelTest(unittest.TestCase):
         self.assertTrue(custom.blocks_retry(reply))
         self.assertFalse(draft.blocks_retry(reply))
         self.assertFalse(reply.blocks_retry(replace(reply, resource=ROOT)))
+        changed = replace(reply, revision="a1:different")
+        self.assertTrue(reply.blocks_retry(changed))
+        self.assertIsNone(reply.retry_match(changed, uncertain=False))
+        self.assertFalse(reply.same_write(changed))
+        self.assertFalse(reply.blocks_retry(replace(reply, identity="google:other")))
 
     def test_only_proven_mail_retries_are_discardable(self):
         draft = Proposal(
@@ -2309,12 +2499,17 @@ class MailModelTest(unittest.TestCase):
         malformed = replace(draft, destination=f"To: {AUTHOR}, | Cc: - | Bcc: -")
         for left, right in (
             (full, reordered),
-            (draft, normalized), (grouped, draft), (draft, grouped),
-            (grouped, replace(draft, destination=AUTHOR_DOMAIN, source="owner@EXAMPLE.invalid")),
+            (draft, normalized), (grouped, grouped),
+            (draft, replace(draft, revision="newer", binding="new-connection")),
+            (draft, replace(draft, destination=AUTHOR_DOMAIN, source="owner@EXAMPLE.invalid")),
         ):
             self.assertIs(left.retry_match(right, uncertain=False), True)
         for left, right in (
             (draft, replace(draft, identity="")),
+            (draft, replace(draft, action="submit")),
+            (draft, replace(draft, resource="parent")),
+            (grouped, draft), (grouped, replace(grouped, builtin=False)),
+            (grouped, replace(draft, destination=AUTHOR_DOMAIN, source="owner@EXAMPLE.invalid")),
             (malformed, malformed), (draft, malformed),
             (grouped, replace(grouped, action="invalid")),
             (grouped, replace(draft, destination=AUTHOR.upper())),

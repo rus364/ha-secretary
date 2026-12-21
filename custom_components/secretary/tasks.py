@@ -59,16 +59,6 @@ def _order(task: Task):
     return task.done, task.due or "9999-12-31", task.title.casefold(), task.id
 
 
-def _fields(title, notes, scheduled, deadline):
-    if (
-        not isinstance(title, str) or not title.strip() or len(title) > 1024
-        or not isinstance(notes, str) or len(notes) > 8192
-    ):
-        raise Problem("invalid_task")
-    day(scheduled)
-    day(deadline)
-
-
 def _adapter(hass, account: str, source: str, user_id: str) -> TaskAdapter:
     if not isinstance(account, str) or not isinstance(user_id, str) or not user_id:
         raise Problem("no_access")
@@ -164,7 +154,7 @@ async def async_propose(
     notes = current.notes if notes is None else notes
     scheduled = current.scheduled if scheduled is None else scheduled
     deadline = current.deadline if deadline is None else deadline
-    _fields(title, notes, scheduled, deadline)
+    task_data.validate_fields(title, notes, scheduled, deadline)
     p = Proposal(
         account=adapter.name, provider=adapter.profile.provider,
         binding=adapter.profile.binding, identity=adapter.profile.identity,
@@ -279,7 +269,7 @@ class TaskAdapter:
 
     @property
     def local_id(self):
-        return "ha-" + self.profile.binding
+        return task_data.local_list_id(self.profile.binding)
 
     async def lists(self, user, source):
         if source == "local":
@@ -338,12 +328,13 @@ class TaskAdapter:
 
     async def _snapshot(self, p, *, data=None):
         if (
-            p.feature != "tasks" or p.account != self.name or not p.matches(self.settings)
+            not p.builtin or p.feature != "tasks" or p.account != self.name
+            or not p.matches(self.settings)
             or p.action not in BUILTIN_ACTIONS["tasks"]
             or p.source not in self.sources or p.conflicts or not p.fields_match_feature()
         ):
             raise Problem("invalid_task")
-        _fields(p.title, p.content, p.scheduled, p.deadline)
+        task_data.validate_fields(p.title, p.content, p.scheduled, p.deadline)
         target = await self.resolve(self.owner, p.source, identifier(p.destination))
         before = None
         if p.action == "create":
@@ -459,7 +450,7 @@ class TaskAdapter:
 
     async def reconcile(self, key, p):
         if (
-            p.feature != "tasks" or not p.fields_match_feature()
+            not p.builtin or p.feature != "tasks" or not p.fields_match_feature()
             or not p.matches(self.settings) or p.account != self.name
         ):
             return Outcome.UNKNOWN
@@ -469,7 +460,7 @@ class TaskAdapter:
             data = await self._stored(self.owner, p.source)
             if self.reviews() is not reviews:
                 return Outcome.UNKNOWN
-            if data["receipts"].get(key) == [p.source, p.destination, p.resource]:
+            if task_data.has_receipt(data, key, p):
                 return Outcome.APPLIED
             return Outcome.UNKNOWN
 

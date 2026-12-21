@@ -1766,6 +1766,123 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Расписание", self.buttons())
         self.assertIn("Почта", self.buttons())
 
+    def task_proposal(self):
+        return replace(
+            self.proposal, feature="tasks", action="create", source="mock",
+            destination="list", title="Private title", content="Private notes",
+            attendees=(), start="", end="", time_zone="", conflicts=(),
+        )
+
+    async def test_unmarked_custom_tasks_keep_common_actions_and_exact_edits(self):
+        for action in ("create", "edit", "complete"):
+            custom = replace(self.task_proposal(), action=action)
+            key = await self.propose(custom)
+            stale = self.callback(self.buttons()["Approve"])
+            self.assertIs(self.store.data["pending"][0]["proposal"].pop("builtin"), False)
+            await self.reload()
+            await self.emit(stale)
+            await self.open_request(key)
+            self.assertIn(custom.title, self.text)
+            await self.tap("Edit content")
+            code = re.search(r"<code>(sec-[^<]+)</code>", self.text)[1]
+            content = "First\r\nSecond"
+            await self.emit(self.event("telegram_text", text=code + " " + content))
+            self.assertIn(r"First\r\nSecond", self.text)
+            self.assertIs(self.store.data["pending"][0]["proposal"]["builtin"], False)
+            await self.tap("Approve")
+            self.execute.assert_awaited_with(key, replace(custom, content=content))
+        self.assertEqual(self.execute.await_count, 3)
+
+    async def test_unmarked_custom_task_receipt_stays_with_the_custom_handler(self):
+        custom = self.task_proposal()
+        self.execute.side_effect = TimeoutError
+        key = await self.propose(custom)
+        await self.tap("Approve")
+        row, = self.store.data["pending"]
+        row["proposal"].pop("builtin")
+        await self.reload()
+        self.check.return_value = Outcome.APPLIED
+        await self.open_request(key)
+        await self.tap("Check result")
+        self.check.assert_awaited_once_with(key, custom)
+        self.execute.assert_awaited_once_with(key, custom)
+        self.assertFalse(self.store.data["pending"])
+
+    async def test_legacy_task_shape_never_proves_ownership_to_custom_handler(self):
+        lookalike = replace(
+            self.task_proposal(), source="google", revision="new", list_title="Private list"
+        )
+        key = await self.propose(lookalike)
+        old = self.callback(self.buttons()["Approve"])
+        await self.tap("Edit content")
+        code = re.search(r"<code>(sec-[^<]+)</code>", self.text)[1]
+        row, = self.store.data["pending"]
+        self.assertIs(row["proposal"].pop("builtin"), False)
+        for changes in (
+            {"source": "mock"}, {"revision": "v1"}, {"resource": "unexpected"},
+            {"conflicts": ["custom"]}, {"provider": "yandex"}, {"title": ""},
+            {"action": "edit"}, {"action": "complete"}, {"action": "other"},
+        ):
+            self.assertIs(Proposal.load({**row["proposal"], **changes}).builtin, False)
+        for action in ("edit", "complete"):
+            self.assertIsNone(Proposal.load({
+                **row["proposal"], "action": action, "resource": "item", "revision": "v1",
+            }).builtin)
+
+        self.refresh.reset_mock()
+        await self.reload()
+        await self.emit(old)
+        await self.emit(self.event("telegram_text", text=code + " changed"))
+        await self.open_request(key)
+        self.assertNotIn("Private", self.text)
+        self.assertNotIn("Approve", self.buttons())
+        self.assertNotIn("Edit content", self.buttons())
+        stale = self.callback(self.buttons()["Reject"])
+        await self.tap("Decide later")
+        await self.emit(stale)
+        # Saving unrelated work must not turn unknown ownership into a boolean.
+        await self.propose()
+        self.assertIsNone(self.store.data["pending"][0]["proposal"]["builtin"])
+        self.refresh.assert_awaited_once_with(self.proposal)
+        await self.reload()
+        await self.open_request(key)
+        stale = self.callback(self.buttons()["Reject"])
+        self.unregister["tasks"]()
+        self.register(self.profile, self.handler, feature="tasks")
+        await self.emit(stale)
+        await self.open_request(key)
+        await self.tap("Reject")
+        self.assertEqual(self.store.data["history"][0]["status"], "rejected")
+        self.execute.assert_not_awaited()
+        self.check.assert_not_awaited()
+
+    async def test_unmarked_task_attempt_blocks_custom_retry_after_detachment(self):
+        custom = replace(self.task_proposal(), source="google", revision="new")
+        key = await self.propose(custom)
+        self.execute.side_effect = TimeoutError
+        await self.tap("Approve")
+        row, = self.store.data["pending"]
+        row["proposal"].pop("builtin")
+        self.refresh.reset_mock()
+        self.check.return_value = Outcome.APPLIED
+        await self.reload()
+        await self.open_request(key)
+        self.assertNotIn("Private", self.text)
+        self.assertNotIn("Reject", self.buttons())
+        await self.tap("Check result")
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await self.propose(custom)
+        profile = {**self.profile, "binding": uuid4().hex}
+        await self.reload(accounts={"blue": profile})
+        self.register(profile, self.handler, feature="tasks")
+        await self.reload()
+        self.assertIsNone(self.store.data["unresolved"][key]["builtin"])
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await self.propose(replace(custom, binding=profile["binding"]))
+        self.check.assert_not_awaited()
+        self.refresh.assert_not_awaited()
+        self.execute.assert_awaited_once_with(key, custom)
+
     async def test_mail_and_task_routes_receive_only_reviewed_payload(self):
         for feature, destination in (
             ("mail", "guest@example.invalid"),

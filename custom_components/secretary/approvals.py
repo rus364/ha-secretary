@@ -10,6 +10,7 @@ import re
 from typing import Any
 from uuid import uuid4
 
+from . import task_data
 from .mail_model import (
     MAIL_REPLY,
     MAIL_SEND,
@@ -89,7 +90,7 @@ class Proposal(ProfileScope):
     list_title: str = ""
     scheduled: str = ""
     deadline: str = ""
-    builtin: bool = False
+    builtin: bool | None = False  # None only for legacy tasks with unknown ownership.
 
     def __post_init__(self) -> None:
         required = (
@@ -100,7 +101,10 @@ class Proposal(ProfileScope):
             self.revision,
         )
         if (
-            type(self.builtin) is not bool
+            (
+                type(self.builtin) is not bool
+                and not (self.feature == "tasks" and self.builtin is None)
+            )
             or self.provider not in PROVIDERS
             or self.feature not in SECTIONS.values()
             or any(not isinstance(s, str) or not s.strip() for s in required)
@@ -134,16 +138,39 @@ class Proposal(ProfileScope):
     @classmethod
     def load(cls, row: dict[str, Any]) -> Proposal:
         values = dict(row)
-        # Only Tasks had a built-in adapter before the marker was introduced.
-        # All unmarked mail belongs to custom handlers, including lookalike drafts.
-        if "builtin" not in values and values["feature"] == "tasks":
-            values["builtin"] = values["action"] in BUILTIN_ACTIONS["tasks"]
         for key in ("binding", "identity"):
             if not _identifier(values.get(key)):
                 values[key] = ""
         for key in ("attendees", "conflicts"):
             values[key] = tuple(values[key])
-        return cls(**values)
+        proposal = cls(**values)
+        # Pre-marker mail was always custom. Task shape can rule out the old
+        # built-in, but a custom handler could produce any matching snapshot.
+        if "builtin" not in values and proposal._possible_builtin_task():
+            return replace(proposal, builtin=None)
+        return proposal
+
+    def _possible_builtin_task(self) -> bool:
+        if (
+            self.feature != "tasks" or self.action not in BUILTIN_ACTIONS["tasks"]
+            or self.conflicts or not self.fields_match_feature()
+        ):
+            return False
+        if self.source == "local":
+            if self.binding and self.destination != task_data.local_list_id(self.binding):
+                return False
+        elif self.source != "google" or self.provider != "google":
+            return False
+        try:
+            task_data.validate_fields(self.title, self.content, self.scheduled, self.deadline)
+            task_data.identifier(self.destination)
+            if self.action == "create":
+                return not self.resource and self.revision == "new"
+            task_data.identifier(self.resource)
+            task_data.etag(self.revision)
+        except Problem:
+            return False
+        return True
 
     def _foreign_fields(self):
         if self.feature != "calendars":
@@ -157,6 +184,9 @@ class Proposal(ProfileScope):
 
     def dispatchable(self) -> bool:
         """Validate the stored fields for the adapter that owns the proposal."""
+        return self.builtin is not None and self._valid_snapshot()
+
+    def _valid_snapshot(self) -> bool:
         if not self.fields_match_feature():
             return False
         if self.feature == "mail" and self.builtin:
@@ -168,37 +198,59 @@ class Proposal(ProfileScope):
 
     def blocks_retry(self, other: Proposal, *, uncertain: bool = True) -> bool:
         """Block possible duplicates without treating them as interchangeable."""
-        return self.retry_match(other, uncertain=uncertain) is not False
+        match = self.retry_match(other, uncertain=uncertain)
+        if (
+            match is None and not uncertain and self.feature == "mail"
+            and not self.builtin and not other.builtin
+        ):
+            # Separate custom reviews can coexist. Once one is attempted, its
+            # opaque keys cannot rule out a retry or authorize deleting another.
+            return (
+                self.action == other.action and self.resource == other.resource
+                and envelope_match(self, other, compare_opaque=True) is not False
+            )
+        return match is not False
 
     def retry_match(self, other: Proposal, *, uncertain: bool) -> bool | None:
-        """Only True proves a retry. None still blocks an ambiguous write."""
+        """Only True proves a retry. None blocks while submission is uncertain."""
         if self.feature != other.feature:
             return False
         changes = {}
         if uncertain and not self.fields_match_feature():
             # The incoming proposal has already passed fields_match_feature.
             changes.update({name: getattr(other, name) for name in self._foreign_fields()})
+        match = True
         if self.builtin != other.builtin:
             changes["builtin"] = other.builtin
-        match = True
+            match = None
         if self.feature == "mail":
             if normalize_newlines(self.content) != normalize_newlines(other.content):
                 return False
-            match = envelope_match(self, other)
-            if match is False:
+            envelope = envelope_match(self, other)
+            if envelope is False:
                 return False
+            if envelope is None:
+                match = None
             changes.update(
                 source=other.source, destination=other.destination, content=other.content
             )
             # Only two built-in drafts give action and resource a shared meaning
             # (new message vs reply to a particular parent). Custom IDs are opaque.
             if self.action != other.action or self.resource != other.resource:
-                if self.builtin and other.builtin:
-                    if self.dispatchable() and other.dispatchable():
-                        return False
-                    match = None
+                if (
+                    self.builtin and other.builtin
+                    and self.dispatchable() and other.dispatchable()
+                ):
+                    return False
+                match = None
                 changes.update(action=other.action, resource=other.resource)
-        if not self.identity or not other.identity:
+            # Built-in reply revisions include the provider locator and References.
+            if self.builtin and other.builtin and self.revision != other.revision:
+                match = None
+        if (
+            not self.identity or not other.identity
+            or not self.dispatchable() or not other.dispatchable()
+        ):
             match = None
         candidate = replace(self, **changes) if changes else self
         return match if candidate._compatible_write(other) else False
@@ -215,7 +267,12 @@ class Proposal(ProfileScope):
 
     def same_write(self, other: Proposal) -> bool:
         """Require identity proof before reusing a review or looking up a receipt."""
-        return bool(self.identity and other.identity) and self._compatible_write(other)
+        return (
+            bool(self.identity and other.identity)
+            and self.builtin is not None
+            and (self.feature != "mail" or not self.builtin or self.revision == other.revision)
+            and self._compatible_write(other)
+        )
 
     def _compatible_write(self, other: Proposal) -> bool:
         """A new local name, connection or revision cannot undo a provider write."""
@@ -252,7 +309,7 @@ class Proposal(ProfileScope):
 
     def readable(self, settings: Settings, owner: str) -> bool:
         return (
-            self.dispatchable()
+            self._valid_snapshot()
             and self.matches(settings)
             and settings.can_read(
                 self.account, owner, self.feature, calendar=self.calendar
@@ -261,7 +318,8 @@ class Proposal(ProfileScope):
 
     def permitted(self, settings: Settings, proposer: str, owner: str) -> bool:
         return (
-            self.readable(settings, owner)
+            self.builtin is not None
+            and self.readable(settings, owner)
             and settings.can_propose(
                 self.account, proposer, self.feature, calendar=self.calendar
             )

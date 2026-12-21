@@ -152,6 +152,11 @@ class Menu:
 
     def detail(self, request: Request, notice: str = "") -> Screen:
         p = request.proposal
+        if p.builtin is None:
+            label = "task_legacy_check" if request.uncertain else "task_legacy"
+            return self.back(
+                f"{self.label(label)}\n{quoted(p.account[:24])} · {quoted(self.action(p))}"
+            )
         lines = [self.label(notice)] if notice else []
         lines.append(self.label("uncertain" if request.uncertain else "review"))
         for key in (

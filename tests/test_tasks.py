@@ -460,6 +460,76 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.google.writes), 1)
         self.assertEqual(self.google.writes[0][0], "POST")
 
+    async def test_legacy_task_result_needs_original_receipt_and_live_read_access(self):
+        _, target = await self.lists()
+        key = await self.propose(target, action="create", title="Private", notes="Details")
+        provider = self.providers["one"]
+        self.google.on_write = lambda: setattr(self.writer, "is_active", False)
+        await self.tap("Approve")
+        row, = self.book.data["pending"]
+        self.assertTrue(row["uncertain"])
+        self.assertIs(row["proposal"].pop("builtin"), True)
+        store = self.stores[provider.entry_id]
+        original = store.data
+        with patch.object(tasks.TaskAdapter, "reconcile") as reconcile:
+            await self.restart()
+            for changes in (
+                {"identity": self.providers["two"].unique_id},
+                {"binding": uuid4().hex}, {"receipts": {}},
+                {"receipts": {key: ["google", target.list_id, "other"]}},
+            ):
+                store.data = {**original, **changes}
+                await self.click(VIEW + key)
+                self.assertNotIn("Details", self.sent[-1]["message"])
+                self.assertNotIn("Private", self.sent[-1]["message"])
+                await self.tap("Check result")
+                self.assertTrue(self.book.data["pending"][0]["uncertain"])
+            reconcile.assert_not_awaited()
+        store.data = original
+        await self.restart()
+        provider.data["operations"] = ["tasks_write"]
+        await self.click(VIEW + key)
+        await self.tap("Check result")
+        self.assertTrue(self.book.data["pending"][0]["uncertain"])
+        provider.data["operations"] = ["tasks_read"]
+        await self.tap("Check result")
+        self.assertFalse(self.book.data["pending"])
+        self.assertEqual(self.book.data["history"][0]["status"], "applied")
+        self.assertEqual(len(self.google.writes), 1)
+
+    async def test_detached_legacy_task_receipt_cannot_move_to_another_connection(self):
+        _, target = await self.lists()
+        key = await self.propose(target, action="create", title="Once")
+        provider = self.providers["one"]
+        self.google.on_write = lambda: setattr(self.writer, "is_active", False)
+        await self.tap("Approve")
+        self.writer.is_active = True
+        row, = self.book.data["pending"]
+        row["proposal"].pop("builtin")
+        self.service.options["telegram"]["nonce"] = uuid4().hex
+        await self.restart()
+        self.assertIsNone(self.book.data["unresolved"][key]["builtin"])
+        self.assertFalse(self.book.data["pending"])
+        original = deepcopy(self.book.data)
+        with self.assertRaisesRegex(Problem, "applied"):
+            await self.propose(target, action="create", title="Once")
+        self.assertFalse(self.book.data["unresolved"])
+        self.book.data = original
+        replacement = uuid4().hex
+        self.service.options["accounts"]["one"]["binding"] = replacement
+        provider.data["binding"] = replacement
+        # Even a copied request ID on the new connection cannot prove ownership.
+        self.stores[provider.entry_id].data["binding"] = replacement
+        with patch.object(tasks.TaskAdapter, "reconcile") as reconcile:
+            await self.restart()
+            with self.assertRaisesRegex(Problem, "uncertain"):
+                await self.propose(
+                    replace(target, binding=replacement), action="create", title="Once"
+                )
+            reconcile.assert_not_awaited()
+        self.assertIn(key, self.book.data["unresolved"])
+        self.assertEqual(len(self.google.writes), 1)
+
     async def test_patch_receipt_needs_current_read_access_but_no_write_grant(self):
         _, target = await self.lists()
         hit, = await self.search(target)
