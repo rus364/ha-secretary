@@ -2,7 +2,7 @@
 
 Secretary is a Home Assistant integration in development. The goal is to check schedules and prepare meetings, email and tasks across Google and Yandex accounts. Home Assistant manages access, voice assistants can request work, and the account owner reviews proposed actions in a private Telegram chat.
 
-**Development status** — The integration targets Home Assistant Core 2026.12.3 and includes local settings, guided account sign-in and a private Telegram review queue with [Gmail and Yandex Mail adapters](docs/mail.md). Provider acceptance is pending. Assist operations and other provider adapters are still planned. Keep credentials out of the checkout and issues.
+**Development status** — The integration targets Home Assistant Core 2026.12.3 and includes local settings, guided account sign-in and a private Telegram review queue for [Gmail and Yandex Mail](docs/mail.md) and [Google Tasks and optional local task lists](docs/tasks.md). Task lists also support read-only dashboards. Provider acceptance is pending. Assist operations and other provider adapters are still planned. Keep credentials out of the checkout and issues.
 
 ## User experience
 
@@ -28,6 +28,10 @@ Use **Add entry** on the integration to connect a configured profile. Follow [Go
 
 Nobody has access initially. Select active Home Assistant users separately for reading data and for proposing changes. Each permission applies only to enabled features on this profile. Proposing a change gives no read or execution rights. A write still needs independent approval. To revoke access, open **Edit features and access**, clear the relevant selections and submit. If a user is missing, check the user's status in Home Assistant and reopen Configure. Delete the connected entry before using **Remove account profile** to remove its local preferences.
 
+### Task lists
+
+See [Task lists and reviewed changes](docs/tasks.md) to enable Google Tasks or a separate HA local list. Yandex personal tasks are unavailable. Dashboard sharing is opt-in and exposes the lists to HA viewers without checking individual Secretary grants. Use Telegram approval for all task changes.
+
 ### Optional approval chat
 
 In Home Assistant's **Telegram bot** integration, configure the bot and allow the intended owner's private chat. In **Secretary → Configure → Choose Telegram approval chat**, select the responsible Home Assistant user, the bot and then the private chat. Verify the recipient and chat ID yourself. Saving the selection sends no message. Every save starts a new queue, even if you select the same chat. After connecting an account, grant the owner read access for each feature they review. The person requesting a change needs proposal access.
@@ -42,7 +46,11 @@ Select **Read mail** for inbox search. For new messages and replies, select both
 
 ### Reload or remove
 
-Use the Secretary entry menu in **Devices & services** to **Reload** after troubleshooting. Preferences survive reloads and restarts. Before deleting the service, check uncertain outcomes with the provider. **Delete** removes all connected account entries, local preferences and the approval store, including unresolved attempts. Telegram bot settings and provider accounts are unaffected. To start over, add the integration again.
+Use the Secretary entry menu in **Devices & services** to **Reload** after troubleshooting. Preferences survive reloads and restarts.
+
+**Before you disconnect an account or delete Secretary**, copy any local tasks you want to keep and check [uncertain mail submissions](docs/mail.md#review-and-recovery) and [task changes](docs/tasks.md#safety-and-recovery) with the provider. Changing identities requires deleting the old connection. Deleting a connection permanently erases its local tasks and write receipts. Deleting the service erases them for all accounts. Remote task lists stay intact.
+
+**Delete** on the service also removes all connected account entries, local preferences and the approval store, including unresolved attempts. Telegram bot settings and provider accounts are unaffected. To start over, add the integration again.
 
 ## Integration boundaries
 
@@ -55,4 +63,4 @@ Use the Secretary entry menu in **Devices & services** to **Reload** after troub
 
 The initial target is Home Assistant Core 2026.12.3. The Python modules under `custom_components/secretary/` are prototypes for calendar calculations, authentication and Yandex access. Their contracts still need to be verified with the providers.
 
-Run the offline planner, account, settings, Telegram, mail and translation checks from the repository root with `python3 -m unittest discover -s tests`. The offline checks need no accounts or network access. Tests for HA flows and sessions run only with [Core and the integration dependencies](docs/accounts.md#validation) installed. For a Core check, use an isolated instance with two synthetic users. Set up an empty entry, check duplicate prevention, change the language, grant one user read access and the other proposal access, then reload and restart. Check the sample and grants again, revoke access, delete the entry and confirm a fresh setup starts empty. Track work in [GitHub Issues](https://github.com/rus364/ha-secretary/issues).
+Run the offline planner, account, settings, Telegram, mail, task and translation checks from the repository root with `python3 -m unittest discover -s tests`. The offline checks need no accounts or network access. Tests for HA flows and sessions run only with [Core and the integration dependencies](docs/accounts.md#validation) installed. For a Core check, use an isolated instance with two synthetic users. Set up an empty entry, check duplicate prevention, change the language, grant one user read access and the other proposal access, then reload and restart. Check the sample and grants again, revoke access, delete the entry and confirm a fresh setup starts empty. Track work in [GitHub Issues](https://github.com/rus364/ha-secretary/issues).

@@ -22,7 +22,9 @@ class LifecycleTest(unittest.IsolatedAsyncioTestCase):
                 options=options, add_update_listener=Mock(), async_on_unload=Mock()
             )
 
-        hass = SimpleNamespace(data={})
+        hass = SimpleNamespace(
+            data={}, config_entries=SimpleNamespace(async_entries=lambda domain: [])
+        )
         entry = service({})
         self.assertTrue(await async_setup_entry(hass, entry))
         self.assertEqual(entry.runtime_data.language, "follow")

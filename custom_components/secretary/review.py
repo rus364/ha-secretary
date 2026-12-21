@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 import secrets
 import time
@@ -16,6 +17,7 @@ from .approvals import (
     Handler,
     Outcome,
     Proposal,
+    Registration,
     Request,
 )
 from .planner import Problem
@@ -37,6 +39,7 @@ class Card:
 
     message_id: int
     buttons: dict[str, str]
+    registration: Registration | None
     edit_code: str = ""
 
 
@@ -49,6 +52,16 @@ class Page:
     buttons: dict[str, int]
 
 
+@dataclass(frozen=True)
+class _Dispatch:
+    """The queue lock allows one refresh or one reserved execution at a time."""
+
+    request: Request
+    registration: Registration
+    task: asyncio.Task | None
+    key: str | None
+
+
 class Reviews:
     def __init__(self, channel: Telegram, book: Book) -> None:
         self._channel = channel
@@ -58,7 +71,7 @@ class Reviews:
         self._cards: dict[str, Card] = {}
         self._page: Page | None = None
         self._lock = asyncio.Lock()
-        self._dispatch: tuple[Request, asyncio.Task, str | None] | None = None
+        self._dispatch: _Dispatch | None = None
 
     async def close(self) -> None:
         self._channel.closed = True
@@ -109,57 +122,72 @@ class Reviews:
             )
         return self._allowed(request, users)
 
-    def _handler(self, request: Request) -> Handler | None:
+    def _registration(self, request: Request) -> Registration | None:
         p = request.proposal
-        return self._channel.handler(p.account, p.feature)
+        return self._channel.registration(p.account, p.feature)
 
-    async def _can_proceed(self, request: Request, handler: Handler) -> bool:
+    async def _can_proceed(self, request: Request, registration: Registration) -> bool:
         return (
             self._allowed(request, await self._channel.users())
-            and self._handler(request) is handler
+            and self._registration(request) is registration
         )
 
-    def serving(self, account: str, feature: str, handler: Handler | None = None) -> bool:
+    def serving(
+        self, account: str, feature: str, handler: Handler | None = None,
+        *, owner: str | None = None,
+    ) -> bool:
         """Check the current channel and registration without acquiring the queue lock."""
         current = self._channel.handler(account, feature)
-        return self._channel.live() and current is not None and (
-            handler is None or current is handler
+        return (
+            self._channel.live() and current is not None
+            and (handler is None or current is handler)
+            and (owner is None or owner == self._owner)
         )
 
-    def handler_guard(self, handler: Handler, proposal: Proposal, key: str | None):
-        """Bind a provider's final permission checks to this exact callback."""
+    def handler_guard(
+        self, handler: Handler, proposal: Proposal, key: str | None
+    ) -> tuple[str, Callable[[], None]]:
+        """Only the dispatched callback may acquire a guard for this snapshot."""
         dispatch = self._dispatch
-        if dispatch is None:
-            raise Problem("no_access")
-        request, task, executing = dispatch
         if (
-            task is not asyncio.current_task() or request.proposal is not proposal
-            or executing != key or self._handler(request) is not handler
+            dispatch is None or dispatch.task is None
+            or dispatch.task is not asyncio.current_task()
+            or dispatch.registration.handler is not handler or dispatch.key != key
         ):
             raise Problem("no_access")
+        request = dispatch.request
 
-        def check():
+        def check() -> None:
+            # SMTP also checks from a separate task scheduled on the HA loop.
             if (
-                self._dispatch is not dispatch or request.expires <= _now()
-                or not self.serving(proposal.account, proposal.feature, handler)
+                self._dispatch is not dispatch or request.proposal is not proposal
+                or request.expires <= _now() or not self._channel.live()
+                or self._registration(request) is not dispatch.registration
+                or request.uncertain != (key is not None)
+                or key is not None and (
+                    not key or request.id != key or self._book.pending.get(key) is not request
+                )
             ):
                 raise Problem("no_access")
 
         check()
         return request.proposer, check
 
-    async def _refresh(self, handler: Handler, request: Request) -> Proposal | None:
+    async def _refresh(
+        self, registration: Registration, request: Request
+    ) -> Proposal | None:
         """Require an authoritative snapshot with verified conflicts and revision."""
         proposal = request.proposal
-        self._dispatch = (request, asyncio.current_task(), None)
+        self._dispatch = _Dispatch(request, registration, asyncio.current_task(), None)
         try:
-            current = await handler.refresh(proposal)
+            current = await registration.handler.refresh(proposal)
         except Exception:
             return None
         finally:
             self._dispatch = None
         if (
             type(current) is not Proposal
+            or not current.fields_match_feature()
             or current.account != proposal.account
             or not current.matches(self._settings)
             or current.feature != proposal.feature
@@ -172,15 +200,15 @@ class Reviews:
         return current
 
     async def _lookup(
-        self, handler: Handler, key: str, proposal: Proposal
+        self, registration: Registration, key: str, proposal: Proposal
     ) -> tuple[Outcome, set[str]]:
         """Revalidate the caller and adapter after the read-only provider call."""
         try:
-            result = await handler.reconcile(key, proposal)
+            result = await registration.handler.reconcile(key, proposal)
         except Exception:
             result = Outcome.UNKNOWN
         users = await self._channel.users()
-        if self._channel.handler(proposal.account, proposal.feature) is not handler:
+        if self._channel.registration(proposal.account, proposal.feature) is not registration:
             result = Outcome.UNKNOWN
         return result, users
 
@@ -191,7 +219,7 @@ class Reviews:
                 self._cards.pop(key, None)
                 del self._book.pending[key]
 
-    async def _check_previous(self, handler: Handler, request: Request) -> None:
+    async def _check_previous(self, registration: Registration, request: Request) -> None:
         """A binding change cannot turn an ambiguous attempt into a safe retry."""
         if any(
             r.uncertain and r.proposal.same_write(request.proposal)
@@ -212,7 +240,7 @@ class Reviews:
                 and prior.matches(self._settings)
                 else request.proposal
             )
-            result, users = await self._lookup(handler, key, lookup)
+            result, users = await self._lookup(registration, key, lookup)
             if not self._allowed(request, users):
                 raise Problem("unavailable")
             if result is not Outcome.APPLIED and result is not Outcome.NOT_APPLIED:
@@ -221,7 +249,7 @@ class Reviews:
             if result is Outcome.APPLIED:
                 self._discard_retries(prior)
             await self._channel.save(self._book)
-            if not await self._can_proceed(request, handler):
+            if not await self._can_proceed(request, registration):
                 raise Problem("unavailable")
             if result is Outcome.APPLIED:
                 raise Problem("applied")
@@ -235,17 +263,17 @@ class Reviews:
             request = Request(proposer, proposal, _now() + LIFETIME)
             if not self._allowed(request, await self._channel.users()):
                 raise Problem("no_access")
-            handler = self._handler(request)
-            if handler is None:
+            registration = self._registration(request)
+            if registration is None:
                 raise Problem("unavailable")
             # A successful deletion can make refresh impossible. Check its ID first.
-            await self._check_previous(handler, request)
-            current = await self._refresh(handler, request)
-            if current is None or not await self._can_proceed(request, handler):
+            await self._check_previous(registration, request)
+            current = await self._refresh(registration, request)
+            if current is None or not await self._can_proceed(request, registration):
                 raise Problem("unavailable")
             request.proposal = current
             if current != proposal:
-                await self._check_previous(handler, request)
+                await self._check_previous(registration, request)
             if not self._channel.menu.can_display(request):
                 raise Problem("too_long")
             for prior in self._book.pending.values():
@@ -284,8 +312,9 @@ class Reviews:
         screen.rows[:0] = [
             f"{menu.label(verb)}:{data}" for data, verb in buttons.items()
         ]
+        registration = self._registration(request)
         if message_id := await self._channel.send(screen):
-            self._cards[request.id] = Card(message_id, buttons)
+            self._cards[request.id] = Card(message_id, buttons, registration)
 
     async def _pending(self, notice: str = "") -> None:
         users = await self._channel.users()
@@ -311,16 +340,16 @@ class Reviews:
         if not 0 <= index < len(targets) or not await self._channel.users():
             return
         account, calendar = targets[index]
-        handler = self._channel.handler(account, feature)
+        registration = self._channel.registration(account, feature)
         result = None
-        if handler and handler.browse:
+        if registration and registration.handler.browse:
             try:
-                result = await handler.browse(section, calendar)
+                result = await registration.handler.browse(section, calendar)
             except Exception:
                 result = None
         if (
             not await self._channel.users()
-            or self._channel.handler(account, feature) is not handler
+            or self._channel.registration(account, feature) is not registration
         ):
             return
         menu = self._channel.menu
@@ -399,6 +428,8 @@ class Reviews:
             if not self._visible(request, users):
                 return
             del self._cards[key]
+            if card.registration is not self._registration(request):
+                return
             if request.uncertain:
                 if verb == "check":
                     await self._reconcile(request)
@@ -421,18 +452,19 @@ class Reviews:
         code = "sec-" + secrets.token_urlsafe(18)
         menu = self._channel.menu
         prompt = menu.back(f"{menu.label('edit_prompt')}\n<code>{code}</code>")
+        registration = self._registration(request)
         if message_id := await self._channel.send(prompt):
-            self._cards[request.id] = Card(message_id, {}, code)
+            self._cards[request.id] = Card(message_id, {}, registration, code)
 
     async def _edit(self, request: Request, content: str) -> None:
-        handler = self._handler(request)
-        if handler:
+        registration = self._registration(request)
+        if registration:
             draft = replace(request.proposal, content=content)
-            current = await self._refresh(handler, replace(request, proposal=draft))
+            current = await self._refresh(registration, replace(request, proposal=draft))
             if (
                 current is not None
                 and current.content == content
-                and await self._can_proceed(request, handler)
+                and await self._can_proceed(request, registration)
             ):
                 await self._revise(request, current)
                 return
@@ -459,12 +491,12 @@ class Reviews:
         await self._show(revised, "changed")
 
     async def _approve(self, request: Request) -> None:
-        handler = self._handler(request)
-        if handler is None or self._duplicate(request, request.proposal):
+        registration = self._registration(request)
+        if registration is None or self._duplicate(request, request.proposal):
             await self._pending("unavailable")
             return
-        current = await self._refresh(handler, request)
-        if current is None or not await self._can_proceed(request, handler):
+        current = await self._refresh(registration, request)
+        if current is None or not await self._can_proceed(request, registration):
             await self._pending("unavailable")
             return
         if current != request.proposal:
@@ -474,19 +506,24 @@ class Reviews:
         # A crash or cancellation from this point leaves only a status check.
         request.uncertain = True
         await self._channel.save(self._book)
-        if not await self._can_proceed(request, handler) or request.expires <= _now():
+        if (
+            not await self._can_proceed(request, registration)
+            or not request.id or not request.uncertain or request.expires <= _now()
+        ):
             await self._release(request, "unavailable")
             return
-        self._dispatch = (request, asyncio.current_task(), request.id)
+        self._dispatch = _Dispatch(request, registration, asyncio.current_task(), request.id)
         try:
-            result = await handler.execute(request.id, request.proposal)
+            result = await registration.handler.execute(request.id, request.proposal)
         except Exception:
             result = Outcome.UNKNOWN
         finally:
             self._dispatch = None
-        if result is Outcome.NOT_SUBMITTED:
+        if result is Outcome.NOT_SUBMITTED and request.proposal.feature != "tasks":
             await self._release(request, "not_submitted")
             return
+        if result is Outcome.APPLIED and not await self._can_proceed(request, registration):
+            result = Outcome.UNKNOWN
         await self._result(request, result)
 
     async def _release(self, request: Request, notice: str) -> None:
@@ -497,11 +534,11 @@ class Reviews:
         await self._pending(notice)
 
     async def _reconcile(self, request: Request) -> None:
-        handler = self._handler(request)
-        if handler is None:
+        registration = self._registration(request)
+        if registration is None:
             await self._pending("unavailable")
             return
-        result, users = await self._lookup(handler, request.id, request.proposal)
+        result, users = await self._lookup(registration, request.id, request.proposal)
         if self._visible(request, users):
             await self._result(request, result, checked_users=users)
 

@@ -115,7 +115,7 @@ class SignIn:
                 name: f"{name} ({profile.provider})"
                 for name, profile in self._profiles.items()
                 if not self._options["accounts"][name].get("binding")
-                and available(profile)
+                and (available(profile) or profile.local_tasks)
             }
             if not profiles:
                 return self.async_abort(reason="no_profile")
@@ -155,18 +155,20 @@ class SignIn:
         profile = self._profiles[self._name]
         self._provider = profile.provider
         options = available(profile)
-        if not options:
+        if not options and not profile.local_tasks:
             return self.async_abort(reason="no_profile")
-        if user_input is not None and user_input.get("operations"):
-            self._selected = list(dict.fromkeys(user_input["operations"]))
+        if user_input is not None and (profile.local_tasks or user_input.get("operations")):
+            self._selected = list(dict.fromkeys(user_input.get("operations", [])))
             if not set(self._selected).issubset(options):
                 return self.async_abort(reason="unsupported")
             self._scopes = scopes(self._provider, self._selected)
             return await self._application()
+        field = vol.Optional if profile.local_tasks else vol.Required
         schema = vol.Schema(
-            {vol.Required("operations"): translated("operation", options, multiple=True)}
+            {field("operations"): translated("operation", options, multiple=True)}
+            if options else {}
         )
-        if self._target:
+        if self._target and options:
             previous = self._previous.get("operations", [])
             schema = self.add_suggested_values_to_schema(
                 schema, {"operations": [op for op in options if op in previous]}
@@ -205,7 +207,7 @@ class SignIn:
                     f"[{label}](https://console.cloud.google.com/apis/library/{api})"
                     for key, (label, api) in APIS.items()
                     if key in features
-                )
+                ) or "—"
             return self.async_show_form(
                 step_id=self._provider,
                 data_schema=vol.Schema(fields),

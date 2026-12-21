@@ -8,7 +8,7 @@ from datetime import timedelta
 import logging
 from typing import TYPE_CHECKING
 
-from .approvals import SECTIONS, Book, Handler
+from .approvals import SECTIONS, Book, Handler, Registration
 from .planner import DOMAIN
 from .review import Reviews
 from .settings import Account, Settings, private_chat_id
@@ -45,8 +45,7 @@ def register_handler(
         )
     ):
         raise ValueError("Duplicate or incomplete approval handler")
-    # Distinguish registrations even if a provider reuses its Handler instance.
-    registration = (object(), handler)
+    registration = Registration(handler)
     handlers[key] = registration
 
     def unregister() -> None:
@@ -141,13 +140,16 @@ class Telegram:
     def menu(self) -> Menu:
         return Menu(self.settings, self.hass.config.language)
 
-    def handler(self, account: str, feature: str) -> Handler | None:
+    def registration(self, account: str, feature: str) -> Registration | None:
         profile = self.settings.accounts.get(account)
         if profile is None or profile.connection is None:
             return None
         key = (account, feature, profile.connection)
-        registration = self.hass.data.get(_HANDLERS, {}).get(key)
-        return registration[1] if registration else None
+        return self.hass.data.get(_HANDLERS, {}).get(key)
+
+    def handler(self, account: str, feature: str) -> Handler | None:
+        registration = self.registration(account, feature)
+        return registration.handler if registration else None
 
     async def users(self) -> set[str]:
         users = {

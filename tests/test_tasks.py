@@ -1,0 +1,763 @@
+"""Synthetic Google transport, real account gates, Telegram reviews and task handlers."""
+
+import asyncio
+from copy import deepcopy
+from dataclasses import replace
+from datetime import date
+from importlib.util import find_spec
+import json
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import AsyncMock, patch
+from uuid import uuid4
+
+from custom_components.secretary import (
+    async_remove_entry,
+    async_setup_entry,
+    async_unload_entry,
+    task_data,
+    tasks,
+    telegram,
+)
+from custom_components.secretary.accounts import summary
+from custom_components.secretary.approvals import Outcome, Proposal
+from custom_components.secretary.planner import DOMAIN, Problem
+from custom_components.secretary.providers import GOOGLE
+from custom_components.secretary.settings import account_options
+from custom_components.secretary.telegram_ui import PREFIX, VIEW
+
+if __package__:
+    from .test_telegram import MemoryStore, private_chat, user
+else:
+    from test_telegram import MemoryStore, private_chat, user
+
+ROOT = "https://tasks.googleapis.com/tasks/v1"
+LISTS = ROOT + "/users/@me/lists"
+ITEMS = ROOT + "/lists/a%2Fb%3F/tasks"
+ITEM = ITEMS + "/i%23d"
+
+
+class Response:
+    def __init__(self, body, status=200):
+        self.body = body
+        self.status = status
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        pass
+
+    async def json(self):
+        return deepcopy(self.body)
+
+
+class Google:
+    def __init__(self):
+        self.calls = []
+        self.writes = []
+        self.failure = None
+        self.row = {
+            "id": "i#d", "etag": '"v1"', "title": "Open", "notes": "Window",
+            "status": "needsAction", "due": "2026-02-02T00:00:00+14:00",
+            "deadline": {"date": {"year": 2026, "month": 2, "day": 4}},
+        }
+
+    def request(self, method, url, *, headers, params, json, allow_redirects, timeout):
+        assert not allow_redirects and timeout > 0
+        self.calls.append((method, url, params))
+        if method == "GET":
+            if url == LISTS:
+                if "pageToken" not in params:
+                    return Response({
+                        "items": [{"id": "another", "title": "Inbox"}],
+                        "nextPageToken": "next",
+                    })
+                assert params["pageToken"] == "next"
+                return Response({"items": [{"id": "a/b?", "title": "Inbox"}]})
+            if url == ROOT + "/lists/another/tasks":
+                return Response({})
+            if url == ITEMS:
+                assert params["showCompleted"] == params["showHidden"] == "true"
+                if "pageToken" in params:
+                    return Response({"items": [self.row]})
+                return Response({"nextPageToken": "two", "items": [{
+                    "id": "closed", "title": "Closed", "status": "completed",
+                    "etag": '"v0"', "hidden": True, "completed": "2026-02-01T10:00:00Z",
+                }]})
+            assert url == ITEM
+            return Response(self.row)
+        self.writes.append((method, url, json))
+        if method == "PATCH":
+            assert url == ITEM
+            if headers["If-Match"] != self.row["etag"] or self.failure == "race":
+                return Response({}, 412)
+            self.row.update(json, etag=uuid4().hex)
+        else:
+            assert method == "POST" and url == ITEMS and "If-Match" not in headers
+            self.row = {**json, "id": "i#d", "etag": uuid4().hex}
+        if self.failure == "lost":
+            raise TimeoutError
+        if self.failure == "mismatch":
+            return Response({**self.row, "title": "Different"})
+        return Response(self.row)
+
+
+def entry(**fields):
+    hooks = []
+    return NS(
+        entry_id=uuid4().hex, state=NS(value="not_loaded"),
+        hooks=hooks, async_on_unload=hooks.append, add_update_listener=lambda cb: lambda: None,
+        **fields,
+    )
+
+
+class TaskTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.owner, self.writer = user(), user()
+        self.users = {u.id: u for u in (self.owner, self.writer)}
+        self.sent = []
+        self.stores = {}
+        self.enterContext(patch.object(
+            task_data, "store",
+            side_effect=lambda hass, e: self.stores.setdefault(e.entry_id, MemoryStore()),
+        ))
+        self.book = MemoryStore()
+        self.enterContext(patch.object(telegram, "_store", return_value=self.book))
+        self.enterContext(patch.object(telegram, "_schedule_expiry", return_value=lambda: None))
+        self.chat = private_chat()
+        self.bot = entry(domain="telegram_bot", subentries={"chat": self.chat})
+        self.bot.state.value = "loaded"
+        self.service = entry(
+            unique_id=DOMAIN, data={},
+            options={"accounts": {}, "telegram": {
+                "owner_id": self.owner.id, "nonce": uuid4().hex,
+                "bot_entry_id": self.bot.entry_id, "chat_subentry_id": "chat",
+                "chat_id": self.chat.data["chat_id"],
+            }},
+        )
+        self.entries = {self.service.entry_id: self.service}
+        self.providers = {}
+        self.add_profile("one")
+        self.add_profile("two")
+        self.add_profile("home", "yandex", local=True)
+        self.google = Google()
+        self.other_google = Google()
+        self.other_google.row["title"] = "Second account"
+        backends = {
+            "Bearer " + self.providers["one"].data["token"]["access_token"]: self.google,
+            "Bearer " + self.providers["two"].data["token"]["access_token"]: self.other_google,
+        }
+
+        def request(method, url, **kwargs):
+            backend = backends[kwargs["headers"]["Authorization"]]
+            return backend.request(method, url, **kwargs)
+
+        self.enterContext(patch.object(task_data, "_session", return_value=NS(request=request)))
+        self.hass = NS(
+            data={}, config=NS(language="en"),
+            auth=NS(
+                async_get_user=AsyncMock(side_effect=self.users.get),
+                async_get_users=AsyncMock(side_effect=lambda: list(self.users.values())),
+            ),
+            config_entries=NS(
+                async_entries=lambda domain: list(self.entries.values()),
+                async_get_entry=lambda key: self.bot if key == self.bot.entry_id
+                else self.entries.get(key),
+                async_update_entry=lambda e, **kw: vars(e).update(kw),
+                async_forward_entry_setups=AsyncMock(),
+                async_unload_platforms=AsyncMock(return_value=True),
+            ),
+            bus=NS(async_listen=lambda *args: lambda: None),
+            services=NS(async_call=self.send),
+        )
+        await self.start(self.service)
+        for e in self.providers.values():
+            await self.start(e)
+        self.assertFalse(self.google.calls)
+        self.assertFalse(self.other_google.calls)
+        self.hass.config_entries.async_forward_entry_setups.assert_not_awaited()
+
+    def add_profile(self, name, provider="google", local=False):
+        binding = uuid4().hex
+        uid = provider + ":" + uuid4().hex
+        self.service.options["accounts"][name] = {
+            "provider": provider, "features": ["tasks"], "binding": binding,
+            "identity": uid, "local_tasks": local, "read_users": [self.owner.id],
+            "propose_users": [self.writer.id],
+        }
+        e = entry(unique_id=uid, data={
+            "profile": name, "provider": provider, "binding": binding,
+            "operations": ["tasks_read", "tasks_write"] if provider == "google" else [],
+            "service_id": self.service.entry_id,
+            "token": {"scope": GOOGLE + "tasks" if provider == "google" else "login:info",
+                      "access_token": uuid4().hex},
+        })
+        self.providers[name] = e
+        self.entries[e.entry_id] = e
+
+    async def start(self, e):
+        e.state.value = "setup_in_progress"
+        self.assertTrue(await async_setup_entry(self.hass, e))
+        e.state.value = "loaded"
+        if e is not self.service:
+            e.runtime_data._verify = AsyncMock(return_value=None)
+
+    async def stop(self, e):
+        e.state.value = "unload_in_progress"
+        self.assertTrue(await async_unload_entry(self.hass, e))
+        while e.hooks:
+            e.hooks.pop()()
+        e.state.value = "not_loaded"
+        del e.runtime_data
+
+    async def restart(self):
+        await self.stop(self.service)
+        for provider in self.providers.values():
+            await self.stop(provider)
+        self.hass.data.clear()
+        for provider in self.providers.values():
+            await self.start(provider)
+        await self.start(self.service)
+
+    async def send(self, domain, name, data, **kwargs):
+        if name == "send_message":
+            self.sent.append(data)
+            return {"chats": [{"chat_id": data["chat_id"], "message_id": len(self.sent)}]}
+
+    def tap(self, label):
+        buttons = dict(row.split(":", 1) for row in self.sent[-1]["inline_keyboard"])
+        return self.click(buttons[label], len(self.sent))
+
+    async def click(self, value, mid=1):
+        chat = self.chat.data["chat_id"]
+        await telegram.get_reviews(self.hass).receive(NS(
+            event_type="telegram_callback", context=NS(user_id=None, parent_id=None),
+            origin=NS(value="LOCAL"),
+            data={"bot": {"config_entry_id": self.bot.entry_id}, "data": value,
+                  "id": uuid4().hex, "chat_id": chat, "user_id": chat,
+                  "message": {"chat": {"type": "private", "id": chat}, "message_id": mid}},
+        ))
+
+    async def lists(self, name="one", source="google"):
+        return await tasks.async_lists(self.hass, self.owner.id, name, source=source)
+
+    async def search(self, target, **kwargs):
+        return await tasks.async_search(self.hass, self.owner.id, target, **kwargs)
+
+    async def propose(self, target, **kwargs):
+        return await tasks.async_propose(self.hass, self.writer.id, target, **kwargs)
+
+    async def test_discovery_paging_search_and_grants(self):
+        first, a = await self.lists()
+        _, b = await self.lists("two")
+        self.assertEqual(first.label, a.label)
+        self.assertEqual(a.label, b.label)
+        self.assertEqual(a.list_id, "a/b?")
+        self.assertNotEqual(a.binding, b.binding)
+        self.assertEqual(await self.search(first), [])
+        self.assertEqual((await self.search(b))[0].task_id, "i#d")
+        self.providers["two"].runtime_data._verify.assert_awaited()
+        with self.assertRaises(Problem):
+            await self.search(replace(a, list_id="@default"))
+        with self.assertRaises(Problem):
+            await self.search(replace(a, account="two"))
+        with self.assertRaises(Problem):
+            await self.search(replace(a, list_id=a.label))
+        with self.assertRaises(Problem):
+            await tasks.async_lists(self.hass, self.writer.id, "one", source="google")
+        with self.assertRaises(Problem):
+            await tasks.async_propose(self.hass, self.owner.id, a, action="create", title="No")
+        for args in ({"limit": 21}, {"view": "due"}, {"on": "2026-02-29", "view": "due"}):
+            with self.assertRaises(Problem):
+                await self.search(a, **args)
+        hit, = await self.search(a, query="WINDOW", view="due", on="2026-02-04")
+        self.assertEqual((hit.scheduled, hit.deadline), ("2026-02-02", "2026-02-04"))
+        self.assertEqual(await self.search(a, view="overdue", on="2026-02-04"), [])
+        self.assertEqual(await self.search(a, view="overdue", on="2026-02-05"), [hit])
+        self.assertEqual((await self.search(a, view="done"))[0].title, "Closed")
+        self.assertFalse(self.google.writes)
+
+    async def test_approved_edit_uses_selected_account_with_identical_ids(self):
+        _, one = await self.lists("one")
+        _, two = await self.lists("two")
+        self.assertEqual((one.label, one.list_id), (two.label, two.list_id))
+        first, = await self.search(one)
+        second, = await self.search(two)
+        self.assertEqual((first.task_id, first.revision), (second.task_id, second.revision))
+        self.assertEqual((first.title, second.title), ("Open", "Second account"))
+
+        await self.propose(
+            two, action="edit", task_id=second.task_id, revision=second.revision,
+            notes="Changed only here",
+        )
+        self.assertIn("Second account", self.sent[-1]["message"])
+        self.assertFalse(self.google.writes or self.other_google.writes)
+        await self.tap("Approve")
+        self.assertEqual(self.other_google.writes, [
+            ("PATCH", ITEM, {"notes": "Changed only here"}),
+        ])
+        self.assertFalse(self.google.writes)
+        self.assertEqual(await self.search(one), [first])
+        edited, = await self.search(two)
+        self.assertEqual(edited.notes_preview, "Changed only here")
+        self.assertFalse(self.book.data["pending"])
+
+    async def test_reject_edit_clear_dates_complete_and_replay(self):
+        _, target = await self.lists()
+        await self.propose(target, action="create", title="Pending only")
+        await self.click(PREFIX + "tasks")
+        self.assertIn("Open", self.sent[-1]["message"])
+        self.assertNotIn("Pending only", self.sent[-1]["message"])
+        key = self.book.data["pending"][0]["id"]
+        await self.click(VIEW + key)
+        await self.tap("Reject")
+        hit, = await self.search(target)
+        await self.propose(
+            target, action="edit", task_id=hit.task_id, revision=hit.revision,
+            deadline="", scheduled="2026-03-01", title="Updated",
+        )
+        for value in ("Window", "No date", "2026-03-01", "Inbox", "a/b?"):
+            self.assertIn(value, self.sent[-1]["message"])
+        self.assertFalse(self.google.writes)
+        await asyncio.gather(self.tap("Approve"), self.tap("Approve"))
+        self.assertEqual(self.google.writes, [("PATCH", ITEM, {
+            "title": "Updated", "deadline": None, "due": "2026-03-01T00:00:00.000Z",
+        })])
+        edited, = await self.search(target, view="due", on="2026-03-01")
+        self.assertEqual(edited.title, "Updated")
+        self.assertEqual(edited.notes_preview, "Window")
+        await self.propose(
+            target, action="complete", task_id=edited.task_id, revision=edited.revision,
+        )
+        await self.tap("Approve")
+        self.assertEqual(self.google.writes[-1], ("PATCH", ITEM, {"status": "completed"}))
+        self.assertEqual(await self.search(target), [])
+        self.assertEqual(len(await self.search(target, view="done")), 2)
+        self.assertNotIn("Window", json.dumps(summary(self.providers["one"])))
+
+    async def test_stale_and_conditional_patch(self):
+        _, target = await self.lists()
+        hit, = await self.search(target)
+        await self.propose(target, action="edit", task_id=hit.task_id,
+                           revision=hit.revision, notes="Revised")
+        self.google.row.update(etag='"v2"', title="Changed")
+        await self.tap("Approve")
+        self.assertFalse(self.google.writes)
+        self.google.failure = "race"
+        await self.propose(target, action="edit", task_id=hit.task_id,
+                           revision='"v2"', title="Other")
+        await self.tap("Approve")
+        await self.tap("Check result")
+        self.assertTrue(self.book.data["pending"][-1]["uncertain"])
+        self.assertEqual(len(self.google.writes), 1)
+
+    async def test_google_insert_after_restart_and_edited_review(self):
+        _, target = await self.lists()
+        key = await self.propose(target, action="create", title="New", notes="Original",
+                                 deadline="2026-03-03", scheduled="2026-03-01")
+        await self.restart()
+        await self.click(VIEW + key)
+        await self.tap("Edit content")
+        code = self.sent[-1]["message"].split("<code>")[1].split("</code>")[0]
+        chat = self.chat.data["chat_id"]
+        await telegram.get_reviews(self.hass).receive(NS(
+            event_type="telegram_text", context=NS(user_id=None, parent_id=None),
+            origin=NS(value="LOCAL"),
+            data={"bot": {"config_entry_id": self.bot.entry_id}, "chat_id": chat,
+                  "user_id": chat, "text": code + " Revised"},
+        ))
+        self.assertFalse(self.google.writes)
+        for value in ("Revised", "2026-03-03", "2026-03-01"):
+            self.assertIn(value, self.sent[-1]["message"])
+        await self.tap("Approve")
+        created, = await self.search(target)
+        self.assertEqual((created.title, created.notes_preview), ("New", "Revised"))
+        self.assertEqual(created.deadline, "2026-03-03")
+        self.assertEqual(len(self.google.writes), 1)
+        self.assertFalse(self.book.data["pending"])
+
+    async def test_task_dispatch_requires_reserved_key_and_exact_snapshot(self):
+        _, target = await self.lists()
+        adapter = self.providers["one"].runtime_data.tasks
+        snapshot = adapter._snapshot
+
+        async def verify_dispatch(proposal, *, data=None):
+            if data is None:
+                for key in (None, "", "unreserved"):
+                    with self.assertRaisesRegex(Problem, "no_access"):
+                        await adapter.execute(key, proposal)
+            else:
+                key = self.book.data["pending"][0]["id"]
+                with self.assertRaisesRegex(Problem, "no_access"):
+                    await adapter.execute(key, replace(proposal))
+                with self.assertRaisesRegex(Problem, "no_access"):
+                    await asyncio.create_task(adapter.execute(key, proposal))
+            return await snapshot(proposal, data=data)
+
+        with patch.object(adapter, "_snapshot", side_effect=verify_dispatch):
+            await self.propose(target, action="create", title="Only this review")
+            self.assertFalse(self.google.writes)
+            await self.tap("Approve")
+        self.assertEqual(len(self.google.writes), 1)
+        self.assertFalse(self.book.data["pending"])
+
+    async def test_replaced_registration_blocks_task_write_after_authorization(self):
+        target, = await self.lists("home", "local")
+        await self.propose(target, action="create", title="Do not save")
+        entry = self.providers["home"]
+        adapter = entry.runtime_data.tasks
+        authorize = adapter.can_propose
+
+        async def replace_handler(user_id, source):
+            await authorize(user_id, source)
+            adapter.unregister()
+            telegram.register_handler(
+                self.hass, "home", "tasks", adapter.handler, profile=adapter.profile
+            )
+
+        with patch.object(adapter, "can_propose", side_effect=replace_handler) as check:
+            await self.tap("Approve")
+        check.assert_awaited_once()
+        self.assertIsNone(self.stores[entry.entry_id].data)
+        self.assertTrue(self.book.data["pending"][0]["uncertain"])
+
+    async def test_task_cannot_release_reservation_with_mail_stop_result(self):
+        with patch.object(
+            tasks.TaskAdapter, "execute", return_value=Outcome.NOT_SUBMITTED
+        ) as call:
+            await self.restart()
+            _, target = await self.lists()
+            key = await self.propose(target, action="create", title="No proof")
+            await self.tap("Approve")
+            await self.click(VIEW + key)
+            await self.tap("Check result")
+            call.assert_awaited_once()
+        self.assertTrue(self.book.data["pending"][0]["uncertain"])
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await self.propose(target, action="create", title="No proof")
+
+    async def test_uncertain_insert_never_resends(self):
+        _, target = await self.lists()
+        self.google.failure = "lost"
+        key = await self.propose(target, action="create", title="Lost")
+        await self.tap("Approve")
+        await self.restart()
+        await self.click(VIEW + key)
+        await self.tap("Check result")
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await self.propose(target, action="create", title="Lost")
+        self.assertEqual(len(self.google.writes), 1)
+        self.assertEqual(self.google.writes[0][:2], ("POST", ITEMS))
+
+    async def test_mismatched_response_cannot_confirm(self):
+        _, target = await self.lists()
+        self.google.failure = "mismatch"
+        await self.propose(target, action="create", title="Check")
+        await self.tap("Approve")
+        self.assertTrue(self.book.data["pending"][0]["uncertain"])
+
+    async def test_local_only_identity_restart_removal_and_reuse(self):
+        e = self.providers["home"]
+        with self.assertRaises(Problem):
+            await self.lists("home", "google")
+        with self.assertRaises(Problem):
+            await self.lists("one", "local")
+        target, = await self.lists("home", "local")
+        self.assertIn("no sync", target.label)
+        self.assertEqual(e.data["operations"], [])
+        with self.assertRaises(Problem):
+            await self.propose(replace(target, source="google"), action="create", title="No")
+        key = await self.propose(target, action="create", title="Local", notes="Private",
+                                 deadline="2026-02-09")
+        self.assertEqual(await self.search(target), [])
+        proposal = Proposal.load(self.book.data["pending"][0]["proposal"])
+        with self.assertRaisesRegex(Problem, "no_access"):
+            await e.runtime_data.tasks.execute(key, proposal)
+        self.assertEqual(await self.search(target), [])
+        await self.restart()
+        await self.click(VIEW + key)
+        await self.tap("Approve")
+        await self.restart()
+        self.assertEqual(
+            await e.runtime_data.tasks.reconcile(key, proposal), Outcome.APPLIED
+        )
+        hit, = await self.search(target)
+        self.assertEqual(hit.notes_preview, "Private")
+        await self.propose(target, action="complete", task_id=hit.task_id,
+                           revision=hit.revision)
+        await self.tap("Approve")
+        self.assertEqual(len(await self.search(target, view="done")), 1)
+        self.assertFalse(self.google.calls)
+        await self.stop(e)
+        self.entries.pop(e.entry_id)
+        await async_remove_entry(self.hass, e)
+        self.assertIsNone(self.stores[e.entry_id].data)
+        self.add_profile("home", "yandex", local=True)
+        await self.start(self.providers["home"])
+        with self.assertRaises(Problem):
+            await self.search(target)
+        new, = await self.lists("home", "local")
+        self.assertNotEqual(new.list_id, target.list_id)
+        self.assertEqual(await self.search(new), [])
+
+    @patch.object(tasks, "_LOCAL_TASK_LIMIT", 1)
+    async def test_local_capacity_checked_before_reservation_and_at_intake(self):
+        target, = await self.lists("home", "local")
+        first = await self.propose(target, action="create", title="Last slot")
+        blocked = await self.propose(target, action="create", title="No room")
+        await self.click(VIEW + first)
+        await self.tap("Approve")
+        store = self.stores[self.providers["home"].entry_id]
+        self.assertEqual(list(store.data["receipts"]), [first])
+
+        with patch.object(store, "async_save", wraps=store.async_save) as save:
+            await self.click(VIEW + blocked)
+            await self.tap("Approve")
+            pending, = self.book.data["pending"]
+            self.assertEqual(pending["id"], blocked)
+            self.assertFalse(pending["uncertain"])
+            await self.click(VIEW + blocked)
+            await self.tap("Reject")
+            self.assertFalse(self.book.data["pending"])
+
+            await self.restart()
+            with self.assertRaisesRegex(Problem, "unavailable"):
+                await self.propose(target, action="create", title="Still full")
+            self.assertFalse(self.book.data["pending"])
+            save.assert_not_awaited()
+
+        hit, = await self.search(target)
+        self.assertEqual(hit.title, "Last slot")
+        await self.propose(target, action="edit", task_id=hit.task_id,
+                           revision=hit.revision, title="Edited")
+        await self.tap("Approve")
+        edited, = await self.search(target)
+        self.assertEqual(edited.title, "Edited")
+        await self.propose(target, action="complete", task_id=edited.task_id,
+                           revision=edited.revision)
+        await self.tap("Approve")
+        done, = await self.search(target, view="done")
+        self.assertEqual(done.task_id, hit.task_id)
+        self.assertEqual(len(store.data["items"]), 1)
+
+    async def test_store_save_and_readback_sanitize_errors_and_allow_cancellation(self):
+        e = self.providers["home"]
+        data = await task_data.load(self.hass, e)
+        store = self.stores[e.entry_id]
+        for method in ("async_save", "async_load"):
+            with self.subTest(method=method), patch.object(store, method) as operation:
+                operation.side_effect = OSError("private")
+                with self.assertRaisesRegex(Problem, "^unavailable$") as error:
+                    await task_data.save(self.hass, e, data)
+                self.assertTrue(error.exception.__suppress_context__)
+                operation.side_effect = asyncio.CancelledError
+                with self.assertRaises(asyncio.CancelledError):
+                    await task_data.save(self.hass, e, data)
+
+    async def test_failed_receipt_readback_blocks_until_reconciled(self):
+        _, target = await self.lists()
+        await self.propose(target, action="create", title="New")
+        store = task_data.store(self.hass, self.providers["one"])
+        with patch.object(store, "async_load", side_effect=[None, OSError("private")]):
+            await self.tap("Approve")
+        self.assertTrue(self.book.data["pending"][0]["uncertain"])
+        await self.tap("Check result")
+        self.assertFalse(self.book.data["pending"])
+        self.assertEqual(len(self.google.writes), 1)
+
+    async def test_local_missing_receipt_stays_blocked_after_restart(self):
+        target, = await self.lists("home", "local")
+        key = await self.propose(target, action="create", title="Unconfirmed")
+        store = self.stores[self.providers["home"].entry_id]
+        store.drop = True
+        await self.tap("Approve")
+        store.drop = False
+        await self.restart()
+        await self.click(VIEW + key)
+        await self.tap("Check result")
+        self.assertTrue(self.book.data["pending"][0]["uncertain"])
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await self.propose(target, action="create", title="Unconfirmed")
+        self.assertEqual(await self.search(target), [])
+
+    async def test_disable_enable_revoke_and_language(self):
+        e = self.providers["one"]
+        profile = self.service.options["accounts"]["one"]
+        _, target = await self.lists()
+        await self.propose(target, action="create", title="Blocked")
+        self.writer.is_active = False
+        await self.tap("Approve")
+        self.assertFalse(self.google.writes)
+        self.owner.is_active = False
+        with self.assertRaises(Problem):
+            await self.search(target)
+        self.owner.is_active = self.writer.is_active = True
+        await self.stop(self.service)
+        profile["features"] = []
+        await self.start(self.service)
+        self.assertIsNone(e.runtime_data.tasks)
+        await self.stop(self.service)
+        profile["features"] = ["tasks"]
+        self.service.options["language"] = "ru"
+        await self.start(self.service)
+        home = self.providers["home"].runtime_data.tasks
+        self.assertIn("Яндекса", await home.browse("tasks", None))
+        self.assertIn("без синхронизации", (await self.lists("home", "local"))[0].label)
+        await self.propose(target, action="create", title="Test", deadline="2026-02-10")
+        self.assertIn("Создать задачу", self.sent[-1]["message"])
+        self.assertIn("Крайний срок", self.sent[-1]["message"])
+        e.data["operations"] = ["tasks_read"]
+        with self.assertRaises(Problem):
+            await self.propose(target, action="create", title="No")
+        self.assertTrue(await self.search(target))
+        e.data["operations"] = ["tasks_write"]
+        await self.restart()
+        self.assertIsNone(e.runtime_data.tasks)
+        self.assertFalse(self.google.writes)
+
+    async def test_local_and_remote_do_not_substitute_for_missing_permissions(self):
+        e = self.providers["one"]
+        await self.stop(self.service)
+        self.service.options["accounts"]["one"]["local_tasks"] = True
+        e.data["token"]["scope"] = ""
+        await self.start(self.service)
+        self.assertEqual(e.runtime_data.tasks.sources, ("local",))
+        target, = await self.lists("one", "local")
+        with self.assertRaisesRegex(Problem, "unsupported_tasks"):
+            await self.lists("one")
+        with self.assertRaises(Problem):
+            await self.propose(replace(target, source="google"), action="create", title="No")
+        e.runtime_data._verify.side_effect = Problem("unavailable")
+        with self.assertRaises(Problem):
+            await self.search(target)
+        self.assertFalse(self.google.calls)
+
+    async def test_options_replaced_while_forwarding_dashboard(self):
+        await self.stop(self.service)
+        self.service.options["accounts"]["one"]["task_reader"] = self.owner.id
+
+        async def revoke(entry, platforms):
+            accounts = dict(entry.options["accounts"])
+            accounts["one"] = {**accounts["one"], "read_users": [], "task_reader": None}
+            entry.options = {**entry.options, "accounts": accounts, "language": "ru"}
+
+        entries = self.hass.config_entries
+        entries.async_forward_entry_setups.side_effect = revoke
+        await self.start(self.service)
+        self.assertIsNone(self.providers["one"].runtime_data.tasks)
+        self.assertEqual(self.service.runtime_data.language, "ru")
+        self.assertTrue(await self.lists("two"))
+        await self.click(PREFIX + "tasks")
+        self.assertIn("Задачи", self.sent[-1]["message"])
+        await self.stop(self.service)
+        entries.async_forward_entry_setups.assert_awaited_once_with(self.service, ["todo"])
+        entries.async_unload_platforms.assert_awaited_once_with(self.service, ["todo"])
+
+    async def test_dashboard_opt_in_clears_on_grant_removal(self):
+        await self.stop(self.service)
+        profile = self.service.options["accounts"]["one"]
+        profile["task_reader"] = self.owner.id
+        await self.start(self.service)
+        self.hass.config_entries.async_forward_entry_setups.assert_awaited_once_with(
+            self.service, ["todo"]
+        )
+        await self.stop(self.service)
+        self.hass.config_entries.async_unload_platforms.assert_awaited_once()
+        updated = account_options(profile, {
+            "features": ["tasks"], "task_reader": self.owner.id,
+        }, {self.owner.id: "Reader"})
+        self.assertIsNone(updated["task_reader"])
+
+    async def dashboard(self, *accounts):
+        from custom_components.secretary import todo
+
+        await self.stop(self.service)
+        for name in accounts:
+            self.service.options["accounts"][name]["task_reader"] = self.owner.id
+        await self.start(self.service)
+        entities = []
+        with (
+            patch.object(todo, "async_call_later", return_value=lambda: None) as timer,
+            patch.object(todo, "async_track_time_interval", return_value=lambda: None),
+        ):
+            await todo.async_setup_entry(self.hass, self.service, entities.extend)
+        return entities, timer.call_args.args[2]
+
+    @unittest.skipUnless(find_spec("homeassistant"), "Requires Home Assistant Core")
+    async def test_dashboard_local_store_failure_and_recovery(self):
+        from homeassistant.exceptions import HomeAssistantError
+
+        self.service.options["accounts"]["one"]["local_tasks"] = True
+        entities, refresh = await self.dashboard("one", "two")
+        target, = await self.lists("one", "local")
+        await self.propose(target, action="create", title="Local")
+        await self.tap("Approve")
+        await refresh()
+        local, _, first, _, second = entities
+        self.assertEqual(local.todo_items[0].summary, "Local")
+        store = self.stores[self.providers["one"].entry_id]
+        for error in (OSError, HomeAssistantError):
+            self.google.row["title"] += " updated"
+            self.other_google.row["title"] += " updated"
+            with patch.object(store, "async_load", side_effect=error("private")):
+                await refresh()
+            self.assertFalse(local.available)
+            self.assertIsNone(local.todo_items)
+            self.assertEqual(first.todo_items[-1].summary, self.google.row["title"])
+            self.assertEqual(second.todo_items[-1].summary, self.other_google.row["title"])
+            await refresh()
+            self.assertEqual(local.todo_items[0].summary, "Local")
+
+    @unittest.skipUnless(find_spec("homeassistant"), "Requires Home Assistant Core")
+    async def test_dashboard_timeout_does_not_starve_later_lists_or_accounts(self):
+        from custom_components.secretary import todo
+
+        entities, refresh = await self.dashboard("one", "two")
+        adapter = self.providers["one"].runtime_data.tasks
+        read = adapter.items
+        attempts = []
+
+        async def slow_first(user, target):
+            attempts.append(target.list_id)
+            if target.list_id == "another":
+                await asyncio.sleep(0.1)
+            return await read(user, target)
+
+        with (
+            patch.object(todo, "_READ_TIMEOUT", 0.01),
+            patch.object(adapter, "items", slow_first),
+        ):
+            for title in ("Open", "Updated"):
+                self.google.row["title"] = title
+                await asyncio.gather(refresh(), refresh())
+                self.assertEqual(len(entities), 3)
+                self.assertEqual(
+                    {e.todo_items[-1].summary for e in entities if e.todo_items},
+                    {title, "Second account"},
+                )
+        self.assertEqual(attempts, ["another", "a/b?"] * 2)
+
+    @unittest.skipUnless(find_spec("homeassistant"), "Requires Home Assistant Core")
+    async def test_read_only_dashboard_refresh_and_revocation(self):
+        from homeassistant.components.todo import TodoItemStatus, TodoListEntity
+
+        entities, refresh = await self.dashboard("one")
+        await refresh()
+        self.assertEqual(len(entities), 2)
+        entity = entities[1]
+        self.assertIsInstance(entity, TodoListEntity)
+        self.assertEqual(entity.supported_features, 0)
+        item = entity.todo_items[-1]
+        self.assertEqual(item.uid, "i#d")
+        self.assertIn("2026-02-02", item.description)
+        self.assertIn("Window", item.description)
+        self.assertEqual(item.due, date(2026, 2, 4))
+        self.google.row.update(status="completed", title="Edited")
+        await entity.async_update()
+        self.assertEqual(entity.todo_items[-1].status, TodoItemStatus.COMPLETED)
+        self.assertEqual(entity.todo_items[-1].summary, "Edited")
+        self.owner.is_active = False
+        self.assertFalse(entity.available)
+        self.assertIsNone(entity.todo_items)
+        self.assertFalse(self.google.writes)

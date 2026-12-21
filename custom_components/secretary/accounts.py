@@ -53,7 +53,9 @@ def set_binding(hass, service, name: str, **binding: str) -> None:
     profile = dict(accounts[name])
     for key in ("binding", "identity"):
         profile.pop(key, None)
-    accounts[name] = {**profile, "read_users": [], "propose_users": [], **binding}
+    accounts[name] = {
+        **profile, "read_users": [], "propose_users": [], "task_reader": None, **binding
+    }
     options = {**service.options, "accounts": accounts}
     hass.config_entries.async_update_entry(service, options=options)
     if hasattr(service, "runtime_data"):
@@ -89,6 +91,18 @@ class Connection:
         self.granted = ()
         self._card_failed = False
         self._invalid = False
+        self.tasks = None
+        self.unregister_mail = None
+        self.task_lock = asyncio.Lock()
+
+    def detach_adapters(self) -> None:
+        """Release only registrations owned by this provider runtime."""
+        if self.unregister_mail:
+            self.unregister_mail()
+            self.unregister_mail = None
+        if self.tasks:
+            self.tasks.unregister()
+            self.tasks = None
 
     def _current(self, hass, entry):
         service = service_entry(hass)
@@ -170,21 +184,21 @@ class Connection:
 
 
 def connection(hass, name: str):
-    from homeassistant.config_entries import ConfigEntryState
-
     service = service_entry(hass)
-    if service and service.state is ConfigEntryState.LOADED:
+    if service and service.state.value == "loaded":
         for entry in hass.config_entries.async_entries(DOMAIN):
             if (
-                entry.state is ConfigEntryState.LOADED
-                and entry.data.get("profile") == name
+                entry.data.get("profile") == name
+                and entry.state.value == "loaded"
                 and bound(service, entry)
             ):
                 return service, entry
     raise Problem("detached")
 
 
-async def _authorize(hass, name, operation, user_id, calendar, *, proposal):
+async def _authorize(
+    hass, name, operation, user_id, calendar, *, proposal, local=False
+):
     op = OPERATIONS.get(operation)
     if not op or op.write != proposal:
         raise Problem("no_access")
@@ -193,6 +207,10 @@ async def _authorize(hass, name, operation, user_id, calendar, *, proposal):
 
     def permitted():
         settings = Settings.from_options(service.options)
+        if local and (
+            op.feature != "tasks" or not settings.accounts[name].local_tasks
+        ):
+            return False
         check = settings.can_propose if proposal else settings.can_read
         return check(name, user_id, op.feature, calendar=calendar)
 
@@ -211,10 +229,18 @@ async def _authorize(hass, name, operation, user_id, calendar, *, proposal):
         or options is not service.options
         or not permitted()
         or not user.is_active
-        or operation not in allowed
+        or (not local and operation not in allowed)
     ):
         raise Problem("no_access")
     return entry, email
+
+
+async def async_check_local_tasks(hass, name, user_id, *, proposal: bool) -> None:
+    """Verify the connected identity and HA grant without releasing credentials."""
+    await _authorize(
+        hass, name, "tasks_write" if proposal else "tasks_read", user_id, None,
+        proposal=proposal, local=True,
+    )
 
 
 async def async_check_proposal(

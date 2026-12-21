@@ -71,7 +71,7 @@ class Gate:
             raise Problem("no_access")
         if self.reviews and (
             get_reviews(self.hass) is not self.reviews
-            or not self.reviews.serving(self.name, "mail", self.handler)
+            or not self.reviews.serving(self.name, "mail", self.handler, owner=self.reader)
             or not settings.telegram or settings.telegram.owner_id != self.reader
         ):
             raise Problem("unavailable")

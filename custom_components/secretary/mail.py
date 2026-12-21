@@ -6,7 +6,6 @@ import asyncio
 from contextlib import asynccontextmanager
 from datetime import date
 
-from . import accounts
 from .approvals import Handler, Outcome, Proposal
 from .mail_access import Gate
 from .mail_model import (
@@ -134,7 +133,7 @@ class _Adapter:
         if (
             p.account != self.name or p.feature != "mail"
             or (p.provider, p.binding, p.identity) != self.connection
-            or p.conflicts or p.attendees or p.start or p.end or p.time_zone
+            or p.conflicts or not p.fields_match_feature()
             or subject(p.title) != p.title or body(p.content) != p.content
         ):
             raise Problem("mail_stale")
@@ -178,7 +177,7 @@ class _Adapter:
 
     async def execute(self, key, proposal):
         # Reject direct calls before classifying a reserved attempt.
-        if key is None:
+        if not key:
             raise Problem("no_access")
         dispatch = gate = None
         try:
@@ -231,14 +230,8 @@ class _Adapter:
             )
 
 
-def setup(hass, entry):
-    """Register without contacting the provider, including on cold startup."""
-    service = accounts.service_entry(hass)
-    if not accounts.bound(service, entry):
-        return
+def setup(hass, entry, profile: Account):
+    """Register for this bound profile without contacting the provider."""
     name = entry.data["profile"]
-    profile = Account.from_options(service.options["accounts"][name])
     adapter = _Adapter(hass, name, profile, entry.runtime_data)
-    entry.async_on_unload(register_handler(
-        hass, name, "mail", adapter.handler, profile=profile
-    ))
+    return register_handler(hass, name, "mail", adapter.handler, profile=profile)

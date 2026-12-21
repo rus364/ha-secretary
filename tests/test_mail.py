@@ -3,6 +3,7 @@
 import asyncio
 from base64 import b64encode, urlsafe_b64decode
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import date
 from email import message_from_bytes, policy
 from io import BytesIO
@@ -21,6 +22,8 @@ from custom_components.secretary import (
     mail,
     mail_google,
     mail_yandex,
+    task_data,
+    tasks,
 )
 from custom_components.secretary.approvals import Proposal
 from custom_components.secretary.diagnostics import async_get_config_entry_diagnostics
@@ -153,17 +156,6 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         self.google = GmailSession()
         self.enterContext(patch.object(mail_google, "_session", return_value=self.google))
 
-        def connection(hass, name):
-            for entry in t.entries.values():
-                if (
-                    entry.domain == DOMAIN and entry.data.get("profile") == name
-                    and accounts.bound(t.entry, entry) and entry.state.value == "loaded"
-                ):
-                    return t.entry, entry
-            raise Problem("detached")
-
-        self.enterContext(patch.object(accounts, "connection", connection))
-        self.releases = {}
         self.primary = await self.connect("blue")
 
     async def connect(self, name, provider="google"):
@@ -179,9 +171,10 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
             GOOGLE + "gmail.send " + GOOGLE + "gmail.readonly"
             if provider == "google" else "mail:imap_ro mail:smtp login:email"
         )
+        hooks = []
         entry = NS(
             domain=DOMAIN, unique_id=profile["identity"], entry_id=uuid4().hex,
-            state=NS(value="loaded"), async_on_unload=lambda fn: self.releases.update({name: fn}),
+            state=NS(value="not_loaded"), hooks=hooks, async_on_unload=hooks.append,
             data={
                 "service_id": t.entry.entry_id, "profile": name, "provider": provider,
                 "binding": profile["binding"], "operations": ["mail_read", "mail_send"],
@@ -195,15 +188,24 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         return entry
 
     async def start_provider(self, entry):
+        entry.state.value = "setup_in_progress"
         self.assertTrue(await async_setup_entry(self.hass, entry))
+        entry.state.value = "loaded"
         entry.runtime_data._verify = AsyncMock(
             return_value=None if entry.data["provider"] == "google" else OWNER
         )
 
+    async def stop_provider(self, entry):
+        entry.state.value = "unload_in_progress"
+        self.assertTrue(await async_unload_entry(self.hass, entry))
+        while entry.hooks:
+            entry.hooks.pop()()
+        entry.state.value = "not_loaded"
+        del entry.runtime_data
+
     async def restart(self):
         await self.t.stop()
-        self.assertTrue(await async_unload_entry(self.hass, self.primary))
-        self.releases["blue"]()
+        await self.stop_provider(self.primary)
         await self.start_provider(self.primary)
         await self.t.start()
 
@@ -347,6 +349,65 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Отправить письмо", self.t.text)
         self.assertIn("Скрытая копия", self.t.text)
         await self.t.tap("Отклонить")
+        self.assertFalse(self.google.posts)
+
+    async def test_mixed_profile_reauth_and_restart_require_separate_fresh_decisions(self):
+        t = self.t
+        t.unregister["tasks"]()
+        store = harness.MemoryStore()
+        self.enterContext(patch.object(task_data, "store", return_value=store))
+        await t.reload(accounts={"blue": {**t.profile, "local_tasks": True}})
+        target, = await tasks.async_lists(self.hass, t.owner.id, "blue", source="local")
+        mail_id = await self.prepare(cc=[COPY], bcc=[BLIND])
+        mail_button = t.callback(t.buttons()["Approve"])
+        groups = [
+            line for line in t.text.splitlines()
+            if AUTHOR in line or COPY in line or BLIND in line
+        ]
+        self.assertEqual(len(groups), 3)
+        self.assertNotIn("Scheduled day", t.text)
+        task_id = await tasks.async_propose(
+            self.hass, t.proposer.id, target, action="create", title="Local only",
+            scheduled="2026-03-01", deadline="2026-03-03",
+        )
+        task_button = t.callback(t.buttons()["Approve"])
+        for label in ("List name", "Scheduled day", "Deadline"):
+            self.assertIn(label, t.text)
+        self.assertNotIn(BLIND, t.text)
+
+        previous = self.primary.runtime_data
+        await self.stop_provider(self.primary)
+        self.primary.data = {**self.primary.data, "token": {
+            **self.primary.data["token"], "access_token": uuid4().hex,
+        }}
+        await self.start_provider(self.primary)
+        previous.detach_adapters()
+        await t.emit(mail_button)
+        await t.emit(task_button)
+        self.assertFalse(self.google.posts)
+        self.assertIsNone(store.data)
+        await t.open_request(task_id)
+        await t.tap("Approve")
+        self.assertEqual(list(store.data["receipts"]), [task_id])
+        self.assertFalse(self.google.posts)
+
+        await self.restart()
+        await t.open_request(mail_id)
+        await t.tap("Approve")
+        self.assertEqual(len(self.google.posts), 1)
+        self.assertEqual(list(store.data["receipts"]), [task_id])
+        await t.reload(language="ru")
+        await t.emit(t.callback(PREFIX + "recent"))
+        self.assertIn("Отправить письмо", t.text)
+        self.assertIn("Создать задачу", t.text)
+        self.assertNotIn(BLIND, t.text)
+
+    async def test_mail_rejects_task_and_calendar_fields(self):
+        await self.prepare()
+        proposal = Proposal.load(self.t.store.data["pending"][0]["proposal"])
+        for field in ("list_title", "deadline", "scheduled", "time_zone"):
+            with self.subTest(field=field), self.assertRaises(Problem):
+                await self.t.propose(replace(proposal, **{field: "unexpected"}))
         self.assertFalse(self.google.posts)
 
     async def test_draft_exact_envelope_edit_one_use_and_restart(self):

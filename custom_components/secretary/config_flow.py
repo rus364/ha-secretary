@@ -196,23 +196,16 @@ class SecretaryOptionsFlow(OptionsFlow):
                 return self._save(accounts=accounts)
 
         account = self._settings.accounts.get(self._account)
-        # Keep existing local task preferences editable on older Yandex profiles.
-        show_tasks = self._provider == "google" or bool(
-            account and ("tasks" in account.features or account.default_task_list)
-        )
-        features = tuple(key for key in FEATURES if key != "tasks" or show_tasks)
         schema = vol.Schema(
             {
-                vol.Optional("features"): translated("feature", features, multiple=True),
+                vol.Optional("features"): translated("feature", FEATURES, multiple=True),
                 vol.Optional("calendars"): selector.TextSelector(
                     selector.TextSelectorConfig(multiline=True)
                 ),
                 vol.Optional("default_calendar"): selector.TextSelector(),
-                **(
-                    {vol.Optional("default_task_list"): selector.TextSelector()}
-                    if "tasks" in features
-                    else {}
-                ),
+                vol.Optional("default_task_list"): selector.TextSelector(),
+                vol.Optional("local_tasks"): selector.BooleanSelector(),
+                vol.Optional("task_reader"): choices(users),
                 vol.Optional("read_users"): choices(users, multiple=True),
                 vol.Optional("propose_users"): choices(users, multiple=True),
             }
@@ -220,7 +213,9 @@ class SecretaryOptionsFlow(OptionsFlow):
         values = {}
         if account:
             values = {
-                "features": [key for key in account.features if key in features],
+                "features": list(account.features),
+                "local_tasks": account.local_tasks,
+                "task_reader": account.task_reader if account.task_reader in users else None,
                 "calendars": "\n".join(account.calendars),
                 "default_calendar": account.default_calendar or "",
                 "default_task_list": account.default_task_list or "",

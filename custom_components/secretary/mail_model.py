@@ -68,11 +68,12 @@ class Recipients:
             raise Problem("invalid_email")
         return result
 
+    def fields(self):
+        for label, values in (("To", self.to), ("Cc", self.cc), ("Bcc", self.bcc)):
+            yield label, ", ".join(values) or "-"
+
     def display(self):
-        return " | ".join(
-            f"{label}: {', '.join(values) or '-'}"
-            for label, values in (("To", self.to), ("Cc", self.cc), ("Bcc", self.bcc))
-        )
+        return " | ".join(f"{label}: {value}" for label, value in self.fields())
 
     @classmethod
     def parse(cls, value):

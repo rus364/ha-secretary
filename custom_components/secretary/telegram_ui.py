@@ -8,7 +8,9 @@ from datetime import UTC, datetime
 from html import escape
 import json
 
-from .approvals import Decision, Request
+from .approvals import Decision, Proposal, Request
+from .mail_model import Recipients
+from .planner import Problem
 from .settings import Settings
 
 COMMAND = "/secretary"
@@ -83,6 +85,9 @@ class Menu:
             lines.append(quoted(calendar))
         if isinstance(result, str):
             lines.append(quoted(result) if result else self.label("empty"))
+        elif section == "tasks" and self.settings.accounts[account].provider == "yandex":
+            lines.append(self.label("task_yandex"))
+            lines.append(self.label("unavailable"))
         else:
             lines.append(self.label("unavailable"))
         screen = self.back("\n".join(lines))
@@ -93,9 +98,11 @@ class Menu:
                 screen.text = f"{heading}\n{lines[-1]}"
         return screen
 
-    def action(self, item) -> str:
+    def action(self, item: Proposal | Decision) -> str:
         if item.feature == "mail" and item.action in ("Send email", "Reply to email"):
             return self.label(item.action)
+        if item.feature == "tasks" and item.action in ("create", "edit", "complete"):
+            return self.label("task_" + item.action)
         return item.action
 
     def pending(self, requests: list[Request], notice: str = "") -> Screen:
@@ -154,23 +161,42 @@ class Menu:
             "feature",
             "source",
             "destination",
+            "list_title",
             "resource",
             "title",
             "attendees",
             "start",
             "end",
             "time_zone",
+            "scheduled",
+            "deadline",
             "content",
             "conflicts",
             "revision",
         ):
-            value = self.label(p.feature) if key == "feature" else getattr(p, key)
+            value = getattr(p, key)
+            if key == "feature":
+                value = self.label(p.feature)
+            elif key == "action":
+                value = self.action(p)
+            elif key == "destination" and p.feature == "mail":
+                try:
+                    recipients = Recipients.parse(value)
+                except Problem:
+                    # Other registered adapters may use a single canonical address.
+                    key = "mail_recipients"
+                else:
+                    lines.extend(
+                        quoted(f"{self.label(label)}: {group}")
+                        for label, group in recipients.fields()
+                    )
+                    continue
+            elif p.feature == "tasks" and p.source in ("google", "local"):
+                if key == "source":
+                    key, value = "task_source", self.label("task_" + p.source)
+                elif key in ("scheduled", "deadline") and not value:
+                    value = self.label("task_no_date")
             if value or key in ("content", "conflicts"):
-                label = key
-                if key == "action":
-                    value = self.action(p)
-                if key == "destination" and p.feature == "mail":
-                    label = "mail_recipients"
-                lines.append(f"{self.label(label)} · {quoted(value)}")
+                lines.append(f"{self.label(key)} · {quoted(value)}")
         lines.append(f"{self.label('expires')} · {timestamp(request.expires)}")
         return self.back("\n".join(lines))

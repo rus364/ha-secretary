@@ -75,6 +75,9 @@ class Proposal(ProfileScope):
     start: str = ""
     end: str = ""
     time_zone: str = ""
+    list_title: str = ""
+    scheduled: str = ""
+    deadline: str = ""
 
     def __post_init__(self) -> None:
         required = (
@@ -97,6 +100,9 @@ class Proposal(ProfileScope):
                     self.start,
                     self.end,
                     self.time_zone,
+                    self.list_title,
+                    self.scheduled,
+                    self.deadline,
                 )
             )
             or any(
@@ -122,10 +128,19 @@ class Proposal(ProfileScope):
             values[key] = tuple(values[key])
         return cls(**values)
 
-    def _attendee_key(self) -> set[str] | tuple[str, ...]:
+    def fields_match_feature(self) -> bool:
+        """Keep legacy snapshots loadable without authorizing mixed fields."""
+        return (
+            (self.feature == "calendars" or not (
+                self.attendees or self.start or self.end or self.time_zone
+            ))
+            and (self.feature == "tasks" or not (
+                self.list_title or self.scheduled or self.deadline
+            ))
+        )
+
+    def _attendee_key(self) -> set[str]:
         """Compare attendee sets only for calendar retries."""
-        if self.feature != "calendars":
-            return self.attendees
         attendees = set()
         for value in self.attendees:
             try:
@@ -139,7 +154,9 @@ class Proposal(ProfileScope):
         # An older attempt with no identity proof must still block a possible retry.
         if self.identity and other.identity and self.identity != other.identity:
             return False
-        if (
+        if self.feature != other.feature:
+            return False
+        if self.feature == "calendars" and (
             _time_key(self.start) != _time_key(other.start)
             or _time_key(self.end) != _time_key(other.end)
             or self._attendee_key() != other._attendee_key()
@@ -147,13 +164,14 @@ class Proposal(ProfileScope):
             return False
         return replace(
             self,
-            start=other.start,
-            end=other.end,
-            attendees=other.attendees,
+            start=other.start if self.feature == "calendars" else self.start,
+            end=other.end if self.feature == "calendars" else self.end,
+            attendees=other.attendees if self.feature == "calendars" else self.attendees,
             account=other.account,
             binding=other.binding,
             identity=other.identity,
             revision=other.revision,
+            list_title=other.list_title if self.feature == "tasks" else self.list_title,
             conflicts=other.conflicts,
         ) == other
 
@@ -167,8 +185,12 @@ class Proposal(ProfileScope):
         )
 
     def permitted(self, settings: Settings, proposer: str, owner: str) -> bool:
-        return self.readable(settings, owner) and settings.can_propose(
-            self.account, proposer, self.feature, calendar=self.calendar
+        return (
+            self.fields_match_feature()
+            and self.readable(settings, owner)
+            and settings.can_propose(
+                self.account, proposer, self.feature, calendar=self.calendar
+            )
         )
 
 
@@ -189,6 +211,13 @@ class Handler:
     execute: Callable[[str, Proposal], Awaitable[Outcome]]
     reconcile: Callable[[str, Proposal], Awaitable[Outcome]]
     browse: Callable[[str, str | None], Awaitable[str]] | None = None
+
+
+@dataclass(frozen=True, eq=False)
+class Registration:
+    """A new registration invalidates old buttons even for a reused handler."""
+
+    handler: Handler
 
 
 @dataclass

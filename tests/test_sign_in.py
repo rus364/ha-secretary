@@ -221,6 +221,29 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         }
         return app, device, info
 
+    async def test_local_tasks_only_require_yandex_identity(self):
+        app, device, info = self.yandex()
+        self.service.options["accounts"]["blue"].update(
+            features=["tasks"], local_tasks=True
+        )
+        app._request = AsyncMock(
+            side_effect=[device, {**self.token, "scope": "login:info"}, info]
+        )
+        flow = self.flow()
+        self.assertEqual((await flow.async_step_user())["step_id"], "connect")
+        form = await flow.async_step_connect({"account": "blue"})
+        self.assertEqual(form["data_schema"]({}), {})
+        await flow.async_step_permissions({})
+        self.assertEqual(flow._scopes, ["login:info"])
+        await flow.async_step_yandex({"application": "test"})
+        flow._challenge.next_poll = 0
+        flow.async_set_unique_id = AsyncMock()
+        flow._abort_if_unique_id_configured = Mock()
+        self.assertEqual((await flow.async_step_device({}))["step_id"], "confirm")
+        saved = await flow.async_step_confirm({})
+        self.assertEqual(saved["data"]["operations"], [])
+        self.assertEqual(saved["data"]["token"]["scope"], "login:info")
+
     async def test_device_omission_grants_only_requested_oauth_scopes(self):
         _, device, info = self.yandex()
         profile = self.service.options["accounts"]["blue"]
