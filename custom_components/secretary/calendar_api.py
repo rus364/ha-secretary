@@ -6,11 +6,12 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from urllib.parse import quote
 
-from .planner import Problem, gdate, instance, instant, local, ydate
+from .planner import Problem, gdate, instance, instant, local, provider_datetime, ydate
 
 GOOGLE = "https://www.googleapis.com/calendar/v3"
 YANDEX = "https://cloud-api.yandex.net/v1/calendar"
 GOOGLE_EVENT_ROLES = ("owner", "writer", "reader")
+RATE_LIMIT_REASONS = ("rateLimitExceeded", "userRateLimitExceeded")
 PAGE_SIZE = 100
 MAX_PAGES = 20
 MAX_ITEMS = PAGE_SIZE * MAX_PAGES
@@ -53,7 +54,7 @@ def _complete(data):
             error.get("reason") for error in (data.get("errors") or [])
             if isinstance(error, dict)
         ]
-        if any(reason in ("rateLimitExceeded", "userRateLimitExceeded") for reason in reasons):
+        if any(reason in RATE_LIMIT_REASONS for reason in reasons):
             raise Problem("rate_limited")
         if any(reason in ("notFound", "forbidden", "accessDenied") for reason in reasons):
             raise Problem("denied")
@@ -80,7 +81,7 @@ def _items(data, field="items"):
     return items
 
 
-async def _pages(request, google, url, params, body=None):
+async def _pages(request, google, url, params, body=None, *, observe_page=None):
     cursor = "nextPageToken" if google else "iteration_key"
     argument = "pageToken" if google else "iteration_key"
     params = {**params, "maxResults" if google else "limit": PAGE_SIZE}
@@ -89,6 +90,8 @@ async def _pages(request, google, url, params, body=None):
     total = None
     for _ in range(MAX_PAGES):
         page = await request(url, params=params.copy(), body=body)
+        if observe_page:
+            observe_page(page)
         _complete(page)
         items = _items(page)
         count += len(items)
@@ -119,21 +122,29 @@ async def calendars(request, google, selected=None, observe=None):
     """Only the administrator's settings flow can omit the selection."""
     url = GOOGLE + "/users/me/calendarList" if google else YANDEX + "/user-calendars"
     result = []
-    params = {"showHidden": "true"} if google else {}
-    async for _, items, _ in _pages(request, google, url, params):
+    params = {"showHidden": "true", "showDeleted": "true"} if google else {}
+
+    def observe_roles(page):
+        # A malformed sibling, cursor or page must not hide a revocation.
+        if not isinstance(page, dict) or not isinstance(page.get("items"), list):
+            return
+        for item in page["items"]:
+            if isinstance(item, dict) and isinstance(item.get("id"), str):
+                role = "none" if item.get("deleted") else item.get("accessRole")
+                observe(item["id"], role or "none")
+
+    async for _, items, _ in _pages(
+        request, google, url, params, observe_page=observe_roles if google and observe else None
+    ):
         for item in items:
             cid = _id(item["id" if google else "calendar_id"])
             if selected is not None and cid != selected:
                 continue
             if item.get("deleted"):
-                if google and observe:
-                    observe(cid, "none")
                 continue
             if google:
                 name = item.get("summaryOverride") or item.get("summary")
                 role = _id(item["accessRole"])
-                if observe:
-                    observe(cid, role)
                 create = edit = role in ("owner", "writer")
             else:
                 name = item.get("name")
@@ -147,12 +158,7 @@ async def calendars(request, google, selected=None, observe=None):
 
 
 def _timestamp(value):
-    if not isinstance(value, str):
-        raise Problem("partial")
-    try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError:
-        raise Problem("partial") from None
+    parsed = provider_datetime(value)
     if parsed.utcoffset() is None:
         raise Problem("partial")
     return instant(parsed)
@@ -169,7 +175,7 @@ def _original(item, google, tz):
             # A series definition cannot tell us which occurrences block this range.
             raise Problem("partial")
         return None
-    if "T" in _id(original):
+    if "T" in _id(original).upper():
         raw = {"date_time": original, "time_zone": item["start"].get("time_zone")}
     else:
         raw = {"date": original}
@@ -246,6 +252,9 @@ def _apply(rows, cancelled, item, google, ref, tz, role, start, end):
         or item.get("cancelled") is True or item.get("is_cancelled") is True
         or item.get("deleted") is True
     ):
+        for field in ("start", "end", "originalStartTime"):
+            if field in item:
+                gdate(item[field], tz)
         cancelled.add(_id(item["id"]))
         return
     row = _event(item, google, ref, tz, role)
@@ -293,6 +302,8 @@ async def events(
     roles = set()
     try:
         async for page, items, final in _pages(request, google, url, params):
+            if google and ("timeMin" in page or "timeMax" in page):
+                _coverage(page, start, end, "timeMin", "timeMax")
             if not google and ("from" in page or "to" in page):
                 _coverage(page, start, end, "from", "to")
             role = page.get("accessRole")
@@ -381,9 +392,8 @@ async def busy(request, google, email, start, end):
                 raise Problem("partial")
             _complete(item)
             _id(item.get("event_id"))
-            if item.get("recurrence_id") is not None:
-                _id(item["recurrence_id"])
             first, last = _bounds(item, False, tz)
+            _original(item, False, tz)
             a, b = instant(local(first, tz)), instant(local(last, tz))
             if b <= start or a >= end:
                 raise Problem("partial")

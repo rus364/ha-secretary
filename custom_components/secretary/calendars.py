@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -55,8 +56,9 @@ def _session(hass):
     return async_get_clientsession(hass)
 
 
-async def _http(hass, access, url, params, body):
+async def _http(hass, access, url, params, body, on_denied=None):
     scheme = "Bearer" if access.provider == "google" else "OAuth"
+    failure = "unavailable"
     try:
         async with asyncio.timeout(20):
             async with _session(hass).request(
@@ -67,34 +69,35 @@ async def _http(hass, access, url, params, body):
                 json=body,
                 allow_redirects=False,
             ) as response:
-                if response.status == 429:
-                    raise Problem("rate_limited")
-                if response.status == 410:
-                    raise Problem("reset_sync")
-                if response.status in (401, 404):
-                    raise Problem("denied")
-                if response.status == 403:
-                    if access.provider == "google":
-                        try:
-                            error = (await response.json())["error"]
-                            if any(
-                                e["reason"] in ("rateLimitExceeded", "userRateLimitExceeded")
-                                for e in error["errors"]
-                            ):
-                                raise Problem("rate_limited")
-                        except (ValueError, KeyError, TypeError):
-                            pass
-                    raise Problem("denied")
-                if response.status == 206:
-                    raise Problem("partial")
-                if response.status != 200:
-                    raise Problem("unavailable")
-                return await response.json()
-    except Problem:
+                status = response.status
+                if status == 200:
+                    return await response.json()
+                if status in (401, 403, 404):
+                    # Keep the denial even if decoding or the outer timeout interrupts us.
+                    failure = "denied"
+                    if status == 403 and access.provider == "google":
+                        errors = (await response.json())["error"]["errors"]
+                        if isinstance(errors, list) and errors and all(
+                            isinstance(e, dict)
+                            and e.get("reason") in calendar_api.RATE_LIMIT_REASONS
+                            for e in errors
+                        ):
+                            failure = "rate_limited"
+                elif status == 429:
+                    failure = "rate_limited"
+                elif status == 410:
+                    failure = "reset_sync"
+                elif status == 206:
+                    failure = "partial"
+    except asyncio.CancelledError:
+        if failure == "denied" and on_denied:
+            with suppress(Problem):
+                on_denied()
         raise
     except Exception:
-        # Exceptions from the client can contain a URL, a cursor or request data.
-        raise Problem("unavailable") from None
+        # Client errors may contain a URL, a cursor or request data.
+        pass
+    raise Problem(failure)
 
 
 @dataclass(frozen=True)
@@ -130,6 +133,7 @@ class _Reader:
         self.data = self.entry.data
         self.cache = self.runtime.calendar_cache
         self.projection = None
+        self.upgrades: dict[str, _Projection | None] = {}
 
     def check(self, *, starting=False):
         service, entry = accounts.connection(self.hass, self.name)
@@ -154,9 +158,15 @@ class _Reader:
             return
         if role is not None and role not in calendar_api.GOOGLE_EVENT_ROLES:
             role = "none"
+            # A conflicting entry on this or a later page cannot undo a denial.
+            self.upgrades[calendar] = None
         roles = self.runtime.calendar_roles
         old = roles.get(calendar)
         if old and (role is None or role == old.role):
+            return
+        if old and not old.readable:
+            # Require a complete read before lifting a previous restriction.
+            self.upgrades.setdefault(calendar, _Projection(role))
             return
         roles[calendar] = _Projection(role)
         if self.operation == "calendar_read":
@@ -174,12 +184,10 @@ class _Reader:
                 self.runtime.reset_calendars()
             return
         roles = self.runtime.calendar_roles
-        affected = (self.calendar,) if self.calendar else tuple(roles)
+        # The list endpoint covers the whole account even for a filtered caller.
+        affected = tuple(roles) if self.operation == "calendar_list" else (self.calendar,)
         for calendar in affected:
-            old = roles.get(calendar)
-            if old and old.readable:
-                del roles[calendar]
-                self.runtime.invalidate_calendar(calendar)
+            self.observe(calendar, "none")
 
     async def access(self):
         self.check()
@@ -215,13 +223,16 @@ class _Reader:
         if time.monotonic() < self.runtime.retry_at:
             raise Problem("rate_limited")
         access = await self.access()
-        result = await _http(self.hass, access, url, params, body)
+        result = await _http(self.hass, access, url, params, body, self.denied)
         self.check()
         if self.google and self.operation == "calendar_read" and isinstance(result, dict):
             # A narrower role also invalidates other ranges if this page later
             # fails validation or forces a full sync.
-            self.observe(self.calendar, result.get("accessRole"))
-            if not self.projection.readable:
+            role = result.get("accessRole")
+            if "accessRole" in result and role is None:
+                role = "none"
+            self.observe(self.calendar, role)
+            if not self.projection.readable and not self.upgrades.get(self.calendar):
                 raise Problem("denied")
         return result
 
@@ -247,6 +258,11 @@ class _Reader:
             except (KeyError, TypeError, ValueError, AttributeError, OverflowError):
                 raise Problem("partial") from None
             self.check()
+            for calendar, projection in self.upgrades.items():
+                if projection:
+                    self.runtime.calendar_roles[calendar] = projection
+                    if calendar == self.calendar:
+                        self.projection = projection
             return result
 
     async def snapshot(self, request, google, start, end, tz, refresh, for_slots):

@@ -81,8 +81,21 @@ def window(args, now):
     return start, end
 
 
+def provider_datetime(value):
+    """Check the wire format before fromisoformat can normalize invalid offsets."""
+    if not isinstance(value, str) or not re.fullmatch(
+        r"\d{4}-\d\d-\d\d[Tt]\d\d:\d\d:\d\d(?:\.\d+)?"
+        r"(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)?", value, re.ASCII,
+    ):
+        raise Problem("partial")
+    try:
+        return datetime.fromisoformat(value.upper())
+    except ValueError:
+        raise Problem("partial") from None
+
+
 def _provider_time(value, zone, tz):
-    parsed = datetime.fromisoformat(value)
+    parsed = provider_datetime(value)
     source = ZoneInfo(zone) if zone is not None else None
     if parsed.tzinfo:
         return parsed.astimezone(tz)
@@ -112,8 +125,6 @@ def ydate(raw, tz):
             if timestamp is not None or raw.get("time_zone") is not None:
                 raise Problem("partial")
             return _provider_day(day)
-        if not isinstance(timestamp, str) or "T" not in timestamp:
-            raise Problem("partial")
         return _provider_time(timestamp, raw.get("time_zone"), tz)
     except (KeyError, TypeError, ValueError, OverflowError, Problem):
         raise Problem("partial") from None
@@ -126,13 +137,7 @@ def gdate(raw, tz):
     try:
         if "date" in raw:
             return _provider_day(raw["date"])
-        timestamp = raw["dateTime"]
-        if not re.fullmatch(
-            r"\d{4}-\d\d-\d\d[Tt]\d\d:\d\d:\d\d(?:\.\d+)?"
-            r"(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)?", timestamp,
-        ):
-            raise Problem("partial")
-        return _provider_time(timestamp.upper(), raw.get("timeZone"), tz)
+        return _provider_time(raw["dateTime"], raw.get("timeZone"), tz)
     except (KeyError, TypeError, ValueError, OverflowError, Problem):
         raise Problem("partial") from None
 
