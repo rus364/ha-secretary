@@ -25,7 +25,7 @@ from custom_components.secretary import (
     task_data,
     tasks,
 )
-from custom_components.secretary.approvals import Proposal
+from custom_components.secretary.approvals import Outcome, Proposal
 from custom_components.secretary.diagnostics import async_get_config_entry_diagnostics
 from custom_components.secretary.mail_model import (
     FIELDS,
@@ -140,7 +140,9 @@ class GmailSession:
             }[path]
 
         async def chunks(size):
-            yield json.dumps(result).encode()
+            raw = json.dumps(result).encode()
+            for start in range(0, len(raw), size):
+                yield raw[start:start + size]
 
         yield NS(status=self.statuses.get(path, self.status), content=NS(iter_chunked=chunks))
 
@@ -428,6 +430,72 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
             await self.search()
         self.assertFalse(google.posts)
 
+    async def test_gmail_skips_unusable_headers_only_for_bounded_views(self):
+        await self.grant_read()
+        hit, = await self.search()
+        google = self.google
+        await self.t.emit(self.t.event("telegram_command", command="/secretary"))
+        for bad in (
+            received(Subject="x" * MAX_HEADERS), received(Subject="x" * 65536),
+            received(Subject="bad\nBcc: injected"), received(Subject=None),
+            received(Subject="\ud800"), {**received(), "payload": {"headers": [None]}},
+        ):
+            with self.subTest(size=len(json.dumps(bad))):
+                google.extra = {"messages/a3": {**bad, "id": "a3"}}
+                google.calls.clear()
+                self.assertEqual(await self.search(limit=2), [hit])
+                self.assertEqual(
+                    [path for _, path, _ in google.calls],
+                    ["messages", "messages/a3", "messages/a1"],
+                )
+                with (
+                    patch.object(google, "inbox", bad),
+                    self.assertRaisesRegex(Problem, "mail_error"),
+                ):
+                    await self.reply(hit)
+                google.extra["messages/a3"]["labelIds"] = ["DRAFT"]
+                await self.t.emit(self.t.callback(PREFIX + "drafts"))
+                self.assertIn("Private draft", self.t.text)
+                self.assertNotIn("injected", self.t.text)
+        self.assertFalse(google.posts)
+
+    async def test_gmail_metadata_limit_is_inclusive_and_byte_counted(self):
+        # Keep every field within its separate 2,048 character budget.
+        fields = {name: "x" * 2048 for name in FIELDS if name not in ("From", "Subject")}
+        fields.update(From=AUTHOR, Subject="")
+        used = sum(len(f"{k}: {v}\r\n") for k, v in fields.items()) + 2
+        for suffix, count in (("x", 2), ("é", 1)):
+            fields["Subject"] = "x" * (MAX_HEADERS - used - 1) + suffix
+            self.assertLessEqual(len(fields["Subject"]), 2048)
+            self.google.extra["messages/a3"] = {**received(**fields), "id": "a3"}
+            self.assertEqual(len(await self.search(limit=2)), count)
+
+    async def test_gmail_transport_limit_and_partial_read_revocation(self):
+        google = self.google
+        row = {**received(), "id": "a3", "snippet": ""}
+        row["snippet"] = "x" * (65536 - len(json.dumps(row).encode()))
+        google.extra = {"messages/a3": row}
+        self.assertEqual(len(await self.search(limit=2)), 2)
+        row["snippet"] += "x"
+        self.assertEqual(await self.search(limit=1), [])
+        self.assertEqual(len(await self.search(limit=2)), 1)
+        google.statuses["messages/a1"] = 403
+        with self.assertRaisesRegex(Problem, "mail_error"):
+            await self.search(limit=2)
+        google.statuses.clear()
+
+        # Rotate in place so only the check against the original credential catches it.
+        google.inbox = {**row, "id": "a1"}
+        google.extra["messages/a3"] = {**received(), "id": "a3"}
+
+        def rotate(path):
+            if path == "messages/a1":
+                self.primary.data["token"]["access_token"] = uuid4().hex
+
+        google.hook = rotate
+        with self.assertRaisesRegex(Problem, "no_access"):
+            await self.search(limit=2)
+
     async def test_imap_before_does_not_lose_exact_day_to_next_day_flood(self):
         await self.connect("red", "yandex")
         box = DatedMailbox({
@@ -499,6 +567,51 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
             box.extra = {"43": bad}
             with self.assertRaises(Problem):
                 await self.search("red")
+
+    async def test_imap_partial_header_limit_and_malformed_neighbor(self):
+        await self.grant_read()
+        await self.connect("red", "yandex")
+        box = Mailbox()
+        self.enterContext(patch.object(mail_yandex, "_Mailbox", return_value=box))
+        hit, = await self.search("red")
+        full = f"From: {AUTHOR}\r\nSubject: ".encode().ljust(MAX_HEADERS - 4) + b"\r\n\r\n"
+        box.extra = {"43": box.row("43", headers=full)}
+        self.assertEqual(await self.search("red", limit=1), [])
+        box.commands.clear()
+        self.assertEqual(await self.search("red", limit=2), [hit])
+        self.assertEqual(box.selection, ("INBOX", True))
+        self.assertEqual([c[1] for c in box.commands[1:]], ["43", "42"])
+        for command in box.commands[1:]:
+            self.assertIn("BODY.PEEK[HEADER.FIELDS", command[-1])
+            self.assertIn(f"<0.{MAX_HEADERS}>", command[-1])
+        box.extra["44"] = box.row("44", headers=b"From: \xff\r\n\r\n")
+        self.assertEqual(await self.search("red", limit=3), [hit])
+        box.extra["42"] = box.row("42")
+        await self.t.emit(self.t.event("telegram_command", command="/secretary"))
+        await self.t.emit(self.t.callback(PREFIX + "drafts"))
+        await self.t.tap("Next")
+        self.assertEqual(box.selection, (b'"Drafts"', True))
+        self.assertEqual(self.t.text.count(hit.subject), 1)
+
+        box.extra = {"42": box.row("42", headers=full)}
+        with self.assertRaisesRegex(Problem, "mail_stale"):
+            await self.reply(hit, "red")
+        for invalid in (box.row("99", headers=full), box.row("43", headers=full + b"x")):
+            box.extra = {"43": invalid}
+            with self.assertRaises(Problem):
+                await self.search("red", limit=2)
+
+        # A valid first result must not escape after revocation on a skipped UID.
+        box.extra = {"43": box.row("43", headers=full), "44": box.row("44")}
+        uid = box.uid
+
+        def revoke(*args):
+            if args[:2] == ("FETCH", "43"):
+                self.t.owner.is_active = False
+            return uid(*args)
+
+        with patch.object(box, "uid", revoke), self.assertRaisesRegex(Problem, "no_access"):
+            await self.search("red", limit=2)
 
     async def test_no_leak_to_proposer_or_replacement_profile(self):
         hit, = await self.search()
@@ -628,6 +741,15 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         t.refresh.assert_awaited_once_with(mock)
         self.assertEqual(len(self.google.posts), 1)
 
+    def custom_mail(self):
+        t = self.t
+        return Proposal(
+            account="blue", provider="google", binding=t.profile["binding"],
+            identity=t.profile["identity"], feature="mail", action="send mail",
+            source=OWNER, destination=AUTHOR, title="Private subject",
+            content="Line 1\nLine 2", revision="draft-v1", conflicts=(),
+        )
+
     async def test_custom_attempt_blocks_builtin_intake_and_saved_approval(self):
         t = self.t
         retry = await self.prepare()
@@ -640,6 +762,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         execute = self.enterContext(patch.object(mail._Adapter, "execute"))
         for changes in (
             {"destination": AUTHOR},
+            {"destination": AUTHOR, "content": "Line 1\r\nLine 2"},
             {"destination": draft["destination"], "builtin": False},
             {"action": draft["action"], "revision": "1", "builtin": False},
             {"action": "deliver", "resource": "draft-42", "source": OWNER.upper(),
@@ -679,12 +802,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         t = self.t
         await self.stop_provider(self.primary)
         release = t.register(t.profile, t.handler, feature="mail")
-        custom = Proposal(
-            account="blue", provider="google", binding=t.profile["binding"],
-            identity=t.profile["identity"], feature="mail", action="send mail",
-            source=OWNER, destination=AUTHOR, title="Private subject",
-            content="Line 1\nLine 2", revision="draft-v1", conflicts=(),
-        )
+        custom = self.custom_mail()
         t.execute.side_effect = TimeoutError
         key = await t.propose(custom)
         await t.tap("Approve")
@@ -721,6 +839,46 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         t.check.assert_not_awaited()
         t.execute.assert_awaited_once_with(key, custom)
 
+    async def test_custom_crlf_attempt_keeps_exact_legacy_receipt(self):
+        t = self.t
+        await self.stop_provider(self.primary)
+        t.register(t.profile, t.handler, feature="mail")
+        custom = replace(self.custom_mail(), content="Line 1\r\nLine 2")
+        t.execute.side_effect = TimeoutError
+        key = await t.propose(custom)
+        await t.tap("Approve")
+        t.store.data["pending"][0]["proposal"].pop("builtin")
+        await self.start_provider(self.primary)
+        await t.reload()
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await self.prepare(body=custom.content)
+        other = await self.prepare(body="Line 1\nLine 2 ")
+        await t.tap("Edit content")
+        code = re.search(r"<code>(sec-[^<]+)</code>", t.text)[1]
+        await t.emit(t.event("telegram_text", text=code + " Line 1\nLine 2"))
+        self.assertIn("Unavailable", t.text)
+        await t.open_request(other)
+        await t.tap("Reject")
+
+        await t.reload(telegram=t.selection(t.first))
+        t.chat = t.other
+        self.assertEqual(Proposal.load(t.store.data["unresolved"][key]), custom)
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await self.prepare(body=custom.content)
+        self.assertFalse(any(path == "messages" for _, path, _ in self.google.calls))
+        self.assertFalse(self.google.posts)
+        await self.stop_provider(self.primary)
+        t.register(t.profile, t.handler, feature="mail")
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await t.propose(self.custom_mail())
+        t.check.assert_not_awaited()
+        t.check.return_value = Outcome.APPLIED
+        with self.assertRaisesRegex(Problem, "applied"):
+            await t.propose(replace(custom, revision="draft-v2"))
+        t.check.assert_awaited_once_with(key, custom)
+        t.execute.assert_awaited_once_with(key, custom)
+        self.assertFalse(t.store.data["unresolved"])
+
     async def test_builtin_timeout_blocks_custom_retry_across_rebinding_and_refresh(self):
         t = self.t
         key = await self.prepare()
@@ -739,6 +897,8 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         await t.tap("Check result")
         with self.assertRaisesRegex(Problem, "uncertain"):
             await t.propose(custom)
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await t.propose(replace(custom, content="Line 1\r\nLine 2"))
 
         profile = {**t.profile, "binding": uuid4().hex}
         await t.reload(accounts={"renamed": profile})
@@ -749,12 +909,14 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         t.refresh.assert_not_awaited()
 
         different = replace(retry, title="Other subject")
-        await t.propose(different)
-        t.refresh.side_effect = lambda p: retry
-        await t.tap("Approve")
-        self.assertIn("Unavailable", t.text)
-        with self.assertRaisesRegex(Problem, "uncertain"):
-            await t.propose(different)
+        other_key = await t.propose(different)
+        for content in (retry.content, "Line 1\r\nLine 2"):
+            await t.open_request(other_key)
+            t.refresh.side_effect = lambda p, body=content: replace(retry, content=body)
+            await t.tap("Approve")
+            self.assertIn("Unavailable", t.text)
+            with self.assertRaisesRegex(Problem, "uncertain"):
+                await t.propose(different)
         t.check.assert_not_awaited()
         t.execute.assert_not_awaited()
 
@@ -771,6 +933,45 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(key, t.store.data["unresolved"])
         self.assertEqual(len(self.google.posts), 1)
 
+    async def test_confirmation_keeps_other_opaque_draft_for_fresh_review(self):
+        t = self.t
+        await self.stop_provider(self.primary)
+        t.register(t.profile, t.handler, feature="mail")
+        first = replace(self.custom_mail(), destination=f"{AUTHOR}, {COPY}")
+        other = replace(first, destination=f"{AUTHOR}, {BLIND}")
+        t.execute.side_effect = TimeoutError
+        key = await t.propose(first)
+        await t.tap("Approve")
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await t.propose(other)
+        # An older queue can already contain both recipient lists.
+        row, = t.store.data["pending"]
+        second = uuid4().hex
+        t.store.data["pending"].append({
+            **row, "id": second, "uncertain": False,
+            "proposal": {**row["proposal"], "destination": other.destination},
+        })
+        await t.reload()
+        await t.open_request(second)
+        await t.tap("Approve")
+        self.assertIn("Unavailable", t.text)
+        await t.open_request(second)
+        stale = t.callback(t.buttons()["Approve"])
+        await t.open_request(key)
+        t.check.return_value = Outcome.APPLIED
+        await t.tap("Check result")
+        t.check.assert_awaited_once_with(key, first)
+        await t.emit(stale)
+        t.execute.assert_awaited_once_with(key, first)
+        remaining, = t.store.data["pending"]
+        self.assertEqual((remaining["id"], Proposal.load(remaining["proposal"])), (second, other))
+        await t.reload()
+        t.execute.side_effect = t.write
+        await t.open_request(second)
+        await t.tap("Approve")
+        t.execute.assert_awaited_with(second, other)
+        self.assertFalse(t.store.data["pending"])
+
     async def test_sent_proof_discards_only_open_custom_retries(self):
         t = self.t
         key = await self.prepare()
@@ -785,6 +986,10 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         retry, unknown, other = (uuid4().hex for _ in range(3))
         t.store.data["pending"].extend([
             {**row, "id": retry, "uncertain": False, "proposal": custom},
+            {**row, "id": uuid4().hex, "uncertain": False, "proposal": {
+                **custom, "source": OWNER.upper(), "destination": AUTHOR.upper(),
+                "content": "Line 1\r\nLine 2",
+            }},
             {**row, "id": unknown, "proposal": custom},
             {**row, "id": other, "uncertain": False,
              "proposal": {**custom, "destination": COPY}},
@@ -1169,6 +1374,12 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         self.google.extra["messages/a3"] = {**sent, "id": "a3", "labelIds": ["TRASH"]}
         await self.t.tap("Check result")
         self.assertIn("Check result", self.t.buttons())
+        for size in (MAX_HEADERS, 65536):
+            self.google.extra["messages/a3"] = {
+                **received(Subject="x" * size), "id": "a3", "labelIds": ["SENT"],
+            }
+            await self.t.tap("Check result")
+            self.assertIn("Check result", self.t.buttons())
         self.google.extra.clear()
         await self.t.tap("Check result")
         self.assertFalse(self.t.store.data["pending"])
@@ -1407,6 +1618,9 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("Check result", self.t.buttons())
         box.sent = headers
         box.extra["43"] = box.row("43", r"\Deleted")
+        await self.t.tap("Check result")
+        self.assertIn("Check result", self.t.buttons())
+        box.extra["43"] = box.row("43", headers=b"x" * MAX_HEADERS)
         await self.t.tap("Check result")
         self.assertIn("Check result", self.t.buttons())
         box.extra.clear()
@@ -1681,11 +1895,11 @@ class Mailbox:
             raise AssertionError
         return self.row("42")
 
-    def row(self, uid, flags="", stamp="01-Jan-2026 03:00:00 +0300"):
+    def row(self, uid, flags="", stamp="01-Jan-2026 03:00:00 +0300", *, headers=None):
         data = (
             (f'1 (UID {uid} FLAGS ({flags}) INTERNALDATE "{stamp}" '
              'BODY[HEADER.FIELDS').encode(),
-            self.sent or "".join(
+            headers or self.sent or "".join(
                 f"{name}: {value}\r\n" for name, value in self.headers.items()
             ).encode() + b"\r\n",
         )
@@ -1845,6 +2059,40 @@ class MailModelTest(unittest.TestCase):
         self.assertTrue(custom.blocks_retry(reply))
         self.assertFalse(draft.blocks_retry(reply))
         self.assertFalse(reply.blocks_retry(replace(reply, resource=ROOT)))
+
+    def test_only_proven_mail_retries_are_discardable(self):
+        draft = Proposal(
+            account="blue", provider="google", binding="connection", identity="google:one",
+            feature="mail", action="send mail", revision="1", source=OWNER,
+            destination=AUTHOR, title="Subject", content="Line 1\r\nLine 2", conflicts=(),
+        )
+        normalized = replace(draft, content="Line 1\nLine 2")
+        self.assertFalse(draft.same_write(normalized))
+        grouped = replace(
+            normalized, builtin=True, action="Send email",
+            destination=Recipients.make([AUTHOR], [], []).display(),
+        )
+        self.assertFalse(replace(grouped, content=draft.content).dispatchable())
+        for left, right in (
+            (draft, normalized), (grouped, draft), (draft, grouped),
+            (grouped, replace(draft, destination=AUTHOR.upper())),
+        ):
+            self.assertIs(left.retry_match(right, uncertain=False), True)
+        for left, right in (
+            (draft, replace(draft, identity="")),
+            (replace(draft, source="one"), replace(draft, source="two")),
+            (replace(draft, destination="one"), replace(draft, destination="two")),
+            (grouped, replace(draft, destination="opaque")),
+        ):
+            self.assertTrue(left.blocks_retry(right))
+            self.assertTrue(right.blocks_retry(left))
+            self.assertIsNone(left.retry_match(right, uncertain=False))
+            self.assertIsNone(right.retry_match(left, uncertain=False))
+        for text in ("Line 1\rLine 2", "Line 1\n\nLine 2", "Line 1\nLine 2 ", "line 1\nLine 2"):
+            self.assertFalse(draft.blocks_retry(replace(normalized, content=text)))
+        self.assertFalse(replace(draft, feature="tasks").blocks_retry(
+            replace(normalized, feature="tasks")
+        ))
 
     def test_bounded_search_and_canonical_recipients(self):
         for options in ({"limit": True}, {"limit": 11}, {"unread": 1}, {"since": "today"},

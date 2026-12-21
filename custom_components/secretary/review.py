@@ -223,8 +223,13 @@ class Reviews:
     def _discard_retries(self, proposal: Proposal) -> None:
         """Older stores can contain an open retry of a now confirmed write."""
         for key, other in list(self._book.pending.items()):
-            if not other.uncertain and other.proposal.blocks_retry(proposal, uncertain=False):
+            if other.uncertain:
+                continue
+            match = other.proposal.retry_match(proposal, uncertain=False)
+            if match is not False:
+                # Require fresh review even for an ambiguous draft we keep.
                 self._cards.pop(key, None)
+            if match is True:
                 del self._book.pending[key]
 
     async def _check_previous(self, registration: Registration, request: Request) -> None:

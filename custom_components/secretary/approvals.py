@@ -10,7 +10,13 @@ import re
 from typing import Any
 from uuid import uuid4
 
-from .mail_model import MAIL_REPLY, MAIL_SEND, draft_targets, envelopes_may_match
+from .mail_model import (
+    MAIL_REPLY,
+    MAIL_SEND,
+    draft_targets,
+    envelope_match,
+    normalize_newlines,
+)
 from .planner import Problem, address
 from .settings import PROVIDERS, Settings, _identifier
 
@@ -162,6 +168,10 @@ class Proposal(ProfileScope):
 
     def blocks_retry(self, other: Proposal, *, uncertain: bool = True) -> bool:
         """Block possible duplicates without treating them as interchangeable."""
+        return self.retry_match(other, uncertain=uncertain) is not False
+
+    def retry_match(self, other: Proposal, *, uncertain: bool) -> bool | None:
+        """Only True proves a retry. None still blocks an ambiguous write."""
         if self.feature != other.feature:
             return False
         changes = {}
@@ -170,10 +180,18 @@ class Proposal(ProfileScope):
             changes.update({name: getattr(other, name) for name in self._foreign_fields()})
         if self.builtin != other.builtin:
             changes["builtin"] = other.builtin
+        match = True
         if self.feature == "mail":
-            if not envelopes_may_match(self, other):
+            if normalize_newlines(self.content) != normalize_newlines(other.content):
                 return False
-            changes.update(source=other.source, destination=other.destination)
+            match = envelope_match(self, other)
+            if match is False:
+                return False
+            if not self.identity or not other.identity:
+                match = None
+            changes.update(
+                source=other.source, destination=other.destination, content=other.content
+            )
             # Only two built-in drafts give action and resource a shared meaning
             # (new message vs reply to a particular parent). Custom IDs are opaque.
             if self.action != other.action or self.resource != other.resource:
@@ -184,7 +202,7 @@ class Proposal(ProfileScope):
                     return False
                 changes.update(action=other.action, resource=other.resource)
         candidate = replace(self, **changes) if changes else self
-        return candidate.same_write(other)
+        return match if candidate.same_write(other) else False
 
     def _attendee_key(self) -> set[str]:
         """Compare attendee sets only for calendar retries."""

@@ -16,6 +16,14 @@ _HEADERS = {key.lower() for key in FIELDS}
 _LABELS = {"mail": "INBOX", "drafts": "DRAFT", "sent": "SENT"}
 
 
+class _TooLarge(Problem):
+    """A response or its selected headers exceeded the read budget."""
+
+
+class _MalformedHeaders(Problem):
+    """Invalid header data on an otherwise identified message."""
+
+
 def _session(hass):
     from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
@@ -40,7 +48,7 @@ async def _request(session, token, path, params, payload=None):
         data = bytearray()
         async for chunk in response.content.iter_chunked(8192):
             if len(data) + len(chunk) > 65536:
-                raise Problem("mail_error")
+                raise _TooLarge("mail_error")
             data.extend(chunk)
         result = json.loads(data)
         if not isinstance(result, dict) or "error" in result:
@@ -77,21 +85,35 @@ def _metadata(data, location, section):
         or "TRASH" in labels or "SPAM" in labels
     ):
         return None
+    received = datetime.fromtimestamp(int(data["internalDate"]) // 1000, UTC).date()
+    headers = _headers(data["payload"].get("headers", []))
+    return Message(location, received, "UNREAD" in labels, headers)
+
+
+def _headers(items):
+    if not isinstance(items, list):
+        raise _MalformedHeaders("mail_error")
     lines = []
-    for item in data["payload"].get("headers", []):
-        name, value = item["name"], item["value"]
+    for item in items:
+        if not isinstance(item, dict):
+            raise _MalformedHeaders("mail_error")
+        name, value = item.get("name"), item.get("value")
+        if not isinstance(name, str) or not isinstance(value, str):
+            raise _MalformedHeaders("mail_error")
         if name.lower() not in _HEADERS:
             continue
         # Unfold only the line break. The following whitespace is part of the value.
         value = re.sub(r"\r\n(?=[ \t])", "", value)
         if not name.isascii() or "\r" in value or "\n" in value or "\0" in value:
-            raise Problem("mail_error")
+            raise _MalformedHeaders("mail_error")
         lines.append(f"{name}: {value}\r\n")
-    headers = ("".join(lines) + "\r\n").encode()
+    try:
+        headers = ("".join(lines) + "\r\n").encode()
+    except UnicodeEncodeError:
+        raise _MalformedHeaders("mail_error") from None
     if len(headers) > MAX_HEADERS:
-        raise Problem("mail_error")
-    received = datetime.fromtimestamp(int(data["internalDate"]) // 1000, UTC).date()
-    return Message(location, received, "UNREAD" in labels, headers)
+        raise _TooLarge("mail_error")
+    return headers
 
 
 class Gmail:
@@ -100,7 +122,12 @@ class Gmail:
 
     async def _read(self, path, params):
         access = await self.gate.authorize()
-        result = await _request(_session(self.gate.hass), access.credential, path, params)
+        try:
+            result = await _request(_session(self.gate.hass), access.credential, path, params)
+        except _TooLarge:
+            # Search may continue after abandoning this response.
+            await self.gate.check(access)
+            raise
         await self.gate.check(access)
         return result
 
@@ -137,12 +164,22 @@ class Gmail:
         if not isinstance(rows, list) or len(rows) > query.limit:
             raise Problem("mail_error")
         messages = []
+        malformed = False
         candidates = section in ("mail", "drafts") and receipt is None
         for row in rows:
             location = google_id(row["id"]) + ":" + google_id(row["threadId"])
-            message = await self.fetch(location, section, candidate=candidates)
+            try:
+                message = await self.fetch(location, section, candidate=candidates)
+            except (_TooLarge, _MalformedHeaders) as error:
+                if not candidates:
+                    raise
+                malformed |= isinstance(error, _MalformedHeaders)
+                continue
             if message is not None:
                 messages.append(message)
+        # Do not report an empty mailbox on wholly malformed header responses.
+        if malformed and not messages:
+            raise Problem("mail_error")
         return messages
 
     async def submit(self, proposal, targets, raw):

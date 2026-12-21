@@ -111,20 +111,22 @@ class Recipients:
         return recipients.display().lower()
 
 
-def envelopes_may_match(first: Proposal, second: Proposal) -> bool:
-    """An opaque field cannot establish a difference or mask a known one."""
-    try:
-        if mailbox(first.source).lower() != mailbox(second.source).lower():
-            return False
-    except Problem:
-        pass
-    try:
-        return (
-            Recipients.retry_key(first.destination)
-            == Recipients.retry_key(second.destination)
-        )
-    except Problem:
-        return True
+def envelope_match(first: Proposal, second: Proposal) -> bool | None:
+    """Different opaque strings prove neither equality nor a difference."""
+    match = True
+    if first.source != second.source:
+        try:
+            if mailbox(first.source).lower() != mailbox(second.source).lower():
+                return False
+        except Problem:
+            match = None
+    if first.destination != second.destination:
+        try:
+            if Recipients.retry_key(first.destination) != Recipients.retry_key(second.destination):
+                return False
+        except Problem:
+            match = None
+    return match
 
 
 def subject(value: str) -> str:
@@ -136,10 +138,14 @@ def subject(value: str) -> str:
     return value
 
 
+def normalize_newlines(value: str) -> str:
+    return value.replace("\r\n", "\n")
+
+
 def body(value: str) -> str:
     if not isinstance(value, str) or len(value) > 3200:
         raise Problem("mail_content")
-    value = value.replace("\r\n", "\n")
+    value = normalize_newlines(value)
     if not value.strip() or any(
         not c.isprintable() and c != "\n" for c in value
     ):

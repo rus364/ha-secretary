@@ -125,7 +125,7 @@ def _message(data, location, uid):
     )
     if (
         not match or match[1].decode() != uid or not flags or not stamp
-        or not isinstance(headers, bytes) or len(headers) >= MAX_HEADERS
+        or not isinstance(headers, bytes) or len(headers) > MAX_HEADERS
     ):
         raise Problem("mail_stale")
     month = _MONTHS.index(stamp[2].decode().title()) + 1
@@ -133,7 +133,8 @@ def _message(data, location, uid):
         f"{int(stamp[1])}-{month}-{stamp[3].decode()}", "%d-%m-%Y %H:%M:%S %z"
     ).astimezone(UTC).date()
     flags = flags[1].lower().split()
-    if b"\\deleted" in flags:
+    # At the BODY.PEEK limit the last header may be incomplete.
+    if len(headers) == MAX_HEADERS or b"\\deleted" in flags:
         return None
     return Message(location, received, b"\\seen" not in flags, headers)
 
