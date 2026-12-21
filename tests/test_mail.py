@@ -1,16 +1,17 @@
 """Synthetic HA lifecycles, private reviews and mail wire contracts. No network."""
 
 import asyncio
-from base64 import urlsafe_b64decode
+from base64 import b64encode, urlsafe_b64decode
 from contextlib import asynccontextmanager
 from datetime import date
 from email import message_from_bytes, policy
+from io import BytesIO
 import json
 import re
 import threading
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
 from custom_components.secretary import (
@@ -55,6 +56,11 @@ HEADERS = {
     "Message-ID": PARENT,
     "References": ROOT,
 }
+
+
+def long_thread():
+    refs = [f"<{i:02}{'a' * 79}@example.invalid>" for i in range(20)]
+    return {"Message-ID": "<" + "p" * 81 + "@example.invalid>", "References": " ".join(refs)}
 
 
 def received(**changes):
@@ -433,6 +439,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_uncertain_reply_checks_only_original_sent_message_after_restart(self):
         await self.grant_read()
+        self.google.inbox = received(**long_thread())
         hit, = await self.search()
         key = await self.reply(hit)
         self.google.timeout = True
@@ -444,6 +451,9 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         await self.restart()
         await self.t.open_request(key)
         sent = self.google.sent
+        headers = sent["payload"]["headers"]
+        refs, = (h for h in headers if h["name"] == "References")
+        self.assertEqual(len(refs["value"]), 2099)
         self.google.sent = None
         await self.t.tap("Check result")
         self.assertNotIn("Approve", self.t.buttons())
@@ -452,12 +462,137 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         await self.t.tap("Check result")
         self.assertIn("Check result", self.t.buttons())
         self.google.sent = sent
+        chain = refs["value"]
+        refs["value"] = chain.replace("<00", "<99")
+        await self.t.tap("Check result")
+        self.assertIn("Check result", self.t.buttons())
+        refs["value"] = chain.replace(" ", "\r\n ")
+        to, = (h for h in headers if h["name"] == "To")
+        to["value"] = COPY
+        await self.t.tap("Check result")
+        self.assertIn("Check result", self.t.buttons())
+        to["value"] = AUTHOR
         self.google.extra["messages/a3"] = {**sent, "id": "a3", "labelIds": ["TRASH"]}
         await self.t.tap("Check result")
         self.assertIn("Check result", self.t.buttons())
         self.google.extra.clear()
         await self.t.tap("Check result")
         self.assertFalse(self.t.store.data["pending"])
+        self.assertEqual(len(self.google.posts), 1)
+
+    async def test_reserved_profile_timeout_requires_a_fresh_approval(self):
+        t = self.t
+        key = await self.prepare()
+        old = t.callback(t.buttons()["Approve"])
+        reserved = []
+
+        def timeout(path):
+            if path == "profile":
+                reserved.append(t.store.data["pending"][0]["uncertain"])
+                if len(reserved) == 2:
+                    raise TimeoutError("private detail")
+
+        self.google.hook = timeout
+        await t.emit(old)
+        self.assertEqual(reserved, [False, True])
+        self.assertIn("Nothing was submitted", t.text)
+        self.assertNotIn("private detail", t.text)
+        self.assertFalse(t.store.data["pending"][0]["uncertain"])
+        self.google.hook = None
+        await self.restart()
+        await t.emit(old)
+        await t.open_request(key)
+        self.assertFalse(self.google.posts)
+        await t.tap("Approve")
+        self.assertEqual(len(self.google.posts), 1)
+        self.assertFalse(t.store.data["pending"])
+
+    async def test_reserved_setup_mime_and_write_authorization_failures(self):
+        t = self.t
+        key = await self.prepare()
+        connection = accounts.connection
+
+        def disconnected(*args):
+            if t.store.data["pending"][0]["uncertain"]:
+                raise Problem("detached")
+            return connection(*args)
+
+        for failure in (
+            patch.object(accounts, "connection", side_effect=disconnected),
+            patch.object(mail, "wire_message", side_effect=ValueError("private detail")),
+            patch.object(mail.Gate, "write_token", side_effect=OSError("private detail")),
+        ):
+            with failure as failed:
+                await t.tap("Approve")
+            self.assertTrue(failed.called)
+            self.assertIn("Nothing was submitted", t.text)
+            self.assertNotIn("private detail", t.text)
+            self.assertFalse(t.store.data["pending"][0]["uncertain"])
+            await t.open_request(key)
+        self.assertFalse(self.google.posts)
+        await t.tap("Reject")
+
+    async def test_reserved_imap_disconnect_stops_before_smtp(self):
+        await self.grant_read()
+        await self.connect("red", "yandex")
+        box = Mailbox()
+        self.enterContext(patch.object(mail_yandex, "_Mailbox", return_value=box))
+        hit, = await self.search("red")
+        key = await self.reply(hit, "red")
+        error = mail_yandex.imaplib.IMAP4.abort("private detail")
+        with (
+            patch.object(box, "uid", side_effect=[box.row("42"), error]) as fetch,
+            patch.object(mail_yandex, "_SMTP") as smtp,
+        ):
+            await self.t.tap("Approve")
+        self.assertEqual(fetch.call_count, 2)
+        smtp.assert_not_called()
+        self.assertIn("Nothing was submitted", self.t.text)
+        self.assertNotIn("private detail", self.t.text)
+        await self.t.open_request(key)
+        await self.t.tap("Reject")
+
+    def capture_deadlines(self):
+        deadlines = []
+
+        def timeout(seconds):
+            deadlines.append(asyncio.timeout(seconds))
+            return deadlines[-1]
+
+        self.enterContext(patch.object(mail, "asyncio", NS(timeout=timeout)))
+        return deadlines
+
+    async def test_execution_deadline_before_and_after_post(self):
+        t = self.t
+        key = await self.prepare()
+        deadlines = self.capture_deadlines()
+
+        async def expire(*args):
+            deadlines[-1].reschedule(asyncio.get_running_loop().time())
+            await asyncio.sleep(0)
+
+        request = mail_google._request
+
+        async def late(*args):
+            result = await request(*args)
+            if args[2] == "messages/send":
+                await expire()
+            return result
+
+        with patch.object(mail.Gate, "write_token", expire):
+            await t.tap("Approve")
+        self.assertTrue(deadlines[-1].expired())
+        self.assertFalse(self.google.posts)
+        self.assertFalse(t.store.data["pending"][0]["uncertain"])
+        await t.open_request(key)
+        with patch.object(mail_google, "_request", late):
+            await t.tap("Approve")
+        self.assertTrue(deadlines[-1].expired())
+        self.assertEqual(len(deadlines), 4)  # One refresh and one execution per decision.
+        self.assertTrue(t.store.data["pending"][0]["uncertain"])
+        self.assertNotIn("Approve", t.buttons())
+        await t.tap("Check result")
+        self.assertFalse(t.store.data["pending"])
         self.assertEqual(len(self.google.posts), 1)
 
     async def test_revoked_during_read_or_before_submission(self):
@@ -553,21 +688,25 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         box, smtp = Mailbox(), SMTP()
         self.enterContext(patch.object(mail_yandex, "_Mailbox", return_value=box))
         self.enterContext(patch.object(mail_yandex, "_SMTP", return_value=smtp))
+        box.headers.update(long_thread())
         hit, = await self.search("red")
         key = await self.reply(hit, "red")
 
-        def timeout(raw):
-            smtp.messages.append(raw)
-            raise TimeoutError("private detail")
-
-        smtp.data = timeout
+        smtp.timeout = True
         await self.t.tap("Approve")
         self.assertNotIn("private detail", self.t.text)
         self.assertIn("Check result", self.t.buttons())
         headers = smtp.messages[0].partition(b"\r\n\r\n")[0] + b"\r\n\r\n"
-        box.sent = headers.replace(operation_id(key).encode(), PARENT.encode())
-        await self.t.tap("Check result")
-        self.assertIn("Check result", self.t.buttons())
+        refs = dict(message(headers).raw_items())["References"]
+        self.assertEqual(len(refs), 2099 + 20 * 2)
+        self.assertEqual(refs.count("\r\n "), 20)
+        for wrong in (
+            headers.replace(operation_id(key).encode(), PARENT.encode()),
+            headers.replace(b"<00", b"<99"),
+        ):
+            box.sent = wrong
+            await self.t.tap("Check result")
+            self.assertIn("Check result", self.t.buttons())
         box.sent = headers
         box.extra["43"] = box.row("43", r"\Deleted")
         await self.t.tap("Check result")
@@ -576,6 +715,45 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         await self.t.tap("Check result")
         self.assertEqual(len(smtp.messages), 1)
         self.assertFalse(self.t.store.data["pending"])
+
+    async def test_lost_acknowledgement_with_maximum_recipients_and_subject(self):
+        await self.connect("red", "yandex")
+        box, smtp = Mailbox(), SMTP()
+        self.enterContext(patch.object(mail_yandex, "_Mailbox", return_value=box))
+        self.enterContext(patch.object(mail_yandex, "_SMTP", return_value=smtp))
+        smtp.timeout = self.google.timeout = True
+        domain = ".".join(["a" * 63, "b" * 63, "c" * 53, "invalid"])
+        targets = [f"{i}{'m' * 63}@{domain}" for i in range(10)]
+        self.assertEqual(len(targets[0]), 254)
+        title = "📬" * 200
+
+        await self.prepare(to=targets, subject=title)
+        await self.t.tap("Approve")
+        headers = self.google.sent["payload"]["headers"]
+        to, = (h for h in headers if h["name"] == "To")
+        self.assertGreater(len(to["value"]), 2048)
+        headers.append({"name": "Bcc", "value": BLIND})
+        await self.t.tap("Check result")
+        self.assertIn("Check result", self.t.buttons())
+        headers.pop()
+        await self.t.tap("Check result")
+        self.assertFalse(self.t.store.data["pending"])
+        self.assertEqual(len(self.google.posts), 1)
+
+        await self.prepare("red", to=targets[:1], cc=targets[1:], subject=title)
+        await self.t.tap("Approve")
+        raw, = smtp.messages
+        headers = raw.partition(b"\r\n\r\n")[0] + b"\r\n\r\n"
+        fields = dict(message(headers).raw_items())
+        self.assertGreater(len(fields["Cc"]), 2048)
+        # A server may re-encode the same subject into smaller folded words.
+        word = b"=?utf-8?b?" + b64encode(title[:2].encode()) + b"?="
+        folded = b"\r\n ".join([word] * 100)
+        self.assertGreater(len(folded), 2048)
+        box.sent = headers.replace(fields["Subject"].encode(), folded)
+        await self.t.tap("Check result")
+        self.assertFalse(self.t.store.data["pending"])
+        self.assertEqual(len(smtp.messages), 1)
 
     async def test_changed_uidvalidity_and_partial_smtp_do_not_resend(self):
         await self.grant_read()
@@ -635,6 +813,58 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.t.store.data["pending"])
         self.assertFalse(smtp.messages)
 
+    async def test_smtp_data_challenge_and_body_failures_with_real_smtplib(self):
+        await self.connect("red", "yandex")
+        box = Mailbox()
+        self.enterContext(patch.object(mail_yandex, "_Mailbox", return_value=box))
+        self.enterContext(patch.object(
+            mail_yandex.smtplib.socket, "getfqdn", return_value="client.example.invalid"
+        ))
+        t = self.t
+        for case, replies, attempted in (
+            ("refused", b"550 private detail\r\n", False),
+            ("disconnected", b"", False),
+            ("partial write", b"354 continue\r\n", True),
+            ("lost acknowledgement", b"354 continue\r\n", True),
+            ("final refusal", b"354 continue\r\n550 private detail\r\n", True),
+        ):
+            with self.subTest(case=case):
+                key = await self.prepare("red", subject=case)
+                sock = Mock()
+                sock.makefile.return_value = BytesIO(
+                    b"220 ready\r\n250 hello\r\n235 ok\r\n250 sender\r\n250 recipient\r\n"
+                    + replies
+                )
+                commands = []
+                bodies = []
+
+                def write(data):
+                    if data.endswith(b"\r\n.\r\n"):
+                        bodies.append(data)
+                        if case == "partial write":
+                            raise TimeoutError("private detail")
+                    else:
+                        commands.append(data.split()[0].lower())
+
+                sock.sendall.side_effect = write
+                old = t.callback(t.buttons()["Approve"])
+                with patch.object(mail_yandex._SMTP, "_get_socket", return_value=sock):
+                    await t.emit(old)
+                    await t.emit(old)
+                    self.assertEqual(commands, [b"ehlo", b"auth", b"mail", b"rcpt", b"data"])
+                    self.assertEqual(len(bodies), int(attempted))
+                    self.assertNotIn("private detail", t.text)
+                    self.assertEqual(t.store.data["pending"][-1]["uncertain"], attempted)
+                    if attempted:
+                        await t.tap("Check result")
+                        self.assertNotIn("Approve", t.buttons())
+                        self.assertIn("Check result", t.buttons())
+                        self.assertEqual(len(bodies), 1)
+                    else:
+                        self.assertIn("Nothing was submitted", t.text)
+                        await t.open_request(key)
+                        await t.tap("Reject")
+
     async def test_smtp_incomplete_submission_needs_reconciliation(self):
         await self.connect("red", "yandex")
         box, smtp = Mailbox(), SMTP()
@@ -665,7 +895,8 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
     async def test_smtp_worker_stops_on_settings_change_or_cancellation(self):
         await self.connect("red", "yandex")
         loop = asyncio.get_running_loop()
-        for cancel in (False, True):
+        deadlines = self.capture_deadlines()
+        for stop in ("settings", "cancel", "deadline"):
             started, stopped = asyncio.Event(), asyncio.Event()
             resume = threading.Event()
             smtp = SMTP()
@@ -678,12 +909,16 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
 
             smtp.rcpt = pause
             smtp.close = lambda: loop.call_soon_threadsafe(stopped.set)
-            key = await self.prepare("red", subject=f"Worker {cancel}")
+            key = await self.prepare("red", subject=f"Worker {stop}")
             with patch.object(mail_yandex, "_SMTP", return_value=smtp):
                 task = asyncio.create_task(self.t.tap("Approve"))
                 try:
                     await asyncio.wait_for(started.wait(), 5)
-                    if cancel:
+                    if stop == "deadline":
+                        deadlines[-1].reschedule(loop.time())
+                        await asyncio.wait_for(task, 5)
+                        self.assertTrue(deadlines[-1].expired())
+                    elif stop == "cancel":
                         task.cancel()
                         with self.assertRaises(asyncio.CancelledError):
                             await task
@@ -692,12 +927,12 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
                 finally:
                     resume.set()
                 await asyncio.wait_for(stopped.wait(), 5)
-                if not cancel:
+                if stop == "settings":
                     await task
             self.assertFalse(smtp.messages)
             await self.restart()
             await self.t.open_request(key)
-            if cancel:
+            if stop != "settings":
                 self.assertIn("Check result", self.t.buttons())
                 self.assertNotIn("Approve", self.t.buttons())
             else:
@@ -762,6 +997,7 @@ class Mailbox:
 class SMTP:
     def __init__(self, refuse=None):
         self.refuse = refuse
+        self.timeout = False
         self.closed = 0
         self.targets = []
         self.messages = []
@@ -784,6 +1020,8 @@ class SMTP:
 
     def data(self, raw):
         self.messages.append(raw)
+        if self.timeout:
+            raise TimeoutError("private detail")
         return 250, b""
 
     def close(self):
@@ -818,6 +1056,16 @@ class MailModelTest(unittest.TestCase):
             row = Message("7:42", DAY, True, (raw + extra + "\r\n\r\n").encode())
             with self.subTest(header=extra[:20]), self.assertRaises(Problem):
                 row.reply(AUTHOR)
+
+    def test_sent_field_limits_do_not_apply_to_search_or_parent_verification(self):
+        for name in ("References", "To", "Cc", "Bcc", "Subject"):
+            headers = f"From: {AUTHOR}\r\nMessage-ID: {PARENT}\r\n{name}: {'x' * 2049}\r\n\r\n"
+            row = Message("7:42", DAY, True, headers.encode())
+            with self.subTest(field=name):
+                with self.assertRaisesRegex(Problem, "mail_error"):
+                    row.hit("binding")
+                with self.assertRaisesRegex(Problem, "mail_error"):
+                    row.reply(AUTHOR)
 
     def test_decodable_encoded_words_are_not_literal_reference_ids(self):
         headers = (

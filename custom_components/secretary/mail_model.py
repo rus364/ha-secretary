@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from email import encoders, policy
 from email.message import EmailMessage
-from email.parser import BytesHeaderParser, BytesParser
+from email.parser import BytesHeaderParser, BytesParser, HeaderParser
 from email.utils import format_datetime
 import re
 
@@ -20,6 +20,12 @@ FIELDS = (
 )
 MAX_HEADERS = 16384
 _MAX_PRIOR_IDS = 20
+# Sent copies can contain 21 literal IDs with CRLF folds, ten 254-byte
+# mailboxes in one group, or a MIME-encoded 200-character subject.
+_RECEIPT_LIMITS = {
+    "references": (_MAX_PRIOR_IDS + 1) * 259 + _MAX_PRIOR_IDS * 3,
+    "to": 3072, "cc": 3072, "bcc": 3072, "subject": 4096,
+}
 _ID = r"<[A-Za-z0-9_+.-]{1,128}@[A-Za-z0-9.-]{1,128}>"
 _GOOGLE_ID = r"[a-zA-Z0-9_-]{1,128}"
 _UID = r"[1-9][0-9]{0,9}"
@@ -163,15 +169,23 @@ def locator(provider: str, value: str) -> tuple[str, str]:
     return match[1], match[2]
 
 
-def _parse(data: bytes) -> EmailMessage:
+def _parse(data: bytes, *, receipt=False) -> EmailMessage:
     if (
         len(data) > MAX_HEADERS or not data.endswith((b"\n\n", b"\r\n\r\n"))
         or re.search(rb"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]|\r(?!\n)", data)
     ):
         raise Problem("mail_error")
-    msg = BytesHeaderParser(policy=policy.default).parsebytes(data)
-    if msg.defects or msg.get_payload() or any(len(v) > 2048 for _, v in msg.raw_items()):
+    if receipt:
+        # Gmail metadata may already contain the decoded Unicode subject.
+        msg = HeaderParser(policy=policy.default).parsestr(data.decode("utf-8"))
+    else:
+        msg = BytesHeaderParser(policy=policy.default).parsebytes(data)
+    if msg.defects or msg.get_payload():
         raise Problem("mail_error")
+    for name, value in msg.raw_items():
+        limit = _RECEIPT_LIMITS.get(name.lower(), 2048) if receipt else 2048
+        if len(value) > limit:
+            raise Problem("mail_error")
     return msg
 
 
@@ -253,16 +267,24 @@ class Message:
         return title, parent, " ".join([self.location, *refs])
 
     def receipt(self, key: str, proposal: Proposal, targets: Recipients) -> bool:
-        msg = _parse(self.headers)
+        msg = _parse(self.headers, receipt=True)
         return (
             _id_header(msg, "Message-ID") == operation_id(key)
             and _addresses(msg, "From") == (proposal.source,)
             and _addresses(msg, "To") == targets.to
             and _addresses(msg, "Cc") == targets.cc
             and _addresses(msg, "Bcc") in ((), targets.bcc)
-            and str(_single(msg, "Subject")) == proposal.title
+            and str(_single(msg, "Subject") or "") == proposal.title
             and _id_header(msg, "In-Reply-To") == proposal.resource
+            and (
+                "References" not in msg
+                or _id_header(msg, "References").split() == _refs(proposal)
+            )
         )
+
+
+def _refs(p: Proposal) -> list[str]:
+    return [*p.revision.split()[1:], p.resource] if p.resource else []
 
 
 def operation_id(key: str) -> str:
@@ -290,11 +312,10 @@ def wire_message(key: str, p: Proposal, targets: Recipients) -> bytes:
     msg.set_payload(content)
     encoders.encode_base64(msg)
     raw = msg.as_bytes()
-    refs = []
-    if p.resource:
+    refs = _refs(p)
+    if refs:
         # Older email policies encode long unstructured tokens as RFC 2047
         # words. Emit only validated ASCII IDs and fold only between them.
-        refs = [*p.revision.split()[1:], p.resource]
         if len(refs) > _MAX_PRIOR_IDS + 1 or any(not re.fullmatch(_ID, item) for item in refs):
             raise Problem("mail_content")
         thread = f"In-Reply-To: {p.resource}\r\nReferences: " + "\r\n ".join(refs)

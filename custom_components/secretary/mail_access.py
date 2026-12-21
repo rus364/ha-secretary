@@ -29,7 +29,7 @@ class Gate:
         self.handler = adapter.handler if adapter else None
         self.reviews = None
         self.guard = None
-        self.executing = False
+        self.write_pending = False
         self.email = None
         self._token_data = None
         if adapter and (
@@ -138,7 +138,7 @@ class Gate:
 
     async def write_token(self, source):
         """Only a live execution callback can use the bound session for submission."""
-        if not self.executing or not self.guard or not self.proposer:
+        if not self.write_pending or not self.guard or not self.proposer:
             raise Problem("no_access")
         self.guard()
         # Verify both operations immediately before taking the write credential
@@ -147,5 +147,5 @@ class Gate:
         token = self.entry.data["token"]["access_token"]
         if self.profile.provider == "yandex" and mailbox(self.email) != source:
             raise Problem("mail_stale")
-        self.executing = False
+        self.write_pending = False
         return token

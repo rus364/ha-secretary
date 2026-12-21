@@ -21,7 +21,7 @@ from .mail_model import (
 )
 from .planner import Problem
 from .settings import Account, Settings
-from .telegram import register_handler
+from .telegram import get_reviews, register_handler
 
 _SEND = "Send email"
 _REPLY = "Reply to email"
@@ -147,11 +147,16 @@ class _Adapter:
             raise Problem("mail_stale")
         return targets
 
-    def _dispatch_gate(self, p, key=None):
-        gate = Gate(self.hass, self.name, adapter=self)
-        gate.proposer, gate.guard = gate.reviews.handler_guard(self.handler, p, key)
-        gate.executing = key is not None
-        gate.reply = bool(p.resource)
+    def _dispatch(self, p, key=None):
+        reviews = get_reviews(self.hass)
+        if reviews is None:
+            raise Problem("unavailable")
+        return reviews.handler_guard(self.handler, p, key)
+
+    def _dispatch_gate(self, p, dispatch, *, executing=False):
+        gate = Gate(self.hass, self.name, adapter=self, reply=bool(p.resource))
+        gate.proposer, gate.guard = dispatch
+        gate.write_pending = executing
         return gate
 
     async def _verified(self, gate, p):
@@ -167,19 +172,30 @@ class _Adapter:
 
     async def refresh(self, proposal):
         async with _bounded():
-            await self._verified(self._dispatch_gate(proposal), proposal)
+            gate = self._dispatch_gate(proposal, self._dispatch(proposal))
+            await self._verified(gate, proposal)
             return proposal
 
     async def execute(self, key, proposal):
-        async with _bounded():
-            gate = self._dispatch_gate(proposal, key)
-            try:
+        # Reject direct calls before classifying a reserved attempt.
+        if key is None:
+            raise Problem("no_access")
+        dispatch = gate = None
+        try:
+            async with _bounded():
+                dispatch = self._dispatch(proposal, key)
+                gate = self._dispatch_gate(proposal, dispatch, executing=True)
                 targets = await self._verified(gate, proposal)
                 raw = await gate.parse(wire_message, key, proposal, targets)
-            except Problem:
-                # Verification and MIME preparation cannot submit a message.
+                return await gate.client.submit(proposal, targets, raw)
+        except Problem:
+            if dispatch is None:
+                raise
+            # Includes our deadline. Once the provider took the one-shot token,
+            # only an explicit result can rule out a late or partial write.
+            if gate is None or gate.write_pending:
                 return Outcome.NOT_SUBMITTED
-            return await gate.client.submit(proposal, targets, raw)
+            return Outcome.UNKNOWN
 
     async def reconcile(self, key, p):
         """Only positive, operation-specific evidence can close an attempt."""

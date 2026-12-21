@@ -165,15 +165,27 @@ class _SMTP(smtplib.SMTP_SSL):
 
     def __init__(self, *args, check, **kwargs):
         self._check = check
+        self._body_attempted = None
         super().__init__(*args, **kwargs)
 
     def send(self, data):
-        # smtplib sends the envelope, DATA command and body separately.
-        try:
-            self._check()
-        except Problem as error:
-            raise _Blocked(str(error)) from None
+        self._check()
+        # SMTP.data sends the command separately, then the dot-stuffed body
+        # after 354. Count any other write as a possible submission, even if
+        # sendall raises before reporting how many bytes reached the server.
+        if self._body_attempted is False and data.lower() not in ("data\r\n", b"data\r\n"):
+            self._body_attempted = True
         return super().send(data)
+
+    def data(self, msg):
+        self._body_attempted = False
+        try:
+            return super().data(msg)
+        except Exception as error:
+            if self._body_attempted:
+                raise
+            code = str(error) if isinstance(error, Problem) else "mail_error"
+            raise _Blocked(code) from None
 
 
 def _submit(check, user, token, targets, raw):
@@ -200,19 +212,20 @@ def _submit(check, user, token, targets, raw):
                 if conn.rcpt(target)[0] not in (250, 251):
                     return Outcome.NOT_SUBMITTED
             check()
-        except (Problem, OSError):
-            # Includes SMTPAuthenticationError and failures opening the socket.
+        except Exception:
+            # No body can have been submitted during setup or the envelope.
             return Outcome.NOT_SUBMITTED
         try:
             status, _ = conn.data(raw)
         except _Blocked:
-            # Authorization changed while waiting for the DATA challenge.
             return Outcome.NOT_SUBMITTED
+        except Exception:
+            return Outcome.UNKNOWN
         return Outcome.APPLIED if status == 250 else Outcome.UNKNOWN
     finally:
         if conn is not None:
             # Closing this one-shot socket cannot change the submission result.
-            with suppress(OSError):
+            with suppress(Exception):
                 conn.close()
 
 
@@ -261,8 +274,5 @@ class YandexMail:
         return (await self._read("mail", location=location))[0]
 
     async def submit(self, proposal, targets, raw):
-        try:
-            token = await self.gate.write_token(proposal.source)
-        except Problem:
-            return Outcome.NOT_SUBMITTED
+        token = await self.gate.write_token(proposal.source)
         return await self._run(_submit, proposal.source, token, targets, raw)

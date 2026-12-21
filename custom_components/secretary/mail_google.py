@@ -22,8 +22,8 @@ def _session(hass):
     return async_get_clientsession(hass)
 
 
-async def _request(hass, token, path, params, payload=None):
-    async with _session(hass).request(
+async def _request(session, token, path, params, payload=None):
+    async with session.request(
         "GET" if payload is None else "POST",
         _ROOT + path,
         params=params,
@@ -82,7 +82,11 @@ def _metadata(data, location, section):
         name, value = item["name"], item["value"]
         if name.lower() not in _HEADERS:
             continue
-        value = re.sub(r"\r\n[ \t]+", " ", value)
+        if section == "sent":
+            # Unfold without collapsing reviewed whitespace in the subject.
+            value = re.sub(r"\r\n(?=[ \t])", "", value)
+        else:
+            value = re.sub(r"\r\n[ \t]+", " ", value)
         if not name.isascii() or "\r" in value or "\n" in value or "\0" in value:
             raise Problem("mail_error")
         lines.append(f"{name}: {value}\r\n")
@@ -99,7 +103,7 @@ class Gmail:
 
     async def _read(self, path, params):
         access = await self.gate.authorize()
-        result = await _request(self.gate.hass, access.credential, path, params)
+        result = await _request(_session(self.gate.hass), access.credential, path, params)
         await self.gate.check(access)
         return result
 
@@ -149,12 +153,10 @@ class Gmail:
         if proposal.resource:
             _, thread = locator("google", proposal.revision.split()[0])
             payload["threadId"] = thread
-        try:
-            token = await self.gate.write_token(proposal.source)
-        except Problem:
-            return Outcome.NOT_SUBMITTED
+        session = _session(self.gate.hass)
+        token = await self.gate.write_token(proposal.source)
         result = await _request(
-            self.gate.hass, token, "messages/send", {"fields": "id,threadId,labelIds"}, payload
+            session, token, "messages/send", {"fields": "id,threadId,labelIds"}, payload
         )
         await self.gate.check_token(token)
         google_id(result["id"])
