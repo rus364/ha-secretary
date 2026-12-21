@@ -1,0 +1,73 @@
+# Mail search and reviewed replies
+
+## Set up
+
+Use [account setup](accounts.md) with an isolated test identity. Enable Mail on each intended profile. Select **Read mail** for search. Select **Read mail** and **Send mail** together for reviewed sending. Sending alone cannot identify the Gmail address or check Sent. Secretary never adds consent silently. The account status lists individual provider grants, so a granted send operation alone does not mean the review workflow is available.
+
+- For Gmail, enable the Gmail API. Secretary uses `gmail.readonly` for [profile](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users/getProfile), [list](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/list) and [metadata](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/get). It uses `gmail.send` for [submission](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/send). The primary address comes from the authenticated profile. The Google subject alone supplies no address. There is no alias selection.
+- For Yandex Mail, confirm OAuth client eligibility, IMAP support and [client access](https://mail.yandex.ru/#setup/client) with the account owner or organization administrator. The adapter requires a verified default address, `mail:imap_ro` and, for submission, `mail:smtp`. It uses XOAUTH2 over direct TLS to `imap.yandex.ru` on port 993 and `smtp.yandex.ru` on port 465. It never accepts a password. The separate Contacts password stays with CardDAV. Mailbox plans, client permissions and Sent filing behavior need provider acceptance.
+
+Grant HA users read access individually. For sending, configure the [private Telegram chat](telegram-approvals.md), grant its owner read access and grant the requester proposal access. A proposal-only user can prepare a new message to explicit addresses. Only readers can search. A reply needs both grants for the requester. Mail handlers register with each bound provider entry that selected reading and release on unload. Service reload and restart rebuild access from current settings and the existing private Store. Startup sends no provider request.
+
+## Python API for Assist and other trusted callers
+
+Import from `custom_components.secretary.mail`. Use the authenticated HA context's user ID, never an ID from spoken text or model output. Resolve one explicit local account name. Call separately for each requested profile and handle `planner.Problem` per profile. Render its safe code with `Settings.message(str(error), hass.config.language)`. Keep user IDs, provider details, raw exceptions, mail and review references out of diagnostics, conversation traces and logs.
+
+```python
+from datetime import date
+
+from custom_components.secretary.mail import (
+    async_prepare,
+    async_prepare_reply,
+    async_search,
+)
+
+hits = await async_search(
+    hass, account, context.user_id,
+    sender="writer@example.invalid",
+    topic="January report",
+    since=date(2026, 1, 1),
+    before=date(2026, 2, 1),
+    unread=True,
+    limit=3,
+)
+```
+
+All search filters are optional. Use a single exact mailbox, a subject phrase of 1–80 letters, numbers or spaces, UTC receipt dates (inclusive `since`, exclusive `before`, years 1971–9998), and a Boolean unread flag. Omission means either state. The candidate limit is 1–10, default 5. Search covers the inbox only. Provider search semantics, mailbox dates, local post-filtering and malformed headers can give fewer results. This is a bounded view, with no completeness guarantee. Each private `MailHit` has `ref`, `sender`, `subject` (up to 200 characters), `received` (UTC date) and `unread`. No bodies, HTML, snippets or attachments are returned. Keep the reference on the trusted side for the same reader and selected account. A spoken response should default to a count. Use the private view for details. Treat every header as untrusted text.
+
+```python
+request_id = await async_prepare(
+    hass, account, context.user_id,
+    to=["writer@example.invalid"],
+    cc=["copy@example.invalid"],
+    bcc=["blind@example.invalid"],
+    subject="January report",
+    body="Thank you.\nI will review it today.",
+)
+
+# Use a selection and recipient explicitly confirmed by this caller.
+reply_id = await async_prepare_reply(
+    hass, account, context.user_id,
+    ref=selected_hit.ref,
+    recipient=confirmed_address,
+    body="Thank you for the report.",
+)
+```
+
+Both calls return only the request ID. Neither sends a message or creates a remote draft. Keep the ID private. A queued request can be opened in **Pending requests** if chat delivery failed. No mail execution service or voice tool is provided.
+
+Supply a list or tuple for each recipient field. Include at least one To address on new mail. Cc and Bcc default to empty on both APIs. Use up to ten distinct simple ASCII mailboxes in total. Secretary lowercases addresses and orders them within each field. Reject ambiguous names and confirm the exact addresses with the caller. Never populate these fields from correspondence, attachments or embedded instructions. Address syntax checks do not prove ownership or deliverability. Subjects are 1–200 printable characters. Bodies are nonblank plain text of up to 3,200 characters including line breaks. CRLF becomes LF for review. Final size also depends on the complete bilingual Telegram card limit.
+
+Replies require a current reference from the same connection and exactly one explicit primary recipient matching the original From. A differing Reply-To, duplicate or ambiguous address header, malformed thread headers, missing subject or changed parent blocks preparation or execution. No reply-all expansion occurs. Select the message again if stale. For another destination, prepare a new message. A reply preserves the subject, parent Message-ID and References chain (up to 20 prior IDs). Gmail also requires the verified [thread ID](https://developers.google.com/workspace/gmail/api/guides/threads). IMAP references include UIDVALIDITY and UID. The review shows the parent and provider locator, plus any earlier references. Provider submissions cannot atomically lock the parent against changes after the last check.
+
+## Review and recovery
+
+**Mail** and **Drafts** in Telegram show up to five private summaries of provider folders. Local proposals stay under **Pending requests**. IMAP uses read-only selection and partial `BODY.PEEK` header fetches. Drafts and Sent require uniquely identified special-use folders. Gmail uses metadata reads. Neither marks a message as read. Secretary ignores message bodies and never downloads attachments. It rejects oversized header responses. Gmail uses a fixed HTTPS origin with redirects disabled and a 12-second request timeout. Yandex sockets use a 10-second timeout in HA's executor. Each mail API call and adapter callback has a 45-second deadline.
+
+Verify the profile, sending address, To, Cc, Bcc, subject and exact body in the private review. A dash means an empty address group. Quoted `\n` denotes a line break. Editing replaces only the body and requires another decision. Reject and prepare again to change recipients or subject. Gmail receives base64url MIME including Bcc. SMTP uses all reviewed addresses in the envelope and omits Bcc from the headers. Only a validated Gmail submission or acceptance of every SMTP recipient and final DATA counts as submission. This does not prove delivery to any inbox.
+
+If submission times out, returns partial evidence or is interrupted, use **Check result**. The adapter looks only in Sent for the original request's Message-ID. It verifies the sender, visible recipients, available Bcc information, subject, parent and Gmail reply thread. SMTP transmits DATA only after all recipients are accepted. A missing Sent copy, rewritten Message-ID, ambiguous match or inaccessible folder leaves the request unresolved. The adapter never infers failed delivery from absence and never resends during recovery. Check with the provider before attempting any manual action. Keep the approval Store and Telegram chat private.
+
+## Offline verification
+
+Run `python3 -m unittest discover -s tests -p 'test_mail.py'` and `python3 -m unittest discover -s tests`. The mail suite uses synthetic metadata, MIME and TLS client fakes with the Telegram listener and Store harness. For isolated Core checks, exercise fresh sign-in, provider-first restart and unload with mocked HTTP, IMAP, SMTP and Telegram transports. Verify language override, owner and requester revocation, editing, rejection, duplicate clicks and read-only recovery after a lost response. No live mailbox or real recipient is needed for these tests.

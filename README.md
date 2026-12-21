@@ -2,7 +2,7 @@
 
 Secretary is a Home Assistant integration in development. The goal is to check schedules and prepare meetings, email and tasks across Google and Yandex accounts. Home Assistant manages access, voice assistants can request work, and the account owner reviews proposed actions in a private Telegram chat.
 
-**Development status** — The integration targets Home Assistant Core 2026.12.3 and includes local settings, guided account sign-in and a private Telegram review queue. Provider acceptance is pending. Assist operations and provider adapters for browsing and executing reviewed actions are still planned. Keep credentials out of the checkout and issues.
+**Development status** — The integration targets Home Assistant Core 2026.12.3 and includes local settings, guided account sign-in and a private Telegram review queue with [Gmail and Yandex Mail adapters](docs/mail.md). Provider acceptance is pending. Assist operations and other provider adapters are still planned. Keep credentials out of the checkout and issues.
 
 ## User experience
 
@@ -36,6 +36,10 @@ If a chat is unavailable, check that the bot is loaded, the chat is allowed and 
 
 Use `/secretary` in the selected chat to open pending requests, enabled views and recent decisions. See [Private Telegram approvals](docs/telegram-approvals.md) for adding a button to an existing menu, editing a request, checking uncertain outcomes and connecting account adapters. Reusing an account name does not transfer pending decisions, history or adapter access to the replacement profile.
 
+### Mail
+
+Select **Read mail** for inbox search. For new messages and replies, select both mail operations and configure the approval chat. Review the exact sender, recipients, subject and body under **Pending requests**. See [Mail search and reviewed replies](docs/mail.md) for access rules, the Python API and uncertain submissions.
+
 ### Reload or remove
 
 Use the Secretary entry menu in **Devices & services** to **Reload** after troubleshooting. Preferences survive reloads and restarts. Before deleting the service, check uncertain outcomes with the provider. **Delete** removes all connected account entries, local preferences and the approval store, including unresolved attempts. Telegram bot settings and provider accounts are unaffected. To start over, add the integration again.
@@ -51,4 +55,4 @@ Use the Secretary entry menu in **Devices & services** to **Reload** after troub
 
 The initial target is Home Assistant Core 2026.12.3. The Python modules under `custom_components/secretary/` are prototypes for calendar calculations, authentication and Yandex access. Their contracts still need to be verified with the providers.
 
-Run the offline planner, account, settings, Telegram and translation checks from the repository root with `python3 -m unittest discover -s tests`. The offline checks need no accounts or network access. Tests for HA flows and sessions run only with [Core and the integration dependencies](docs/accounts.md#validation) installed. For a Core check, use an isolated instance with two synthetic users. Set up an empty entry, check duplicate prevention, change the language, grant one user read access and the other proposal access, then reload and restart. Check the sample and grants again, revoke access, delete the entry and confirm a fresh setup starts empty. Track work in [GitHub Issues](https://github.com/rus364/ha-secretary/issues).
+Run the offline planner, account, settings, Telegram, mail and translation checks from the repository root with `python3 -m unittest discover -s tests`. The offline checks need no accounts or network access. Tests for HA flows and sessions run only with [Core and the integration dependencies](docs/accounts.md#validation) installed. For a Core check, use an isolated instance with two synthetic users. Set up an empty entry, check duplicate prevention, change the language, grant one user read access and the other proposal access, then reload and restart. Check the sample and grants again, revoke access, delete the entry and confirm a fresh setup starts empty. Track work in [GitHub Issues](https://github.com/rus364/ha-secretary/issues).

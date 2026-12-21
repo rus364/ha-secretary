@@ -1,0 +1,151 @@
+"""Per-operation access checks between the HA account layer and mail protocols."""
+
+from __future__ import annotations
+
+from . import accounts
+from .mail_google import Gmail
+from .mail_model import mailbox
+from .mail_yandex import YandexMail
+from .planner import Problem
+from .providers import permissions
+from .settings import Settings
+from .telegram import get_reviews
+
+
+class Gate:
+    """Pin this call to one loaded profile, even across authorization awaits."""
+
+    def __init__(
+        self, hass, name, *, reader=None, proposer=None, reply=False, adapter=None
+    ):
+        self.hass, self.name = hass, name
+        self.service, self.entry = accounts.connection(hass, name)
+        self.options = self.service.options
+        self.runtime = self.entry.runtime_data
+        settings = Settings.from_options(self.options)
+        self.profile = settings.accounts[name]
+        self.proposer = proposer
+        self.reply = reply
+        self.handler = adapter.handler if adapter else None
+        self.reviews = None
+        self.guard = None
+        self.executing = False
+        self.email = None
+        self._token_data = None
+        if adapter and (
+            adapter.runtime is not self.runtime
+            or adapter.connection != self.profile.connection
+        ):
+            raise Problem("detached")
+        if reader is None:
+            self.reviews = get_reviews(hass)
+            if self.reviews is None or settings.telegram is None:
+                raise Problem("unavailable")
+            reader = settings.telegram.owner_id
+        self.reader = reader
+
+    @property
+    def client(self):
+        return Gmail(self) if self.profile.provider == "google" else YandexMail(self)
+
+    async def parse(self, function, *args):
+        """Decode provider-controlled MIME in the executor, then recheck access."""
+        result = await self.hass.async_add_executor_job(function, *args)
+        await self.check_token(self._token_data["access_token"])
+        return result
+
+    def _local(self):
+        service, entry = accounts.connection(self.hass, self.name)
+        if (
+            service is not self.service or entry is not self.entry
+            or entry.runtime_data is not self.runtime or service.options is not self.options
+        ):
+            raise Problem("detached")
+        settings = Settings.from_options(service.options)
+        operations = entry.data.get("operations")
+        if (
+            settings.accounts.get(self.name) != self.profile
+            or not isinstance(operations, list) or "mail_read" not in operations
+            or not settings.can_read(self.name, self.reader, "mail")
+        ):
+            raise Problem("no_access")
+        if self.reviews and (
+            get_reviews(self.hass) is not self.reviews
+            or not self.reviews.serving(self.name, "mail", self.handler)
+            or not settings.telegram or settings.telegram.owner_id != self.reader
+        ):
+            raise Problem("unavailable")
+        if self.proposer is not None and (
+            "mail_send" not in operations
+            or not settings.can_propose(self.name, self.proposer, "mail")
+            or self.reply and not settings.can_read(self.name, self.proposer, "mail")
+        ):
+            raise Problem("no_access")
+        if self.guard:
+            self.guard()
+
+    async def _users(self):
+        self._local()
+        users = await self.hass.auth.async_get_users()
+        self._local()
+        active = {u.id for u in users if u.is_active and not u.system_generated}
+        if self.reader not in active or self.proposer is not None and self.proposer not in active:
+            raise Problem("no_access")
+
+    async def check_token(self, token):
+        """Also called on the HA loop before commands on an open TLS session."""
+        await self._users()
+        data = self.entry.data
+        required = {"mail_read"}
+        if self.proposer is not None:
+            required.add("mail_send")
+        if (
+            self._token_data is not data["token"]
+            or data["token"]["access_token"] != token
+            or not required.issubset(self.runtime.granted)
+            or not required.issubset(permissions(data, self.email))
+        ):
+            raise Problem("no_access")
+
+    async def check(self, access):
+        await self.check_token(access.credential)
+
+    async def authorize(self):
+        """Request a fresh, single-read credential. Proposal rights never supply it."""
+        await self._users()
+        if self.proposer is not None:
+            await accounts.async_check_proposal(
+                self.hass, self.name, "mail_send", self.proposer
+            )
+            await self._users()
+        access = await accounts.async_read_access(
+            self.hass, self.name, "mail_read",
+            self.proposer if self.reply else self.reader,
+        )
+        self._local()
+        if (
+            access.provider != self.profile.provider
+            or not access.credential.isascii() or not access.credential.isprintable()
+            or self._token_data is not None and (
+                self._token_data is not self.entry.data["token"] or access.email != self.email
+            )
+        ):
+            raise Problem("no_access")
+        self._token_data = self.entry.data["token"]
+        self.email = access.email
+        await self.check(access)
+        return access
+
+    async def write_token(self, source):
+        """Only a live execution callback can use the bound session for submission."""
+        if not self.executing or not self.guard or not self.proposer:
+            raise Problem("no_access")
+        self.guard()
+        # Verify both operations immediately before taking the write credential
+        # from this exact session. Also catches a changed Yandex default address.
+        await self.authorize()
+        token = self.entry.data["token"]["access_token"]
+        if self.profile.provider == "yandex" and mailbox(self.email) != source:
+            raise Problem("mail_stale")
+        self.executing = False
+        return token

@@ -93,6 +93,11 @@ class Menu:
                 screen.text = f"{heading}\n{lines[-1]}"
         return screen
 
+    def action(self, item) -> str:
+        if item.feature == "mail" and item.action in ("Send email", "Reply to email"):
+            return self.label(item.action)
+        return item.action
+
     def pending(self, requests: list[Request], notice: str = "") -> Screen:
         lines = [self.label(notice)] if notice else []
         lines.append(self.label("pending"))
@@ -105,7 +110,7 @@ class Menu:
             if request.uncertain:
                 name = self.label("check")
             lines.append(
-                f"{i}. {name} · {quoted(p.account[:24])} · {quoted(p.action[:32])}"
+                f"{i}. {name} · {quoted(p.account[:24])} · {quoted(self.action(p)[:32])}"
             )
             rows.append(f"{i}. {name}:{VIEW}{request.id}")
         rows.append(self.button("secretary"))
@@ -121,7 +126,7 @@ class Menu:
         for d in decisions:
             lines.append(
                 f"{timestamp(d.when)} · {self.label(d.status)} · "
-                f"{quoted(d.account[:24])} · {quoted(d.action[:32])}"
+                f"{quoted(d.account[:24])} · {quoted(self.action(d)[:32])}"
             )
             if not Screen("\n".join(lines)).fits():
                 lines.pop()
@@ -161,6 +166,11 @@ class Menu:
         ):
             value = self.label(p.feature) if key == "feature" else getattr(p, key)
             if value or key in ("content", "conflicts"):
-                lines.append(f"{self.label(key)} · {quoted(value)}")
+                label = key
+                if key == "action":
+                    value = self.action(p)
+                if key == "destination" and p.feature == "mail":
+                    label = "mail_recipients"
+                lines.append(f"{self.label(label)} · {quoted(value)}")
         lines.append(f"{self.label('expires')} · {timestamp(request.expires)}")
         return self.back("\n".join(lines))

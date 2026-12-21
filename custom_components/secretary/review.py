@@ -58,6 +58,7 @@ class Reviews:
         self._cards: dict[str, Card] = {}
         self._page: Page | None = None
         self._lock = asyncio.Lock()
+        self._dispatch: tuple[Request, asyncio.Task, str | None] | None = None
 
     async def close(self) -> None:
         self._channel.closed = True
@@ -118,12 +119,45 @@ class Reviews:
             and self._handler(request) is handler
         )
 
-    async def _refresh(self, handler: Handler, proposal: Proposal) -> Proposal | None:
+    def serving(self, account: str, feature: str, handler: Handler | None = None) -> bool:
+        """Check the current channel and registration without acquiring the queue lock."""
+        current = self._channel.handler(account, feature)
+        return self._channel.live() and current is not None and (
+            handler is None or current is handler
+        )
+
+    def handler_guard(self, handler: Handler, proposal: Proposal, key: str | None):
+        """Bind a provider's final permission checks to this exact callback."""
+        dispatch = self._dispatch
+        if dispatch is None:
+            raise Problem("no_access")
+        request, task, executing = dispatch
+        if (
+            task is not asyncio.current_task() or request.proposal is not proposal
+            or executing != key or self._handler(request) is not handler
+        ):
+            raise Problem("no_access")
+
+        def check():
+            if (
+                self._dispatch is not dispatch or request.expires <= _now()
+                or not self.serving(proposal.account, proposal.feature, handler)
+            ):
+                raise Problem("no_access")
+
+        check()
+        return request.proposer, check
+
+    async def _refresh(self, handler: Handler, request: Request) -> Proposal | None:
         """Require an authoritative snapshot with verified conflicts and revision."""
+        proposal = request.proposal
+        self._dispatch = (request, asyncio.current_task(), None)
         try:
             current = await handler.refresh(proposal)
         except Exception:
             return None
+        finally:
+            self._dispatch = None
         if (
             type(current) is not Proposal
             or current.account != proposal.account
@@ -206,7 +240,7 @@ class Reviews:
                 raise Problem("unavailable")
             # A successful deletion can make refresh impossible. Check its ID first.
             await self._check_previous(handler, request)
-            current = await self._refresh(handler, proposal)
+            current = await self._refresh(handler, request)
             if current is None or not await self._can_proceed(request, handler):
                 raise Problem("unavailable")
             request.proposal = current
@@ -394,7 +428,7 @@ class Reviews:
         handler = self._handler(request)
         if handler:
             draft = replace(request.proposal, content=content)
-            current = await self._refresh(handler, draft)
+            current = await self._refresh(handler, replace(request, proposal=draft))
             if (
                 current is not None
                 and current.content == content
@@ -429,7 +463,7 @@ class Reviews:
         if handler is None or self._duplicate(request, request.proposal):
             await self._pending("unavailable")
             return
-        current = await self._refresh(handler, request.proposal)
+        current = await self._refresh(handler, request)
         if current is None or not await self._can_proceed(request, handler):
             await self._pending("unavailable")
             return
@@ -446,10 +480,13 @@ class Reviews:
             await self._expire()
             await self._pending("unavailable")
             return
+        self._dispatch = (request, asyncio.current_task(), request.id)
         try:
             result = await handler.execute(request.id, request.proposal)
         except Exception:
             result = Outcome.UNKNOWN
+        finally:
+            self._dispatch = None
         await self._result(request, result)
 
     async def _reconcile(self, request: Request) -> None:

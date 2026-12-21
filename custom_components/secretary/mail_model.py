@@ -1,0 +1,300 @@
+"""Restricted messages and search results shared by both mail transports."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import UTC, date, datetime
+from email import encoders, policy
+from email.message import EmailMessage
+from email.parser import BytesHeaderParser, BytesParser
+from email.utils import format_datetime
+import re
+
+from .approvals import Proposal
+from .planner import Problem, address
+from .providers import digest
+
+FIELDS = (
+    "From", "Reply-To", "Subject", "Message-ID", "References", "In-Reply-To",
+    "To", "Cc", "Bcc",
+)
+MAX_HEADERS = 16384
+_ID = r"<[A-Za-z0-9_+.-]{1,128}@[A-Za-z0-9.-]{1,128}>"
+_GOOGLE_ID = r"[a-zA-Z0-9_-]{1,128}"
+_UID = r"[1-9][0-9]{0,9}"
+
+
+def mailbox(value: str) -> str:
+    """An explicit ASCII mailbox, without names, routes, groups or quoting."""
+    value = address(value)
+    local, domain = value.split("@")
+    if (
+        len(local) > 64 or local.startswith(".") or local.endswith(".") or ".." in local
+        or any(len(label) > 63 or label.startswith("-") or label.endswith("-")
+               for label in domain.split("."))
+    ):
+        raise Problem("invalid_email")
+    return value
+
+
+def _group(values) -> tuple[str, ...]:
+    if type(values) not in (tuple, list) or len(values) > 10:
+        raise Problem("invalid_email")
+    return tuple(sorted(mailbox(value) for value in values))
+
+
+@dataclass(frozen=True, repr=False)
+class Recipients:
+    to: tuple[str, ...]
+    cc: tuple[str, ...]
+    bcc: tuple[str, ...]
+
+    @property
+    def envelope(self):
+        return self.to + self.cc + self.bcc
+
+    @classmethod
+    def make(cls, to, cc, bcc):
+        result = cls(_group(to), _group(cc), _group(bcc))
+        targets = result.envelope
+        if not result.to or len(targets) > 10 or len(set(targets)) != len(targets):
+            raise Problem("invalid_email")
+        return result
+
+    def display(self):
+        return " | ".join(
+            f"{label}: {', '.join(values) or '-'}"
+            for label, values in (("To", self.to), ("Cc", self.cc), ("Bcc", self.bcc))
+        )
+
+    @classmethod
+    def parse(cls, value):
+        match = re.fullmatch(r"To: ([^|]+) \| Cc: ([^|]+) \| Bcc: ([^|]+)", value)
+        if not match:
+            raise Problem("invalid_email")
+        result = cls.make(*(part.split(", ") if part != "-" else ()
+                            for part in match.groups()))
+        if result.display() != value:
+            raise Problem("invalid_email")
+        return result
+
+
+def subject(value: str) -> str:
+    if (
+        not isinstance(value, str) or not value or len(value) > 200
+        or not value.isprintable() or value != value.strip() or "=?" in value
+    ):
+        raise Problem("mail_content")
+    return value
+
+
+def body(value: str) -> str:
+    if not isinstance(value, str) or len(value) > 3200:
+        raise Problem("mail_content")
+    value = value.replace("\r\n", "\n")
+    if not value.strip() or any(
+        not c.isprintable() and c != "\n" for c in value
+    ):
+        raise Problem("mail_content")
+    return value
+
+
+@dataclass(frozen=True, repr=False)
+class Query:
+    sender: str | None = None
+    topic: str | None = None
+    since: date | None = None
+    before: date | None = None
+    unread: bool | None = None
+    limit: int = 5
+
+    def __post_init__(self):
+        if (
+            type(self.limit) is not int or not 1 <= self.limit <= 10
+            or self.unread is not None and type(self.unread) is not bool
+            or any(d is not None and (type(d) is not date or not 1971 <= d.year <= 9998)
+                   for d in (self.since, self.before))
+            or self.since and self.before and self.since >= self.before
+            or self.topic is not None and (
+                not isinstance(self.topic, str) or not 1 <= len(self.topic) <= 80
+                or not self.topic.strip()
+                or not all(c.isalnum() or c == " " for c in self.topic)
+            )
+        ):
+            raise Problem("mail_filter")
+        if self.sender is not None:
+            object.__setattr__(self, "sender", mailbox(self.sender))
+
+    def matches(self, hit: MailHit) -> bool:
+        return (
+            (self.sender is None or self.sender == hit.sender)
+            and (self.topic is None or self.topic.casefold() in hit.subject.casefold())
+            and (self.since is None or self.since <= hit.received)
+            and (self.before is None or hit.received < self.before)
+            and (self.unread is None or self.unread == hit.unread)
+        )
+
+
+@dataclass(frozen=True, repr=False)
+class MailHit:
+    """Private metadata only. The reference is scoped to this connection."""
+    ref: str
+    sender: str
+    subject: str
+    received: date
+    unread: bool
+
+
+def google_id(value) -> str:
+    if not isinstance(value, str) or not re.fullmatch(_GOOGLE_ID, value):
+        raise Problem("mail_error")
+    return value
+
+
+def locator(provider: str, value: str) -> tuple[str, str]:
+    pattern = (
+        rf"({_GOOGLE_ID}):({_GOOGLE_ID})" if provider == "google"
+        else rf"({_UID}):({_UID})"
+    )
+    match = re.fullmatch(pattern, value)
+    if not match:
+        raise Problem("mail_stale")
+    return match[1], match[2]
+
+
+def _parse(data: bytes) -> EmailMessage:
+    if (
+        len(data) > MAX_HEADERS or not data.endswith((b"\n\n", b"\r\n\r\n"))
+        or re.search(rb"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]|\r(?!\n)", data)
+    ):
+        raise Problem("mail_error")
+    msg = BytesHeaderParser(policy=policy.default).parsebytes(data)
+    if msg.defects or msg.get_payload() or any(len(v) > 2048 for _, v in msg.raw_items()):
+        raise Problem("mail_error")
+    return msg
+
+
+def _single(msg, key):
+    values = msg.get_all(key, [])
+    if len(values) > 1 or values and values[0].defects:
+        raise Problem("mail_stale")
+    return values[0] if values else None
+
+
+def _addresses(msg, key):
+    header = _single(msg, key)
+    if header is None:
+        return ()
+    if (
+        not header.addresses or any(g.display_name is not None for g in header.groups)
+        or len(header.addresses) > 10
+    ):
+        raise Problem("mail_stale")
+    # Require literal addresses in the wire header too. Encoded words may
+    # supply a display name, never part of the mailbox or a second target.
+    raw = next(v for k, v in msg.raw_items() if k.lower() == key.lower())
+    values = _group([a.addr_spec for a in header.addresses])
+    if raw.count("@") != len(values) or any(
+        v not in raw.lower() for v in values
+    ) or any("@" in a.display_name for a in header.addresses):
+        raise Problem("mail_stale")
+    return values
+
+
+@dataclass(frozen=True, repr=False)
+class Message:
+    location: str
+    received: date
+    unread: bool
+    headers: bytes
+
+    def hit(self, binding: str) -> MailHit:
+        msg = _parse(self.headers)
+        senders = _addresses(msg, "From")
+        if len(senders) != 1:
+            raise Problem("mail_stale")
+        title = str(_single(msg, "Subject") or "")
+        title = "".join(c if c.isprintable() else " " for c in title)[:200]
+        return MailHit(self._ref(binding), senders[0], title, self.received, self.unread)
+
+    def _ref(self, binding):
+        stamp = digest(f"{binding}:{self.location}:{self.headers.hex()}")
+        return f"{self.location}/{stamp}"
+
+    def reply(self, recipient: str, binding="", ref=None) -> tuple[str, str, str]:
+        """Never expand a reply from the received envelope or message text."""
+        if ref is not None and self._ref(binding) != ref:
+            raise Problem("mail_stale")
+        msg = _parse(self.headers)
+        if _addresses(msg, "From") != (recipient,) or _addresses(msg, "Reply-To") not in (
+            (), (recipient,),
+        ):
+            raise Problem("mail_stale")
+        parent = str(_single(msg, "Message-ID") or "")
+        refs = str(_single(msg, "References") or _single(msg, "In-Reply-To") or "").split()
+        if (
+            not re.fullmatch(_ID, parent) or parent in refs or len(refs) > 20
+            or any(not re.fullmatch(_ID, item) for item in refs)
+        ):
+            raise Problem("mail_stale")
+        title = subject(str(_single(msg, "Subject") or ""))
+        return title, parent, " ".join([self.location, *refs])
+
+    def receipt(self, key: str, proposal: Proposal, targets: Recipients) -> bool:
+        msg = _parse(self.headers)
+        return (
+            str(_single(msg, "Message-ID")) == operation_id(key)
+            and _addresses(msg, "From") == (proposal.source,)
+            and _addresses(msg, "To") == targets.to
+            and _addresses(msg, "Cc") == targets.cc
+            and _addresses(msg, "Bcc") in ((), targets.bcc)
+            and str(_single(msg, "Subject")) == proposal.title
+            and str(_single(msg, "In-Reply-To") or "") == proposal.resource
+        )
+
+
+def operation_id(key: str) -> str:
+    if not re.fullmatch("[0-9a-f]{32}", key):
+        raise Problem("mail_error")
+    return f"<secretary.{key}@secretary.invalid>"
+
+
+def wire_message(key: str, p: Proposal, targets: Recipients) -> bytes:
+    """Generate plain text only. Preserve the exact reviewed line endings."""
+    msg = EmailMessage(policy=policy.SMTP)
+    msg["Message-ID"] = operation_id(key)
+    msg["Date"] = format_datetime(datetime.now(UTC))
+    msg["From"] = p.source
+    msg["To"] = ", ".join(targets.to)
+    if targets.cc:
+        msg["Cc"] = ", ".join(targets.cc)
+    blind = targets.bcc if p.provider == "google" else ()
+    if blind:
+        msg["Bcc"] = ", ".join(blind)
+    msg["Subject"] = p.title
+    refs = []
+    if p.resource:
+        msg["In-Reply-To"] = p.resource
+        refs = [*p.revision.split()[1:], p.resource]
+        msg["References"] = " ".join(refs)
+    msg["MIME-Version"] = "1.0"
+    msg["Content-Type"] = 'text/plain; charset="utf-8"'
+    content = p.content.replace("\n", "\r\n").encode("utf-8")
+    msg.set_payload(content)
+    encoders.encode_base64(msg)
+    raw = msg.as_bytes()
+    # Verify the folded and encoded wire headers, including the Gmail envelope.
+    parsed = BytesParser(policy=policy.default).parsebytes(raw)
+    if (
+        parsed.defects or _addresses(parsed, "From") != (p.source,)
+        or _addresses(parsed, "To") != targets.to
+        or _addresses(parsed, "Cc") != targets.cc
+        or _addresses(parsed, "Bcc") != blind
+        or str(_single(parsed, "Subject")) != p.title
+        or str(_single(parsed, "Message-ID")) != operation_id(key)
+        or str(_single(parsed, "In-Reply-To") or "") != p.resource
+        or str(_single(parsed, "References") or "").split() != refs
+        or parsed.get_payload(decode=True) != content
+    ):
+        raise Problem("mail_content")
+    return raw

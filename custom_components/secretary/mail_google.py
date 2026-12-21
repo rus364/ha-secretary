@@ -1,0 +1,148 @@
+"""Bounded Gmail API reads and a single reviewed MIME submission."""
+
+from __future__ import annotations
+
+from base64 import urlsafe_b64encode
+from datetime import UTC, datetime, time
+import json
+import re
+
+from .mail_model import FIELDS, MAX_HEADERS, Message, google_id, locator, mailbox
+from .planner import Problem
+
+_ROOT = "https://gmail.googleapis.com/gmail/v1/users/me/"
+_HEADERS = {key.lower() for key in FIELDS}
+_LABELS = {"mail": "INBOX", "drafts": "DRAFT", "sent": "SENT"}
+
+
+def _session(hass):
+    from homeassistant.helpers.aiohttp_client import async_get_clientsession
+
+    return async_get_clientsession(hass)
+
+
+async def _request(hass, token, path, params, payload=None):
+    async with _session(hass).request(
+        "GET" if payload is None else "POST",
+        _ROOT + path,
+        params=params,
+        headers={"Authorization": "Bearer " + token},
+        json=payload,
+        allow_redirects=False,
+        timeout=12,
+    ) as response:
+        if response.status != 200:
+            raise Problem("mail_error")
+        data = bytearray()
+        async for chunk in response.content.iter_chunked(8192):
+            if len(data) + len(chunk) > 65536:
+                raise Problem("mail_error")
+            data.extend(chunk)
+        result = json.loads(data)
+        if not isinstance(result, dict) or "error" in result:
+            raise Problem("mail_error")
+        return result
+
+
+def _query(query):
+    terms = []
+    if query.sender:
+        terms.append(f'from:"{query.sender}"')
+    if query.topic:
+        terms.append(f'subject:"{query.topic}"')
+    if query.unread is not None:
+        terms.append("is:unread" if query.unread else "is:read")
+    for op, day in (("after", query.since), ("before", query.before)):
+        if day:
+            stamp = int(datetime.combine(day, time.min, UTC).timestamp())
+            terms.append(f"{op}:{stamp - (op == 'after')}")
+    return " ".join(terms)
+
+
+def _metadata(data, location, section):
+    labels = data["labelIds"]
+    if (
+        not isinstance(labels, list) or _LABELS[section] not in labels
+        or section == "mail" and ("DRAFT" in labels or "SENT" in labels)
+        or "TRASH" in labels or "SPAM" in labels
+        or location != google_id(data["id"]) + ":" + google_id(data["threadId"])
+    ):
+        raise Problem("mail_stale")
+    lines = []
+    for item in data["payload"].get("headers", []):
+        name, value = item["name"], item["value"]
+        if name.lower() not in _HEADERS:
+            continue
+        value = re.sub(r"\r\n[ \t]+", " ", value)
+        if not name.isascii() or "\r" in value or "\n" in value or "\0" in value:
+            raise Problem("mail_error")
+        lines.append(f"{name}: {value}\r\n")
+    headers = ("".join(lines) + "\r\n").encode()
+    if len(headers) > MAX_HEADERS:
+        raise Problem("mail_error")
+    received = datetime.fromtimestamp(int(data["internalDate"]) // 1000, UTC).date()
+    return Message(location, received, "UNREAD" in labels, headers)
+
+
+class Gmail:
+    def __init__(self, gate):
+        self.gate = gate
+
+    async def _read(self, path, params):
+        access = await self.gate.authorize()
+        result = await _request(self.gate.hass, access.credential, path, params)
+        await self.gate.check(access)
+        return result
+
+    async def source(self):
+        profile = await self._read("profile", {"fields": "emailAddress"})
+        return mailbox(profile["emailAddress"])
+
+    async def fetch(self, location, section="mail"):
+        uid, _ = locator("google", location)
+        data = await self._read(
+            "messages/" + uid,
+            {
+                "format": "metadata",
+                "metadataHeaders": list(FIELDS),
+                "fields": "id,threadId,internalDate,labelIds,payload/headers",
+            },
+        )
+        return _metadata(data, location, section)
+
+    async def search(self, query, section, receipt=None):
+        params = {
+            "labelIds": _LABELS[section],
+            "maxResults": str(query.limit),
+            "fields": "messages(id,threadId)",
+        }
+        terms = f"rfc822msgid:{receipt[1:-1]}" if receipt else _query(query)
+        if terms:
+            params["q"] = terms
+        data = await self._read("messages", params)
+        rows = data.get("messages", [])
+        if not isinstance(rows, list) or len(rows) > query.limit:
+            raise Problem("mail_error")
+        messages = []
+        for row in rows:
+            location = google_id(row["id"]) + ":" + google_id(row["threadId"])
+            messages.append(await self.fetch(location, section))
+        return messages
+
+    async def submit(self, proposal, targets, raw):
+        payload = {"raw": urlsafe_b64encode(raw).decode("ascii")}
+        if proposal.resource:
+            _, thread = locator("google", proposal.revision.split()[0])
+            payload["threadId"] = thread
+        token = await self.gate.write_token(proposal.source)
+        result = await _request(
+            self.gate.hass, token, "messages/send", {"fields": "id,threadId,labelIds"}, payload
+        )
+        await self.gate.check_token(token)
+        google_id(result["id"])
+        actual = google_id(result["threadId"])
+        labels = result.get("labelIds")
+        return (
+            actual == payload.get("threadId", actual)
+            and isinstance(labels, list) and "SENT" in labels
+        )

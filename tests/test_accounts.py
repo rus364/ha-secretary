@@ -29,6 +29,7 @@ class AccountTest(unittest.IsolatedAsyncioTestCase):
         )
         self.entries[self.service.entry_id] = self.service
         self.hass = SimpleNamespace(
+            data={},
             config_entries=SimpleNamespace(
                 async_entries=lambda domain: list(self.entries.values()),
                 async_get_entry=self.entries.get,
@@ -73,7 +74,8 @@ class AccountTest(unittest.IsolatedAsyncioTestCase):
             ),
         }
         entry = SimpleNamespace(
-            entry_id=uuid4().hex, unique_id=uid, data=data, async_start_reauth=Mock()
+            entry_id=uuid4().hex, unique_id=uid, data=data, async_start_reauth=Mock(),
+            async_on_unload=Mock(),
         )
         self.entries[entry.entry_id] = entry
         return entry

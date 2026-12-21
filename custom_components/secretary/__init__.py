@@ -25,6 +25,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Load one service policy or an independent, lazy provider session."""
     if getattr(entry, "unique_id", DOMAIN) != DOMAIN:
         entry.runtime_data = Connection()
+        operations = entry.data.get("operations")
+        if isinstance(operations, list) and "mail_read" in operations:
+            from .mail import setup
+
+            setup(hass, entry)
         return True
 
     # Account bindings can change while the approval Store is loading. A stale
