@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 import re
+from unicodedata import normalize
 
 from . import meeting_api
 from .planner import Problem, window
@@ -75,6 +76,14 @@ def valid_account(name: str) -> bool:
     except Problem:
         return False
     return True
+
+
+def account_alias(name: str) -> str | None:
+    """Preserve valid nicknames and normalize only legacy names for Assist."""
+    if valid_account(name):
+        return name
+    alias = " ".join(normalize("NFKC", name).split())
+    return alias if valid_account(alias) else None
 
 
 def fields(tool):

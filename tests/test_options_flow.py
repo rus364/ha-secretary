@@ -206,6 +206,16 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         self.save(await flow.async_step_account({}))
         self.assertIn(name, self.entry.options["accounts"])
 
+    async def test_new_nickname_cannot_shadow_legacy_assist_alias(self):
+        self.entry.options["accounts"]["Home\u00a0Office"] = {"provider": "google"}
+        flow = await self.open_dialog()
+        result = await flow.async_step_add_account(
+            {"provider": "yandex", "account": "Home Office"}
+        )
+        self.assertEqual(result["type"], FlowResultType.FORM)
+        self.assertEqual(result["step_id"], "add_account")
+        self.assertEqual(result["errors"], {"account": "duplicate_account"})
+
     async def test_concurrent_add_cannot_replace_new_profile(self):
         self.entry.options = {"language": "en"}
         first = await self.open_dialog()

@@ -8,12 +8,11 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 import json
 import time
-from unicodedata import normalize
 from uuid import uuid4
 
 from . import _providers, accounts, calendar_api, calendars, mail, meetings, people, tasks
 from .approvals import status_key
-from .assist_args import _string, _timestamp, valid_account, validate
+from .assist_args import _string, _timestamp, account_alias, validate
 from .meeting_api import zone
 from .planner import Problem, instant
 from .providers import OPERATIONS, available, digest
@@ -90,11 +89,9 @@ def _account_aliases(settings: Settings) -> dict[str, str]:
     """Resolve unique Assist names across all profiles before filtering by grants."""
     aliases: dict[str, str | None] = {}
     for name in settings.accounts:
-        alias = name
-        if not valid_account(alias):
-            alias = " ".join(normalize("NFKC", name).split())
-            if not valid_account(alias):
-                continue
+        alias = account_alias(name)
+        if alias is None:
+            continue
         aliases[alias] = None if alias in aliases else name
     return {alias: name for alias, name in aliases.items() if name is not None}
 
@@ -384,6 +381,19 @@ class _Call:
             # caller and calendar_list grant before reporting it as unavailable.
             return None
 
+    async def retry_carddav(self):
+        """Keep the listing grant independent if the contact probe still fails."""
+        try:
+            await accounts.async_read_access(
+                self.hass, self.account, "contacts_read", self.user, calendar=None,
+            )
+        except Problem as err:
+            if str(err) != "no_access":
+                raise
+            return False
+        self.primary.required.add("contacts_read")
+        return True
+
     async def calendars(self, offset, limit):
         items = []
         entry, profile = self.primary.entry, self.primary.profile
@@ -392,6 +402,10 @@ class _Call:
         if not operations:
             raise Problem("no_access")
         operation = operations[0]
+        can_retry_carddav = (
+            operation == "calendar_list" and profile.provider == "yandex"
+            and "contacts" in profile.features
+        )
         for index, calendar in enumerate(allowed[offset:offset + limit], offset + 1):
             self.require("calendars", calendar)
             via = calendars.CalendarRef(self.account, calendar)
@@ -419,7 +433,13 @@ class _Call:
                 info and profile.provider == "google"
                 and info.relation not in calendar_api.GOOGLE_EVENT_ROLES
             ):
-                if not any(OPERATIONS[op].feature == "contacts" for op in current):
+                contacts = any(OPERATIONS[op].feature == "contacts" for op in current)
+                if not contacts and can_retry_carddav and accounts.operation_available(
+                    entry, "contacts_read", retry_carddav=True
+                ):
+                    can_retry_carddav = False
+                    contacts = await self.checked(self.retry_carddav())
+                if not contacts:
                     # Listing alone permits labels, but no follow-up read.
                     continue
                 item["contact_only"] = True

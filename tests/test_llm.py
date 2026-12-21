@@ -656,22 +656,69 @@ class Scheduling(Calls):
         entry.runtime_data._check_card = AsyncMock()
         return carddav
 
-    async def failed_carddav(self):
+    async def failed_carddav(self, *, listing=False):
         carddav = self.mock_carddav()
         entry = self.f.providers["green"]
-        entry.data["operations"] = ["contacts_read"]
+        grants = ("calendar_list",) if listing else ()
+        entry.data["operations"] = [*grants, "contacts_read"]
         entry.data["token"]["scope"] = " ".join(scopes("yandex", entry.data["operations"]))
-        # Keep a handle so calendar discovery cannot repair the grant before search.
-        calendar = await self.calendar("green")
-        query = dict(kind="contact", calendar=calendar["calendar"], source="contacts", query="Lee")
+        if listing:
+            query = {"kind": "calendars"}
+        else:
+            # Keep a handle so calendar discovery cannot repair the grant before search.
+            calendar = await self.calendar("green")
+            query = dict(kind="contact", calendar=calendar["calendar"], source="contacts", query="Lee")
         runtime = entry.runtime_data
         runtime._check_card.side_effect = Problem("contact_server")
         await runtime.check(self.hass, entry)
-        self.assertEqual((runtime.status, runtime.granted), ("partial", ()))
+        self.assertEqual((runtime.status, runtime.granted), ("partial", grants))
         self.assertTrue(runtime._card_failed)
         runtime._verify.reset_mock()
         runtime._check_card.reset_mock()
         return entry, carddav, query
+
+    async def test_yandex_calendar_listing_recovers_carddav_without_prior_handle(self):
+        entry, carddav, query = await self.failed_carddav(listing=True)
+        runtime = entry.runtime_data
+        self.assertFalse(runtime.assist_choices)
+        runtime._check_card.side_effect = None
+
+        result = await self.call("search", account="green", **query)
+        item, = result["items"]
+        self.assertEqual(item["untrusted_label"], "Home")
+        self.assertTrue(item["contact_only"])
+        runtime._check_card.assert_awaited_once()
+        self.assertFalse(runtime._card_failed)
+        carddav.contacts.assert_not_awaited()
+
+        person = await self.call(
+            "search", kind="contact", account="green", calendar=item["calendar"],
+            source="contacts", query="Lee",
+        )
+        self.assertEqual(person["email"], schedule.GUEST)
+        carddav.contacts.assert_awaited_once()
+
+    async def test_yandex_calendar_listing_keeps_only_labels_on_carddav_failure(self):
+        entry, carddav, query = await self.failed_carddav(listing=True)
+        result = await self.call("search", account="green", **query)
+        self.assertEqual(result["items"], [{"position": 1, "untrusted_label": "Home"}])
+        entry.runtime_data._check_card.assert_awaited_once()
+        self.assertFalse(entry.runtime_data.assist_choices)
+        carddav.contacts.assert_not_awaited()
+
+    async def test_yandex_calendar_listing_rechecks_caller_after_carddav_failure(self):
+        entry, carddav, query = await self.failed_carddav(listing=True)
+
+        async def remove_caller(*args):
+            self.f.users.pop(self.user.id)
+            raise Problem("contact_server")
+
+        entry.runtime_data._check_card.side_effect = remove_caller
+        result = await self.call("search", account="green", error=True, **query)
+        self.assertEqual(result["status"], "no_access")
+        self.assertNotIn("items", result)
+        self.assertFalse(entry.runtime_data.assist_choices)
+        carddav.contacts.assert_not_awaited()
 
     async def test_yandex_contact_search_retries_failed_carddav_probe(self):
         entry, carddav, query = await self.failed_carddav()

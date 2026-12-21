@@ -17,7 +17,7 @@ from homeassistant.core import callback
 from homeassistant.helpers import selector
 
 from .accounts import bound, service_entry
-from .assist_args import valid_account
+from .assist_args import account_alias, valid_account
 from .calendars import _discover
 from .forms import choices, translated
 from .messages import LANGUAGES
@@ -134,7 +134,11 @@ class SecretaryOptionsFlow(OptionsFlow):
             name = user_input["account"].strip(" ")
             if not valid_account(name):
                 errors["account"] = "invalid_name"
-            elif name in self.config_entry.options.get("accounts", {}):
+            elif any(
+                account_alias(existing) == name
+                for existing in self.config_entry.options.get("accounts", {})
+                if isinstance(existing, str)
+            ):
                 errors["account"] = "duplicate_account"
             else:
                 self._account = name
