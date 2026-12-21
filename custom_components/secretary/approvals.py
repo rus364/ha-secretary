@@ -75,6 +75,9 @@ class Proposal(ProfileScope):
     start: str = ""
     end: str = ""
     time_zone: str = ""
+    list_title: str = ""
+    scheduled: str = ""
+    deadline: str = ""
 
     def __post_init__(self) -> None:
         required = (
@@ -97,6 +100,9 @@ class Proposal(ProfileScope):
                     self.start,
                     self.end,
                     self.time_zone,
+                    self.list_title,
+                    self.scheduled,
+                    self.deadline,
                 )
             )
             or any(
@@ -154,6 +160,7 @@ class Proposal(ProfileScope):
             binding=other.binding,
             identity=other.identity,
             revision=other.revision,
+            list_title=other.list_title,
             conflicts=other.conflicts,
         ) == other
 

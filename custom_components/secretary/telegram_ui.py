@@ -83,6 +83,9 @@ class Menu:
             lines.append(quoted(calendar))
         if isinstance(result, str):
             lines.append(quoted(result) if result else self.label("empty"))
+        elif section == "tasks" and self.settings.accounts[account].provider == "yandex":
+            lines.append(self.label("task_yandex"))
+            lines.append(self.label("unavailable"))
         else:
             lines.append(self.label("unavailable"))
         screen = self.back("\n".join(lines))
@@ -92,6 +95,11 @@ class Menu:
             if not screen.fits():
                 screen.text = f"{heading}\n{lines[-1]}"
         return screen
+
+    def action(self, record) -> str:
+        if record.feature == "tasks" and record.action in ("create", "edit", "complete"):
+            return self.label("task_" + record.action)
+        return record.action
 
     def pending(self, requests: list[Request], notice: str = "") -> Screen:
         lines = [self.label(notice)] if notice else []
@@ -105,7 +113,7 @@ class Menu:
             if request.uncertain:
                 name = self.label("check")
             lines.append(
-                f"{i}. {name} · {quoted(p.account[:24])} · {quoted(p.action[:32])}"
+                f"{i}. {name} · {quoted(p.account[:24])} · {quoted(self.action(p)[:32])}"
             )
             rows.append(f"{i}. {name}:{VIEW}{request.id}")
         rows.append(self.button("secretary"))
@@ -121,7 +129,7 @@ class Menu:
         for d in decisions:
             lines.append(
                 f"{timestamp(d.when)} · {self.label(d.status)} · "
-                f"{quoted(d.account[:24])} · {quoted(d.action[:32])}"
+                f"{quoted(d.account[:24])} · {quoted(self.action(d)[:32])}"
             )
             if not Screen("\n".join(lines)).fits():
                 lines.pop()
@@ -149,17 +157,27 @@ class Menu:
             "feature",
             "source",
             "destination",
+            "list_title",
             "resource",
             "title",
             "attendees",
             "start",
             "end",
             "time_zone",
+            "scheduled",
+            "deadline",
             "content",
             "conflicts",
             "revision",
         ):
             value = self.label(p.feature) if key == "feature" else getattr(p, key)
+            if p.feature == "tasks" and p.source in ("google", "local"):
+                if key == "source":
+                    key, value = "task_source", self.label("task_" + p.source)
+                elif key == "action":
+                    value = self.action(p)
+                elif key in ("scheduled", "deadline") and not value:
+                    value = self.label("task_no_date")
             if value or key in ("content", "conflicts"):
                 lines.append(f"{self.label(key)} · {quoted(value)}")
         lines.append(f"{self.label('expires')} · {timestamp(request.expires)}")

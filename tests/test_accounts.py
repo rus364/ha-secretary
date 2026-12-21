@@ -21,6 +21,9 @@ from custom_components.secretary.settings import Settings
 
 class AccountTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.enterContext(
+            patch("custom_components.secretary.task_data.store", return_value=AsyncMock())
+        )
         self.entries = {}
         self.service = SimpleNamespace(
             unique_id=DOMAIN, entry_id=uuid4().hex,

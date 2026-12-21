@@ -1,0 +1,204 @@
+"""Google Tasks wire format and private, connection-scoped HA task storage."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date, datetime
+import re
+from urllib.parse import quote
+
+from .planner import DOMAIN, Problem
+
+_ROOT = "https://tasks.googleapis.com/tasks/v1"
+
+
+def identifier(value: str) -> str:
+    """Keep opaque IDs verbatim. Never accept aliases or URL dot segments."""
+    if (
+        not isinstance(value, str) or not 1 <= len(value) <= 1024
+        or value != value.strip() or not value.isprintable()
+        or value in (".", "..", "@default")
+    ):
+        raise Problem("invalid_task")
+    return value
+
+
+def day(value: str) -> date | None:
+    if value == "":
+        return None
+    if isinstance(value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            pass
+    raise Problem("invalid_task")
+
+
+def _timestamp(value: str) -> datetime:
+    try:
+        stamp = datetime.fromisoformat(value)
+        if stamp.tzinfo is not None and value[10] == "T":
+            return stamp
+    except (TypeError, ValueError, IndexError):
+        pass
+    raise Problem("invalid_response")
+
+
+@dataclass(frozen=True, repr=False)
+class Task:
+    id: str
+    revision: str
+    title: str
+    notes: str
+    scheduled: str
+    deadline: str
+    done: bool
+    completed: str = ""
+    assigned: bool = False
+
+    @property
+    def due(self) -> str:
+        return self.deadline or self.scheduled
+
+    @classmethod
+    def parse(cls, row: dict) -> Task:
+        try:
+            status = row["status"]
+            title = row.get("title", "")
+            notes = row.get("notes", "")
+            if (
+                status not in ("needsAction", "completed") or row.get("deleted")
+                or not isinstance(title, str) or not isinstance(notes, str)
+            ):
+                raise Problem("invalid_response")
+            scheduled = ""
+            if row.get("due") is not None:
+                # The wire timestamp names a day. Never convert it to HA time.
+                scheduled = _timestamp(row["due"]).date().isoformat()
+            deadline = ""
+            if row.get("deadline") is not None:
+                fields = row["deadline"]["date"]
+                deadline = date(fields["year"], fields["month"], fields["day"]).isoformat()
+            completed = row.get("completed") or ""
+            if completed:
+                _timestamp(completed)
+                if status != "completed":
+                    raise Problem("invalid_response")
+            revision = identifier(row["etag"])
+            if "*" in revision or "," in revision or revision.startswith("W/"):
+                raise Problem("invalid_response")
+            return cls(
+                identifier(row["id"]), revision, title, notes,
+                scheduled, deadline, status == "completed", completed,
+                "assignmentInfo" in row,
+            )
+        except (KeyError, ValueError, TypeError, OverflowError):
+            raise Problem("invalid_response") from None
+
+    def fields(self) -> dict:
+        """Only fields shown on the review. PATCH sends just the differences."""
+        end = day(self.deadline)
+        return {
+            "title": self.title,
+            "notes": self.notes,
+            "status": "completed" if self.done else "needsAction",
+            "due": self.scheduled + "T00:00:00.000Z" if self.scheduled else None,
+            "deadline": {
+                "date": {"year": end.year, "month": end.month, "day": end.day}
+            } if end else None,
+        }
+
+
+def _session(hass):
+    from homeassistant.helpers.aiohttp_client import async_get_clientsession
+
+    return async_get_clientsession(hass)
+
+
+async def request(hass, token, path, *, params=None, body=None, revision=None):
+    """One authenticated call, with no redirect, replay or provider error text."""
+    headers = {"Authorization": "Bearer " + token}
+    method = "GET"
+    if body is not None:
+        method = "POST"
+        if revision:
+            method = "PATCH"
+            headers["If-Match"] = revision
+    try:
+        async with _session(hass).request(
+            method, _ROOT + path, headers=headers, params=params,
+            json=body, allow_redirects=False, timeout=12,
+        ) as response:
+            if response.status != 200 and not (method == "POST" and response.status == 201):
+                raise Problem("unavailable")
+            result = await response.json()
+            if isinstance(result, dict) and "error" not in result:
+                return result
+    except Exception:
+        raise Problem("unavailable") from None
+    raise Problem("invalid_response")
+
+
+def path(list_id: str, task_id: str = "") -> str:
+    result = "/lists/" + quote(identifier(list_id), safe="") + "/tasks"
+    if task_id:
+        result += "/" + quote(identifier(task_id), safe="")
+    return result
+
+
+async def pages(get, list_id: str = "") -> list[dict]:
+    """Fail closed on ambiguous IDs, paging loops and incomplete inventories."""
+    endpoint = path(list_id) if list_id else "/users/@me/lists"
+    params = {"maxResults": "100"}
+    if list_id:
+        params.update(showCompleted="true", showHidden="true", showAssigned="true")
+    tokens = set()
+    seen = set()
+    rows = []
+    for _ in range(100):
+        page = await get(endpoint, params)
+        items = page.get("items", [])
+        if not isinstance(items, list) or len(items) > 100:
+            raise Problem("invalid_response")
+        for item in items:
+            if not isinstance(item, dict) or identifier(item.get("id")) in seen:
+                raise Problem("invalid_response")
+            seen.add(item["id"])
+            rows.append(item)
+        token = page.get("nextPageToken")
+        if token is None or token == "":
+            return rows
+        if not isinstance(token, str) or token in tokens:
+            break
+        tokens.add(token)
+        params = {**params, "pageToken": token}
+    raise Problem("invalid_response")
+
+
+def store(hass, entry):
+    from homeassistant.helpers.storage import Store
+
+    return Store(
+        hass, 1, f"{DOMAIN}.tasks.{entry.entry_id}", private=True, atomic_writes=True
+    )
+
+
+async def load(hass, entry) -> dict:
+    data = await store(hass, entry).async_load()
+    proof = {"identity": entry.unique_id, "binding": entry.data["binding"]}
+    if data is None:
+        return {**proof, "items": {}, "receipts": {}}
+    if (
+        not isinstance(data, dict)
+        or any(data.get(k) != v for k, v in proof.items())
+        or not isinstance(data.get("items"), dict)
+        or not isinstance(data.get("receipts"), dict)
+    ):
+        raise Problem("unavailable")
+    return data
+
+
+async def save(hass, entry, data) -> None:
+    await store(hass, entry).async_save(data)
+    if await load(hass, entry) != data:
+        raise Problem("unavailable")

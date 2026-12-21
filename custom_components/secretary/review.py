@@ -58,6 +58,12 @@ class Reviews:
         self._cards: dict[str, Card] = {}
         self._page: Page | None = None
         self._lock = asyncio.Lock()
+        self._executing: Request | None = None
+
+    @property
+    def executing(self) -> Request | None:
+        """Expose the current reservation only while the selected chat is live."""
+        return self._executing if self._channel.live() else None
 
     async def close(self) -> None:
         self._channel.closed = True
@@ -446,10 +452,14 @@ class Reviews:
             await self._expire()
             await self._pending("unavailable")
             return
+        # Let adapters recheck the authenticated requester after provider I/O.
+        self._executing = request
         try:
             result = await handler.execute(request.id, request.proposal)
         except Exception:
             result = Outcome.UNKNOWN
+        finally:
+            self._executing = None
         await self._result(request, result)
 
     async def _reconcile(self, request: Request) -> None:
