@@ -19,7 +19,8 @@ class LifecycleTest(unittest.IsolatedAsyncioTestCase):
     async def test_empty_setup_reload_and_recreate_from_saved_options(self):
         def service(options):
             return SimpleNamespace(
-                options=options, add_update_listener=Mock(), async_on_unload=Mock()
+                entry_id=uuid4().hex, options=options,
+                add_update_listener=Mock(), async_on_unload=Mock(),
             )
 
         hass = SimpleNamespace(
@@ -92,6 +93,27 @@ class AccessTest(unittest.TestCase):
                 ),
                 expected,
             )
+
+    def test_publication_requires_a_connected_profile_and_allowed_calendar(self):
+        profile = {
+            **self.saved,
+            "binding": uuid4().hex,
+            "identity": "google:" + uuid4().hex,
+            "published": ["team", "other", "team"],
+        }
+
+        def published(**changes):
+            options = {"accounts": {"blue": {**profile, **changes}}}
+            return Settings.from_options(options).accounts["blue"].published
+
+        self.assertEqual(published(), ("team",))
+        self.assertEqual(published(read_users=[], propose_users=[]), ("team",))
+        for change in (
+            {"identity": ""}, {"binding": True}, {"features": ["mail"]},
+            {"calendars": ["project"]}, {"published": []},
+        ):
+            with self.subTest(change=change):
+                self.assertEqual(published(**change), ())
 
     def test_malformed_grants_deny_even_when_they_contain_the_user(self):
         for grant in (

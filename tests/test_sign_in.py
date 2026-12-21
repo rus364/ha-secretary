@@ -164,6 +164,22 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["reason"], "mismatch")
         self.assertEqual(entry.unique_id, self.uid)
 
+    async def test_renewal_waiting_for_old_locks_cannot_detach_new_adapters(self):
+        entry = self.account()
+        flow = self.flow()
+        await flow._renew(entry)
+        flow._data = dict(entry.data)
+        flow.async_update_reload_and_abort = Mock()
+        replacement = Connection()
+        replacement.unregister_mail = release = Mock()
+        lock = entry.runtime_data.task_lock = MagicMock()
+        lock.__aenter__.side_effect = lambda: setattr(entry, "runtime_data", replacement)
+
+        result = await flow.async_step_confirm({})
+        self.assertEqual(result["reason"], "options_changed")
+        release.assert_not_called()
+        flow.async_update_reload_and_abort.assert_not_called()
+
     async def test_session_refresh_and_local_revocation(self):
         entry = self.account()
         entry.data["token"]["expires_at"] = time.time() - 10
@@ -335,8 +351,18 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         await renewal.async_step_yandex({"application": "test"})
         renewal._challenge.next_poll = 0
         await renewal.async_step_device({})
+        runtime = entry.runtime_data
+        runtime.calendar_cache[("team",)] = object()
+        runtime.calendar_roles["team"] = object()
+        runtime.on_calendar_reset = Mock()
+        runtime.unregister_mail = release = Mock()
         renewal.async_update_reload_and_abort = Mock()
         await renewal.async_step_confirm({})
+        release.assert_called_once_with()
+        self.assertIsNone(runtime.unregister_mail)
+        runtime.on_calendar_reset.assert_called_once_with()
+        self.assertFalse(runtime.calendar_cache)
+        self.assertFalse(runtime.calendar_roles)
         renewed = renewal.async_update_reload_and_abort.call_args.kwargs["data"]
         self.assertEqual(renewed["binding"], entry.data["binding"])
         self.assertEqual(renewed["operations"], ["mail_read"])

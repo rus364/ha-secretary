@@ -439,6 +439,95 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.store.data["pending"])
         self.assertFalse(self.store.data["unresolved"])
 
+    def mock_calendar_platform(self):
+        entries = self.hass.config_entries
+        entries.async_forward_entry_setups = AsyncMock()
+        entries.async_unload_platforms = AsyncMock(return_value=True)
+        return entries
+
+    async def test_binding_change_during_forward_keeps_one_current_chat(self):
+        key = await self.propose()
+        old = self.callback(self.buttons()["Approve"])
+        green = {
+            **self.profile, "identity": "google:" + uuid4().hex,
+            "binding": uuid4().hex, "published": ["team"],
+        }
+        entries = self.mock_calendar_platform()
+
+        async def disconnect(entry, platforms):
+            self.assertFalse(self.listeners)
+            self.assertIsNone(telegram.get_reviews(self.hass))
+            set_binding(self.hass, entry, "green")
+
+        entries.async_forward_entry_setups.side_effect = disconnect
+        await self.reload(accounts={"blue": self.profile, "green": green})
+        entries.async_forward_entry_setups.assert_awaited_once_with(self.entry, ["calendar"])
+        entries.async_unload_platforms.assert_awaited_once_with(self.entry, ["calendar"])
+        self.assertFalse(self.entry.runtime_data.accounts["green"].published)
+        self.assertIsNone(self.entry.runtime_data.accounts["green"].connection)
+        self.assertEqual([r["id"] for r in self.store.data["pending"]], [key])
+        await self.emit(old)
+        self.execute.assert_not_awaited()
+        await self.assert_menu()
+        await self.open_request(key)
+        await self.stop()
+        entries.async_unload_platforms.assert_awaited_once()
+        self.assertIsNone(telegram.get_reviews(self.hass))
+
+    async def test_unbinding_published_account_reloads_service_once(self):
+        entries = self.mock_calendar_platform()
+        published = {**self.profile, "published": ["team"]}
+        await self.reload(accounts={"blue": published})
+        entries.async_forward_entry_setups.assert_awaited_once_with(self.entry, ["calendar"])
+        await self.propose()
+
+        # An unrelated notification with unchanged options must not reload.
+        await self.settings_updated(self.hass, self.entry)
+        entries.async_reload.assert_not_awaited()
+        set_binding(self.hass, self.entry, "blue")
+        profile = self.entry.runtime_data.accounts["blue"]
+        self.assertEqual(
+            (profile.published, profile.read_users, profile.propose_users), ((), (), ())
+        )
+        self.assertEqual(profile.calendars, ("team",))
+        self.assertNotIn("published", self.entry.options["accounts"]["blue"])
+        await self.flush_updates()
+        entries.async_reload.assert_awaited_once_with(self.entry.entry_id)
+        self.assertFalse(self.store.data["pending"])
+        await self.assert_menu()
+        await self.stop()
+        entries.async_forward_entry_setups.assert_awaited_once()
+        entries.async_unload_platforms.assert_awaited_once_with(self.entry, ["calendar"])
+
+    async def test_failed_reload_allows_a_later_options_update(self):
+        entries = self.hass.config_entries
+        entries.async_reload.side_effect = None
+        entries.async_reload.return_value = False
+        self.update_entry(self.entry, options={**self.entry.options, "language": "ru"})
+        await self.flush_updates()
+        self.assertIsNotNone(self.settings_updated)
+        entries.async_reload.side_effect = self.reload_service
+        self.update_entry(self.entry, options={**self.entry.options, "language": "en"})
+        await self.flush_updates()
+        self.assertEqual(entries.async_reload.await_count, 2)
+        self.assertEqual(self.entry.runtime_data.language, "en")
+        await self.assert_menu()
+
+    async def test_store_error_rolls_back_forwarded_platform(self):
+        entries = self.mock_calendar_platform()
+        published = {**self.profile, "published": ["team"]}
+        with patch.object(self.store, "async_load", side_effect=OSError):
+            with self.assertRaises(OSError):
+                await self.reload(accounts={"blue": published})
+        entries.async_unload_platforms.assert_awaited_once_with(self.entry, ["calendar"])
+        self.assertFalse(self.listeners)
+        self.assertIsNone(self.settings_updated)
+        self.assertIsNone(telegram.get_reviews(self.hass))
+        await self.start()
+        await self.assert_menu()
+        await self.stop()
+        self.assertEqual(entries.async_unload_platforms.await_count, 2)
+
     async def test_rapid_binding_changes_during_reload_use_last_snapshot(self):
         await self.propose()
         old = self.callback(self.buttons()["Approve"])
@@ -733,6 +822,72 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         )
         self.execute.assert_not_awaited()
         handler.execute.assert_awaited_once()
+
+    async def test_reused_handler_needs_new_approval_and_keeps_callback_identity(self):
+        key = await self.propose()
+        old = self.callback(self.buttons()["Approve"])
+        release = self.unregister["calendars"]
+        release()
+        self.register(self.profile, self.handler)
+        release()
+        self.assertTrue(self.reviews.serving("blue", "calendars", self.handler))
+        self.assertFalse(self.reviews.serving("blue", "calendars", replace(self.handler)))
+        await self.emit(old)
+        self.execute.assert_not_awaited()
+        await self.open_request(key)
+        await self.tap("Approve")
+        self.execute.assert_awaited_once_with(key, self.proposal)
+
+    async def test_reusing_handler_cannot_reuse_registration_or_edit_code(self):
+        key = await self.propose()
+        await self.tap("Edit content")
+        code = re.search(r"<code>(sec-[^<]+)</code>", self.text)[1]
+        self.unregister["calendars"]()
+        self.register(self.profile, self.handler)
+        await self.emit(self.event("telegram_text", text=code + " Replaced"))
+        self.refresh.assert_awaited_once()
+        await self.open_request(key)
+        await self.tap("Approve")
+        self.execute.assert_awaited_once_with(key, self.proposal)
+
+    async def test_mixed_proposal_fields_denied_at_intake_and_refresh(self):
+        for proposal in (
+            replace(self.proposal, list_title="Inbox"),
+            replace(self.proposal, scheduled="2026-06-09"),
+            replace(self.proposal, feature="tasks"),
+            replace(
+                self.proposal, feature="mail", attendees=(), start="", end="",
+                time_zone="", deadline="2026-06-09",
+            ),
+        ):
+            with self.assertRaisesRegex(Problem, "no_access"):
+                await self.propose(proposal)
+        self.refresh.assert_not_awaited()
+        await self.propose()
+        self.refresh.side_effect = lambda p: replace(p, deadline="2026-06-09")
+        await self.tap("Approve")
+        self.execute.assert_not_awaited()
+
+    async def test_mixed_stored_attempt_stays_private_and_blocks_retries(self):
+        self.execute.side_effect = TimeoutError
+        key = await self.propose()
+        await self.tap("Approve")
+        self.store.data["pending"][0]["proposal"]["list_title"] = "Private task list"
+        await self.reload()
+        await self.emit(self.callback(PREFIX + "pending"))
+        self.assertNotIn(VIEW + key, self.buttons().values())
+        before = self.mid
+        await self.emit(self.callback(VIEW + key))
+        self.assertEqual(self.mid, before)
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await self.propose()
+        await self.reload(telegram=self.selection(self.first))
+        self.chat = self.other
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await self.propose(replace(self.proposal, attendees=self.proposal.attendees[::-1]))
+        self.assertIn(key, self.store.data["unresolved"])
+        self.check.assert_not_awaited()
+        self.execute.assert_awaited_once()
 
     async def test_refresh_cannot_switch_the_bound_connection(self):
         await self.propose()

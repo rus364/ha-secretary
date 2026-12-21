@@ -50,7 +50,7 @@ class Menu:
         self.language = language
 
     def label(self, key: str) -> str:
-        if key in ("unavailable", "expired"):
+        if key in ("agenda", "pending", "unavailable", "expired"):
             key = f"telegram_{key}"
         return self.settings.message(key, self.language)
 

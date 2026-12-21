@@ -351,6 +351,50 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         await self.t.tap("Отклонить")
         self.assertFalse(self.google.posts)
 
+    async def test_provider_loading_during_dashboard_retry_binds_only_final_snapshot(self):
+        t = self.t
+        t.unregister["tasks"]()
+        await self.stop_provider(self.primary)
+        entries = t.mock_calendar_platform()
+        profile = {
+            **t.profile, "local_tasks": True, "task_reader": t.owner.id,
+            "published": ["team"],
+        }
+        self.primary.data["operations"].append("calendar_read")
+        self.primary.data["token"]["scope"] += " " + GOOGLE + "calendar.events.readonly"
+
+        async def forward(service, platforms):
+            if "calendar" in platforms:
+                await self.start_provider(self.primary)
+                current = {**profile, "published": []}
+                service.options = {**service.options, "accounts": {"blue": current}}
+            runtime = self.primary.runtime_data
+            self.assertIsNone(runtime.unregister_mail)
+            self.assertIsNone(runtime.tasks)
+
+        entries.async_forward_entry_setups.side_effect = forward
+        with (
+            patch.object(mail, "register_handler", wraps=mail.register_handler) as mail_bind,
+            patch.object(tasks, "register_handler", wraps=tasks.register_handler) as task_bind,
+        ):
+            await t.reload(accounts={"blue": profile})
+        mail_bind.assert_called_once()
+        task_bind.assert_called_once()
+        self.assertIs(self.primary.runtime_data.tasks.options, t.entry.options)
+        self.assertEqual(
+            [call.args[1] for call in entries.async_forward_entry_setups.await_args_list],
+            [["calendar", "todo"], ["todo"]],
+        )
+        entries.async_unload_platforms.assert_awaited_once_with(t.entry, ["calendar", "todo"])
+        await self.prepare()
+        await t.tap("Reject")
+        self.assertFalse(self.google.posts)
+        await t.stop()
+        entries.async_unload_platforms.assert_awaited_with(t.entry, ["todo"])
+        self.assertEqual(entries.async_unload_platforms.await_count, 2)
+        self.assertIsNone(self.primary.runtime_data.unregister_mail)
+        self.assertIsNone(self.primary.runtime_data.tasks)
+
     async def test_mixed_profile_reauth_and_restart_require_separate_fresh_decisions(self):
         t = self.t
         t.unregister["tasks"]()

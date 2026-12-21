@@ -267,10 +267,8 @@ class TaskAdapter:
         return result
 
     async def _check_read(self, user, verified, source):
-        reader = await self.hass.auth.async_get_user(user)
+        await accounts.active_user(self.hass, user)
         self._verified(verified, source)
-        if not reader or not reader.is_active or reader.system_generated:
-            raise Problem("no_access")
 
     async def _stored(self, user, source):
         verified = self.entry.data

@@ -17,6 +17,7 @@ from homeassistant.core import callback
 from homeassistant.helpers import selector
 
 from .accounts import bound, service_entry
+from .calendars import _discover
 from .forms import choices, translated
 from .messages import LANGUAGES
 from .planner import DOMAIN, Problem
@@ -104,7 +105,7 @@ class SecretaryOptionsFlow(OptionsFlow):
         self._initial_options = self.config_entry.options
         items = ["language", "add_account"]
         if self._settings.accounts:
-            items.extend(["edit_account", "remove_account"])
+            items.extend(["edit_account", "discover", "publish", "remove_account"])
         items.append("telegram")
         if self.config_entry.options.get("telegram") is not None:
             items.append("clear_telegram")
@@ -164,6 +165,76 @@ class SecretaryOptionsFlow(OptionsFlow):
         self._account = user_input["account"]
         self._provider = self._settings.accounts[self._account].provider
         return await self.async_step_account()
+
+    async def async_step_discover(self, user_input=None) -> ConfigFlowResult:
+        if abort := self._abort_if_changed():
+            return abort
+        if user_input is None:
+            return self._pick_account("discover")
+        self._account = user_input["account"]
+        try:
+            found = await _discover(self.hass, self._account)
+        except Problem as err:
+            reason = "rate_limited" if str(err) == "rate_limited" else "cannot_discover"
+            return self.async_abort(reason=reason)
+        if abort := self._abort_if_changed():
+            return abort
+        self._labels = {
+            info.id: f"{info.name} ({info.relation}, {info.id})" for info in found
+        }
+        # Retain manual IDs and missing subscriptions unless explicitly cleared.
+        for cid in self._settings.accounts[self._account].calendars:
+            self._labels.setdefault(cid, cid)
+        if not self._labels:
+            return self.async_abort(reason="cannot_discover")
+        return await self.async_step_select_calendars()
+
+    async def async_step_publish(self, user_input=None) -> ConfigFlowResult:
+        if abort := self._abort_if_changed():
+            return abort
+        if user_input is None:
+            return self._pick_account("publish")
+        self._account = user_input["account"]
+        profile = self._settings.accounts[self._account]
+        if (
+            profile.connection is None
+            or "calendars" not in profile.features
+            or not profile.calendars
+        ):
+            return self.async_abort(reason="no_selection")
+        self._labels = {cid: cid for cid in profile.calendars}
+        return await self.async_step_publish_calendars()
+
+    async def async_step_publish_calendars(self, user_input=None) -> ConfigFlowResult:
+        return self._calendar_choices("publish_calendars", "published", user_input)
+
+    async def async_step_select_calendars(self, user_input=None) -> ConfigFlowResult:
+        return self._calendar_choices("select_calendars", "calendars", user_input)
+
+    def _calendar_choices(self, step, field, user_input):
+        if abort := self._abort_if_changed():
+            return abort
+        profile = self._settings.accounts[self._account]
+        if user_input is not None:
+            ids = list(dict.fromkeys(user_input.get(field, [])))
+            if any(cid not in self._labels for cid in ids):
+                return self.async_abort(reason="options_changed")
+            accounts = dict(self.config_entry.options["accounts"])
+            updated = {**accounts[self._account], field: ids}
+            if field == "calendars":
+                updated["published"] = [cid for cid in profile.published if cid in ids]
+                if profile.default_calendar not in ids:
+                    updated["default_calendar"] = None
+            accounts[self._account] = updated
+            return self._save(accounts=accounts)
+        schema = vol.Schema({vol.Optional(field): choices(self._labels, multiple=True)})
+        return self.async_show_form(
+            step_id=step,
+            data_schema=self.add_suggested_values_to_schema(
+                schema, {field: list(getattr(profile, field))}
+            ),
+            description_placeholders={"account": self._account},
+        )
 
     async def async_step_remove_account(self, user_input=None) -> ConfigFlowResult:
         if abort := self._abort_if_changed():

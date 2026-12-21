@@ -19,7 +19,7 @@ from custom_components.secretary import (
     tasks,
     telegram,
 )
-from custom_components.secretary.accounts import summary
+from custom_components.secretary.accounts import set_binding, summary
 from custom_components.secretary.approvals import Outcome, Proposal
 from custom_components.secretary.planner import DOMAIN, Problem
 from custom_components.secretary.providers import GOOGLE
@@ -653,6 +653,136 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
         await self.stop(self.service)
         entries.async_forward_entry_setups.assert_awaited_once_with(self.service, ["todo"])
         entries.async_unload_platforms.assert_awaited_once_with(self.service, ["todo"])
+
+    async def enable_both_dashboards(self):
+        await self.stop(self.service)
+        profile = self.service.options["accounts"]["one"]
+        profile.update(
+            features=["calendars", "tasks"], calendars=["team"],
+            published=["team"], task_reader=self.owner.id,
+        )
+        data = self.providers["one"].data
+        data["operations"].append("calendar_read")
+        data["token"]["scope"] += " " + GOOGLE + "calendar.events.readonly"
+
+    async def test_both_dashboards_use_one_snapshot_and_retry_failed_teardown(self):
+        await self.enable_both_dashboards()
+        await self.start(self.service)
+        entries = self.hass.config_entries
+        platforms = ["calendar", "todo"]
+        entries.async_forward_entry_setups.assert_awaited_once_with(self.service, platforms)
+        adapter = self.providers["one"].runtime_data.tasks
+        self.assertIs(adapter.options, self.service.options)
+        reviews = telegram.get_reviews(self.hass)
+        entries.async_unload_platforms.return_value = False
+        self.assertFalse(await async_unload_entry(self.hass, self.service))
+        entries.async_unload_platforms.assert_awaited_once_with(self.service, platforms)
+        self.assertIs(telegram.get_reviews(self.hass), reviews)
+        adapter.current()
+
+        entries.async_unload_platforms.reset_mock()
+        entries.async_unload_platforms.return_value = True
+        set_binding(self.hass, self.service, "one")
+        with self.assertRaises(Problem):
+            adapter.current()
+        await self.stop(self.service)
+        entries.async_unload_platforms.assert_awaited_once_with(self.service, platforms)
+        await self.start(self.service)
+        entries.async_forward_entry_setups.assert_awaited_once()
+        self.assertIsNone(self.providers["one"].runtime_data.tasks)
+        self.providers["two"].runtime_data.tasks.current()
+
+    async def test_binding_replaced_while_forwarding_both_dashboards(self):
+        _, target = await self.lists("two")
+        key = await self.propose(target, action="create", title="Retained")
+        await self.enable_both_dashboards()
+        entries = self.hass.config_entries
+
+        async def disconnect(service, platforms):
+            self.assertIsNone(telegram.get_reviews(self.hass))
+            self.assertIsNone(self.providers["one"].runtime_data.tasks)
+            set_binding(self.hass, service, "one")
+
+        entries.async_forward_entry_setups.side_effect = disconnect
+        await self.start(self.service)
+        for operation in (entries.async_forward_entry_setups, entries.async_unload_platforms):
+            operation.assert_awaited_once_with(self.service, ["calendar", "todo"])
+        profile = self.service.runtime_data.accounts["one"]
+        self.assertFalse(profile.published or profile.task_reader or profile.connection)
+        self.assertIsNone(self.providers["one"].runtime_data.tasks)
+        self.assertEqual([r["id"] for r in self.book.data["pending"]], [key])
+        await self.click(VIEW + key)
+        await self.tap("Approve")
+        self.assertFalse(self.google.writes)
+        self.assertEqual(len(self.other_google.writes), 1)
+        await self.stop(self.service)
+        entries.async_unload_platforms.assert_awaited_once()
+
+    async def test_partial_forward_failure_rolls_back_before_retry(self):
+        await self.enable_both_dashboards()
+        entries = self.hass.config_entries
+        entries.async_forward_entry_setups.side_effect = OSError
+        with self.assertRaises(OSError):
+            await self.start(self.service)
+        entries.async_unload_platforms.assert_awaited_once_with(
+            self.service, ["calendar", "todo"]
+        )
+        self.assertIsNone(telegram.get_reviews(self.hass))
+        self.assertIsNone(self.providers["one"].runtime_data.tasks)
+        entries.async_forward_entry_setups.side_effect = None
+        await self.start(self.service)
+        self.providers["one"].runtime_data.tasks.current()
+        await self.stop(self.service)
+        self.assertEqual(entries.async_unload_platforms.await_count, 2)
+
+    async def test_provider_reload_invalidates_only_its_approval_buttons(self):
+        _, target = await self.lists()
+        key = await self.propose(target, action="create", title="Reopen")
+        first = self.providers["one"]
+        other = self.providers["two"].runtime_data.tasks
+        release = first.runtime_data.tasks.unregister
+        await self.stop(first)
+        await self.start(first)
+        release()
+        other.current()
+        await self.tap("Approve")
+        self.assertFalse(self.google.writes)
+        await self.click(VIEW + key)
+        await self.tap("Approve")
+        self.assertEqual(len(self.google.writes), 1)
+
+    async def test_user_removed_during_verification_never_reads_a_task_page(self):
+        def remove_reader(hass, provider):
+            self.users.pop(self.owner.id)
+
+        self.providers["one"].runtime_data._verify.side_effect = remove_reader
+        with self.assertRaisesRegex(Problem, "no_access"):
+            await self.lists()
+        self.assertFalse(self.google.calls)
+
+    async def test_operation_revoked_during_final_user_check_prevents_task_read(self):
+        provider = self.providers["one"]
+
+        def revoke(user_id):
+            if provider.runtime_data.granted:
+                provider.data["operations"].clear()
+            return self.users[user_id]
+
+        self.hass.auth.async_get_user.side_effect = revoke
+        with self.assertRaisesRegex(Problem, "no_access"):
+            await self.lists()
+        self.assertFalse(self.google.calls)
+
+    async def test_late_task_page_after_session_replacement_is_discarded(self):
+        async def renew(*args, **kwargs):
+            provider = self.providers["one"]
+            provider.data = dict(provider.data)
+            return {"items": [{"id": "old", "title": "Previous session"}]}
+
+        with patch.object(task_data, "request", side_effect=renew):
+            with self.assertRaisesRegex(Problem, "no_access"):
+                await self.lists()
+        self.assertEqual(len(await self.lists()), 2)
 
     async def test_dashboard_opt_in_clears_on_grant_removal(self):
         await self.stop(self.service)

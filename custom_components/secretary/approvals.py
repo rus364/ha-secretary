@@ -128,16 +128,25 @@ class Proposal(ProfileScope):
             values[key] = tuple(values[key])
         return cls(**values)
 
+    def _foreign_fields(self):
+        if self.feature != "calendars":
+            yield from ("attendees", "start", "end", "time_zone")
+        if self.feature != "tasks":
+            yield from ("list_title", "scheduled", "deadline")
+
     def fields_match_feature(self) -> bool:
         """Keep legacy snapshots loadable without authorizing mixed fields."""
-        return (
-            (self.feature == "calendars" or not (
-                self.attendees or self.start or self.end or self.time_zone
-            ))
-            and (self.feature == "tasks" or not (
-                self.list_title or self.scheduled or self.deadline
-            ))
-        )
+        return not any(getattr(self, name) for name in self._foreign_fields())
+
+    def blocks_retry(self, other: Proposal) -> bool:
+        """Ignore stray legacy fields only to block a possible repeat of a write."""
+        if self.feature != other.feature:
+            return False
+        if self.fields_match_feature():
+            return self.same_write(other)
+        # The incoming proposal has already passed fields_match_feature.
+        empty = {name: getattr(other, name) for name in self._foreign_fields()}
+        return replace(self, **empty).same_write(other)
 
     def _attendee_key(self) -> set[str]:
         """Compare attendee sets only for calendar retries."""
@@ -156,22 +165,25 @@ class Proposal(ProfileScope):
             return False
         if self.feature != other.feature:
             return False
-        if self.feature == "calendars" and (
-            _time_key(self.start) != _time_key(other.start)
-            or _time_key(self.end) != _time_key(other.end)
-            or self._attendee_key() != other._attendee_key()
-        ):
-            return False
+        candidate = self
+        if self.feature == "calendars":
+            if (
+                _time_key(self.start) != _time_key(other.start)
+                or _time_key(self.end) != _time_key(other.end)
+                or self._attendee_key() != other._attendee_key()
+            ):
+                return False
+            candidate = replace(
+                self, start=other.start, end=other.end, attendees=other.attendees
+            )
+        elif self.feature == "tasks":
+            candidate = replace(self, list_title=other.list_title)
         return replace(
-            self,
-            start=other.start if self.feature == "calendars" else self.start,
-            end=other.end if self.feature == "calendars" else self.end,
-            attendees=other.attendees if self.feature == "calendars" else self.attendees,
+            candidate,
             account=other.account,
             binding=other.binding,
             identity=other.identity,
             revision=other.revision,
-            list_title=other.list_title if self.feature == "tasks" else self.list_title,
             conflicts=other.conflicts,
         ) == other
 
@@ -180,14 +192,17 @@ class Proposal(ProfileScope):
         return self.destination if self.feature == "calendars" else None
 
     def readable(self, settings: Settings, owner: str) -> bool:
-        return self.matches(settings) and settings.can_read(
-            self.account, owner, self.feature, calendar=self.calendar
+        return (
+            self.fields_match_feature()
+            and self.matches(settings)
+            and settings.can_read(
+                self.account, owner, self.feature, calendar=self.calendar
+            )
         )
 
     def permitted(self, settings: Settings, proposer: str, owner: str) -> bool:
         return (
-            self.fields_match_feature()
-            and self.readable(settings, owner)
+            self.readable(settings, owner)
             and settings.can_propose(
                 self.account, proposer, self.feature, calendar=self.calendar
             )

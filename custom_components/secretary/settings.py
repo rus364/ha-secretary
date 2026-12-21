@@ -40,6 +40,7 @@ class Account:
     propose_users: tuple[str, ...]
     binding: str = ""
     identity: str = ""
+    published: tuple[str, ...] = ()
     local_tasks: bool = False
     task_reader: str | None = None
 
@@ -61,16 +62,25 @@ class Account:
         tasks = data.get("default_task_list")
         binding = data.get("binding")
         identity = data.get("identity")
+        if not _identifier(binding):
+            binding = ""
+        if not _identifier(identity):
+            identity = ""
         reader = data.get("task_reader")
         readers = _identifiers(data.get("read_users"))
         features = tuple(
             feature for feature in _identifiers(data.get("features"))
             if feature in FEATURES
         )
+        published = ()
+        if binding and identity and "calendars" in features:
+            published = tuple(
+                cid for cid in _identifiers(data.get("published")) if cid in calendars
+            )
         return cls(
             provider=data["provider"],
-            binding=binding if _identifier(binding) else "",
-            identity=identity if _identifier(identity) else "",
+            binding=binding,
+            identity=identity,
             features=features,
             calendars=calendars,
             default_calendar=calendar if calendar in calendars else None,
@@ -79,6 +89,7 @@ class Account:
             local_tasks="tasks" in features and data.get("local_tasks") is True,
             task_reader=reader if "tasks" in features and reader in readers else None,
             propose_users=_identifiers(data.get("propose_users")),
+            published=published,
         )
 
     def includes(self, feature: str, calendar: str | None) -> bool:
@@ -200,6 +211,11 @@ def account_options(
         "default_calendar": default or None,
         "default_task_list": form.get("default_task_list", "").strip() or None,
     }
+    if "published" in previous:
+        updated["published"] = [
+            cid for cid in _identifiers(previous["published"])
+            if cid in calendars and "calendars" in updated["features"]
+        ]
     for grant in ("read_users", "propose_users"):
         selected = _identifiers(form.get(grant))
         if any(user_id not in users for user_id in selected):

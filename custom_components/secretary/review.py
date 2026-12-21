@@ -144,6 +144,12 @@ class Reviews:
             and (owner is None or owner == self._owner)
         )
 
+    def _reserved(self, request: Request, key: str) -> bool:
+        return (
+            isinstance(key, str) and bool(key) and request.id == key
+            and request.uncertain and self._book.pending.get(key) is request
+        )
+
     def handler_guard(
         self, handler: Handler, proposal: Proposal, key: str | None
     ) -> tuple[str, Callable[[], None]]:
@@ -163,10 +169,7 @@ class Reviews:
                 self._dispatch is not dispatch or request.proposal is not proposal
                 or request.expires <= _now() or not self._channel.live()
                 or self._registration(request) is not dispatch.registration
-                or request.uncertain != (key is not None)
-                or key is not None and (
-                    not key or request.id != key or self._book.pending.get(key) is not request
-                )
+                or (request.uncertain if key is None else not self._reserved(request, key))
             ):
                 raise Problem("no_access")
 
@@ -222,16 +225,16 @@ class Reviews:
     async def _check_previous(self, registration: Registration, request: Request) -> None:
         """A binding change cannot turn an ambiguous attempt into a safe retry."""
         if any(
-            r.uncertain and r.proposal.same_write(request.proposal)
+            r.uncertain and r.proposal.blocks_retry(request.proposal)
             for r in self._book.pending.values()
         ):
             # Active attempts belong to the owner's Check result flow.
             raise Problem("uncertain")
         for key, prior in list(self._book.unresolved.items()):
-            if not prior.same_write(request.proposal):
+            if not prior.blocks_retry(request.proposal):
                 continue
-            if not prior.identity or not prior.binding:
-                # No evidence that the current adapter owns this legacy attempt.
+            if not prior.identity or not prior.binding or not prior.fields_match_feature():
+                # Never forward an unbound or mixed legacy attempt to an adapter.
                 raise Problem("uncertain")
             # Never forward another connection's revision or conflict details.
             lookup = (
@@ -472,9 +475,11 @@ class Reviews:
 
     def _duplicate(self, request: Request, current: Proposal) -> bool:
         return any(
-            p.same_write(current) for p in self._book.unresolved.values()
+            p.blocks_retry(current) for p in self._book.unresolved.values()
         ) or any(
-            r is not request and r.proposal.same_write(current)
+            r is not request and (
+                r.proposal.blocks_retry(current) if r.uncertain else r.proposal.same_write(current)
+            )
             for r in self._book.pending.values()
         )
 
@@ -508,7 +513,7 @@ class Reviews:
         await self._channel.save(self._book)
         if (
             not await self._can_proceed(request, registration)
-            or not request.id or not request.uncertain or request.expires <= _now()
+            or not self._reserved(request, request.id) or request.expires <= _now()
         ):
             await self._release(request, "unavailable")
             return

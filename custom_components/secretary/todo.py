@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from homeassistant.components.todo import TodoItem, TodoItemStatus, TodoListEntity
 from homeassistant.helpers.event import async_call_later, async_track_time_interval
 
+from . import TODO_STOP
 from .planner import Problem
 from .providers import digest
 from .task_data import day
@@ -93,7 +94,10 @@ async def async_setup_entry(hass, entry, async_add_entities):
     stopped = False
 
     def active():
-        return not stopped and entry.options is options
+        return (
+            not stopped and entry.options is options
+            and getattr(entry, "runtime_data", None) is settings
+        )
 
     async def refresh(_now=None):
         nonlocal running
@@ -150,12 +154,20 @@ async def async_setup_entry(hass, entry, async_add_entities):
         finally:
             running = False
 
+    timers = []
+
     def stop():
         nonlocal stopped
+        if stopped:
+            return
         stopped = True
+        while timers:
+            timers.pop()()
         for entity in entities.values():
             entity.clear()
 
+    # A stale setup can unload just the platforms without unloading the entry.
+    hass.data[TODO_STOP] = stop
     entry.async_on_unload(stop)
-    entry.async_on_unload(async_call_later(hass, 1, refresh))
-    entry.async_on_unload(async_track_time_interval(hass, refresh, timedelta(minutes=1)))
+    timers.append(async_call_later(hass, 1, refresh))
+    timers.append(async_track_time_interval(hass, refresh, timedelta(minutes=1)))

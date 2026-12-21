@@ -95,6 +95,19 @@ class TranslationTest(unittest.TestCase):
                     self.assertEqual(menu.label(key), label)
                     self.assertNotEqual(settings.message(key, language), label)
 
+    def test_telegram_sections_keep_their_own_labels(self):
+        settings = Settings.from_options({})
+        for language, agenda, combined, pending in (
+            ("en", "Agenda", "Combined agenda", "Pending requests"),
+            ("ru", "Расписание", "Общее расписание", "Ожидают решения"),
+        ):
+            with self.subTest(language=language):
+                menu = Menu(settings, language)
+                self.assertEqual(menu.label("agenda"), agenda)
+                self.assertEqual(settings.message("agenda", language), combined)
+                self.assertEqual(menu.label("pending"), pending)
+                self.assertNotEqual(settings.message("pending", language), pending)
+
     def test_missing_translation_and_unknown_preference_use_english(self):
         russian = Settings.from_options({"language": "ru"})
         with patch.dict(RUSSIAN):

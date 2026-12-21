@@ -51,14 +51,16 @@ def set_binding(hass, service, name: str, **binding: str) -> None:
     """Synchronous with grant invalidation. Replace the mapping for stale dialogs."""
     accounts = dict(service.options["accounts"])
     profile = dict(accounts[name])
-    for key in ("binding", "identity"):
+    for key in ("binding", "identity", "published"):
         profile.pop(key, None)
     accounts[name] = {
         **profile, "read_users": [], "propose_users": [], "task_reader": None, **binding
     }
     options = {**service.options, "accounts": accounts}
+    previous = getattr(service, "runtime_data", None)
     hass.config_entries.async_update_entry(service, options=options)
-    if hasattr(service, "runtime_data"):
+    # An eager reload may already have forwarded a new snapshot to the platforms.
+    if previous is not None and getattr(service, "runtime_data", None) is previous:
         service.runtime_data = Settings.from_options(service.options)
 
 
@@ -87,6 +89,12 @@ class Connection:
 
     def __init__(self):
         self.lock = asyncio.Lock()
+        self.calendar_lock = asyncio.Lock()
+        self.calendar_cache = {}
+        self.calendar_roles = {}
+        self.calendar_settings = None
+        self.retry_at = 0.0
+        self.on_calendar_reset = None
         self.status = "unchecked"
         self.granted = ()
         self._card_failed = False
@@ -100,9 +108,28 @@ class Connection:
         if self.unregister_mail:
             self.unregister_mail()
             self.unregister_mail = None
-        if self.tasks:
+        if self.tasks is not None:
             self.tasks.unregister()
             self.tasks = None
+
+    def invalidate_calendar(self, calendar):
+        """Discard every range and published projection for one calendar."""
+        for key in tuple(self.calendar_cache):
+            if key[0] == calendar:
+                del self.calendar_cache[key]
+        if self.on_calendar_reset:
+            self.on_calendar_reset(calendar)
+
+    def invalidate_events(self):
+        """Discard event data without forgetting Google restrictions on this connection."""
+        self.calendar_cache = {}
+        if self.on_calendar_reset:
+            self.on_calendar_reset()
+
+    def reset_calendars(self):
+        self.calendar_roles.clear()
+        self.calendar_settings = None
+        self.invalidate_events()
 
     def _current(self, hass, entry):
         service = service_entry(hass)
@@ -122,13 +149,20 @@ class Connection:
         self._current(hass, entry)
         if self._invalid:
             raise Problem(self.status)
-        validate_session(entry.data.get("token"))
-        app = await resolve(hass, entry.data)
+        data = entry.data
+        validate_session(data.get("token"))
+        app = await resolve(hass, data)
         self._current(hass, entry)
+        if entry.data is not data:
+            raise Problem("detached")
         session = OAuth2Session(hass, entry, app)
         await session.async_ensure_token_valid()
         self._current(hass, entry)
+        verified = entry.data
         uid, email = await app.verify(session.token)
+        self._current(hass, entry)
+        if entry.data is not verified:
+            raise Problem("detached")
         if uid != entry.unique_id:
             raise Problem("identity_error")
         return email
@@ -165,13 +199,21 @@ class Connection:
                         self._current(hass, entry)
                     if self._card_failed:
                         allowed.remove("contacts_read")
+                if "calendar_read" in self.granted and "calendar_read" not in allowed:
+                    self.invalidate_events()
                 self.granted = tuple(allowed)
                 self.status = (
                     "ready" if len(allowed) == len(entry.data["operations"]) else "partial"
                 )
                 return allowed, email
+            except asyncio.CancelledError:
+                self.granted = ()
+                self.invalidate_events()
+                self.status = "unavailable"
+                raise
             except Problem as err:
                 self.granted = ()
+                self.invalidate_events()
                 self.status = str(err)
                 if self.status in RENEW and not self._invalid:
                     self._invalid = True
@@ -179,6 +221,7 @@ class Connection:
                 raise
             except Exception:
                 self.granted = ()
+                self.invalidate_events()
                 self.status = "unavailable"
                 raise Problem("unavailable") from None
 
@@ -194,6 +237,13 @@ def connection(hass, name: str):
             ):
                 return service, entry
     raise Problem("detached")
+
+
+async def active_user(hass, user_id):
+    user = await hass.auth.async_get_user(user_id)
+    if not user or not user.is_active or user.system_generated:
+        raise Problem("no_access")
+    return user
 
 
 async def _authorize(
@@ -216,20 +266,33 @@ async def _authorize(
 
     if not permitted():
         raise Problem("no_access")
-    user = await hass.auth.async_get_user(user_id)
-    if not user or not user.is_active or user.system_generated:
+    runtime = entry.runtime_data
+
+    def current():
+        active_service, active_entry = connection(hass, name)
+        return (
+            active_service is service and service.options is options
+            and active_entry is entry and entry.runtime_data is runtime
+            and permitted()
+        )
+
+    await active_user(hass, user_id)
+    if not current():
         raise Problem("no_access")
-    if connection(hass, name)[1] is not entry or service.options is not options:
-        raise Problem("no_access")
-    allowed, email = await entry.runtime_data.check(
+    allowed, email = await runtime.check(
         hass, entry, check_contacts=operation == "contacts_read"
     )
+    # A removed user can disappear from HA without mutating the old User object.
+    verified = entry.data
+    await active_user(hass, user_id)
     if (
-        connection(hass, name)[1] is not entry
-        or options is not service.options
-        or not permitted()
-        or not user.is_active
-        or (not local and operation not in allowed)
+        not current()
+        or entry.data is not verified
+        or runtime.status not in ("ready", "partial")
+        or (not local and (
+            operation not in allowed or operation not in runtime.granted
+            or operation not in permissions(verified, email)
+        ))
     ):
         raise Problem("no_access")
     return entry, email
@@ -265,6 +328,31 @@ async def async_read_access(
         entry.data["token"]["access_token"],
         email if operation == "mail_read" else None,
     )
+
+
+async def _calendar_access(hass, name: str, *, publication: str | None) -> ReadAccess:
+    """Only for the HA admin list picker or an explicitly published entity."""
+    service, entry = connection(hass, name)
+    options = service.options
+    profile = Settings.from_options(options).accounts[name]
+    if "calendars" not in profile.features:
+        raise Problem("no_access")
+    if publication is None:
+        operation = "calendar_list"
+    elif publication in profile.published:
+        operation = "calendar_read"
+    else:
+        raise Problem("no_access")
+    runtime = entry.runtime_data
+    allowed, _ = await runtime.check(hass, entry, check_contacts=False)
+    if (
+        connection(hass, name)[1] is not entry
+        or entry.runtime_data is not runtime
+        or service.options is not options
+        or operation not in allowed
+    ):
+        raise Problem("no_access")
+    return ReadAccess(profile.provider, entry.data["token"]["access_token"])
 
 
 def summary(entry) -> dict[str, Any]:
