@@ -19,6 +19,7 @@ FIELDS = (
     "To", "Cc", "Bcc",
 )
 MAX_HEADERS = 16384
+_MAX_PRIOR_IDS = 20
 _ID = r"<[A-Za-z0-9_+.-]{1,128}@[A-Za-z0-9.-]{1,128}>"
 _GOOGLE_ID = r"[a-zA-Z0-9_-]{1,128}"
 _UID = r"[1-9][0-9]{0,9}"
@@ -181,6 +182,17 @@ def _single(msg, key):
     return values[0] if values else None
 
 
+def _id_header(msg, key):
+    """Require literal message IDs even when the parser decodes encoded words."""
+    header = _single(msg, key)
+    if header is None:
+        return ""
+    raw = next(v for k, v in msg.raw_items() if k.lower() == key.lower())
+    if raw.split() != str(header).split():
+        raise Problem("mail_stale")
+    return str(header)
+
+
 def _addresses(msg, key):
     header = _single(msg, key)
     if header is None:
@@ -230,10 +242,10 @@ class Message:
             (), (recipient,),
         ):
             raise Problem("mail_stale")
-        parent = str(_single(msg, "Message-ID") or "")
-        refs = str(_single(msg, "References") or _single(msg, "In-Reply-To") or "").split()
+        parent = _id_header(msg, "Message-ID")
+        refs = (_id_header(msg, "References") or _id_header(msg, "In-Reply-To")).split()
         if (
-            not re.fullmatch(_ID, parent) or parent in refs or len(refs) > 20
+            not re.fullmatch(_ID, parent) or parent in refs or len(refs) > _MAX_PRIOR_IDS
             or any(not re.fullmatch(_ID, item) for item in refs)
         ):
             raise Problem("mail_stale")
@@ -243,13 +255,13 @@ class Message:
     def receipt(self, key: str, proposal: Proposal, targets: Recipients) -> bool:
         msg = _parse(self.headers)
         return (
-            str(_single(msg, "Message-ID")) == operation_id(key)
+            _id_header(msg, "Message-ID") == operation_id(key)
             and _addresses(msg, "From") == (proposal.source,)
             and _addresses(msg, "To") == targets.to
             and _addresses(msg, "Cc") == targets.cc
             and _addresses(msg, "Bcc") in ((), targets.bcc)
             and str(_single(msg, "Subject")) == proposal.title
-            and str(_single(msg, "In-Reply-To") or "") == proposal.resource
+            and _id_header(msg, "In-Reply-To") == proposal.resource
         )
 
 
@@ -272,17 +284,23 @@ def wire_message(key: str, p: Proposal, targets: Recipients) -> bytes:
     if blind:
         msg["Bcc"] = ", ".join(blind)
     msg["Subject"] = p.title
-    refs = []
-    if p.resource:
-        msg["In-Reply-To"] = p.resource
-        refs = [*p.revision.split()[1:], p.resource]
-        msg["References"] = " ".join(refs)
     msg["MIME-Version"] = "1.0"
     msg["Content-Type"] = 'text/plain; charset="utf-8"'
     content = p.content.replace("\n", "\r\n").encode("utf-8")
     msg.set_payload(content)
     encoders.encode_base64(msg)
     raw = msg.as_bytes()
+    refs = []
+    if p.resource:
+        # Older email policies encode long unstructured tokens as RFC 2047
+        # words. Emit only validated ASCII IDs and fold only between them.
+        refs = [*p.revision.split()[1:], p.resource]
+        if len(refs) > _MAX_PRIOR_IDS + 1 or any(not re.fullmatch(_ID, item) for item in refs):
+            raise Problem("mail_content")
+        thread = f"In-Reply-To: {p.resource}\r\nReferences: " + "\r\n ".join(refs)
+        raw = thread.encode("ascii") + b"\r\n" + raw
+    if any(len(line) > 998 for line in raw.split(b"\r\n")):
+        raise Problem("mail_content")
     # Verify the folded and encoded wire headers, including the Gmail envelope.
     parsed = BytesParser(policy=policy.default).parsebytes(raw)
     if (
@@ -291,9 +309,9 @@ def wire_message(key: str, p: Proposal, targets: Recipients) -> bytes:
         or _addresses(parsed, "Cc") != targets.cc
         or _addresses(parsed, "Bcc") != blind
         or str(_single(parsed, "Subject")) != p.title
-        or str(_single(parsed, "Message-ID")) != operation_id(key)
-        or str(_single(parsed, "In-Reply-To") or "") != p.resource
-        or str(_single(parsed, "References") or "").split() != refs
+        or _id_header(parsed, "Message-ID") != operation_id(key)
+        or _id_header(parsed, "In-Reply-To") != p.resource
+        or _id_header(parsed, "References").split() != refs
         or parsed.get_payload(decode=True) != content
     ):
         raise Problem("mail_content")

@@ -475,10 +475,7 @@ class Reviews:
         request.uncertain = True
         await self._channel.save(self._book)
         if not await self._can_proceed(request, handler) or request.expires <= _now():
-            request.uncertain = False
-            await self._channel.save(self._book)
-            await self._expire()
-            await self._pending("unavailable")
+            await self._release(request, "unavailable")
             return
         self._dispatch = (request, asyncio.current_task(), request.id)
         try:
@@ -487,7 +484,17 @@ class Reviews:
             result = Outcome.UNKNOWN
         finally:
             self._dispatch = None
+        if result is Outcome.NOT_SUBMITTED:
+            await self._release(request, "not_submitted")
+            return
         await self._result(request, result)
+
+    async def _release(self, request: Request, notice: str) -> None:
+        """Persist a stopped attempt before offering a fresh manual decision."""
+        request.uncertain = False
+        await self._channel.save(self._book)
+        await self._expire()
+        await self._pending(notice)
 
     async def _reconcile(self, request: Request) -> None:
         handler = self._handler(request)

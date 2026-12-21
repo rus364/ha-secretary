@@ -86,6 +86,8 @@ class GmailSession:
         self.timeout = False
         self.hook = None
         self.status = 200
+        self.extra = {}
+        self.statuses = {}
 
     @asynccontextmanager
     async def request(self, method, url, **kwargs):
@@ -100,9 +102,11 @@ class GmailSession:
             row = {"INBOX": self.inbox, "DRAFT": self.draft, "SENT": self.sent}[
                 params["labelIds"]
             ]
+            rows = [*self.extra.values(), *([row] if row else [])]
             result = {"messages": [
-                {"id": row["id"], "threadId": row["threadId"]}
-            ]} if row else {}
+                {"id": item["id"], "threadId": item["threadId"]}
+                for item in rows[:int(params["maxResults"])]
+            ]} if rows else {}
         elif path == "messages/send":
             payload = kwargs["json"]
             msg = message(urlsafe_b64decode(payload["raw"]))
@@ -120,12 +124,13 @@ class GmailSession:
         else:
             result = {
                 "messages/a1": self.inbox, "messages/a2": self.sent, "messages/d1": self.draft,
+                **self.extra,
             }[path]
 
         async def chunks(size):
             yield json.dumps(result).encode()
 
-        yield NS(status=self.status, content=NS(iter_chunked=chunks))
+        yield NS(status=self.statuses.get(path, self.status), content=NS(iter_chunked=chunks))
 
 
 class MailTest(unittest.IsolatedAsyncioTestCase):
@@ -247,6 +252,58 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(Problem, "^mail_error$"):
             await self.search()
 
+    async def test_gmail_skips_only_ineligible_candidates_within_limit(self):
+        await self.grant_read()
+        hit, = await self.search()
+        google = self.google
+        stale = {**received(Subject="Private stale"), "id": "a3", "labelIds": ["INBOX", "SENT"]}
+        google.extra = {"messages/a3": stale, "messages/a4": {**received(), "id": "a4"}}
+        google.statuses["messages/a4"] = 404
+        self.assertEqual(await self.search(limit=2), [])
+        self.assertEqual(await self.search(limit=3), [hit])
+        await self.t.emit(self.t.event("telegram_command", command="/secretary"))
+        for section, title in (("mail", hit.subject), ("drafts", "Private draft")):
+            await self.t.emit(self.t.callback(PREFIX + section))
+            self.assertIn(title, self.t.text)
+            self.assertNotIn("Private stale", self.t.text)
+
+        google.inbox["labelIds"].append("SENT")
+        with self.assertRaisesRegex(Problem, "mail_stale"):
+            await self.reply(hit)
+        google.statuses["messages/a1"] = 404
+        with self.assertRaisesRegex(Problem, "mail_stale"):
+            await self.reply(hit)
+        google.statuses["messages/a4"] = 403
+        with self.assertRaisesRegex(Problem, "mail_error"):
+            await self.search()
+        google.statuses.clear()
+        google.hook = lambda path: stale.update(threadId="wrong") if path == "messages/a3" else None
+        with self.assertRaisesRegex(Problem, "mail_error"):
+            await self.search()
+        self.assertFalse(google.posts)
+
+    async def test_imap_skips_only_deleted_and_vanished_candidates(self):
+        await self.grant_read()
+        await self.connect("red", "yandex")
+        box = Mailbox()
+        self.enterContext(patch.object(mail_yandex, "_Mailbox", return_value=box))
+        hit, = await self.search("red")
+        box.extra = {"43": box.row("43", r"\Deleted"), "44": ("OK", [None])}
+        self.assertEqual(await self.search("red", limit=2), [])
+        self.assertEqual(await self.search("red", limit=3), [hit])
+        await self.t.emit(self.t.event("telegram_command", command="/secretary"))
+        await self.t.emit(self.t.callback(PREFIX + "mail"))
+        await self.t.tap("Next")
+        self.assertEqual(self.t.text.count(hit.subject), 1)
+        for missing in (box.row("42", r"\Deleted"), ("OK", [None])):
+            box.extra = {"42": missing}
+            with self.assertRaisesRegex(Problem, "mail_stale"):
+                await self.reply(hit, "red")
+        for bad in (("NO", [None]), ("OK", []), box.row("99", r"\Deleted")):
+            box.extra = {"43": bad}
+            with self.assertRaises(Problem):
+                await self.search("red")
+
     async def test_no_leak_to_proposer_or_replacement_profile(self):
         hit, = await self.search()
         self.google.calls.clear()
@@ -340,6 +397,40 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(msg["Cc"])
         self.assertIsNone(msg["Bcc"])
 
+    async def test_long_reply_ids_are_literal_on_both_transports(self):
+        await self.grant_read()
+        await self.connect("red", "yandex")
+        box, smtp = Mailbox(), SMTP()
+        self.enterContext(patch.object(mail_yandex, "_Mailbox", return_value=box))
+        self.enterContext(patch.object(mail_yandex, "_SMTP", return_value=smtp))
+        parent = "<" + "a" * 60 + "@example.invalid>"
+        domain = "c" * 60 + "." + "d" * 59 + ".invalid"
+        refs = [f"<{i}{'b' * 127}@{domain}>" for i in range(5)]
+        box.headers.update({"Message-ID": parent, "References": " ".join(refs)})
+        self.google.inbox = received(**box.headers)
+        body = "Итог\n\nExact text.\n"
+        for name in ("blue", "red"):
+            hit, = await self.search(name)
+            await self.reply(hit, name, body=body, cc=[COPY], bcc=[BLIND])
+            await self.t.tap("Approve")
+        (payload, _), = self.google.posts
+        raw_smtp, = smtp.messages
+        self.assertEqual(payload["threadId"], "b1")
+        self.assertEqual(smtp.targets, [AUTHOR, COPY, BLIND])
+        for raw, blind in ((urlsafe_b64decode(payload["raw"]), BLIND), (raw_smtp, None)):
+            headers = raw.partition(b"\r\n\r\n")[0]
+            self.assertTrue(all(len(line) <= 998 for line in headers.split(b"\r\n")))
+            for field, ids in ((b"In-Reply-To", [parent]), (b"References", [*refs, parent])):
+                pattern = rb"(?m)^" + field + rb":([^\r\n]*(?:\r\n[ \t][^\r\n]*)*)"
+                value, = re.findall(pattern, headers)
+                self.assertEqual(value.split(), [item.encode() for item in ids])
+            msg = message(raw)
+            self.assertEqual(msg["Subject"], "Отчёт")
+            self.assertEqual(msg.get_content().replace("\r\n", "\n"), body)
+            self.assertEqual(msg["To"], AUTHOR)
+            self.assertEqual(msg["Cc"], COPY)
+            self.assertEqual(msg["Bcc"], blind)
+
     async def test_uncertain_reply_checks_only_original_sent_message_after_restart(self):
         await self.grant_read()
         hit, = await self.search()
@@ -361,6 +452,10 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         await self.t.tap("Check result")
         self.assertIn("Check result", self.t.buttons())
         self.google.sent = sent
+        self.google.extra["messages/a3"] = {**sent, "id": "a3", "labelIds": ["TRASH"]}
+        await self.t.tap("Check result")
+        self.assertIn("Check result", self.t.buttons())
+        self.google.extra.clear()
         await self.t.tap("Check result")
         self.assertFalse(self.t.store.data["pending"])
         self.assertEqual(len(self.google.posts), 1)
@@ -385,6 +480,19 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         await self.t.tap("Approve")
         self.assertEqual(count, 2)
         self.assertFalse(self.google.posts)
+        self.assertFalse(self.t.store.data["pending"][0]["uncertain"])
+
+    async def test_http_submit_error_stays_uncertain(self):
+        key = await self.prepare()
+        self.google.statuses["messages/send"] = 500
+        await self.t.tap("Approve")
+        self.assertTrue(self.t.store.data["pending"][0]["uncertain"])
+        self.google.sent = None
+        await self.restart()
+        await self.t.open_request(key)
+        await self.t.tap("Check result")
+        self.assertNotIn("Approve", self.t.buttons())
+        self.assertEqual(len(self.google.posts), 1)
 
     async def test_unsafe_headers_search_and_provider_path(self):
         for topic in ('" OR in:sent', "x\r\nSEARCH ALL", "a" * 81, "*"):
@@ -461,6 +569,10 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         await self.t.tap("Check result")
         self.assertIn("Check result", self.t.buttons())
         box.sent = headers
+        box.extra["43"] = box.row("43", r"\Deleted")
+        await self.t.tap("Check result")
+        self.assertIn("Check result", self.t.buttons())
+        box.extra.clear()
         await self.t.tap("Check result")
         self.assertEqual(len(smtp.messages), 1)
         self.assertFalse(self.t.store.data["pending"])
@@ -476,9 +588,70 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(Problem, "mail_stale"):
             await self.reply(hit, "red")
         key = await self.prepare("red", to=[COPY, AUTHOR], bcc=[BLIND])
-        await self.t.tap("Approve")
+        old = self.t.callback(self.t.buttons()["Approve"])
+        await asyncio.gather(self.t.emit(old), self.t.emit(old))
         self.assertEqual(smtp.targets, [COPY, AUTHOR, BLIND])
         self.assertFalse(smtp.messages)
+        self.assertEqual(smtp.closed, 1)
+        self.assertNotIn("Check result", self.t.buttons())
+        self.assertIn("Nothing was submitted", self.t.text)
+        self.assertFalse(self.t.store.data["pending"][0]["uncertain"])
+        self.assertEqual(box.selection, ("INBOX", True))
+
+        smtp.refuse = None
+        await self.restart()
+        await self.t.emit(old)
+        retry = await self.prepare("red", to=[AUTHOR.upper(), COPY], bcc=[BLIND])
+        self.assertEqual(retry, key)
+        self.assertFalse(smtp.messages)
+        self.assertEqual(smtp.closed, 1)
+        await self.t.tap("Approve")
+        raw, = smtp.messages
+        self.assertEqual(message(raw)["Message-ID"], operation_id(key))
+        self.assertFalse(self.t.store.data["pending"])
+
+    async def test_smtp_setup_refusal_can_be_rejected_or_expire(self):
+        await self.connect("red", "yandex")
+        smtp = SMTP()
+        self.enterContext(patch.object(mail_yandex, "_SMTP", return_value=smtp))
+        await self.t.reload(language="ru")
+        error = mail_yandex.smtplib.SMTPAuthenticationError(535, b"private detail")
+        with patch.object(smtp, "auth", side_effect=error):
+            key = await self.prepare("red")
+            await self.t.tap("Подтвердить")
+        self.assertIn("Запрос не отправлен", self.t.text)
+        self.assertNotIn("private detail", self.t.text)
+        await self.t.open_request(key)
+        await self.t.tap("Отклонить")
+        self.assertEqual(self.t.store.data["history"][0]["status"], "rejected")
+
+        with patch.object(smtp, "mail", return_value=(550, b"")):
+            await self.prepare("red")
+            await self.t.tap("Подтвердить")
+        expiry = self.t.store.data["pending"][0]["expires"]
+        with patch.object(harness.review, "_now", return_value=expiry):
+            await self.t.reviews.expire()
+        self.assertEqual(self.t.store.data["history"][0]["status"], "expired")
+        self.assertFalse(self.t.store.data["pending"])
+        self.assertFalse(smtp.messages)
+
+    async def test_smtp_incomplete_submission_needs_reconciliation(self):
+        await self.connect("red", "yandex")
+        box, smtp = Mailbox(), SMTP()
+        self.enterContext(patch.object(mail_yandex, "_Mailbox", return_value=box))
+        self.enterContext(patch.object(mail_yandex, "_SMTP", return_value=smtp))
+
+        def incomplete(raw):
+            smtp.messages.append(raw)
+            return -1, b""
+
+        smtp.data = incomplete
+        key = await self.prepare("red", to=[COPY, AUTHOR], bcc=[BLIND])
+        await self.t.tap("Approve")
+        self.assertEqual(len(smtp.messages), 1)
+        self.assertTrue(self.t.store.data["pending"][0]["uncertain"])
+        await self.restart()
+        await self.t.open_request(key)
         self.assertIn("Check result", self.t.buttons())
         await self.t.tap("Check result")
         self.assertEqual(box.selection, (b'"Sent"', True))
@@ -487,6 +660,48 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(Problem, "uncertain"):
             await self.prepare("red", to=[AUTHOR.upper(), COPY], bcc=[BLIND])
         self.assertEqual(smtp.closed, 1)
+        self.assertEqual(len(smtp.messages), 1)
+
+    async def test_smtp_worker_stops_on_settings_change_or_cancellation(self):
+        await self.connect("red", "yandex")
+        loop = asyncio.get_running_loop()
+        for cancel in (False, True):
+            started, stopped = asyncio.Event(), asyncio.Event()
+            resume = threading.Event()
+            smtp = SMTP()
+
+            def pause(target):
+                loop.call_soon_threadsafe(started.set)
+                if not resume.wait(5):
+                    raise TimeoutError
+                return 250, b""
+
+            smtp.rcpt = pause
+            smtp.close = lambda: loop.call_soon_threadsafe(stopped.set)
+            key = await self.prepare("red", subject=f"Worker {cancel}")
+            with patch.object(mail_yandex, "_SMTP", return_value=smtp):
+                task = asyncio.create_task(self.t.tap("Approve"))
+                try:
+                    await asyncio.wait_for(started.wait(), 5)
+                    if cancel:
+                        task.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+                    else:
+                        self.t.entry.options = {**self.t.entry.options, "language": "en"}
+                finally:
+                    resume.set()
+                await asyncio.wait_for(stopped.wait(), 5)
+                if not cancel:
+                    await task
+            self.assertFalse(smtp.messages)
+            await self.restart()
+            await self.t.open_request(key)
+            if cancel:
+                self.assertIn("Check result", self.t.buttons())
+                self.assertNotIn("Approve", self.t.buttons())
+            else:
+                await self.t.tap("Reject")
 
 
 class Mailbox:
@@ -494,6 +709,8 @@ class Mailbox:
         self.validity = b"7"
         self.sent = None
         self.commands = []
+        self.extra = {}
+        self.headers = {**HEADERS, "Subject": "=?utf-8?b?0J7RgtGH0ZHRgg==?="}
 
     def __enter__(self):
         self.thread = threading.get_ident()
@@ -521,15 +738,22 @@ class Mailbox:
     def uid(self, *args):
         self.commands.append(args)
         if args[0] == "SEARCH":
-            return "OK", [b"42" if self.selection[0] == "INBOX" or self.sent else b""]
-        if args[:2] != ("FETCH", "42"):
+            ids = ["42"] if self.selection[0] == "INBOX" or self.sent else []
+            return "OK", [" ".join([*ids, *self.extra]).encode()]
+        if args[0] != "FETCH":
             raise AssertionError
+        if args[1] in self.extra:
+            return self.extra[args[1]]
+        if args[1] != "42":
+            raise AssertionError
+        return self.row("42")
+
+    def row(self, uid, flags=""):
         data = (
-            b'1 (UID 42 FLAGS () INTERNALDATE "01-Jan-2026 03:00:00 +0300" BODY[HEADER.FIELDS',
+            (f'1 (UID {uid} FLAGS ({flags}) INTERNALDATE "01-Jan-2026 03:00:00 +0300" '
+             'BODY[HEADER.FIELDS').encode(),
             self.sent or "".join(
-                f"{name}: {value}\r\n" for name, value in {
-                    **HEADERS, "Subject": "=?utf-8?b?0J7RgtGH0ZHRgg==?=",
-                }.items()
+                f"{name}: {value}\r\n" for name, value in self.headers.items()
             ).encode() + b"\r\n",
         )
         return "OK", [data, b")"]
@@ -594,6 +818,14 @@ class MailModelTest(unittest.TestCase):
             row = Message("7:42", DAY, True, (raw + extra + "\r\n\r\n").encode())
             with self.subTest(header=extra[:20]), self.assertRaises(Problem):
                 row.reply(AUTHOR)
+
+    def test_decodable_encoded_words_are_not_literal_reference_ids(self):
+        headers = (
+            f"From: {AUTHOR}\r\nSubject: Test\r\nMessage-ID: {PARENT}\r\n"
+            "References: =?utf-8?q?=3Croot=40example=2Einvalid=3E?=\r\n\r\n"
+        )
+        with self.assertRaises(Problem):
+            Message("7:42", DAY, True, headers.encode()).reply(AUTHOR)
 
     def test_bounded_search_and_canonical_recipients(self):
         for options in ({"limit": True}, {"limit": 11}, {"unread": 1}, {"since": "today"},

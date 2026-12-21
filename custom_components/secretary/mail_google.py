@@ -7,6 +7,7 @@ from datetime import UTC, datetime, time
 import json
 import re
 
+from .approvals import Outcome
 from .mail_model import FIELDS, MAX_HEADERS, Message, google_id, locator, mailbox
 from .planner import Problem
 
@@ -31,6 +32,9 @@ async def _request(hass, token, path, params, payload=None):
         allow_redirects=False,
         timeout=12,
     ) as response:
+        if response.status == 404 and payload is None and path.startswith("messages/"):
+            # Only a GET by message ID can report a vanished candidate.
+            return None
         if response.status != 200:
             raise Problem("mail_error")
         data = bytearray()
@@ -62,12 +66,17 @@ def _query(query):
 def _metadata(data, location, section):
     labels = data["labelIds"]
     if (
-        not isinstance(labels, list) or _LABELS[section] not in labels
-        or section == "mail" and ("DRAFT" in labels or "SENT" in labels)
-        or "TRASH" in labels or "SPAM" in labels
+        not isinstance(labels, list)
+        or any(not isinstance(label, str) or not label for label in labels)
         or location != google_id(data["id"]) + ":" + google_id(data["threadId"])
     ):
-        raise Problem("mail_stale")
+        raise Problem("mail_error")
+    if (
+        _LABELS[section] not in labels
+        or section == "mail" and ("DRAFT" in labels or "SENT" in labels)
+        or "TRASH" in labels or "SPAM" in labels
+    ):
+        return None
     lines = []
     for item in data["payload"].get("headers", []):
         name, value = item["name"], item["value"]
@@ -98,7 +107,7 @@ class Gmail:
         profile = await self._read("profile", {"fields": "emailAddress"})
         return mailbox(profile["emailAddress"])
 
-    async def fetch(self, location, section="mail"):
+    async def fetch(self, location, section="mail", *, candidate=False):
         uid, _ = locator("google", location)
         data = await self._read(
             "messages/" + uid,
@@ -108,7 +117,10 @@ class Gmail:
                 "fields": "id,threadId,internalDate,labelIds,payload/headers",
             },
         )
-        return _metadata(data, location, section)
+        message = _metadata(data, location, section) if data is not None else None
+        if message is None and not candidate:
+            raise Problem("mail_stale")
+        return message
 
     async def search(self, query, section, receipt=None):
         params = {
@@ -124,9 +136,12 @@ class Gmail:
         if not isinstance(rows, list) or len(rows) > query.limit:
             raise Problem("mail_error")
         messages = []
+        candidates = section in ("mail", "drafts") and receipt is None
         for row in rows:
             location = google_id(row["id"]) + ":" + google_id(row["threadId"])
-            messages.append(await self.fetch(location, section))
+            message = await self.fetch(location, section, candidate=candidates)
+            if message is not None:
+                messages.append(message)
         return messages
 
     async def submit(self, proposal, targets, raw):
@@ -134,7 +149,10 @@ class Gmail:
         if proposal.resource:
             _, thread = locator("google", proposal.revision.split()[0])
             payload["threadId"] = thread
-        token = await self.gate.write_token(proposal.source)
+        try:
+            token = await self.gate.write_token(proposal.source)
+        except Problem:
+            return Outcome.NOT_SUBMITTED
         result = await _request(
             self.gate.hass, token, "messages/send", {"fields": "id,threadId,labelIds"}, payload
         )
@@ -142,7 +160,9 @@ class Gmail:
         google_id(result["id"])
         actual = google_id(result["threadId"])
         labels = result.get("labelIds")
-        return (
+        if (
             actual == payload.get("threadId", actual)
             and isinstance(labels, list) and "SENT" in labels
-        )
+        ):
+            return Outcome.APPLIED
+        return Outcome.UNKNOWN

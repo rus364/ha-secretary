@@ -176,7 +176,8 @@ class Outcome(Enum):
     """Only definitive evidence permits resolving an uncertain attempt."""
 
     APPLIED = "applied"
-    NOT_APPLIED = "not_applied"
+    NOT_APPLIED = "not_applied"  # Reconciliation only
+    NOT_SUBMITTED = "not_submitted"  # Execution stopped before any possible write
     UNKNOWN = "unknown"
 
 

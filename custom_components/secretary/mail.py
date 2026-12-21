@@ -147,12 +147,15 @@ class _Adapter:
             raise Problem("mail_stale")
         return targets
 
-    async def _verified(self, p, key=None):
-        targets = self._validate(p)
+    def _dispatch_gate(self, p, key=None):
         gate = Gate(self.hass, self.name, adapter=self)
         gate.proposer, gate.guard = gate.reviews.handler_guard(self.handler, p, key)
         gate.executing = key is not None
         gate.reply = bool(p.resource)
+        return gate
+
+    async def _verified(self, gate, p):
+        targets = self._validate(p)
         if p.resource:
             original = await gate.client.fetch(p.revision.split()[0])
             current = await gate.parse(original.reply, targets.to[0])
@@ -160,20 +163,23 @@ class _Adapter:
                 raise Problem("mail_stale")
         if await gate.client.source() != p.source:
             raise Problem("mail_stale")
-        return gate, targets
+        return targets
 
     async def refresh(self, proposal):
         async with _bounded():
-            await self._verified(proposal)
+            await self._verified(self._dispatch_gate(proposal), proposal)
             return proposal
 
     async def execute(self, key, proposal):
         async with _bounded():
-            gate, targets = await self._verified(proposal, key)
-            raw = await gate.parse(wire_message, key, proposal, targets)
-            if await gate.client.submit(proposal, targets, raw):
-                return Outcome.APPLIED
-            return Outcome.UNKNOWN
+            gate = self._dispatch_gate(proposal, key)
+            try:
+                targets = await self._verified(gate, proposal)
+                raw = await gate.parse(wire_message, key, proposal, targets)
+            except Problem:
+                # Verification and MIME preparation cannot submit a message.
+                return Outcome.NOT_SUBMITTED
+            return await gate.client.submit(proposal, targets, raw)
 
     async def reconcile(self, key, p):
         """Only positive, operation-specific evidence can close an attempt."""

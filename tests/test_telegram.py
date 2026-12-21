@@ -962,6 +962,25 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             await self.tap("Approve")
         self.assertFalse(self.writes)
 
+    async def test_failed_release_keeps_the_durable_reservation(self):
+        async def stop_before_submission(key, proposal):
+            self.store.drop = True
+            return Outcome.NOT_SUBMITTED
+
+        self.execute.side_effect = stop_before_submission
+        key = await self.propose()
+        old = self.callback(self.buttons()["Approve"])
+        with self.assertRaisesRegex(RuntimeError, "not persisted"):
+            await self.emit(old)
+        self.assertTrue(self.store.data["pending"][0]["uncertain"])
+        self.store.drop = False
+        await self.reload()
+        await self.emit(old)
+        await self.open_request(key)
+        self.assertIn("Check result", self.buttons())
+        self.assertNotIn("Approve", self.buttons())
+        self.execute.assert_awaited_once()
+
     async def test_interrupted_execution_recovers_only_a_result_check(self):
         key = await self.propose()
         self.execute.side_effect = asyncio.CancelledError
@@ -1428,6 +1447,20 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.execute.assert_not_awaited()
         self.assertNotIn("Check result", self.buttons())
         self.assertFalse(self.store.data["pending"][0]["uncertain"])
+
+    async def test_execution_and_reconciliation_absence_are_not_interchangeable(self):
+        self.execute.side_effect = [Outcome.NOT_APPLIED]
+        await self.propose()
+        await self.tap("Approve")
+        self.assertIn("Check result", self.buttons())
+        self.check.return_value = Outcome.NOT_SUBMITTED
+        await self.tap("Check result")
+        self.assertTrue(self.store.data["pending"][0]["uncertain"])
+        self.assertNotIn("Approve", self.buttons())
+        self.check.return_value = Outcome.NOT_APPLIED
+        await self.tap("Check result")
+        self.assertFalse(self.store.data["pending"][0]["uncertain"])
+        self.execute.assert_awaited_once()
 
     async def test_only_confirmed_absence_allows_a_new_manual_attempt(self):
         self.execute.side_effect = [Outcome.UNKNOWN, Outcome.APPLIED]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 import imaplib
 import re
@@ -10,6 +11,7 @@ import smtplib
 import ssl
 from threading import Event
 
+from .approvals import Outcome
 from .mail_model import FIELDS, MAX_HEADERS, Message, locator, mailbox
 from .planner import Problem
 
@@ -83,11 +85,15 @@ def _search(box, query, receipt, check):
 
 
 def _message(data, location, uid):
-    rows = [row for row in data if isinstance(row, tuple)]
-    if len(rows) != 1:
-        raise Problem("mail_stale")
-    info, headers = rows[0]
-    if len(data) == 2 and data[0] is rows[0] and isinstance(data[1], bytes):
+    if data == [None]:  # imaplib's successful UID FETCH with no matching UID
+        return None
+    if (
+        len(data) not in (1, 2) or not isinstance(data[0], tuple)
+        or len(data) == 2 and not isinstance(data[1], bytes)
+    ):
+        raise Problem("mail_error")
+    info, headers = data[0]
+    if len(data) == 2:
         # A server may append UID, FLAGS or INTERNALDATE after the literal.
         info += b" " + data[1]
     match = re.search(rb"\bUID ([0-9]+)\b", info)
@@ -98,15 +104,17 @@ def _message(data, location, uid):
     )
     if (
         not match or match[1].decode() != uid or not flags or not stamp
-        or b"\\deleted" in flags[1].lower().split()
-        or len(headers) >= MAX_HEADERS
+        or not isinstance(headers, bytes) or len(headers) >= MAX_HEADERS
     ):
         raise Problem("mail_stale")
     month = _MONTHS.index(stamp[2].decode().title()) + 1
     received = datetime.strptime(
         f"{int(stamp[1])}-{month}-{stamp[3].decode()}", "%d-%m-%Y %H:%M:%S %z"
     ).astimezone(UTC).date()
-    return Message(location, received, b"\\seen" not in flags[1].lower().split(), headers)
+    flags = flags[1].lower().split()
+    if b"\\deleted" in flags:
+        return None
+    return Message(location, received, b"\\seen" not in flags, headers)
 
 
 def _oauth(user, token):
@@ -139,8 +147,17 @@ def _read(check, user, token, section, query, receipt, location):
             ref = f"{validity}:{uid}"
             locator("yandex", ref)
             check()
-            rows.append(_message(_ok(box.uid("FETCH", uid, _FETCH)), ref, uid))
+            message = _message(_ok(box.uid("FETCH", uid, _FETCH)), ref, uid)
+            if message is None:
+                if location or receipt is not None or section not in ("mail", "drafts"):
+                    raise Problem("mail_stale")
+                continue
+            rows.append(message)
         return rows
+
+
+class _Blocked(Problem):
+    """The command or DATA body was stopped before the socket write."""
 
 
 class _SMTP(smtplib.SMTP_SSL):
@@ -152,34 +169,51 @@ class _SMTP(smtplib.SMTP_SSL):
 
     def send(self, data):
         # smtplib sends the envelope, DATA command and body separately.
-        self._check()
+        try:
+            self._check()
+        except Problem as error:
+            raise _Blocked(str(error)) from None
         return super().send(data)
 
 
 def _submit(check, user, token, targets, raw):
-    check()
-    conn = _SMTP(
-        "smtp.yandex.ru", 465, check=check, context=ssl.create_default_context(), timeout=10
-    )
+    conn = None
     try:
-        if conn.ehlo()[0] != 250:
-            return False
-        status, _ = conn.auth(
-            "XOAUTH2",
-            lambda challenge=None: _oauth(user, token) if challenge is None else "",
-        )
-        if status != 235:
-            return False
-        if conn.mail(user)[0] != 250:
-            return False
-        # Never transmit DATA for a subset. In particular, a blind copy is
-        # only an explicit RCPT command, never part of the SMTP headers.
-        for target in targets.envelope:
-            if conn.rcpt(target)[0] not in (250, 251):
-                return False
-        return conn.data(raw)[0] == 250
+        # Only the worker can attest that it stopped before DATA. Cancellation
+        # of the awaiting task alone cannot establish that the worker stopped.
+        try:
+            check()
+            conn = _SMTP(
+                "smtp.yandex.ru", 465, check=check,
+                context=ssl.create_default_context(), timeout=10,
+            )
+            if conn.ehlo()[0] != 250:
+                return Outcome.NOT_SUBMITTED
+            status, _ = conn.auth(
+                "XOAUTH2",
+                lambda challenge=None: _oauth(user, token) if challenge is None else "",
+            )
+            if status != 235 or conn.mail(user)[0] != 250:
+                return Outcome.NOT_SUBMITTED
+            # Never transmit DATA for a subset, including a refused blind copy.
+            for target in targets.envelope:
+                if conn.rcpt(target)[0] not in (250, 251):
+                    return Outcome.NOT_SUBMITTED
+            check()
+        except (Problem, OSError):
+            # Includes SMTPAuthenticationError and failures opening the socket.
+            return Outcome.NOT_SUBMITTED
+        try:
+            status, _ = conn.data(raw)
+        except _Blocked:
+            # Authorization changed while waiting for the DATA challenge.
+            return Outcome.NOT_SUBMITTED
+        return Outcome.APPLIED if status == 250 else Outcome.UNKNOWN
     finally:
-        conn.close()
+        if conn is not None:
+            # Closing this one-shot socket cannot change the submission result.
+            with suppress(OSError):
+                conn.close()
 
 
 class YandexMail:
@@ -203,7 +237,10 @@ class YandexMail:
             result = await self.gate.hass.async_add_executor_job(
                 method, check, user, token, *args
             )
-            await self.gate.check_token(token)
+            # A stopped worker returns no mail data. A later revocation must
+            # not erase its evidence that it cannot submit the message.
+            if result is not Outcome.NOT_SUBMITTED:
+                await self.gate.check_token(token)
             return result
         finally:
             cancelled.set()
@@ -224,5 +261,8 @@ class YandexMail:
         return (await self._read("mail", location=location))[0]
 
     async def submit(self, proposal, targets, raw):
-        token = await self.gate.write_token(proposal.source)
+        try:
+            token = await self.gate.write_token(proposal.source)
+        except Problem:
+            return Outcome.NOT_SUBMITTED
         return await self._run(_submit, proposal.source, token, targets, raw)
