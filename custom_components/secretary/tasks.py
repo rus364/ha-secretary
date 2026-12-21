@@ -6,16 +6,15 @@ import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
-import time
 from uuid import uuid4
 
 from . import accounts, task_data
-from .approvals import Handler, Outcome, Proposal
+from .approvals import BUILTIN_ACTIONS, Handler, Outcome, Proposal
 from .planner import Problem
 from .providers import permissions
-from .settings import Settings
+from .settings import Account, Settings
 from .task_data import Task, day, identifier
-from .telegram import get_reviews, register_handler
+from .telegram import get_reviews, register_builtin
 
 _LOCAL_TASK_LIMIT = 10_000
 
@@ -58,16 +57,6 @@ def _short(text: str, size: int) -> str:
 
 def _order(task: Task):
     return task.done, task.due or "9999-12-31", task.title.casefold(), task.id
-
-
-def _fields(title, notes, scheduled, deadline):
-    if (
-        not isinstance(title, str) or not title.strip() or len(title) > 1024
-        or not isinstance(notes, str) or len(notes) > 8192
-    ):
-        raise Problem("invalid_task")
-    day(scheduled)
-    day(deadline)
 
 
 def _adapter(hass, account: str, source: str, user_id: str) -> TaskAdapter:
@@ -155,9 +144,7 @@ async def async_propose(
     else:
         raise Problem("invalid_task")
     await adapter.can_propose(user_id, target.source)
-    reviews = get_reviews(hass)
-    if reviews is None:
-        raise Problem("unavailable")
+    reviews = adapter.reviews()
     current = Task("", "new", "", "", "", "", False)
     if task_id:
         current = await adapter.item(adapter.owner, target.source, target.list_id, task_id)
@@ -167,11 +154,12 @@ async def async_propose(
     notes = current.notes if notes is None else notes
     scheduled = current.scheduled if scheduled is None else scheduled
     deadline = current.deadline if deadline is None else deadline
-    _fields(title, notes, scheduled, deadline)
+    task_data.validate_fields(title, notes, scheduled, deadline)
     p = Proposal(
         account=adapter.name, provider=adapter.profile.provider,
         binding=adapter.profile.binding, identity=adapter.profile.identity,
-        feature="tasks", action=action, source=target.source, destination=target.list_id,
+        feature="tasks", builtin=True, action=action,
+        source=target.source, destination=target.list_id,
         title=title, content=notes, scheduled=scheduled, deadline=deadline,
         resource=task_id, revision=current.revision, conflicts=(),
     )
@@ -191,10 +179,9 @@ class TaskAdapter:
         self.name = entry.data["profile"]
         self.profile = self.settings.accounts[self.name]
         self.sources = sources
-        self.unregister = register_handler(
-            hass, self.name, "tasks",
-            Handler(self.refresh, self.execute, self.reconcile, self.browse),
-            profile=self.profile,
+        self.handler = Handler(self.refresh, self.execute, self.reconcile, self.browse)
+        self.unregister = register_builtin(
+            hass, self.name, "tasks", self.handler, profile=self.profile
         )
 
     def current(self):
@@ -203,8 +190,19 @@ class TaskAdapter:
             service is not self.service or service.options is not self.options
             or entry is not self.entry or entry.runtime_data is not self.runtime
             or self.runtime.tasks is not self
+            or Account.from_options(service.options["accounts"][self.name]) != self.profile
         ):
             raise Problem("detached")
+
+    def reviews(self):
+        """Private views and writes require this registration and its current owner."""
+        self.current()
+        reviews = get_reviews(self.hass)
+        if not reviews or not reviews.serving(
+            self.name, "tasks", self.handler, owner=self.owner, builtin=True
+        ):
+            raise Problem("unavailable")
+        return reviews
 
     def label(self, key):
         return self.settings.message(key, self.hass.config.language)
@@ -239,29 +237,39 @@ class TaskAdapter:
             raise Problem("no_access")
         return access.credential
 
+    def _verified(self, data, source, *, write=False):
+        """Reject stale responses and revoked operations even before HA reloads."""
+        self.current()
+        if self.entry.data is not data or self.runtime.status not in ("ready", "partial"):
+            raise Problem("no_access")
+        if source == "google":
+            required = {"tasks_read", "tasks_write"} if write else {"tasks_read"}
+            if (
+                not required.issubset(self.runtime.granted)
+                or not required.issubset(permissions(data, None))
+            ):
+                raise Problem("no_access")
+
     async def _get(self, user, endpoint, params=None):
         token = await self._read(user, "google")
-        verified = self.entry.data
+        data = self.entry.data
         result = await task_data.request(self.hass, token, endpoint, params=params)
-        await self._active(user)
-        if (
-            self.entry.data is not verified
-            or "tasks_read" not in self.runtime.granted
-            or "tasks_read" not in permissions(verified, None)
-        ):
-            raise Problem("no_access")
+        await self._check_read(user, data, "google")
         return result
 
-    async def _active(self, user):
-        reader = await accounts.active_user(self.hass, user)
-        self.current()
-        if self.runtime.status not in ("ready", "partial"):
-            raise Problem("no_access")
-        return reader
+    async def _check_read(self, user, verified, source):
+        await accounts.active_user(self.hass, user)
+        self._verified(verified, source)
+
+    async def _stored(self, user, source):
+        verified = self.entry.data
+        data = await task_data.load(self.hass, self.entry)
+        await self._check_read(user, verified, source)
+        return data
 
     @property
     def local_id(self):
-        return "ha-" + self.profile.binding
+        return task_data.local_list_id(self.profile.binding)
 
     async def lists(self, user, source):
         if source == "local":
@@ -292,9 +300,7 @@ class TaskAdapter:
         if list_id != self.local_id:
             raise Problem("invalid_task")
         await self._read(user, "local")
-        data = await task_data.load(self.hass, self.entry)
-        await self._active(user)
-        return data
+        return await self._stored(user, "local")
 
     async def items(self, user, target):
         if target.source == "local":
@@ -322,12 +328,13 @@ class TaskAdapter:
 
     async def _snapshot(self, p, *, data=None):
         if (
-            p.feature != "tasks" or p.account != self.name or not p.matches(self.settings)
-            or p.action not in ("create", "edit", "complete")
-            or p.source not in self.sources or p.conflicts or not p.valid_fields()
+            not p.builtin or p.feature != "tasks" or p.account != self.name
+            or not p.matches(self.settings)
+            or p.action not in BUILTIN_ACTIONS["tasks"]
+            or p.source not in self.sources or p.conflicts or not p.fields_match_feature()
         ):
             raise Problem("invalid_task")
-        _fields(p.title, p.content, p.scheduled, p.deadline)
+        task_data.validate_fields(p.title, p.content, p.scheduled, p.deadline)
         target = await self.resolve(self.owner, p.source, identifier(p.destination))
         before = None
         if p.action == "create":
@@ -336,8 +343,7 @@ class TaskAdapter:
             if p.source == "local":
                 # Refresh before reservation. Execution supplies its locked store snapshot.
                 if data is None:
-                    data = await task_data.load(self.hass, self.entry)
-                    await self._active(self.owner)
+                    data = await self._stored(self.owner, p.source)
                 if len(data["items"]) >= _LOCAL_TASK_LIMIT:
                     raise Problem("unavailable")
         else:
@@ -351,7 +357,10 @@ class TaskAdapter:
                 or p.deadline != before.deadline
             ):
                 raise Problem("invalid_task")
-        if p.source == "google" and "tasks_write" not in self.runtime.granted:
+        if p.source == "google" and (
+            "tasks_write" not in self.runtime.granted
+            or "tasks_write" not in permissions(self.entry.data, None)
+        ):
             raise Problem("no_access")
         after = Task(
             p.resource, p.revision, p.title, p.content, p.scheduled, p.deadline,
@@ -364,39 +373,44 @@ class TaskAdapter:
     async def refresh(self, p):
         try:
             async with asyncio.timeout(40):
+                _, guard = self.reviews().handler_guard(self.handler, p, None)
                 current, _, _ = await self._snapshot(p)
+                guard()
                 return current
         except (Problem, TimeoutError):
             return None
 
-    async def _authorize_write(self, key, p):
-        reviews = get_reviews(self.hass)
-        request = reviews.executing if reviews else None
-        if not request or request.id != key or request.proposal != p or not request.uncertain:
+    def _write_dispatch(self, key, p):
+        if not isinstance(key, str) or not key:
             raise Problem("no_access")
-        await self.can_propose(request.proposer, p.source)
+        reviews = self.reviews()
+        proposer, guard = reviews.handler_guard(self.handler, p, key)
+        return reviews, proposer, guard
+
+    async def _authorize_write(self, p, reviews, proposer, guard):
+        await self.can_propose(proposer, p.source)
         verified = self.entry.data
-        owner = await self._active(self.owner)
-        await self._active(request.proposer)
-        if (
-            not owner.is_active or owner.system_generated
-            or get_reviews(self.hass) is not reviews or reviews.executing is not request
-            or self.entry.data is not verified or request.expires <= time.time()
-            or (
-                p.source == "google"
-                and not {"tasks_read", "tasks_write"}.issubset(
-                    set(self.runtime.granted).intersection(permissions(verified, None))
-                )
-            )
-        ):
-            raise Problem("no_access")
-        if p.source == "google":
-            return verified["token"]["access_token"]
-        return None
+
+        async def check():
+            users = {
+                u.id for u in await self.hass.auth.async_get_users()
+                if u.is_active and not u.system_generated
+            }
+            guard()
+            self._verified(verified, p.source, write=True)
+            if get_reviews(self.hass) is not reviews or not {self.owner, proposer} <= users:
+                raise Problem("no_access")
+
+        await check()
+        token = verified["token"]["access_token"] if p.source == "google" else None
+        return token, check
 
     async def execute(self, key, p):
         """Called only while Reviews holds a durable, single-use reservation."""
-        async with self.runtime.task_lock, asyncio.timeout(60):
+        # Reject calls outside execution before fetching any private state.
+        reviews, proposer, guard = self._write_dispatch(key, p)
+        async with asyncio.timeout(60), self.runtime.task_lock:
+            guard()
             self.current()
             data = await task_data.load(self.hass, self.entry)
             if key in data["receipts"]:
@@ -404,7 +418,7 @@ class TaskAdapter:
             current, before, after = await self._snapshot(p, data=data)
             if current != p:
                 return Outcome.UNKNOWN
-            token = await self._authorize_write(key, p)
+            token, check = await self._authorize_write(p, reviews, proposer, guard)
             if p.source == "local":
                 item_id = p.resource or uuid4().hex
                 row = {**after.fields(), "id": item_id, "etag": uuid4().hex}
@@ -425,26 +439,34 @@ class TaskAdapter:
                     or saved.fields() != fields
                 ):
                     return Outcome.UNKNOWN
-            # A missing receipt can never authorize a resend. The queue already
-            # recorded this attempt before we made the single provider call.
+            # Record a verified Google write under the original entry and lock
+            # even if access changed in flight. Recheck before reporting success.
+            # Local items and their receipts still commit in one guarded save.
             data["receipts"][key] = [p.source, p.destination, p.resource]
             await task_data.save(self.hass, self.entry, data)
+            await check()
             return Outcome.APPLIED
 
     async def reconcile(self, key, p):
-        if not p.matches(self.settings) or p.account != self.name:
+        if (
+            not p.builtin or p.feature != "tasks" or not p.fields_match_feature()
+            or not p.matches(self.settings) or p.account != self.name
+        ):
             return Outcome.UNKNOWN
-        async with self.runtime.task_lock, asyncio.timeout(20):
+        async with asyncio.timeout(20), self.runtime.task_lock:
+            reviews = self.reviews()
             await self._read(self.owner, p.source)
-            data = await task_data.load(self.hass, self.entry)
-            await self._active(self.owner)
-            if data["receipts"].get(key) == [p.source, p.destination, p.resource]:
+            data = await self._stored(self.owner, p.source)
+            if self.reviews() is not reviews:
+                return Outcome.UNKNOWN
+            if task_data.has_receipt(data, key, p):
                 return Outcome.APPLIED
             return Outcome.UNKNOWN
 
     async def browse(self, section, calendar):
         if section != "tasks" or calendar is not None:
             raise Problem("no_access")
+        reviews = self.reviews()
         lines = []
         if self.profile.provider == "yandex":
             lines.append(self.label("task_yandex"))
@@ -477,26 +499,13 @@ class TaskAdapter:
                         lines.append(self.label("task_more"))
             except (Problem, TimeoutError):
                 lines.append(self.label("telegram_unavailable"))
+        if self.reviews() is not reviews:
+            raise Problem("no_access")
         return " · ".join(lines)
 
 
-def setup_provider(hass, entry, *, service=None):
-    """Register once the service and this provider have both reached setup."""
-    if service is None:
-        service = accounts.service_entry(hass)
-        if service is None or service.state.value != "loaded":
-            return  # The service binds all loaded providers after its last await.
-    runtime = entry.runtime_data
-    runtime.detach_tasks()
-    if not accounts.bound(service, entry) or "operations" not in entry.data:
-        return
-    name = entry.data["profile"]
-    profile = Settings.from_options(service.options).accounts.get(name)
-    if (
-        not profile or not profile.connection or not profile.read_users
-        or "tasks" not in profile.features
-    ):
-        return
+def setup_provider(hass, service, entry, profile):
+    """Register the explicitly enabled task sources for this bound profile."""
     token = entry.data.get("token")
     if not isinstance(token, Mapping) or not isinstance(token.get("scope"), str):
         return
@@ -509,7 +518,4 @@ def setup_provider(hass, entry, *, service=None):
     ):
         sources.append("google")
     if sources:
-        runtime.tasks = TaskAdapter(hass, service, entry, tuple(sources))
-        if not runtime.task_hook:
-            entry.async_on_unload(runtime.detach_tasks)
-            runtime.task_hook = True
+        entry.runtime_data.tasks = TaskAdapter(hass, service, entry, tuple(sources))

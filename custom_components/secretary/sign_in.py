@@ -367,6 +367,8 @@ class SignIn:
             runtime = getattr(self._target, "runtime_data", None)
             if isinstance(runtime, Connection):
                 async with runtime.task_lock, runtime.meeting_lock, runtime.lock:
+                    if getattr(self._target, "runtime_data", None) is not runtime:
+                        return self.async_abort(reason="options_changed")
                     return self._replace()
             return self._replace()
         if not self._current():
@@ -386,8 +388,7 @@ class SignIn:
             return self.async_abort(reason="options_changed")
         runtime = getattr(self._target, "runtime_data", None)
         if isinstance(runtime, Connection):
-            runtime.detach_tasks()
-            runtime.detach_meetings()
+            runtime.detach_adapters()
             runtime.reset_calendars()
         self._data["binding"] = self._previous["binding"]
         return self.async_update_reload_and_abort(

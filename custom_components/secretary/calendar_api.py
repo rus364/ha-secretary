@@ -186,11 +186,19 @@ def _original(item, google, tz):
             # A series definition cannot tell us which occurrences block this range.
             raise Problem("partial")
         return None
-    if "T" in _id(original).upper():
-        raw = {"date_time": original, "time_zone": item["start"].get("time_zone")}
-    else:
-        raw = {"date": original}
-    return instance(ydate(raw, tz))
+    if "T" not in _id(original).upper():
+        return instance(ydate({"date": original}, tz))
+    # A moved occurrence can have a different zone. A floating ID identifies
+    # the occurrence but cannot establish an instant for cross-provider merging.
+    parsed = provider_datetime(original)
+    if parsed.tzinfo is None:
+        return original
+    return instance(parsed)
+
+
+def source_instance(row):
+    """Use the exact provider key for selection, replacement and verification."""
+    return row["recurrence_id"] if row["provider"] == "yandex" else row["instance"]
 
 
 def _bounds(item, google, tz):
@@ -289,11 +297,14 @@ def _apply(rows, seen, cancelled, item, google, ref, tz, role, start, end):
         cancelled.add(_id(item["id"]))
         return
     row = _event(item, google, ref, tz, role)
-    key = row["id"] if google else (row["id"], row["instance"])
+    key = row["id"] if google else (row["id"], source_instance(row))
     a, b = instant(local(row["start"], tz)), instant(local(row["end"], tz))
     # Same-zone datetime equality ignores fold. Compare UTC bounds as well,
     # including for records that moved outside the requested range.
     record = (row, a, b)
+    if not google:
+        # Conversion to the display zone can hide conflicting endpoint zones.
+        record += (item["start"], item["end"])
     if seen.setdefault(key, record) != record:
         raise Problem("partial")
     rows.pop(key, None)
@@ -427,6 +438,7 @@ async def busy(request, google, email, start, end, replacing=None):
     }
     start, end = instant(start), instant(end)
     intervals = []
+    seen = {}
     async for page, items, _ in _pages(
         request, False, YANDEX + "/free-busy/users/search", {}, body
     ):
@@ -440,7 +452,11 @@ async def busy(request, google, email, start, end, replacing=None):
             _complete(item)
             event_id = _id(item.get("event_id"))
             first, last = _bounds(item, False, tz)
-            original = _original(item, False, tz)
+            _original(item, False, tz)
+            original = item.get("recurrence_id")
+            bounds = (item["start"], item["end"])
+            if seen.setdefault((event_id, original), bounds) != bounds:
+                raise Problem("partial")
             a, b = instant(local(first, tz)), instant(local(last, tz))
             if b <= start or a >= end:
                 raise Problem("partial")

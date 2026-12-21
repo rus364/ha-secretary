@@ -18,7 +18,7 @@
       },
       "permissions": {
         "title": "Choose provider permissions",
-        "description": "Select only what {account} needs. Select read and write separately. A write always requires separate approval. To enable more features use Secretary → Configure. For an enabled HA local list you may leave operations empty to verify identity only.",
+        "description": "Select only what {account} needs. Select read and write separately. Meeting changes, outgoing mail and task changes each need private Telegram approval. Invitations do not require mail permissions. To enable more features use Secretary → Configure. For an enabled HA local list you may leave operations empty to verify identity only.",
         "data": {
           "operations": "Operations"
         }
@@ -153,7 +153,7 @@
       },
       "telegram": {
         "title": "Choose an approval owner and bot",
-        "description": "Select the person responsible for approvals and an existing Telegram bot with an allowed private chat. Saving sends no message. The owner needs read access to review requests.",
+        "description": "Select the person responsible for approvals and an existing Telegram bot with an allowed private chat. Saving sends no message. The owner needs read access to review requests. Meeting requesters also need read access to the selected calendar and any contacts used.",
         "data": {
           "owner_id": "Home Assistant user responsible for approvals",
           "bot_entry_id": "Telegram bot"

@@ -8,7 +8,8 @@ from datetime import UTC, datetime
 from html import escape
 import json
 
-from .approvals import Decision, Request
+from .approvals import BUILTIN_ACTIONS, Decision, Proposal, Request
+from .mail_model import Recipients
 from .planner import MINUTE
 from .settings import Settings
 
@@ -97,14 +98,20 @@ class Menu:
                 screen.text = f"{heading}\n{lines[-1]}"
         return screen
 
-    def action(self, record) -> str:
-        if record.feature == "tasks" and record.action in ("create", "edit", "complete"):
-            return self.label("task_" + record.action)
-        if record.feature == "calendars" and record.action in (
-            "create", "cancel", "reschedule", "accept", "tentative", "decline"
+    def action(self, item: Proposal | Decision) -> str:
+        if (
+            item.feature == "mail" and item.action in BUILTIN_ACTIONS["mail"]
+            and (isinstance(item, Decision) or item.builtin)
         ):
-            return self.label("meeting_" + record.action)
-        return record.action
+            return self.label(item.action)
+        if (
+            item.feature == "calendars" and item.action in BUILTIN_ACTIONS["calendars"]
+            and (item.meeting_key if isinstance(item, Decision) else item.meeting)
+        ):
+            return self.label("meeting_" + item.action)
+        if item.feature == "tasks" and item.action in BUILTIN_ACTIONS["tasks"]:
+            return self.label("task_" + item.action)
+        return item.action
 
     def pending(self, requests: list[Request], notice: str = "") -> Screen:
         lines = [self.label(notice)] if notice else []
@@ -154,6 +161,11 @@ class Menu:
 
     def detail(self, request: Request, notice: str = "") -> Screen:
         p = request.proposal
+        if p.builtin is None:
+            label = "task_legacy_check" if request.uncertain else "task_legacy"
+            return self.back(
+                f"{self.label(label)}\n{quoted(p.account[:24])} · {quoted(self.action(p))}"
+            )
         lines = [self.label(notice)] if notice else []
         lines.append(self.label("uncertain" if request.uncertain else "review"))
         if request.uncertain and p.meeting:
@@ -180,12 +192,21 @@ class Menu:
             "conflicts",
             "revision",
         ):
-            value = self.label(p.feature) if key == "feature" else getattr(p, key)
-            if p.feature == "tasks" and p.source in ("google", "local"):
+            value = getattr(p, key)
+            if key == "feature":
+                value = self.label(p.feature)
+            elif key == "action":
+                value = self.action(p)
+            elif key == "destination" and p.feature == "mail" and p.builtin:
+                # Custom destinations are opaque, even when they look like our envelope.
+                lines.extend(
+                    quoted(f"{self.label(label)}: {group}")
+                    for label, group in Recipients.parse(value).fields()
+                )
+                continue
+            elif p.feature == "tasks" and p.source in ("google", "local"):
                 if key == "source":
                     key, value = "task_source", self.label("task_" + p.source)
-                elif key == "action":
-                    value = self.action(p)
                 elif key in ("scheduled", "deadline") and not value:
                     value = self.label("task_no_date")
             if p.meeting:
@@ -197,8 +218,6 @@ class Menu:
                         value = f"{value} [{zone}]"
                 if key == "revision" and p.action == "create":
                     value = "new"  # The organizer proof stays private.
-                elif key == "action":
-                    value = self.action(p)
                 elif key == "source":
                     key = "meeting_source"
                 elif key == "destination":

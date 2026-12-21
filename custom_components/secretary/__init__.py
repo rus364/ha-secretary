@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from . import meetings, tasks
-from .accounts import Connection, remove
+from . import meetings
+from .accounts import Connection, bound, remove, service_entry
 from .planner import DOMAIN
-from .settings import Settings
+from .settings import Account, Settings
+from .tasks import setup_provider as setup_tasks
 
 _TODO = f"{DOMAIN}.todo"
 TODO_STOP = f"{DOMAIN}.todo_stop"
@@ -28,16 +29,36 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     return True
 
 
-def setup_service(hass, service):
+def _providers(hass: HomeAssistant, service: ConfigEntry):
+    """Include only provider runtimes owned by this service."""
     for entry in hass.config_entries.async_entries(DOMAIN):
-        if (
-            entry.data.get("service_id") == service.entry_id
-            and isinstance(getattr(entry, "runtime_data", None), Connection)
-            and "operations" in entry.data
-            and entry.state.value in ("loaded", "setup_in_progress")
+        if entry.data.get("service_id") == service.entry_id and isinstance(
+            getattr(entry, "runtime_data", None), Connection
         ):
-            tasks.setup_provider(hass, entry, service=service)
-            meetings.setup_provider(hass, entry, service=service)
+            yield entry
+
+
+def _bind_adapters(hass: HomeAssistant, service: ConfigEntry, entry: ConfigEntry) -> None:
+    """Use the same eligibility checks whichever entry loads first."""
+    runtime = entry.runtime_data
+    runtime.detach_adapters()
+    operations = entry.data.get("operations")
+    if not isinstance(operations, list) or not bound(service, entry):
+        return
+    profile = Account.from_options(service.options["accounts"][entry.data["profile"]])
+    if not profile.connection:
+        return
+    if "mail" in profile.features and "mail_read" in operations:
+        from .mail import setup as setup_mail
+
+        runtime.unregister_mail = setup_mail(hass, entry, profile)
+    if "tasks" in profile.features and profile.read_users:
+        setup_tasks(hass, service, entry, profile)
+    if (
+        "calendars" in profile.features and profile.read_users
+        and profile.calendars and "calendar_read" in operations
+    ):
+        runtime.meetings = meetings.MeetingAdapter(hass, service, entry)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -52,8 +73,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 async_dispatcher_send(hass, CALENDAR_RESET, entry.data["profile"], calendar)
 
         entry.runtime_data.on_calendar_reset = invalidate
-        tasks.setup_provider(hass, entry)
-        meetings.setup_provider(hass, entry)
+        if "operations" in entry.data:
+            entry.async_on_unload(entry.runtime_data.detach_adapters)
+            service = service_entry(hass)
+            if service is not None and service.state.value == "loaded":
+                _bind_adapters(hass, service, entry)
         return True
 
     # A failed rollback must be drained before forwarding another snapshot.
@@ -81,7 +105,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             if entry.options is options:
                 # Include providers loaded during either await. No further awaits
                 # before installing the single service options listener.
-                setup_service(hass, entry)
+                for provider in _providers(hass, entry):
+                    if "operations" in provider.data and provider.state.value in (
+                        "loaded", "setup_in_progress"
+                    ):
+                        _bind_adapters(hass, entry, provider)
                 break
         except BaseException:
             try:
@@ -146,13 +174,9 @@ async def _async_stop_service(hass: HomeAssistant, entry: ConfigEntry) -> None:
     from .telegram import async_stop
 
     await async_stop(hass)
-    for child in hass.config_entries.async_entries(DOMAIN):
-        if child.data.get("service_id") == entry.entry_id and isinstance(
-            getattr(child, "runtime_data", None), Connection
-        ):
-            child.runtime_data.detach_tasks()
-            child.runtime_data.detach_meetings()
-            child.runtime_data.reset_calendars()
+    for child in _providers(hass, entry):
+        child.runtime_data.detach_adapters()
+        child.runtime_data.reset_calendars()
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
@@ -160,8 +184,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     runtime = getattr(entry, "runtime_data", None)
     if isinstance(runtime, Connection):
         async with runtime.task_lock, runtime.meeting_lock, runtime.lock:
-            runtime.detach_tasks()
-            runtime.detach_meetings()
+            runtime.detach_adapters()
             runtime.reset_calendars()
     elif isinstance(runtime, Settings):
         if not await _async_unload_platforms(hass, entry):

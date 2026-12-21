@@ -17,7 +17,7 @@ from custom_components.secretary import (
     async_unload_entry,
     calendars,
 )
-from custom_components.secretary.calendar_api import GOOGLE, YANDEX, CalendarRef
+from custom_components.secretary.calendar_api import GOOGLE, YANDEX, CalendarRef, Occurrence
 from custom_components.secretary.calendars import (
     CalendarInfo,
     VerifiedPerson,
@@ -326,11 +326,80 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
             {"items": [later]},
         ])
         result = await self.agenda(GREEN)
-        self.assertEqual([e["instance"] for e in result.events], [at(10), at(14)])
+        self.assertEqual(
+            [e["instance"] for e in result.events], [moved["recurrence_id"], later["recurrence_id"]]
+        )
         self.assertEqual([e["id"] for e in result.events], ["19", "19"])
         self.assertEqual(result.events[0]["start"].isoformat(), at(11))
         refreshed = await self.agenda(GREEN, refresh=True)
-        self.assertEqual([e["instance"] for e in refreshed.events], [at(14)])
+        self.assertEqual([e["instance"] for e in refreshed.events], [later["recurrence_id"]])
+
+    async def test_floating_original_cannot_prove_a_google_instant(self):
+        original = "2026-03-03T13:00:00"
+        self.responses.extend([
+            {"accessRole": "reader", "items": [
+                event(recurringEventId="series", originalStartTime={"dateTime": at(10)}),
+            ]},
+            {"items": [yevent(recurrence_id=original)]},
+        ])
+        result = await self.agenda(BLUE, GREEN)
+        self.assertEqual(result.status, "ok")
+        self.assertEqual([e["instance"] for e in result.events], [at(10), original])
+
+        # An explicit offset belongs to the original, even after moving to Moscow.
+        self.responses.extend([
+            {"accessRole": "reader", "items": [
+                event(recurringEventId="series", originalStartTime={"dateTime": at(10)}),
+            ]},
+            {"items": [yevent(recurrence_id="2026-03-03T14:00:00+04:00")]},
+        ])
+        result = await self.agenda(BLUE, GREEN, refresh=True)
+        self.assertEqual(result.status, "ok")
+        merged, = result.events
+        self.assertEqual(merged["instance"], at(10))
+        self.assertEqual(len(merged["sources"]), 2)
+
+    async def test_yandex_conflicting_zones_for_one_occurrence_are_partial(self):
+        original = "2026-03-03T13:00:00"
+        first = yevent(recurrence_id=original)
+        for hour in (11, 14):  # Same instant or same wall time in a different zone.
+            other = yevent(
+                recurrence_id=original,
+                start={**ytime(hour), "time_zone": "UTC"},
+                end={**ytime(hour + 1), "time_zone": "UTC"},
+            )
+            for read in (lambda: self.agenda(GREEN, refresh=True), lambda: self.slots(GREEN)):
+                self.responses.extend([
+                    {"items": [first], "iteration_key": "more"}, {"items": [other]},
+                ])
+                result = await read()
+                self.assertEqual((result.status, result.events, result.slots), ("partial", (), ()))
+
+    async def test_yandex_replacement_requires_raw_id_and_old_bounds_on_all_pages(self):
+        original = "2027-03-14T02:30:00"
+        a, b = START.replace(hour=11), START.replace(hour=12)
+        replacing = Occurrence(GREEN, "19", original, a, b)
+        person = VerifiedPerson(self.user.id, GREEN, PERSON)
+        selected = yevent(recurrence_id=original)
+        for extra, free in (
+            (selected, True),
+            (dict(selected, recurrence_id=original + "Z"), False),
+            (dict(selected, recurrence_id=original + "+04:00"), False),
+            (dict(selected, event_id="20"), False),
+        ):
+            self.responses.extend([
+                {"items": [selected]}, {"items": [selected], "iteration_key": "more"},
+                {"items": [extra]},
+            ])
+            result = await async_common_slots(
+                self.hass, self.user.id, [GREEN], [person], a, b, 60, replacing=replacing
+            )
+            self.assertEqual((result.status, bool(result.slots)), ("ok", free))
+        self.responses.append({"items": [dict(selected, start=ytime(14, 15))]})
+        result = await async_common_slots(
+            self.hass, self.user.id, [], [person], a, b, 60, replacing=replacing
+        )
+        self.assertEqual((result.status, result.slots), ("ok", ()))
 
     async def test_yandex_uncertain_owner_coverage_never_confirms_a_slot(self):
         for item in (
@@ -520,7 +589,7 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
             (GREEN, {"from": early, "to": at(17), "items": []}),
             (GREEN, {"items": [ybusy(start={"date_time": early})]}),
             (GREEN, {"items": [ybusy(recurrence_id=early)]}),
-            (GREEN, {"items": [ybusy(recurrence_id="2026-03-03T15:00:00+04:00")]}),
+            (GREEN, {"items": [ybusy(recurrence_id="2026-03-03T15:00:00+24:00")]}),
             (GREEN, {"items": [ybusy(end={
                 "date_time": "2026-03-03T15:45:00+02:00", "time_zone": "Europe/Moscow",
             })]}),

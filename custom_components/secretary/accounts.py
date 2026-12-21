@@ -103,22 +103,22 @@ class Connection:
         self._card_failed = False
         self._invalid = False
         self.meetings = None
-        self.meeting_hook = False
         self.meeting_lock = asyncio.Lock()
         self.tasks = None
-        self.task_hook = False
+        self.unregister_mail = None
         self.task_lock = asyncio.Lock()
 
-    def detach_meetings(self):
-        if self.meetings is not None:
-            self.meetings.unregister()
-            self.meetings = None
-
-    def detach_tasks(self):
-        """Release only the registration owned by this connection."""
+    def detach_adapters(self) -> None:
+        """Release only registrations owned by this provider runtime."""
+        if self.unregister_mail:
+            self.unregister_mail()
+            self.unregister_mail = None
         if self.tasks is not None:
             self.tasks.unregister()
             self.tasks = None
+        if self.meetings is not None:
+            self.meetings.unregister()
+            self.meetings = None
 
     def invalidate_calendar(self, calendar):
         """Discard every range and published projection for one calendar."""
@@ -309,7 +309,10 @@ async def _authorize(
         not current()
         or entry.data is not verified
         or runtime.status not in ("ready", "partial")
-        or (not local and (operation not in allowed or operation not in runtime.granted))
+        or (not local and (
+            operation not in allowed or operation not in runtime.granted
+            or operation not in permissions(verified, email)
+        ))
     ):
         raise Problem("no_access")
     return entry, email
@@ -357,6 +360,7 @@ def calendar_review_guard(hass, name: str, calendar: str, *, create=False):
     if not isinstance(token, Mapping) or not isinstance(token.get("scope"), str):
         raise Problem("no_access")
     scope = token["scope"]
+    operations = list(data["operations"])
     granted = runtime.granted
     organizer = runtime.calendar_organizer
     cache = runtime.calendar_cache
@@ -366,6 +370,7 @@ def calendar_review_guard(hass, name: str, calendar: str, *, create=False):
         return (
             getattr(entry, "runtime_data", None) is runtime and entry.data is data
             and data.get("token") is token and token.get("scope") == scope
+            and data.get("operations") == operations
             and runtime.status in ("ready", "partial") and not runtime._invalid
             and runtime.granted == granted and "calendar_read" in granted
             and (not create or runtime.calendar_organizer == organizer)

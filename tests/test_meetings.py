@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
 from custom_components.secretary import (
-    accounts, calendars, meeting_api, meetings, people, review, telegram,
+    _bind_adapters, accounts, calendars, meeting_api, meetings, people, review, telegram,
 )
 from custom_components.secretary.approvals import Handler, Outcome, Proposal
 from custom_components.secretary.calendar_api import GOOGLE, YANDEX, CalendarRef
@@ -730,6 +730,48 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(params, {"recurrence_id": backend.original})
             self.assertEqual(backend.notifications, [GUEST])
 
+    async def test_yandex_move_keeps_floating_original_in_new_zone_gap(self):
+        backend = self.green
+        backend.existing(recurring=True)
+        original = "2027-03-14T02:30:00"
+        backend.row["recurrence_id"] = backend.original = original
+        before = datetime(2027, 3, 14, 2, 30, tzinfo=UTC)
+        backend.row.update(meeting_api.times(False, before, before + timedelta(hours=1), "UTC"))
+        target = await self.select(backend)
+        start = datetime(2027, 3, 15, 14, tzinfo=UTC)
+        result = await meetings.async_prepare(
+            self.hass, self.writer.id, target, action="reschedule", notification="provider",
+            start=start, minutes=60, time_zone="America/New_York",
+        )
+        self.assertEqual(result.status, "pending")
+        await self.tap("Approve")
+        self.assertEqual(self.book.data["history"][0]["status"], "applied")
+        (method, _, params, body, _), = backend.writes
+        self.assertEqual((method, params), ("PATCH", {"recurrence_id": original}))
+        self.assertEqual(body["start"], {
+            "date_time": "2027-03-15T10:00:00", "time_zone": "America/New_York",
+        })
+        self.assertEqual(backend.notifications, [GUEST])
+        agenda = await calendars.async_agenda(
+            self.hass, self.writer.id, [backend.ref], start, start + timedelta(hours=1),
+            refresh=True,
+        )
+        self.assertEqual(agenda.status, "ok")
+        source, = agenda.events[0]["sources"]
+        self.assertEqual((source["instance"], source["recurrence_id"]), (original, original))
+        self.assertEqual((await self.select(backend)).event.original, original)
+
+    async def test_yandex_original_fold_and_explicit_offset_round_trip(self):
+        backend = self.green
+        for original in ("2026-11-01T01:15:00", "2026-11-01T01:15:00+03:00"):
+            backend.cross_zone(recurring=True)
+            backend.row["recurrence_id"] = backend.original = original
+            await self.prepare(backend, "cancel")
+            await self.tap("Approve")
+            self.assertEqual(self.book.data["history"][0]["status"], "applied")
+            self.assertEqual(backend.writes[-1][2], {"recurrence_id": original})
+        self.assertEqual(len(backend.writes), 2)
+
     async def test_independent_folds_require_exact_rsvp_readback_after_restart(self):
         self.blue.use_primary_calendar()
         for backend in (self.blue, self.green):
@@ -781,7 +823,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
             if backend.google:
                 backend.row["originalStartTime"][field] = "2026-01-15T10:00:00-04:00"
             else:
-                backend.row["recurrence_id"] = backend.original = "2026-11-01T01:15:00"
+                backend.row["recurrence_id"] = backend.original = "2026-11-01T01:15:00-04:60"
             with self.assertRaises(Problem):
                 await self.select(backend)
             reviews = telegram.get_reviews(self.hass)
@@ -790,7 +832,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
                 result = await self.prepare(backend, "cancel")
 
                 def change_before_dispatch():
-                    if not reviews.executing:
+                    if not reviews._dispatch or reviews._dispatch.key is None:
                         return
                     if change == "zone":
                         backend.row["end"][zone] = "America/Winnipeg"
@@ -819,6 +861,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         entry.runtime_data._verify.side_effect = interrupt
         await self.tap("Approve")
         saved = self.book.data["pending"][0]["proposal"]
+        self.assertTrue(saved.pop("builtin"))
         del saved["meeting"]["previous_zones"]
         receipt = self.receipts[entry.entry_id].data[result.request_id]
         self.assertEqual(receipt[0], digest(json.dumps(saved, sort_keys=True)))
@@ -826,6 +869,34 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         await self.click(VIEW + result.request_id)
         await self.tap("Check result")
         self.assertEqual(self.book.data["history"][0]["status"], "applied")
+        self.assertEqual(len(self.green.writes), 1)
+
+    async def test_pre_marker_cancellation_receipt_and_status_survive_restart(self):
+        self.green.existing(recurring=True)
+        result = await self.prepare(self.green, "cancel")
+        entry = self.providers["green"]
+
+        def interrupt(*args):
+            if self.green.writes:
+                raise TimeoutError
+            return HOST
+
+        entry.runtime_data._verify.side_effect = interrupt
+        await self.tap("Approve")
+        pending, = self.book.data["pending"]
+        self.assertTrue(pending["uncertain"])
+        saved = pending["proposal"]
+        self.assertTrue(saved.pop("builtin"))
+        del saved["meeting"]["previous_zones"]
+        receipt = self.receipts[entry.entry_id].data[result.request_id]
+        self.assertEqual(receipt, [digest(json.dumps(saved, sort_keys=True)), self.green.key])
+        await self.restart()
+        status_args = self.hass, self.writer.id, self.green.ref, result.request_id
+        self.assertEqual(await meetings.async_status(*status_args), "uncertain")
+        await self.click(VIEW + result.request_id)
+        await self.tap("Check result")
+        await self.restart()
+        self.assertEqual(await meetings.async_status(*status_args), "applied")
         self.assertEqual(len(self.green.writes), 1)
 
     async def test_one_instance_then_cancel(self):
@@ -1060,7 +1131,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         reviews = telegram.get_reviews(self.hass)
 
         def lose_primary_after_reserved_read():
-            if reviews.executing:
+            if reviews._dispatch and reviews._dispatch.key:
                 self.blue.primary = False
 
         self.blue.on_read = lose_primary_after_reserved_read
@@ -1175,7 +1246,9 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(self.sent), count)
             user.is_active = True
 
-        self.green.on_read = lambda: meetings.setup_provider(self.hass, self.providers["green"])
+        self.green.on_read = lambda: _bind_adapters(
+            self.hass, self.service, self.providers["green"]
+        )
         await self.click(VIEW + result.request_id)
         self.assertEqual(len(self.sent), count)
         expires = self.book.data["pending"][0]["expires"]
@@ -1229,6 +1302,56 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         await self.tap("Approve")
         self.assertEqual(self.blue.notifications, [GUEST])
 
+    async def test_meeting_guard_rejects_refresh_reentry_and_foreign_dispatch(self):
+        adapter = self.providers["blue"].runtime_data.meetings
+        reviews = telegram.get_reviews(self.hass)
+        check = adapter._check
+        attempts = []
+
+        async def try_reentry(p):
+            key = reviews._dispatch.key
+            attempts.append(key)
+            if key is None:
+                for invalid in (None, "", 1, "unreserved"):
+                    with self.assertRaisesRegex(Problem, "no_access"):
+                        await adapter.execute(invalid, p)
+            else:
+                with self.assertRaisesRegex(Problem, "no_access"):
+                    await adapter.execute(key, replace(p))
+                with self.assertRaisesRegex(Problem, "no_access"):
+                    await asyncio.create_task(adapter.execute(key, p))
+                with self.assertRaisesRegex(Problem, "no_access"):
+                    await adapter.execute(key, p)
+            return await check(p)
+
+        with patch.object(adapter, "_check", side_effect=try_reentry):
+            result = await self.prepare(self.blue)
+            self.assertFalse(self.blue.writes)
+            await self.tap("Approve")
+        self.assertEqual(attempts, [None, None, result.request_id])
+        self.assertEqual(len(self.blue.writes), 1)
+        self.assertFalse(self.book.data["pending"])
+
+    async def test_final_meeting_check_requires_both_live_users(self):
+        self.blue.existing()
+        for user in (self.writer, self.owner):
+            result = await self.prepare(self.blue, "cancel")
+            reviews = telegram.get_reviews(self.hass)
+
+            def revoke_at_final_check():
+                if reviews._dispatch and reviews._dispatch.key:
+                    self.users.pop(user.id, None)
+                return list(self.users.values())
+
+            with patch.object(self.hass.auth, "async_get_users", side_effect=revoke_at_final_check):
+                await self.tap("Approve")
+            self.assertNotIn(user.id, self.users)
+            self.assertFalse(self.blue.writes)
+            self.assertFalse(self.book.data["pending"][0]["uncertain"])
+            self.users[user.id] = user
+            await self.click(VIEW + result.request_id)
+            await self.tap("Reject")
+
     def assert_redacted(self):
         self.assertIn("Unavailable", self.sent[-1]["message"])
         for detail in ("Design", "Room", HOST, GUEST, "Lee", "Leslie Reed", START.isoformat()):
@@ -1251,7 +1374,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
 
         def change_slot(method, url, *args):
             if url == GOOGLE + "/freeBusy":
-                self.blue.busy = reviews.executing is not None
+                self.blue.busy = bool(reviews._dispatch and reviews._dispatch.key)
                 checks.append(self.blue.busy)
             return respond(method, url, *args)
 
@@ -1276,7 +1399,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
             reviews = telegram.get_reviews(self.hass)
 
             def change_revision():
-                if reviews.executing:
+                if reviews._dispatch and reviews._dispatch.key:
                     self.blue.row["etag"] = f'"{status}"'
 
             self.blue.on_read = change_revision
@@ -1322,12 +1445,12 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
             self.custom_calendar(profiles["blue"], custom)
         proposal = reviews._book.pending[result.request_id].proposal
         with self.assertRaisesRegex(Problem, "unavailable"):
-            await reviews.propose(self.writer.id, replace(proposal, meeting=None))
+            await reviews.propose(self.writer.id, replace(proposal, meeting=None, builtin=False))
         await self.click(*stale)
         await self.click(VIEW + result.request_id)
         stale = self.decision("Approve")
         replaced = entry.runtime_data.meetings.unregister
-        meetings.setup_provider(self.hass, entry)
+        _bind_adapters(self.hass, self.service, entry)
         replaced()
         release()
         await self.click(*stale)
@@ -1355,7 +1478,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(Problem, "unavailable"):
             await reviews.propose(self.writer.id, meeting)
         custom.refresh.assert_not_awaited()
-        generic = replace(meeting, meeting=None)
+        generic = replace(meeting, meeting=None, builtin=False)
         pending = await reviews.propose(self.writer.id, replace(generic, title="Custom draft"))
         approve = self.decision("Approve")
         key = await reviews.propose(self.writer.id, generic)
@@ -1390,7 +1513,9 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         self.blue.failure = "lost"
         await self.tap("Approve")
         check = self.decision("Check result")
-        generic = replace(Proposal.load(self.book.data["pending"][0]["proposal"]), meeting=None)
+        generic = replace(
+            Proposal.load(self.book.data["pending"][0]["proposal"]), meeting=None, builtin=False
+        )
         entry = self.providers["blue"]
         await self.stop(entry)
         custom = Handler(AsyncMock(), AsyncMock(), AsyncMock(return_value=Outcome.APPLIED))
@@ -1401,6 +1526,8 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         await self.click(PREFIX + "pending")
         self.assertNotIn(result.request_id, str(self.sent[first:]))
         await self.stop(self.service)
+        # A detached pre-marker meeting must also stay with its original adapter.
+        self.assertTrue(self.book.data["pending"][0]["proposal"].pop("builtin"))
         self.service.options["telegram"]["nonce"] = uuid4().hex
         await self.start(self.service)
         with self.assertRaisesRegex(Problem, "unavailable"):
@@ -1482,8 +1609,8 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         e = self.providers["blue"]
 
         def swap():
-            if reviews.executing:
-                meetings.setup_provider(self.hass, e)
+            if reviews._dispatch and reviews._dispatch.key:
+                _bind_adapters(self.hass, self.service, e)
                 self.blue.on_read = None
 
         self.blue.on_read = swap
@@ -1934,6 +2061,30 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.blue.writes), 1)
         self.assertEqual(self.blue.notifications, [GUEST])
 
+    async def test_read_grant_lost_during_final_user_check_keeps_acknowledgement(self):
+        entry = self.providers["blue"]
+        result = await self.prepare(self.blue)
+        reviews = telegram.get_reviews(self.hass)
+        token = entry.data["token"]
+        scope = token["scope"]
+
+        def revoke_after_readback():
+            if self.blue.writes and reviews._dispatch is None:
+                token["scope"] = " ".join(scopes("google", ["calendar_list"]))
+            return list(self.users.values())
+
+        with patch.object(self.hass.auth, "async_get_users", side_effect=revoke_after_readback):
+            await self.tap("Approve")
+        self.assertNotEqual(token["scope"], scope)
+        self.assertTrue(self.book.data["pending"][0]["uncertain"])
+        self.assertIn(result.request_id, self.receipts[entry.entry_id].data)
+        self.assertFalse(self.book.data["history"])
+        token["scope"] = scope
+        await self.click(VIEW + result.request_id)
+        await self.tap("Check result")
+        self.assertEqual(self.book.data["history"][0]["status"], "applied")
+        self.assertEqual(len(self.blue.writes), 1)
+
     async def test_uncertain_check_cannot_bypass_confirmed_loss_of_read_scope(self):
         entry = self.providers["blue"]
         result = await self.prepare(self.blue)
@@ -2162,7 +2313,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
 
         def replace_handler():
             self.blue.on_read = None
-            meetings.setup_provider(self.hass, self.providers["blue"])
+            _bind_adapters(self.hass, self.service, self.providers["blue"])
 
         self.blue.on_read = replace_handler
         with self.assertRaisesRegex(Problem, "uncertain"):

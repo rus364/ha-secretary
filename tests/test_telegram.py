@@ -22,6 +22,7 @@ from custom_components.secretary.approvals import (
     MAX_HISTORY,
     SECTIONS,
     Handler,
+    Meeting,
     Outcome,
     Proposal,
 )
@@ -823,6 +824,42 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.execute.assert_not_awaited()
         handler.execute.assert_awaited_once()
 
+    async def test_custom_calendar_create_is_never_labeled_as_an_invitation(self):
+        for language, reject, meeting in (
+            ("en", "Reject", "Create meeting and invite"),
+            ("ru", "Отклонить", "Создать встречу и пригласить"),
+        ):
+            await self.reload(language=language)
+            key = await self.propose(replace(self.proposal, action="create"))
+            saved = self.store.data["pending"][0]["proposal"]
+            self.assertIs(saved.pop("builtin"), False)
+            self.assertIsNone(saved.pop("meeting"))
+            await self.reload()
+            for value in (PREFIX + "pending", VIEW + key):
+                await self.emit(self.callback(value))
+                self.assertIn('<code>"create"</code>', self.text)
+                self.assertNotIn(meeting, self.text)
+            await self.tap(reject)
+            await self.emit(self.callback(PREFIX + "recent"))
+            self.assertIn('<code>"create"</code>', self.text)
+            self.assertNotIn(meeting, self.text)
+        self.execute.assert_not_awaited()
+
+    async def test_reused_handler_needs_new_approval_and_keeps_callback_identity(self):
+        key = await self.propose()
+        old = self.callback(self.buttons()["Approve"])
+        release = self.unregister["calendars"]
+        release()
+        self.register(self.profile, self.handler)
+        release()
+        self.assertTrue(self.reviews.serving("blue", "calendars", self.handler))
+        self.assertFalse(self.reviews.serving("blue", "calendars", replace(self.handler)))
+        await self.emit(old)
+        self.execute.assert_not_awaited()
+        await self.open_request(key)
+        await self.tap("Approve")
+        self.execute.assert_awaited_once_with(key, self.proposal)
+
     async def test_reusing_handler_cannot_reuse_registration_or_edit_code(self):
         key = await self.propose()
         await self.tap("Edit content")
@@ -836,7 +873,12 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.execute.assert_awaited_once_with(key, self.proposal)
 
     async def test_mixed_proposal_fields_denied_at_intake_and_refresh(self):
+        meeting = Meeting(scope="single", original="", notification="all", organizer="team")
         for proposal in (
+            replace(self.proposal, builtin=True),
+            replace(self.proposal, meeting=meeting),
+            replace(self.task_proposal(), meeting=meeting),
+            replace(self.task_proposal(), feature="mail", meeting=meeting),
             replace(self.proposal, list_title="Inbox"),
             replace(self.proposal, scheduled="2026-06-09"),
             replace(self.proposal, feature="tasks"),
@@ -852,6 +894,27 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.refresh.side_effect = lambda p: replace(p, deadline="2026-06-09")
         await self.tap("Approve")
         self.execute.assert_not_awaited()
+
+    async def test_mixed_stored_attempt_stays_private_and_blocks_retries(self):
+        self.execute.side_effect = TimeoutError
+        key = await self.propose()
+        await self.tap("Approve")
+        self.store.data["pending"][0]["proposal"]["list_title"] = "Private task list"
+        await self.reload()
+        await self.emit(self.callback(PREFIX + "pending"))
+        self.assertNotIn(VIEW + key, self.buttons().values())
+        before = self.mid
+        await self.emit(self.callback(VIEW + key))
+        self.assertEqual(self.mid, before)
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await self.propose()
+        await self.reload(telegram=self.selection(self.first))
+        self.chat = self.other
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await self.propose(replace(self.proposal, attendees=self.proposal.attendees[::-1]))
+        self.assertIn(key, self.store.data["unresolved"])
+        self.check.assert_not_awaited()
+        self.execute.assert_awaited_once()
 
     async def test_refresh_cannot_switch_the_bound_connection(self):
         await self.propose()
@@ -1080,6 +1143,25 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(RuntimeError, "not persisted"):
             await self.tap("Approve")
         self.assertFalse(self.writes)
+
+    async def test_failed_release_keeps_the_durable_reservation(self):
+        async def stop_before_submission(key, proposal):
+            self.store.drop = True
+            return Outcome.NOT_SUBMITTED
+
+        self.execute.side_effect = stop_before_submission
+        key = await self.propose()
+        old = self.callback(self.buttons()["Approve"])
+        with self.assertRaisesRegex(RuntimeError, "not persisted"):
+            await self.emit(old)
+        self.assertTrue(self.store.data["pending"][0]["uncertain"])
+        self.store.drop = False
+        await self.reload()
+        await self.emit(old)
+        await self.open_request(key)
+        self.assertIn("Check result", self.buttons())
+        self.assertNotIn("Approve", self.buttons())
+        self.execute.assert_awaited_once()
 
     async def test_interrupted_execution_recovers_only_a_result_check(self):
         key = await self.propose()
@@ -1548,6 +1630,20 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Check result", self.buttons())
         self.assertFalse(self.store.data["pending"][0]["uncertain"])
 
+    async def test_execution_and_reconciliation_absence_are_not_interchangeable(self):
+        self.execute.side_effect = [Outcome.NOT_APPLIED]
+        await self.propose()
+        await self.tap("Approve")
+        self.assertIn("Check result", self.buttons())
+        self.check.return_value = Outcome.NOT_SUBMITTED
+        await self.tap("Check result")
+        self.assertTrue(self.store.data["pending"][0]["uncertain"])
+        self.assertNotIn("Approve", self.buttons())
+        self.check.return_value = Outcome.NOT_APPLIED
+        await self.tap("Check result")
+        self.assertFalse(self.store.data["pending"][0]["uncertain"])
+        self.execute.assert_awaited_once()
+
     async def test_only_confirmed_absence_allows_a_new_manual_attempt(self):
         self.execute.side_effect = [Outcome.UNKNOWN, Outcome.APPLIED]
         key = await self.propose()
@@ -1626,6 +1722,20 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.mid, before)
         self.execute.assert_not_awaited()
 
+    async def test_navigation_cannot_follow_a_reinstalled_handler(self):
+        profile = {**self.profile, "calendars": ["team", "other"]}
+        await self.reload(accounts={"blue": profile})
+        await self.emit(self.event("telegram_command", command=COMMAND))
+        await self.tap("Agenda")
+        stale = self.callback(self.buttons()["Next"])
+        self.unregister["calendars"]()
+        self.register(profile, self.handler)
+        await self.emit(stale)
+        self.browse.assert_awaited_once_with("agenda", "team")
+        await self.emit(self.callback(PREFIX + "agenda"))
+        await self.tap("Next")
+        self.browse.assert_awaited_with("agenda", "other")
+
     async def test_mixed_accounts_and_one_oversized_summary_leave_navigation(self):
         green = {
             **self.profile,
@@ -1696,6 +1806,123 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Задачи", self.buttons())
         self.assertNotIn("Расписание", self.buttons())
         self.assertIn("Почта", self.buttons())
+
+    def task_proposal(self):
+        return replace(
+            self.proposal, feature="tasks", action="create", source="mock",
+            destination="list", title="Private title", content="Private notes",
+            attendees=(), start="", end="", time_zone="", conflicts=(),
+        )
+
+    async def test_unmarked_custom_tasks_keep_common_actions_and_exact_edits(self):
+        for action in ("create", "edit", "complete"):
+            custom = replace(self.task_proposal(), action=action)
+            key = await self.propose(custom)
+            stale = self.callback(self.buttons()["Approve"])
+            self.assertIs(self.store.data["pending"][0]["proposal"].pop("builtin"), False)
+            await self.reload()
+            await self.emit(stale)
+            await self.open_request(key)
+            self.assertIn(custom.title, self.text)
+            await self.tap("Edit content")
+            code = re.search(r"<code>(sec-[^<]+)</code>", self.text)[1]
+            content = "First\r\nSecond"
+            await self.emit(self.event("telegram_text", text=code + " " + content))
+            self.assertIn(r"First\r\nSecond", self.text)
+            self.assertIs(self.store.data["pending"][0]["proposal"]["builtin"], False)
+            await self.tap("Approve")
+            self.execute.assert_awaited_with(key, replace(custom, content=content))
+        self.assertEqual(self.execute.await_count, 3)
+
+    async def test_unmarked_custom_task_receipt_stays_with_the_custom_handler(self):
+        custom = self.task_proposal()
+        self.execute.side_effect = TimeoutError
+        key = await self.propose(custom)
+        await self.tap("Approve")
+        row, = self.store.data["pending"]
+        row["proposal"].pop("builtin")
+        await self.reload()
+        self.check.return_value = Outcome.APPLIED
+        await self.open_request(key)
+        await self.tap("Check result")
+        self.check.assert_awaited_once_with(key, custom)
+        self.execute.assert_awaited_once_with(key, custom)
+        self.assertFalse(self.store.data["pending"])
+
+    async def test_legacy_task_shape_never_proves_ownership_to_custom_handler(self):
+        lookalike = replace(
+            self.task_proposal(), source="google", revision="new", list_title="Private list"
+        )
+        key = await self.propose(lookalike)
+        old = self.callback(self.buttons()["Approve"])
+        await self.tap("Edit content")
+        code = re.search(r"<code>(sec-[^<]+)</code>", self.text)[1]
+        row, = self.store.data["pending"]
+        self.assertIs(row["proposal"].pop("builtin"), False)
+        for changes in (
+            {"source": "mock"}, {"revision": "v1"}, {"resource": "unexpected"},
+            {"conflicts": ["custom"]}, {"provider": "yandex"}, {"title": ""},
+            {"action": "edit"}, {"action": "complete"}, {"action": "other"},
+        ):
+            self.assertIs(Proposal.load({**row["proposal"], **changes}).builtin, False)
+        for action in ("edit", "complete"):
+            self.assertIsNone(Proposal.load({
+                **row["proposal"], "action": action, "resource": "item", "revision": "v1",
+            }).builtin)
+
+        self.refresh.reset_mock()
+        await self.reload()
+        await self.emit(old)
+        await self.emit(self.event("telegram_text", text=code + " changed"))
+        await self.open_request(key)
+        self.assertNotIn("Private", self.text)
+        self.assertNotIn("Approve", self.buttons())
+        self.assertNotIn("Edit content", self.buttons())
+        stale = self.callback(self.buttons()["Reject"])
+        await self.tap("Decide later")
+        await self.emit(stale)
+        # Saving unrelated work must not turn unknown ownership into a boolean.
+        await self.propose()
+        self.assertIsNone(self.store.data["pending"][0]["proposal"]["builtin"])
+        self.refresh.assert_awaited_once_with(self.proposal)
+        await self.reload()
+        await self.open_request(key)
+        stale = self.callback(self.buttons()["Reject"])
+        self.unregister["tasks"]()
+        self.register(self.profile, self.handler, feature="tasks")
+        await self.emit(stale)
+        await self.open_request(key)
+        await self.tap("Reject")
+        self.assertEqual(self.store.data["history"][0]["status"], "rejected")
+        self.execute.assert_not_awaited()
+        self.check.assert_not_awaited()
+
+    async def test_unmarked_task_attempt_blocks_custom_retry_after_detachment(self):
+        custom = replace(self.task_proposal(), source="google", revision="new")
+        key = await self.propose(custom)
+        self.execute.side_effect = TimeoutError
+        await self.tap("Approve")
+        row, = self.store.data["pending"]
+        row["proposal"].pop("builtin")
+        self.refresh.reset_mock()
+        self.check.return_value = Outcome.APPLIED
+        await self.reload()
+        await self.open_request(key)
+        self.assertNotIn("Private", self.text)
+        self.assertNotIn("Reject", self.buttons())
+        await self.tap("Check result")
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await self.propose(custom)
+        profile = {**self.profile, "binding": uuid4().hex}
+        await self.reload(accounts={"blue": profile})
+        self.register(profile, self.handler, feature="tasks")
+        await self.reload()
+        self.assertIsNone(self.store.data["unresolved"][key]["builtin"])
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await self.propose(replace(custom, binding=profile["binding"]))
+        self.check.assert_not_awaited()
+        self.refresh.assert_not_awaited()
+        self.execute.assert_awaited_once_with(key, custom)
 
     async def test_mail_and_task_routes_receive_only_reviewed_payload(self):
         for feature, destination in (

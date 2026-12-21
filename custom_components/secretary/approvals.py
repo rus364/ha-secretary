@@ -10,6 +10,15 @@ import re
 from typing import Any
 from uuid import uuid4
 
+from . import task_data
+from .mail_model import (
+    MAIL_REPLY,
+    MAIL_SEND,
+    draft_targets,
+    envelope_match,
+    normalize_newlines,
+)
+from .meeting_api import ACTIONS as MEETING_ACTIONS
 from .planner import Problem, address
 from .providers import digest
 from .settings import PROVIDERS, Settings, _identifier
@@ -17,6 +26,11 @@ from .settings import PROVIDERS, Settings, _identifier
 MAX_PENDING = 20
 MAX_HISTORY = 20
 LIFETIME = 24 * 60 * 60
+BUILTIN_ACTIONS = {
+    "calendars": MEETING_ACTIONS,
+    "mail": (MAIL_SEND, MAIL_REPLY),
+    "tasks": ("create", "edit", "complete"),
+}
 SECTIONS = {
     "agenda": "calendars",
     "invitations": "calendars",
@@ -102,6 +116,7 @@ class Proposal(ProfileScope):
     scheduled: str = ""
     deadline: str = ""
     meeting: Meeting | None = None
+    builtin: bool | None = False  # None only for legacy tasks with unknown ownership.
 
     def __post_init__(self) -> None:
         required = (
@@ -112,7 +127,11 @@ class Proposal(ProfileScope):
             self.revision,
         )
         if (
-            self.provider not in PROVIDERS
+            (
+                type(self.builtin) is not bool
+                and not (self.feature == "tasks" and self.builtin is None)
+            )
+            or self.provider not in PROVIDERS
             or self.feature not in SECTIONS.values()
             or any(not isinstance(s, str) or not s.strip() for s in required)
             or any(
@@ -155,7 +174,125 @@ class Proposal(ProfileScope):
             details["proofs"] = tuple(tuple(row) for row in details["proofs"])
             details["previous_zones"] = tuple(details.get("previous_zones", ()))
             values["meeting"] = Meeting(**details)
-        return cls(**values)
+            if values["feature"] == "calendars":
+                values.setdefault("builtin", True)
+        proposal = cls(**values)
+        # Pre-marker mail was always custom. Task shape can rule out the old
+        # built-in, but a custom handler could produce any matching snapshot.
+        if "builtin" not in values and proposal._possible_builtin_task():
+            return replace(proposal, builtin=None)
+        return proposal
+
+    def _possible_builtin_task(self) -> bool:
+        if (
+            self.feature != "tasks" or self.action not in BUILTIN_ACTIONS["tasks"]
+            or self.conflicts or not self.fields_match_feature()
+        ):
+            return False
+        if self.source == "local":
+            if self.binding and self.destination != task_data.local_list_id(self.binding):
+                return False
+        elif self.source != "google" or self.provider != "google":
+            return False
+        try:
+            task_data.validate_fields(self.title, self.content, self.scheduled, self.deadline)
+            task_data.identifier(self.destination)
+            if self.action == "create":
+                return not self.resource and self.revision == "new"
+            task_data.identifier(self.resource)
+            task_data.etag(self.revision)
+        except Problem:
+            return False
+        return True
+
+    def _foreign_fields(self):
+        if self.feature != "calendars":
+            yield from ("attendees", "start", "end", "time_zone", "meeting")
+        if self.feature != "tasks":
+            yield from ("list_title", "scheduled", "deadline")
+
+    def fields_match_feature(self) -> bool:
+        """Keep legacy snapshots loadable without authorizing mixed fields."""
+        if self.meeting is not None and type(self.meeting) is not Meeting:
+            return False
+        return not any(getattr(self, name) for name in self._foreign_fields())
+
+    def dispatchable(self) -> bool:
+        """Validate the stored fields for the adapter that owns the proposal."""
+        return self.builtin is not None and self._valid_snapshot()
+
+    def _valid_snapshot(self) -> bool:
+        if not self.fields_match_feature():
+            return False
+        if self.feature == "calendars":
+            return self.builtin == (self.meeting is not None) and (
+                not self.builtin or self.action in MEETING_ACTIONS
+            )
+        if self.feature == "mail" and self.builtin:
+            try:
+                draft_targets(self)
+            except Problem:
+                return False
+        return True
+
+    def blocks_retry(self, other: Proposal, *, uncertain: bool = True) -> bool:
+        """Block possible duplicates without treating them as interchangeable."""
+        match = self.retry_match(other, uncertain=uncertain)
+        if (
+            match is None and not uncertain and self.feature == "mail"
+            and not self.builtin and not other.builtin
+        ):
+            # Separate custom reviews can coexist. Once one is attempted, its
+            # opaque keys cannot rule out a retry or authorize deleting another.
+            return (
+                self.action == other.action and self.resource == other.resource
+                and envelope_match(self, other, compare_opaque=True) is not False
+            )
+        return match is not False
+
+    def retry_match(self, other: Proposal, *, uncertain: bool) -> bool | None:
+        """Only True proves a retry. None blocks while submission is uncertain."""
+        if self.feature != other.feature:
+            return False
+        changes = {}
+        if uncertain and not self.fields_match_feature():
+            # The incoming proposal has already passed fields_match_feature.
+            changes.update({name: getattr(other, name) for name in self._foreign_fields()})
+        match = True
+        if self.builtin != other.builtin:
+            changes["builtin"] = other.builtin
+            match = None
+        if self.feature == "mail":
+            if normalize_newlines(self.content) != normalize_newlines(other.content):
+                return False
+            envelope = envelope_match(self, other)
+            if envelope is False:
+                return False
+            if envelope is None:
+                match = None
+            changes.update(
+                source=other.source, destination=other.destination, content=other.content
+            )
+            # Only two built-in drafts give action and resource a shared meaning
+            # (new message vs reply to a particular parent). Custom IDs are opaque.
+            if self.action != other.action or self.resource != other.resource:
+                if (
+                    self.builtin and other.builtin
+                    and self.dispatchable() and other.dispatchable()
+                ):
+                    return False
+                match = None
+                changes.update(action=other.action, resource=other.resource)
+            # Built-in reply revisions include the provider locator and References.
+            if self.builtin and other.builtin and self.revision != other.revision:
+                match = None
+        if (
+            not self.identity or not other.identity
+            or not self.dispatchable() or not other.dispatchable()
+        ):
+            match = None
+        candidate = replace(self, **changes) if changes else self
+        return match if candidate._compatible_write(other) else False
 
     def _attendee_key(self) -> set[str]:
         """Compare attendee sets only for calendar retries."""
@@ -168,6 +305,15 @@ class Proposal(ProfileScope):
         return attendees
 
     def same_write(self, other: Proposal) -> bool:
+        """Require identity proof before reusing a review or looking up a receipt."""
+        return (
+            bool(self.identity and other.identity)
+            and self.builtin is not None
+            and (self.feature != "mail" or not self.builtin or self.revision == other.revision)
+            and self._compatible_write(other)
+        )
+
+    def _compatible_write(self, other: Proposal) -> bool:
         """A new local name, connection or revision cannot undo a provider write."""
         # An older attempt with no identity proof must still block a possible retry.
         if self.identity and other.identity and self.identity != other.identity:
@@ -199,39 +345,33 @@ class Proposal(ProfileScope):
             conflicts=other.conflicts,
         ) == other
 
-    def valid_fields(self) -> bool:
-        """Keep legacy records loadable without accepting mixed-feature writes."""
-        if self.meeting is not None and type(self.meeting) is not Meeting:
-            return False
-        if self.feature != "tasks" and (self.list_title or self.scheduled or self.deadline):
-            return False
-        if self.feature != "calendars" and (
-            self.attendees or self.start or self.end or self.time_zone or self.meeting is not None
-        ):
-            return False
-        return True
-
     @property
     def calendar(self) -> str | None:
         return self.destination if self.feature == "calendars" else None
 
     def readable(self, settings: Settings, owner: str) -> bool:
-        return self.matches(settings) and settings.can_read(
-            self.account, owner, self.feature, calendar=self.calendar
+        return (
+            self._valid_snapshot()
+            and self.matches(settings)
+            and settings.can_read(
+                self.account, owner, self.feature, calendar=self.calendar
+            )
         )
 
     def permitted(self, settings: Settings, proposer: str, owner: str) -> bool:
-        if not self.valid_fields():
-            return False
-        if self.meeting:
+        if self.meeting is not None:
             if not self.readable(settings, proposer):
                 return False
             if self.meeting.contact_operations and not all(
                 settings.can_read(self.account, user, "contacts") for user in (owner, proposer)
             ):
                 return False
-        return self.readable(settings, owner) and settings.can_propose(
-            self.account, proposer, self.feature, calendar=self.calendar
+        return (
+            self.builtin is not None
+            and self.readable(settings, owner)
+            and settings.can_propose(
+                self.account, proposer, self.feature, calendar=self.calendar
+            )
         )
 
 
@@ -239,9 +379,9 @@ class Outcome(Enum):
     """Only definitive evidence permits resolving an uncertain attempt."""
 
     APPLIED = "applied"
-    NOT_APPLIED = "not_applied"
+    NOT_APPLIED = "not_applied"  # Reconciliation only
+    NOT_SUBMITTED = "not_submitted"  # Execution stopped before any possible write
     UNKNOWN = "unknown"
-    NOT_DISPATCHED = "not_dispatched"
 
 
 @dataclass(frozen=True)
@@ -252,6 +392,14 @@ class Handler:
     execute: Callable[[str, Proposal], Awaitable[Outcome]]
     reconcile: Callable[[str, Proposal], Awaitable[Outcome]]
     browse: Callable[[str, str | None], Awaitable[str]] | None = None
+
+
+@dataclass(frozen=True, eq=False)
+class Registration:
+    """A new registration invalidates old buttons even for a reused handler."""
+
+    handler: Handler
+    builtin: bool = False
 
 
 @dataclass
@@ -293,7 +441,8 @@ class Book:
         }
         book.meeting_callers = {
             key: value for key, value in data.get("meeting_callers", {}).items()
-            if key in book.unresolved and book.unresolved[key].meeting
+            if key in book.unresolved and book.unresolved[key].feature == "calendars"
+            and book.unresolved[key].meeting
         }
         return book
 
@@ -305,7 +454,7 @@ class Book:
                 continue
             if request.uncertain:
                 self.unresolved[key] = request.proposal
-                if request.proposal.meeting:
+                if request.proposal.feature == "calendars" and request.proposal.meeting:
                     self.meeting_callers[key] = digest(key + request.proposer)
             del self.pending[key]
             changed = True
@@ -340,7 +489,10 @@ class Book:
                 action=p.action,
                 status=status,
                 when=now,
-                meeting_key=digest(request.id + request.proposer) if p.meeting else "",
+                meeting_key=(
+                    digest(request.id + request.proposer)
+                    if p.feature == "calendars" and p.meeting else ""
+                ),
             ),
         )
         del self.history[MAX_HISTORY:]

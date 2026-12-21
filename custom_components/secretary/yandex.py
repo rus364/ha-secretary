@@ -1,13 +1,7 @@
-"""CardDAV app password and mail OAuth. TLS only, fixed service endpoints."""
+"""CardDAV app password. TLS only, fixed service endpoints."""
 
 import asyncio
-import email
-import imaplib
 import re
-import smtplib
-import ssl
-from email.message import EmailMessage
-from email.policy import default
 from urllib.parse import urljoin, urlsplit
 from xml.sax.saxutils import escape
 
@@ -15,7 +9,7 @@ from aiohttp import BasicAuth, ClientTimeout
 from defusedxml.ElementTree import fromstring
 
 from .bounded import read_bytes
-from .planner import Problem, address
+from .planner import Problem
 
 DAV = "https://carddav.yandex.ru/"
 
@@ -155,68 +149,3 @@ async def contacts(session, user, password, query, *, authorize=None):
                 key = safe_path(url, item.findtext("{DAV:}href"))
                 found.append((key, *_card(records[0].text)))
         return found
-
-
-def _xoauth(user, token):
-    return f"user={user}\x01auth=Bearer {token}\x01\x01"
-
-
-def inbox(user, token, query):
-    with imaplib.IMAP4_SSL(
-        "imap.yandex.ru", 993, ssl_context=ssl.create_default_context(), timeout=13
-    ) as box:
-        box.authenticate(
-            "XOAUTH2", lambda challenge: b"" if challenge else _xoauth(user, token).encode()
-        )
-        if box.select("INBOX", readonly=True)[0] != "OK":
-            raise Problem("mail_error")
-        if query:
-            box.literal = query.encode()
-            code, data = box.uid("SEARCH", "CHARSET", "UTF-8", "TEXT")
-        else:
-            code, data = box.uid("SEARCH", None, "UNSEEN")
-        if code != "OK":
-            raise Problem("mail_error")
-        ids = data[0].split()[-10:]
-        if not ids:
-            return []
-        code, raw = box.uid(
-            "FETCH",
-            b",".join(ids),
-            "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE MESSAGE-ID)])",
-        )
-        if code != "OK":
-            raise Problem("mail_error")
-        rows = []
-        for record in raw:
-            if isinstance(record, tuple):
-                msg = email.message_from_bytes(record[1], policy=default)
-                rows.append(
-                    {
-                        "from": str(msg.get("From", ""))[:180],
-                        "title": str(msg.get("Subject", ""))[:240],
-                        "date": str(msg.get("Date", "")),
-                    }
-                )
-        return rows[::-1]
-
-
-def letter(sender, recipients, subject, text):
-    msg = EmailMessage()
-    msg["From"] = address(sender)
-    msg["To"] = ", ".join(address(x) for x in recipients)
-    msg["Subject"] = subject
-    msg.set_content(text)
-    return msg
-
-
-def send(user, token, msg):
-    with smtplib.SMTP_SSL(
-        "smtp.yandex.ru", 465, context=ssl.create_default_context(), timeout=20
-    ) as conn:
-        conn.auth(
-            "XOAUTH2",
-            lambda challenge=None: "" if challenge else _xoauth(user, token),
-        )
-        if conn.send_message(msg):
-            raise Problem("partial_send")

@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict
 from datetime import timedelta
 import logging
 from typing import TYPE_CHECKING
 
-from .approvals import SECTIONS, Book, Handler
+from . import accounts, task_data
+from .approvals import BUILTIN_ACTIONS, SECTIONS, Book, Handler, Proposal, Registration
 from .planner import DOMAIN
 from .review import Reviews
 from .settings import Account, Settings, private_chat_id
@@ -24,12 +26,6 @@ _HANDLERS = f"{DOMAIN}.handlers"
 BOT = "telegram_bot"
 
 
-@dataclass(frozen=True)
-class _Registration:
-    handler: Handler
-    meetings: bool
-
-
 def register_handler(
     hass: HomeAssistant,
     account: str,
@@ -39,30 +35,33 @@ def register_handler(
     profile: Account,
 ) -> Callable[[], None]:
     """Register against the adapter's connection, even before service setup."""
-    return _register(hass, account, feature, handler, profile, meetings=False)
+    return _register(hass, account, feature, profile, Registration(handler))
 
 
-def register_meetings(hass, account, handler, *, profile):
-    """Claim the calendar slot for the built-in meeting adapter."""
-    return _register(hass, account, "calendars", handler, profile, meetings=True)
+def register_builtin(
+    hass: HomeAssistant, account: str, feature: str, handler: Handler, *, profile: Account,
+) -> Callable[[], None]:
+    """Claim only the eligible built-in's exact slot. Never restore a displaced handler."""
+    if feature not in BUILTIN_ACTIONS:
+        raise ValueError("Unsupported built-in approval handler")
+    return _register(hass, account, feature, profile, Registration(handler, builtin=True))
 
 
-def _register(hass, account, feature, handler, profile, *, meetings):
+def _register(hass, account, feature, profile, registration):
     if profile.connection is None:
         raise ValueError("A connected account profile is required")
     handlers = hass.data.setdefault(_HANDLERS, {})
     key = (account, feature, profile.connection)
+    prior = handlers.get(key)
+    handler = registration.handler
     if (
-        (key in handlers and (not meetings or handlers[key].meetings))
+        (prior is not None and (prior.builtin or not registration.builtin))
         or feature not in SECTIONS.values()
         or not all(
             callable(f) for f in (handler.refresh, handler.execute, handler.reconcile)
         )
     ):
         raise ValueError("Duplicate or incomplete approval handler")
-    # Distinguish registrations even if a provider reuses its Handler instance.
-    # Replacing a generic calendar registration retires its capabilities permanently.
-    registration = _Registration(replace(handler), meetings)
     handlers[key] = registration
 
     def unregister() -> None:
@@ -157,18 +156,28 @@ class Telegram:
     def menu(self) -> Menu:
         return Menu(self.settings, self.hass.config.language)
 
-    def handler(
-        self, account: str, feature: str, *, meeting: bool | None = None
-    ) -> Handler | None:
-        """Browsing uses the active slot. Reviews must also match its payload type."""
+    def registration(self, account: str, feature: str) -> Registration | None:
         profile = self.settings.accounts.get(account)
         if profile is None or profile.connection is None:
             return None
         key = (account, feature, profile.connection)
-        registration = self.hass.data.get(_HANDLERS, {}).get(key)
-        if not registration or (meeting is not None and meeting != registration.meetings):
-            return None
-        return registration.handler
+        return self.hass.data.get(_HANDLERS, {}).get(key)
+
+    def handler(self, account: str, feature: str) -> Handler | None:
+        registration = self.registration(account, feature)
+        return registration.handler if registration else None
+
+    async def has_task_receipt(self, key: str, p: Proposal) -> bool:
+        """Check local ownership evidence before exposing an old task to a handler."""
+        try:
+            service, entry = accounts.connection(self.hass, p.account)
+            if service is not self.entry or not p.matches(self.settings):
+                return False
+            async with asyncio.timeout(20), entry.runtime_data.task_lock:
+                data = await task_data.load(self.hass, entry)
+            return task_data.has_receipt(data, key, p)
+        except Exception:
+            return False
 
     async def users(self) -> set[str]:
         users = {

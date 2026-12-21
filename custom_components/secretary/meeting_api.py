@@ -66,8 +66,8 @@ def endpoint(google, calendar, eid="", original="", suffix=""):
         if instant(provider_datetime(original)).isoformat() != original:
             raise Problem("invalid_meeting")
     elif original:
-        if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}", original):
-            raise Problem("invalid_meeting")
+        # Validate the timed ID itself. Its original offset, if supplied, is
+        # independent of the current event boundaries and must round-trip intact.
         provider_datetime(original)
         params["recurrence_id"] = original
     return path + suffix, params

@@ -14,7 +14,8 @@ from .approvals import Handler, Meeting, Outcome, Proposal
 from .calendar_api import CalendarRef, Occurrence
 from .planner import DOMAIN, MAX_WINDOW, Problem, address, instant, local, provider_datetime
 from .providers import EMAIL, digest, organizer_key, permissions
-from .telegram import get_reviews, register_meetings
+from .settings import Account
+from .telegram import get_reviews, register_builtin
 
 
 @dataclass(frozen=True, repr=False)
@@ -151,7 +152,7 @@ def _proposal(
     ):
         raise Problem("invalid_meeting")
     return Proposal(
-        feature="calendars", account=via.account, provider=adapter.profile.provider,
+        feature="calendars", builtin=True, account=via.account, provider=adapter.profile.provider,
         binding=adapter.profile.binding, identity=adapter.profile.identity,
         action=action, source=organizer, destination=via.calendar, resource=resource,
         revision=revision, title=title, content=location, attendees=attendees,
@@ -204,7 +205,7 @@ async def async_prepare(
         info, verified = await adapter.verify_selection(user_id, p)
     if reviews is not get_reviews(hass):
         raise Problem("unavailable")
-    await reviews.check_meeting(user_id, p, adapter.execute)
+    registration = await reviews.check_meeting(user_id, p, adapter.handler)
     async with _deadline():
         before = await adapter.snapshot(user_id, p, info)
         result = await adapter.availability(user_id, p, before, verified)
@@ -216,7 +217,7 @@ async def async_prepare(
     adapter.current()
     if reviews is not get_reviews(hass):
         raise Problem("unavailable")
-    return Preparation("pending", await reviews.propose(user_id, p, execute=adapter.execute))
+    return Preparation("pending", await reviews.propose(user_id, p, expected=registration))
 
 
 async def async_status(hass, user_id: str, via: CalendarRef, request_id: str) -> str:
@@ -251,10 +252,9 @@ class MeetingAdapter:
         self.name = entry.data["profile"]
         self.profile = self.settings.accounts[self.name]
         self.google = self.profile.provider == "google"
-        self.unregister = register_meetings(
-            hass, self.name,
-            Handler(self.refresh, self.execute, self.reconcile, self.browse),
-            profile=self.profile,
+        self.handler = Handler(self.refresh, self.execute, self.reconcile, self.browse)
+        self.unregister = register_builtin(
+            hass, self.name, "calendars", self.handler, profile=self.profile
         )
 
     def _check_profile(self, service):
@@ -271,6 +271,7 @@ class MeetingAdapter:
             service.options is not self.options or service.runtime_data is not self.settings
             or entry is not self.entry or entry.runtime_data is not self.runtime
             or self.runtime.meetings is not self
+            or Account.from_options(service.options["accounts"][self.name]) != self.profile
         ):
             raise Problem("detached")
         self._check_profile(service)
@@ -355,7 +356,7 @@ class MeetingAdapter:
         self.current()
         if (
             p.feature != "calendars" or p.account != self.name or not p.meeting
-            or not p.valid_fields() or not p.matches(self.settings)
+            or not p.builtin or not p.dispatchable() or not p.matches(self.settings)
             or not p.readable(self.settings, user) or p.action not in api.ACTIONS
         ):
             raise Problem("invalid_meeting")
@@ -406,7 +407,8 @@ class MeetingAdapter:
                 # Existing attendees come from the fully read selected event.
                 verified = [calendars.VerifiedPerson(user, via, a) for a in before.attendees]
             replacing = Occurrence(
-                via, before.event_id, before.instance, instant(before.start), instant(before.end)
+                via, before.event_id, before.original or None,
+                instant(before.start), instant(before.end),
             )
         result = await calendars.async_common_slots(
             self.hass, user, [via], verified, start,
@@ -434,6 +436,7 @@ class MeetingAdapter:
         scoped = required if self.google else required - {"contacts_read"}
         if (
             data is not self.entry.data or self.runtime.status not in ("ready", "partial")
+            or self.runtime._invalid or not required.issubset(data["operations"])
             or not required.issubset(self.runtime.granted)
             or not scoped.issubset(permissions(data, None))
             or self.runtime.calendar_settings is not self.settings
@@ -458,23 +461,29 @@ class MeetingAdapter:
     async def refresh(self, p):
         try:
             async with asyncio.timeout(55):
+                reviews = get_reviews(self.hass)
+                if not reviews:
+                    raise Problem("no_access")
+                _, guard = reviews.handler_guard(self.handler, p, None)
                 await self._check(p)
+                guard()
                 return p
         except (Problem, TimeoutError):
             return None
 
     @asynccontextmanager
-    async def _authorize(self, reviews, request, key, p, before):
+    async def _authorize(self, reviews, user, guard, p, before):
         via = CalendarRef(self.name, p.destination)
-        user = request.proposer
         if not p.permitted(self.settings, user, self.owner):
             raise Problem("no_access")
         await accounts.async_check_proposal(
             self.hass, self.name, "calendar_write", user, calendar=via.calendar
         )
+        guard()
         self.current()
         self._check_organizer(p)
         info = await self.calendar(self.owner, via, create=before is None)
+        guard()
         if before:
             latest = await self.read(
                 self.owner, via, before.event_id, before.original, info
@@ -482,15 +491,19 @@ class MeetingAdapter:
             if latest != before:
                 raise Problem("stale")
         data = self.entry.data
-        # Finish all calendar reads before taking the transport lock. Check the
-        # same projection and consume the private reservation inside that lock.
+        # Finish reads before taking the transport lock. Recheck both users
+        # together, then the exact reservation and session without another await.
         projection = self.runtime.calendar_roles.get(via.calendar)
         async with self.runtime.calendar_lock:
-            await reviews.claim_execution(key, p, self.execute)
+            users = {
+                u.id for u in await self.hass.auth.async_get_users()
+                if u.is_active and not u.system_generated
+            }
+            guard()
             self._check_access(p, info, data, projection)
             self._check_organizer(p)
             calendars.check_cooldown(self.runtime)
-            if reviews is not get_reviews(self.hass) or reviews.executing is not request:
+            if reviews is not get_reviews(self.hass) or not {self.owner, user} <= users:
                 raise Problem("no_access")
             yield data["token"]["access_token"], info.relation
 
@@ -565,9 +578,7 @@ class MeetingAdapter:
             )
             self.current()
             if agenda.status != "ok" or any(
-                row["id"] == eid and (
-                    (row["instance"] if self.google else row["recurrence_id"]) or ""
-                ) == p.meeting.original
+                row["id"] == eid and (calendar_api.source_instance(row) or "") == p.meeting.original
                 for event in agenda.events for row in event["sources"]
             ):
                 return False
@@ -579,6 +590,8 @@ class MeetingAdapter:
     @staticmethod
     def _signature(p):
         snapshot = asdict(p)
+        # The meeting payload predates the shared adapter marker.
+        del snapshot["builtin"]
         # Single-zone receipts predate endpoint zone pairs. Keep their exact digest.
         if not p.meeting.previous_zones:
             del snapshot["meeting"]["previous_zones"]
@@ -605,9 +618,9 @@ class MeetingAdapter:
     async def execute(self, key, p):
         """Only the currently dispatching private approval can consume this write."""
         reviews = get_reviews(self.hass)
-        if not reviews:
+        if not reviews or not isinstance(key, str) or not key:
             raise Problem("no_access")
-        request = reviews.execution_request(key, p, self.execute)
+        user, guard = reviews.handler_guard(self.handler, p, key)
         async with self.runtime.meeting_lock, asyncio.timeout(60):
             receipts = await receipt_store(self.hass, self.entry).async_load()
             if receipts is None:
@@ -625,9 +638,11 @@ class MeetingAdapter:
             dispatched = False
             try:
                 async with asyncio.timeout(55):
+                    guard()
                     before = await self._check(p)
+                    guard()
                     method, url, params, body = api.mutation(p, key, before)
-                    async with self._authorize(reviews, request, key, p, before) as (token, role):
+                    async with self._authorize(reviews, user, guard, p, before) as (token, role):
                         dispatched = True
                         try:
                             reply = await calendars._transport(
@@ -640,7 +655,7 @@ class MeetingAdapter:
                             self.runtime.reset_calendars()
             except (Problem, TimeoutError) as err:
                 if not dispatched:
-                    return Outcome.NOT_DISPATCHED
+                    return Outcome.NOT_SUBMITTED
                 if str(err) == "rate_limited":
                     calendars.rate_limited(self.runtime)
                 if str(err) == "precondition_failed":
@@ -661,7 +676,7 @@ class MeetingAdapter:
         async with self.runtime.meeting_lock, asyncio.timeout(40):
             self.current()
             if (
-                p.account != self.name or not p.meeting or p.feature != "calendars"
+                p.account != self.name or not p.meeting or p.feature != "calendars" or not p.builtin
                 or not p.readable(self.settings, self.owner)
             ):
                 return Outcome.UNKNOWN
@@ -708,24 +723,3 @@ class MeetingAdapter:
                     title = row["title"] or self.settings.message("untitled", self.hass.config.language)
                     rows.append(f"{local(row['start'], tz).isoformat()} · {title}")
             return " · ".join(rows)
-
-
-def setup_provider(hass, entry, *, service=None):
-    if service is None:
-        service = accounts.service_entry(hass)
-        if service is None or service.state.value != "loaded":
-            return
-    runtime = entry.runtime_data
-    runtime.detach_meetings()
-    if not accounts.bound(service, entry) or "calendar_read" not in entry.data.get("operations", ()):
-        return
-    profile = service.runtime_data.accounts.get(entry.data["profile"])
-    if (
-        not profile or not profile.connection or not profile.read_users
-        or not profile.calendars or "calendars" not in profile.features
-    ):
-        return
-    runtime.meetings = MeetingAdapter(hass, service, entry)
-    if not runtime.meeting_hook:
-        entry.async_on_unload(runtime.detach_meetings)
-        runtime.meeting_hook = True

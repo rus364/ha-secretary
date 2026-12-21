@@ -469,7 +469,8 @@ async def _read(
         (local(row["start"], tz), local(row["end"], tz))
         for row in events if not row["declined"] and not row["transparent"]
         and (not replacing or replacing != calendar_api.Occurrence(
-            CalendarRef(row["account"], row["calendar"]), row["id"], row["instance"],
+            CalendarRef(row["account"], row["calendar"]),
+            row["id"], calendar_api.source_instance(row),
             instant(local(row["start"], tz)), instant(local(row["end"], tz)),
         ))
     )
