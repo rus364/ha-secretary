@@ -134,10 +134,10 @@ class Proposal(ProfileScope):
     @classmethod
     def load(cls, row: dict[str, Any]) -> Proposal:
         values = dict(row)
-        # Older stores have no adapter marker. Keep built-in operations
-        # private even if a generic handler loads first after a restart.
-        if "builtin" not in values:
-            values["builtin"] = values["action"] in BUILTIN_ACTIONS.get(values["feature"], ())
+        # Only Tasks had a built-in adapter before the marker was introduced.
+        # All unmarked mail belongs to custom handlers, including lookalike drafts.
+        if "builtin" not in values and values["feature"] == "tasks":
+            values["builtin"] = values["action"] in BUILTIN_ACTIONS["tasks"]
         for key in ("binding", "identity"):
             if not _identifier(values.get(key)):
                 values[key] = ""
@@ -156,7 +156,7 @@ class Proposal(ProfileScope):
         return not any(getattr(self, name) for name in self._foreign_fields())
 
     def dispatchable(self) -> bool:
-        """A reserved action name alone cannot establish the built-in mail format."""
+        """Validate the stored fields for the adapter that owns the proposal."""
         if not self.fields_match_feature():
             return False
         if self.feature == "mail" and self.builtin:
@@ -187,22 +187,21 @@ class Proposal(ProfileScope):
             match = envelope_match(self, other)
             if match is False:
                 return False
-            if not self.identity or not other.identity:
-                match = None
             changes.update(
                 source=other.source, destination=other.destination, content=other.content
             )
             # Only two built-in drafts give action and resource a shared meaning
             # (new message vs reply to a particular parent). Custom IDs are opaque.
             if self.action != other.action or self.resource != other.resource:
-                if (
-                    self.builtin and other.builtin
-                    and self.dispatchable() and other.dispatchable()
-                ):
-                    return False
+                if self.builtin and other.builtin:
+                    if self.dispatchable() and other.dispatchable():
+                        return False
+                    match = None
                 changes.update(action=other.action, resource=other.resource)
+        if not self.identity or not other.identity:
+            match = None
         candidate = replace(self, **changes) if changes else self
-        return match if candidate.same_write(other) else False
+        return match if candidate._compatible_write(other) else False
 
     def _attendee_key(self) -> set[str]:
         """Compare attendee sets only for calendar retries."""
@@ -215,6 +214,10 @@ class Proposal(ProfileScope):
         return attendees
 
     def same_write(self, other: Proposal) -> bool:
+        """Require identity proof before reusing a review or looking up a receipt."""
+        return bool(self.identity and other.identity) and self._compatible_write(other)
+
+    def _compatible_write(self, other: Proposal) -> bool:
         """A new local name, connection or revision cannot undo a provider write."""
         # An older attempt with no identity proof must still block a possible retry.
         if self.identity and other.identity and self.identity != other.identity:

@@ -52,7 +52,7 @@ def mailbox(value: str) -> str:
 def _group(values) -> tuple[str, ...]:
     if type(values) not in (tuple, list) or len(values) > 10:
         raise Problem("invalid_email")
-    # Stable across local-part case variants and older, lowercase review records.
+    # Keep group order stable across local-part case variants.
     return tuple(sorted((mailbox(value) for value in values), key=str.lower))
 
 
@@ -108,23 +108,25 @@ class Recipients:
             recipients = cls._grouped(value)
         except Problem:
             recipients = cls.make((value,), (), ())
-        return recipients.display().lower()
+        return recipients.display()
 
 
 def envelope_match(first: Proposal, second: Proposal) -> bool | None:
-    """Different opaque strings prove neither equality nor a difference."""
+    """Case variants may alias, but only exact local parts prove equality."""
     match = True
-    if first.source != second.source:
+    for left, right, normalize in (
+        (first.source, second.source, mailbox),
+        (first.destination, second.destination, Recipients.retry_key),
+    ):
         try:
-            if mailbox(first.source).lower() != mailbox(second.source).lower():
-                return False
+            left, right = normalize(left), normalize(right)
         except Problem:
+            # An opaque field cannot prove a match or rule one out.
             match = None
-    if first.destination != second.destination:
-        try:
-            if Recipients.retry_key(first.destination) != Recipients.retry_key(second.destination):
-                return False
-        except Problem:
+            continue
+        if left.lower() != right.lower():
+            return False
+        if left != right:
             match = None
     return match
 
@@ -225,9 +227,9 @@ def _check_thread(parent: str, refs: list[str]) -> None:
 
 
 def draft_targets(p: Proposal) -> Recipients:
-    """Require the built-in draft format even for snapshots predating adapter markers."""
+    """Accept only marked built-in drafts with the exact reviewed format."""
     if (
-        p.conflicts or mailbox(p.source) != p.source
+        not p.builtin or p.conflicts or mailbox(p.source) != p.source
         or subject(p.title) != p.title or body(p.content) != p.content
     ):
         raise Problem("mail_stale")

@@ -71,12 +71,18 @@ def _query(query):
     return " ".join(terms)
 
 
+def _location(row):
+    if not isinstance(row, dict):
+        raise Problem("mail_error")
+    return google_id(row.get("id")) + ":" + google_id(row.get("threadId"))
+
+
 def _metadata(data, location, section):
-    labels = data["labelIds"]
+    labels = data.get("labelIds")
     if (
-        not isinstance(labels, list)
+        location != _location(data)
+        or not isinstance(labels, list)
         or any(not isinstance(label, str) or not label for label in labels)
-        or location != google_id(data["id"]) + ":" + google_id(data["threadId"])
     ):
         raise Problem("mail_error")
     if (
@@ -85,13 +91,19 @@ def _metadata(data, location, section):
         or "TRASH" in labels or "SPAM" in labels
     ):
         return None
-    received = datetime.fromtimestamp(int(data["internalDate"]) // 1000, UTC).date()
-    headers = _headers(data["payload"].get("headers", []))
+    stamp = data.get("internalDate")
+    if type(stamp) is not int and (
+        not isinstance(stamp, str) or not re.fullmatch(r"-?[0-9]+", stamp)
+    ):
+        raise Problem("mail_error")
+    received = datetime.fromtimestamp(int(stamp) // 1000, UTC).date()
+    headers = _headers(data.get("payload"))
     return Message(location, received, "UNREAD" in labels, headers)
 
 
-def _headers(items):
-    if not isinstance(items, list):
+def _headers(payload):
+    items = payload.get("headers") if isinstance(payload, dict) else None
+    if not isinstance(items, list) or not items:
         raise _MalformedHeaders("mail_error")
     lines = []
     for item in items:
@@ -167,7 +179,7 @@ class Gmail:
         malformed = False
         candidates = section in ("mail", "drafts") and receipt is None
         for row in rows:
-            location = google_id(row["id"]) + ":" + google_id(row["threadId"])
+            location = _location(row)
             try:
                 message = await self.fetch(location, section, candidate=candidates)
             except (_TooLarge, _MalformedHeaders) as error:
