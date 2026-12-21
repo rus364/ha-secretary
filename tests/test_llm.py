@@ -3,10 +3,11 @@
 from dataclasses import replace
 from datetime import timedelta
 from importlib.util import find_spec
+from itertools import combinations
 import json
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 from custom_components.secretary import accounts, assist, assist_args, review
@@ -231,6 +232,162 @@ class Scheduling(Calls):
         self.assertNotIn("private-uid", json.dumps(first))
         self.assertFalse(self.f.sent)
 
+    async def test_cross_account_agenda_merges_before_paging_and_requires_exact_source(self):
+        blue, green = await self.calendar(), await self.calendar("green")
+        keys = [blue["calendar"], green["calendar"]]
+        self.f.blue.existing(invited=True)
+        self.f.green.existing(invited=True)
+        self.f.blue.row.update(iCalUID="shared", sequence=1, summary="Earlier")
+        self.f.green.row.update(ical_uid="shared", sequence=2, summary="Revised")
+        self.f.green.more = [
+            dict(self.f.green.row, event_id="different", ical_uid="other", summary="Same time")
+        ]
+        args = {"calendars": keys, "kind": "agenda", "start": START, "end": END, "limit": 1}
+        first = await self.call("search", **args)
+        merged, = first["items"]
+        self.assertEqual(merged["calendars"], keys)
+        self.assertEqual(merged["untrusted_title"], "Revised")
+        self.assertTrue(merged["invitation"])
+        self.assertNotIn("event", merged)
+        self.assertNotIn("scope", merged)
+        for private in ("Earlier", "shared", self.f.green.key, schedule.HOST, schedule.GUEST):
+            self.assertNotIn(private, json.dumps(first))
+        second = await self.call("search", **args, offset=first["next_offset"])
+        self.assertNotIn("next_offset", second)
+        single, = second["items"]
+        self.assertEqual(single["calendars"], keys[1:])
+        fields = {"action": "decline", "event": single["event"], "scope": single["scope"]}
+        wrong = await self.call("prepare", **blue, **fields, notification="all", error=True)
+        self.assertEqual(wrong["status"], "select_again")
+        invalid = await self.call(
+            "prepare", **green, **fields, calendars=keys, notification="provider", error=True,
+        )
+        self.assertEqual(invalid["status"], "invalid_arguments")
+        self.f.blue.row.update(visibility="private")
+        hidden = await self.call("search", **args)
+        self.assertEqual(set(hidden["items"][0]), {"start", "end", "calendars"})
+        exact = await self.call("search", **green, kind="agenda", start=START, end=END)
+        self.assertIn("event", exact["items"][0])
+        self.assertFalse(self.f.sent)
+
+    async def test_common_slots_cover_both_accounts_and_recheck_first_calendar_guests(self):
+        blue = await self.calendar()
+        self.f.providers["green"].data["operations"] = ["calendar_read"]
+        green = await self.calendar("green")
+        keys = [blue["calendar"], green["calendar"]]
+        person = await self.call("search", **blue, kind="contact", source="contacts", query="Lee")
+        args = {"start": START, "end": END, "minutes": 30, "people": [person["person"]]}
+        free = await self.call("availability", calendars=keys, **args)
+        self.assertEqual(free["calendars"], keys)
+        self.assertEqual(free["slots"], [[START, END]])
+        self.assertEqual(self.f.blue.busy_queries, [schedule.GUEST])
+        self.assertFalse(self.f.green.busy_queries)
+        self.f.green.existing()
+        busy = await self.call("availability", calendars=keys, **args)
+        self.assertEqual(busy["slots"], [])
+        self.assertEqual(busy["calendars"], keys)
+        self.f.blue.contacts = [dict(schedule.CONTACT, resourceName="changed")]
+        for order in (keys, keys[::-1]):
+            result = await self.call("availability", calendars=order, **args, error=True)
+            self.assertIn(result["status"], ("clarify_person", "select_again"))
+            self.assertNotIn("slots", result)
+
+    async def test_calendar_array_rejects_other_callers_aliases_and_expired_handles(self):
+        first = (await self.calendar())["calendar"]
+        second = (await self.calendar())["calendar"]
+        green = (await self.calendar("green"))["calendar"]
+        choices = self.f.providers["green"].runtime_data.assist_choices
+        args = {"start": START, "end": END}
+        for tool, extra in (("search", {"kind": "agenda"}), ("availability", {"minutes": 60})):
+            one = await self.call(tool, calendars=[first], **args, **extra)
+            self.assertEqual(one["status"], "ok")
+            for keys, user, expected in (
+                ([first, second], self.user.id, "invalid_arguments"),
+                ([first, green], self.f.owner.id, "select_again"),
+                ([first, uuid4().hex], self.user.id, "select_again"),
+            ):
+                error = await self.call(tool, calendars=keys, user=user, **args, **extra, error=True)
+                self.assertEqual(error["status"], expected)
+            with patch.dict(choices, {green: replace(choices[green], expires=0)}):
+                error = await self.call(tool, calendars=[first, green], **args, **extra, error=True)
+                self.assertEqual(error["status"], "select_again")
+        self.assertFalse(self.f.green.calls[1:])
+
+    async def test_secondary_calendar_invalidation_during_final_user_check(self):
+        blue, green = await self.calendar(), await self.calendar("green")
+        self.f.green.existing()
+        original = accounts.calendar_review_guard
+        runtime = self.f.providers["green"].runtime_data
+
+        def guard(hass, name, calendar):
+            unchanged = original(hass, name, calendar)
+            if name == "green":
+                # Invalidate the second connection at the next user lookup.
+                def revoke(user_id):
+                    runtime.invalidate_events()
+                    return self.f.users[user_id]
+
+                hass.auth.async_get_user.side_effect = revoke
+            return unchanged
+
+        with patch.object(accounts, "calendar_review_guard", guard):
+            failed = await self.call(
+                "search", kind="agenda", calendars=[blue["calendar"], green["calendar"]],
+                start=START, end=END, error=True,
+            )
+        self.assertEqual(failed["status"], "no_access")
+        self.assertNotIn("items", failed)
+
+    async def test_read_outage_preserves_coverage_error_and_checks_each_grant(self):
+        blue, green = await self.calendar(), await self.calendar("green")
+        keys = [blue["calendar"], green["calendar"]]
+        entry = self.f.providers["green"]
+        runtime = entry.runtime_data
+        self.f.blue.existing()
+        for tool, extra in (("search", {"kind": "agenda"}), ("availability", {"minutes": 30})):
+            args = {"calendars": keys, "start": START, "end": END, **extra}
+            runtime._verify.side_effect = Problem("unavailable")
+            failed = await self.call(tool, **args, error=True)
+            self.assertEqual(failed["status"], "unavailable")
+            self.assertEqual(runtime.granted, ())
+            self.assertEqual(set(failed), {"message", "status"})
+            runtime._verify.side_effect = None
+            recovered = await self.call(tool, **args)
+            self.assertEqual(recovered["status"], "ok")
+
+        original = assist.calendars.async_agenda
+
+        async def change_after_read(*args, **kwargs):
+            result = await original(*args, **kwargs)
+            self.assertEqual(result.status, "ok")
+            runtime.granted = ()
+            runtime.status = "partial" if revoke == "none" else "unavailable"
+            if revoke == "local":
+                entry.data["operations"].remove("calendar_read")
+            elif revoke == "reader":
+                self.f.service.options["accounts"]["blue"]["read_users"].remove(self.user.id)
+            elif revoke == "renew":
+                runtime.status = "expired"
+            elif revoke == "invalid":
+                runtime._invalid = True
+            return assist.calendars.Result("partial")
+
+        for revoke in ("none", "local", "reader", "renew", "invalid"):
+            with self.subTest(revoke=revoke), patch.object(
+                assist.calendars, "async_agenda", change_after_read
+            ):
+                result = await self.call(
+                    "search", kind="agenda", calendars=keys, start=START, end=END, error=True,
+                )
+                self.assertEqual(result["status"], "partial" if revoke == "none" else "no_access")
+                self.assertNotIn("items", result)
+            if revoke == "local":
+                entry.data["operations"].append("calendar_read")
+            if revoke == "reader":
+                self.f.service.options["accounts"]["blue"]["read_users"].append(self.user.id)
+            runtime._invalid = False
+            await runtime.check(self.hass, entry)
+
     async def test_recheck_before_return_after_multi_step_reads_and_session_loss(self):
         calendar = await self.calendar()
         args = {**calendar, "kind": "contact", "source": "contacts", "query": "Lee"}
@@ -319,7 +476,8 @@ class Scheduling(Calls):
 
                 profiles = await self.call("search", kind="profiles")
                 features = {p["account"]: p["features"] for p in profiles["items"]}
-                self.assertEqual(features[account], ["calendars"])
+                expected = ["calendars", "contacts"] if account == "blue" else ["calendars"]
+                self.assertEqual(features[account], expected)
                 failed = await self.call("search", kind="calendars", account=account, error=True)
                 self.assertEqual(failed["status"], "unavailable")
                 self.assertNotIn("items", failed)
@@ -351,6 +509,117 @@ class Scheduling(Calls):
         await entry.runtime_data.check(self.hass, entry)
         profiles = await self.call("search", kind="profiles")
         self.assertEqual([p["account"] for p in profiles["items"]], ["green"])
+
+    async def test_contact_only_calendar_stays_restricted_after_grants_change(self):
+        entry = self.f.providers["blue"]
+        with patch.dict(entry.data, operations=["contacts_read"]):
+            position = await self.calendar()
+            person = await self.call(
+                "search", **position, kind="contact", source="contacts", query="Lee",
+            )
+            self.assertEqual(person["email"], schedule.GUEST)
+        await entry.runtime_data.check(self.hass, entry)
+        for target in (position, {"calendars": [position["calendar"]]}):
+            result = await self.call(
+                "search", **target, kind="agenda", start=START, end=END, error=True,
+            )
+            self.assertEqual(result["status"], "no_access")
+        fresh = await self.calendar()
+        await self.call("search", **fresh, kind="agenda", start=START, end=END)
+
+    async def test_discovery_and_read_matrix_for_google_and_yandex(self):
+        # Keep the real account gates and contact matching without requiring
+        # the optional CardDAV HTTP/XML dependencies in the offline suite.
+        carddav = NS(contacts=AsyncMock(return_value=[("one", ["Lee"], [schedule.GUEST])]))
+        self.enterContext(patch.dict("sys.modules", {"custom_components.secretary.yandex": carddav}))
+        operations = ("calendar_list", "calendar_read", "free_busy", "contacts_read")
+        subsets = [
+            ops for size in range(len(operations) + 1) for ops in combinations(operations, size)
+        ]
+        states = ("unchecked", "ready", "partial", "unavailable", "reauth_required")
+
+        async def invoke(expected, tool="search", **args):
+            # Exercise each step starting in this state, even after a successful
+            # live check by the previous step. Keep issued choices intact.
+            runtime.status = state
+            runtime.granted = grants if state in ("ready", "partial") else ()
+            runtime._verify.side_effect = Problem("unavailable") if state == "unavailable" else None
+            result = await self.call(tool, error=expected != "ok", **args)
+            self.assertEqual(result["status"], expected, args)
+            if expected != "ok":
+                self.assertEqual(set(result), {"status", "message"})
+            return result
+
+        for account, entry in self.f.providers.items():
+            previous = await self.calendar(account)
+            provider = entry.data["provider"]
+            runtime = entry.runtime_data
+            if provider == "yandex":
+                entry.data.update(contacts_user=digest(schedule.HOST), contacts_password=uuid4().hex)
+                runtime._check_card = AsyncMock()
+            for grants in subsets:
+                entry.data["token"]["scope"] = " ".join(scopes(provider, list(grants)))
+                listing = "calendar_list" in grants
+                read = "calendar_read" in grants
+                contacts = "contacts_read" in grants
+                features = []
+                if listing or read:
+                    features.append("calendars")
+                if contacts:
+                    features.append("contacts")
+                for state in states:
+                    with self.subTest(provider=provider, operations=grants, state=state):
+                        selected = list(grants)
+                        if state == "partial":
+                            # One selected operation has no matching scope.
+                            selected.append("calendar_write" if listing else "calendar_list")
+                        entry.data["operations"] = selected
+                        renew = state == "reauth_required"
+                        live = "unavailable" if state == "unavailable" else "ok"
+                        profiles = await invoke("ok", kind="profiles")
+                        advertised = {p["account"]: p["features"] for p in profiles["items"]}
+                        self.assertEqual(advertised.get(account, []), [] if renew else features)
+
+                        discovery = live if features and not renew else "no_access"
+                        result = await invoke(discovery, kind="calendars", account=account)
+                        # Also challenge operations with a prior handle when
+                        # discovery fails or only labels may be shown.
+                        target = previous
+                        if discovery == "ok":
+                            item, = result["items"]
+                            self.assertEqual(item["position"], 1)
+                            if not listing:
+                                self.assertNotIn("untrusted_label", item)
+                            self.assertEqual("calendar" in item, read or contacts)
+                            if read or contacts:
+                                self.assertEqual(item.get("contact_only", False), not read)
+                                target = {"account": account, "calendar": item["calendar"]}
+
+                        person = await invoke(
+                            live if contacts and not renew else "no_access",
+                            kind="contact", source="contacts", query="Lee", **target,
+                        )
+                        if person["status"] == "ok":
+                            self.assertEqual(person["email"], schedule.GUEST)
+                            self.assertIn("person", person)
+                        expected = live if read and not renew else "no_access"
+                        window = {**target, "start": START, "end": END}
+                        agenda = await invoke(expected, kind="agenda", **window)
+                        free = await invoke(expected, "availability", minutes=60, **window)
+                        if expected == "ok":
+                            self.assertEqual(agenda["items"], [])
+                            self.assertEqual(free["slots"], [[START, END]])
+                            if not contacts:
+                                person = await invoke(
+                                    "ok", kind="contact", source="email", query=schedule.GUEST,
+                                    confirmed_email=schedule.GUEST, **target,
+                                )
+                            await invoke(
+                                "ok" if "free_busy" in grants else "no_access",
+                                "availability", minutes=60, people=[person["person"]], **window,
+                            )
+        carddav.contacts.assert_awaited()
+        self.assertFalse(self.f.sent)
 
     async def test_calendar_discovery_with_partial_consent(self):
         entry = self.f.providers["blue"]
@@ -640,6 +909,22 @@ class MailCalls(Calls):
 
 
 class Contracts(unittest.TestCase):
+    def test_calendar_arrays_require_one_to_five_distinct_handles_and_no_account(self):
+        keys = [uuid4().hex for _ in range(5)]
+        for tool, extra in (("search", {"kind": "agenda"}), ("availability", {"minutes": 30})):
+            base = {"start": START, "end": END, **extra}
+            valid = assist_args.validate(tool, {**base, "calendars": keys})
+            self.assertEqual(valid["calendars"], tuple(keys))
+            for change in (
+                {}, {"calendar": keys[0]}, {"account": "blue"},
+                {"calendars": []}, {"calendars": keys + [uuid4().hex]},
+                {"calendars": [keys[0]] * 2}, {"calendars": "primary"},
+                {"calendars": ["primary"]}, {"calendars": [{}]},
+                {"calendars": keys, "account": "blue"}, {"calendars": keys, "calendar": keys[0]},
+            ):
+                with self.subTest(tool=tool, change=change), self.assertRaises(Problem):
+                    assist_args.validate(tool, {**base, **change})
+
     def test_strict_flat_arguments_and_intervals(self):
         base = {"account": "blue", "calendar": uuid4().hex, "start": START, "end": END, "minutes": 1}
         for change in (
@@ -726,7 +1011,14 @@ class HomeAssistantTools(Calls):
         target = {"calendar": calendars["items"][0]["calendar"], "account": "blue"}
         contact = await invoke("search", kind="contact", **target, source="contacts", query="Lee")
         people = [contact["person"]]
-        free = await invoke("availability", **target, people=people, start=START, end=END, minutes=60)
+        other = await invoke("search", kind="calendars", account="green")
+        keys = [target["calendar"], other["items"][0]["calendar"]]
+        agenda = await invoke("search", kind="agenda", calendars=keys, start=START, end=END)
+        self.assertEqual(agenda["items"], [])
+        free = await invoke(
+            "availability", calendars=keys, people=people, start=START, end=END, minutes=60,
+        )
+        self.assertEqual(free["calendars"], keys)
         proposal = await invoke(
             "prepare", **target, people=people, start=free["slots"][0][0], minutes=60,
             time_zone="UTC", title="Planning", location="Room", notification="all", action="create",

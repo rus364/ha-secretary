@@ -13,7 +13,7 @@ from .task_data import day
 # on the selected operation and are enforced even for direct Tool calls.
 COMMON = {
     "search": "kind",
-    "availability": "account calendar start end minutes",
+    "availability": "start end minutes",
     "prepare": "account action",
     "status": "request",
 }
@@ -21,7 +21,7 @@ _SEARCH = {
     "profiles": ("", "offset limit"),
     "calendars": ("account", "offset limit"),
     "contact": ("account calendar source query", "confirmed_email"),
-    "agenda": ("account calendar start end", "offset limit"),
+    "agenda": ("start end", "account calendar calendars offset limit"),
     "lists": ("account source", "offset limit"),
     "tasks": ("account source task_list", "query view on offset limit"),
     "mail": ("account", "sender topic since before unread limit details"),
@@ -39,7 +39,9 @@ _PREPARE = {
 }
 VARIANTS = {
     "search": _SEARCH,
-    "availability": {None: ("", "people time_zone first_hour last_hour limit")},
+    "availability": {None: (
+        "", "account calendar calendars people time_zone first_hour last_hour limit"
+    )},
     "prepare": _PREPARE,
     "status": {None: ("", "")},
 }
@@ -56,13 +58,23 @@ NUMBERS = {
     "first_hour": (0, 23), "last_hour": (1, 24),
 }
 FLAGS = ("details", "unread")
-ARRAYS = ("to", "cc", "bcc", "people")
+HANDLE_LISTS = ("people", "calendars")
+ARRAYS = ("to", "cc", "bcc", *HANDLE_LISTS)
 HANDLES = ("calendar", "event", "task_list", "task", "message", "request")
 LENGTHS = {
     "account": 128, "query": 254, "topic": 80, "subject": 200,
     "body": 3200, "title": 1024, "notes": 8192, "location": 1024,
     "time_zone": 128, "start": 25, "end": 25,
 }
+
+
+def valid_account(name: str) -> bool:
+    """Keep profile creation and discovery within the Assist string contract."""
+    try:
+        _string("account", name)
+    except Problem:
+        return False
+    return True
 
 
 def fields(tool):
@@ -79,7 +91,7 @@ def _require(condition):
 
 def _string(name, value):
     _require(type(value) is str and len(value) <= LENGTHS.get(name, 254))
-    if name in HANDLES or name == "people":
+    if name in HANDLES or name in HANDLE_LISTS:
         _require(re.fullmatch("[0-9a-f]{32}", value))
     elif name in CHOICES:
         _require(value in CHOICES[name])
@@ -123,7 +135,7 @@ def validate(tool: str, args: dict) -> dict:
             low, high = NUMBERS[name]
             _require(type(value) is int and low <= value <= high)
         elif name in ARRAYS:
-            _require(type(value) is list and 1 <= len(value) <= (5 if name == "people" else 10))
+            _require(type(value) is list and 1 <= len(value) <= (5 if name in HANDLE_LISTS else 10))
             for item in value:
                 _string(name, item)
             _require(len(set(value)) == len(value))
@@ -132,6 +144,9 @@ def validate(tool: str, args: dict) -> dict:
             _string(name, value)
         values[name] = value
 
+    if variant == "agenda" or tool == "availability":
+        selection = args.keys() & {"account", "calendar", "calendars"}
+        _require(selection in ({"account", "calendar"}, {"calendars"}))
     if variant == "contact":
         _require(args["source"] in ("contacts", "directory", "email"))
         _require(("confirmed_email" in args) == (args["source"] == "email"))

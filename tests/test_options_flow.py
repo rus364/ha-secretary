@@ -7,6 +7,7 @@ from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 from custom_components.secretary.accounts import bound, set_binding
+from custom_components.secretary.assist_args import LENGTHS
 from custom_components.secretary.planner import DOMAIN
 from custom_components.secretary.settings import Settings
 
@@ -189,6 +190,21 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assert_stale(await edit_picker.async_step_edit_account(selection))
         self.assert_stale(await remove_picker.async_step_remove_account(selection))
         self.assertEqual(self.entry.options["accounts"], {})
+
+    async def test_account_nickname_must_be_usable_in_assist(self):
+        flow = await self.open_dialog()
+        limit = LENGTHS["account"]
+        for name in ("   ", "home\u00a0office", "\u00a0home", "a\nb", "x" * (limit + 1)):
+            with self.subTest(name=name):
+                result = await flow.async_step_add_account({"provider": "google", "account": name})
+                self.assertEqual(result["type"], FlowResultType.FORM)
+                self.assertEqual(result["step_id"], "add_account")
+                self.assertEqual(result["errors"], {"account": "invalid_name"})
+        name = "я" * limit
+        form = await flow.async_step_add_account({"provider": "google", "account": name})
+        self.assertEqual(form["step_id"], "account")
+        self.save(await flow.async_step_account({}))
+        self.assertIn(name, self.entry.options["accounts"])
 
     async def test_concurrent_add_cannot_replace_new_profile(self):
         self.entry.options = {"language": "en"}

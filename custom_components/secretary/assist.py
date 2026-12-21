@@ -10,9 +10,9 @@ import json
 import time
 from uuid import uuid4
 
-from . import accounts, calendar_api, calendars, mail, meetings, people, tasks
+from . import _providers, accounts, calendar_api, calendars, mail, meetings, people, tasks
 from .approvals import status_key
-from .assist_args import LENGTHS, validate
+from .assist_args import valid_account, validate
 from .planner import Problem, instant
 from .providers import OPERATIONS, available, digest
 from .settings import Settings
@@ -62,12 +62,15 @@ def _page(items, offset, more):
     return page
 
 
-def _calendar_operation(entry):
-    """Prefer labels, falling back to configured positions for event readers."""
-    for operation in ("calendar_list", "calendar_read"):
-        if accounts.operation_available(entry, operation, recovery=True):
-            return operation
-    return None
+def _calendar_operations(entry, profile, *, recovery=False):
+    """Only offer positions usable for event reads or a permitted address book."""
+    if "calendars" not in profile.features or not profile.calendars:
+        return ()
+    return tuple(
+        op for op in ("calendar_list", "calendar_read", "contacts_read", "directory_read")
+        if OPERATIONS[op].feature in profile.features
+        and accounts.operation_available(entry, op, recovery=recovery)
+    )
 
 
 def _event_signature(start, end, title):
@@ -81,10 +84,24 @@ class _Choice:
     expires: float
     value: object
     cleanup: asyncio.TimerHandle
+    contact_only: bool = False
+
+
+class _Source:
+    """Pin a connection and its own required operations for this invocation."""
+
+    def __init__(self, hass, settings, account, key):
+        self.account = account
+        _, self.entry = accounts.connection(hass, account)
+        self.runtime = self.entry.runtime_data
+        self.profile = settings.accounts[account]
+        self.key = key
+        self.via: calendars.CalendarRef | None = None
+        self.required = set()
 
 
 class _Call:
-    """Pin one invocation to its caller, settings and optional provider runtime."""
+    """Pin one invocation to its caller, settings and selected provider runtimes."""
 
     def __init__(self, hass, context, tool, args):
         self.hass, self.context = hass, context
@@ -98,45 +115,61 @@ class _Call:
         self.new_mail = self.preparing and args["action"] == "send"
         self.reviews = get_reviews(hass)
         self.args = args
-        self.account = args.get("account")
-        self.required = set()
-        self._calendar: calendars.CalendarRef | None = None
-        self.entry = None
-        if self.account is not None:
-            _, self.entry = accounts.connection(hass, self.account)
-            self.runtime = self.entry.runtime_data
-            self.profile = self.settings.accounts[self.account]
-            self.choices = self.runtime.assist_choices
+        self.sources = []
+        if "calendars" in args:
+            # Handles live only in their issuing connection. Resolve the account
+            # locally, then apply the same selection and grant checks as usual.
+            owners = {}
+            for entry in _providers(hass, self.service):
+                for key in args["calendars"]:
+                    choice = entry.runtime_data.assist_choices.get(key)
+                    if choice and choice.user == self.user and choice.kind == "calendar":
+                        owners[key] = choice.value.account
+            for key in args["calendars"]:
+                if key not in owners:
+                    raise Problem("select_again")
+                self.sources.append(_Source(hass, self.settings, owners[key], key))
+        elif "account" in args:
+            self.sources.append(_Source(hass, self.settings, args["account"], args.get("calendar")))
+        if self.sources:
+            self.primary = self.sources[0]
+            self.account = self.primary.account
 
-    def check(self):
+    def check(self, *, recovery=False, local_only=False):
         if (
             self.context.user_id != self.user or current_service(self.hass) is not self.service
             or self.service.runtime_data is not self.settings
             or self.service.options is not self.options
         ):
             raise Problem("no_access")
-        if self.entry is None:
-            return
-        if (
-            accounts.connection(self.hass, self.account)[1] is not self.entry
-            or self.entry.runtime_data is not self.runtime
-            or self.settings.accounts.get(self.account) != self.profile
-            or self.runtime.status in accounts.RENEW or self.runtime._invalid
-            or (not self.new_mail and self.user not in self.profile.read_users)
-            or any(not accounts.operation_available(self.entry, op) for op in self.required)
-        ):
-            raise Problem("no_access")
+        for source in self.sources:
+            if (
+                accounts.connection(self.hass, source.account)[1] is not source.entry
+                or source.entry.runtime_data is not source.runtime
+                or self.settings.accounts.get(source.account) != source.profile
+                or source.runtime.status in accounts.RENEW or source.runtime._invalid
+                or (not self.new_mail and self.user not in source.profile.read_users)
+            ):
+                raise Problem("no_access")
+            if local_only:
+                if not source.required.issubset(source.entry.data.get("operations") or ()):
+                    raise Problem("no_access")
+            elif any(
+                not accounts.operation_available(source.entry, op, recovery=recovery)
+                for op in source.required
+            ):
+                raise Problem("no_access")
         if self.preparing and (
-            self.user not in self.profile.propose_users
+            self.user not in self.primary.profile.propose_users
             or not self.reviews or get_reviews(self.hass) is not self.reviews
             or not self.settings.telegram
         ):
             raise Problem("no_access")
 
-    async def users(self):
+    async def users(self, *, local_only=False):
         """Recheck deletions, grants and binding after every adapter operation."""
-        self.check()
-        data = self.entry.data if self.entry else None
+        self.check(local_only=local_only)
+        data = [(source.entry, source.entry.data) for source in self.sources]
         if self.preparing:
             users = await self.hass.auth.async_get_users()
             active = {u.id for u in users if u.is_active and not u.system_generated}
@@ -144,8 +177,8 @@ class _Call:
                 raise Problem("no_access")
         else:
             await accounts.active_user(self.hass, self.user)
-        self.check()
-        if self.entry and self.entry.data is not data:
+        self.check(local_only=local_only)
+        if any(entry.data is not previous for entry, previous in data):
             raise Problem("no_access")
 
     async def checked(self, operation, *required):
@@ -153,56 +186,61 @@ class _Call:
             result = await operation
         except Problem as err:
             if str(err) in ("uncertain", "applied", "clarify_person", "unknown_person", "clarify_address"):
-                self.required.update(required)
-            await self.users()
+                self.primary.required.update(required)
+            outage = str(err) in ("unavailable", "invalid_response")
+            await self.users(local_only=not self.preparing and outage)
             raise
-        self.required.update(required)
+        self.primary.required.update(required)
         if isinstance(result, calendars.Result) and result.status != "ok":
-            # Report incomplete coverage only to the still-authorized caller.
-            await self.users()
+            # Identity outages clear cached grants. Recheck local consent and
+            # bindings, but release only the coverage error during recovery.
+            await self.users(local_only=True)
             raise Problem(result.status)
-        guard = None
-        if "calendar_read" in self.required:
-            guard = accounts.calendar_review_guard(
-                self.hass, self.account, self.calendar().calendar
-            )
+        guards = [
+            accounts.calendar_review_guard(self.hass, source.account, self.calendar(source).calendar)
+            for source in self.sources if "calendar_read" in source.required
+        ]
         await self.users()
-        if guard and not guard():
+        if any(not guard() for guard in guards):
             raise Problem("no_access")
-        if self.runtime.status not in ("ready", "partial") and (
-            self.required or self.args.get("source") == "local"
-        ):
-            raise Problem("no_access")
+        for source in self.sources:
+            if source.runtime.status not in ("ready", "partial") and (
+                source.required or self.args.get("source") == "local"
+            ):
+                raise Problem("no_access")
         return result
 
-    def remember(self, kind, value):
+    def remember(self, kind, value, source=None, *, contact_only=False):
+        choices = (source or self.primary).runtime.assist_choices
         now = time.monotonic()
-        while self.choices:
-            first = next(iter(self.choices))
-            if len(self.choices) < _MAX_CHOICES and self.choices[first].expires > now:
+        while choices:
+            first = next(iter(choices))
+            if len(choices) < _MAX_CHOICES and choices[first].expires > now:
                 break
-            self.choices.pop(first).cleanup.cancel()
+            choices.pop(first).cleanup.cancel()
         key = uuid4().hex
         # Expire even if the user abandons the conversation. Keep neither the
         # invocation nor its context alive in the timer.
         cleanup = asyncio.get_running_loop().call_later(
-            _CHOICE_SECONDS, self.choices.pop, key, None, context=Context()
+            _CHOICE_SECONDS, choices.pop, key, None, context=Context()
         )
-        self.choices[key] = _Choice(self.user, kind, now + _CHOICE_SECONDS, value, cleanup)
+        choices[key] = _Choice(self.user, kind, now + _CHOICE_SECONDS, value, cleanup, contact_only)
         return key
 
-    def selected(self, kind, key):
-        choice = self.choices.get(key)
+    def selected(self, kind, key, source=None):
+        choice = (source or self.primary).runtime.assist_choices.get(key)
         if (
             not choice or choice.user != self.user or choice.kind != kind
             or choice.expires <= time.monotonic()
         ):
             raise Problem("select_again")
+        if choice.contact_only and self.args.get("kind") != "contact":
+            raise Problem("no_access")
         return choice.value
 
-    def require(self, feature, calendar=None):
+    def require(self, feature, calendar=None, source=None):
         if not self.new_mail and not self.settings.can_read(
-            self.account, self.user, feature, calendar=calendar
+            (source or self.primary).account, self.user, feature, calendar=calendar
         ):
             raise Problem("no_access")
         if self.preparing:
@@ -214,22 +252,41 @@ class _Call:
             ):
                 raise Problem("no_access")
 
-    def calendar(self):
-        if self._calendar is None:
-            self._calendar = self.selected("calendar", self.args["calendar"])
-        self.require("calendars", self._calendar.calendar)
-        return self._calendar
+    def calendar(self, source=None):
+        source = source or self.primary
+        if source.via is None:
+            source.via = self.selected("calendar", source.key, source)
+        if source.via.account != source.account:
+            raise Problem("select_again")
+        self.require("calendars", source.via.calendar, source)
+        return source.via
+
+    def read_calendars(self):
+        selected = {}
+        for source in self.sources:
+            via = self.calendar(source)
+            if via in selected:
+                raise Problem("invalid_arguments")
+            selected[via] = source
+            source.required.add("calendar_read")
+        self.check(recovery=True)
+        return selected
 
     def guests(self, via):
         guests = []
         for key in self.args.get("people", ()):
             person = self.selected("person", key)
-            if person.via != via:
+            if (
+                not isinstance(person, people.Person) or person.user_id != self.user
+                or person.via != via or person.binding != self.primary.entry.data["binding"]
+            ):
                 raise Problem("select_again")
             if person.source != "email":
-                self.required.add("directory_read" if person.source == "directory" else "contacts_read")
+                self.primary.required.add(
+                    "directory_read" if person.source == "directory" else "contacts_read"
+                )
             guests.append(person)
-        self.check()
+        self.check(recovery=not self.preparing)
         return guests
 
     def task_list(self):
@@ -250,16 +307,17 @@ class _Call:
                 continue
             features = {
                 OPERATIONS[op].feature for op in available(profile)
-                if not OPERATIONS[op].write and OPERATIONS[op].feature != "calendars"
+                if not OPERATIONS[op].write
+                and OPERATIONS[op].feature not in ("calendars", "contacts")
                 and accounts.operation_available(entry, op)
             }
-            if "calendars" in profile.features and profile.calendars and _calendar_operation(entry):
-                features.add("calendars")
-            else:
-                features.discard("contacts")
+            features.update(
+                OPERATIONS[op].feature
+                for op in _calendar_operations(entry, profile, recovery=True)
+            )
             if profile.local_tasks and entry.runtime_data.status in ("unchecked", "ready", "partial"):
                 features.add("tasks")
-            if not features or len(name) > LENGTHS["account"] or not name.isprintable():
+            if not features or not valid_account(name):
                 continue
             result.append({"account": name, "provider": profile.provider, "features": sorted(features)})
             if len(result) > offset + limit:
@@ -278,15 +336,18 @@ class _Call:
 
     async def calendars(self, offset, limit):
         items = []
-        allowed = self.profile.calendars
+        entry, profile = self.primary.entry, self.primary.profile
+        allowed = profile.calendars
+        operations = _calendar_operations(entry, profile, recovery=True)
+        if not operations:
+            raise Problem("no_access")
+        operation = operations[0]
         for index, calendar in enumerate(allowed[offset:offset + limit], offset + 1):
             self.require("calendars", calendar)
             via = calendars.CalendarRef(self.account, calendar)
             item = {"position": index}
             items.append(item)
-            operation = _calendar_operation(self.entry)
-            if operation is None:
-                raise Problem("no_access")
+            info = None
             if operation == "calendar_list":
                 info = await self.checked(self.calendar_info(via), operation)
                 if info is None:
@@ -294,39 +355,61 @@ class _Call:
                     continue
                 if info.name != calendar:
                     item["untrusted_label"] = _preview(info.name)
-            elif not accounts.operation_available(self.entry, operation):
+            elif not accounts.operation_available(entry, operation):
                 # Position-only discovery has no listing to reverify a failed connection.
-                self._calendar = via
+                self.primary.via = via
                 await self.checked(
                     accounts.async_read_access(
-                        self.hass, self.account, operation, self.user, calendar=calendar
+                        self.hass, self.account, operation, self.user,
+                        calendar=calendar if operation == "calendar_read" else None,
                     ), operation,
                 )
-            item["calendar"] = self.remember("calendar", via)
+            current = _calendar_operations(entry, profile)
+            if "calendar_read" not in current or (
+                info and profile.provider == "google"
+                and info.relation not in calendar_api.GOOGLE_EVENT_ROLES
+            ):
+                if not any(OPERATIONS[op].feature == "contacts" for op in current):
+                    # Listing alone permits labels, but no follow-up read.
+                    continue
+                item["contact_only"] = True
+            item["calendar"] = self.remember("calendar", via, contact_only="contact_only" in item)
         return _page(items, offset, len(allowed) > offset + limit)
 
     async def contact(self):
         via = self.calendar()
         args = self.args
         source = args["source"]
-        operations = {"contacts": ("contacts_read",), "directory": ("directory_read",)}
+        if source != "email":
+            self.require("contacts")
+            operation = "contacts_read" if source == "contacts" else "directory_read"
+            self.primary.required.add(operation)
+            self.check(recovery=True)
         person = await self.checked(
             people.async_resolve(
                 self.hass, self.user, via, args["query"], source=source,
                 confirmed_email=args.get("confirmed_email"),
-            ), *operations.get(source, ()),
+            ),
         )
         return {"person": self.remember("person", person), "email": person.email}
 
-    def agenda_item(self, via, row):
-        if row["account"] != via.account or row["calendar"] != via.calendar:
+    def agenda_item(self, selected, row):
+        copies = row.get("sources", [row])
+        refs = dict.fromkeys(calendars.CalendarRef(r["account"], r["calendar"]) for r in copies)
+        via = calendars.CalendarRef(row["account"], row["calendar"])
+        if via not in refs or not refs.keys() <= selected.keys():
             raise Problem("partial")
         start, end = row["start"], row["end"]
         item = {"start": start.isoformat(), "end": end.isoformat()}
-        if (row.get("visibility") or "").lower() in ("private", "confidential"):
+        if "calendars" in self.args:
+            item["calendars"] = [selected[ref].key for ref in refs]
+        if any((r.get("visibility") or "").lower() in ("private", "confidential") for r in copies):
             return item
         item["untrusted_title"] = _preview(row["title"])
-        item["invitation"] = row["invitation"]
+        item["invitation"] = any(r["invitation"] for r in copies)
+        if len(copies) != 1:
+            # Ask for a single-calendar agenda before targeting one of these copies.
+            return item
         original = calendar_api.source_instance(row) or ""
         if (
             isinstance(start, datetime) and bool(original) == row["recurring"]
@@ -334,20 +417,24 @@ class _Call:
         ):
             item["scope"] = "instance" if original else "single"
             item["event"] = self.remember(
-                "event", (via, row["id"], original, _event_signature(start, end, row["title"]))
+                "event", (via, row["id"], original, _event_signature(start, end, row["title"])),
+                selected[via],
             )
         return item
 
     async def agenda(self, offset, limit):
-        via = self.calendar()
+        selected = self.read_calendars()
         result = await self.checked(
             calendars.async_agenda(
-                self.hass, self.user, [via], self.args["start"], self.args["end"], refresh=True,
-            ), "calendar_read",
+                self.hass, self.user, list(selected), self.args["start"], self.args["end"],
+                refresh=True,
+            )
         )
-        # Each source remains a distinct choice even if the iCalendar UID matches.
-        rows = [row for event in result.events for row in event["sources"]]
-        items = [self.agenda_item(via, row) for row in rows[offset:offset + limit]]
+        rows = result.events
+        if "calendars" not in self.args:
+            # The single-calendar form disambiguates even same-calendar copies.
+            rows = [row for event in rows for row in event["sources"]]
+        items = [self.agenda_item(selected, row) for row in rows[offset:offset + limit]]
         return _page(items, offset, len(rows) > offset + limit)
 
     async def task_search(self, offset, limit):
@@ -421,27 +508,35 @@ class _Call:
             return await self.task_search(offset, limit)
         return await self.inbox()
 
-    async def availability(self):
+    async def openings(self, refs, guests):
+        # Revalidate the original contact proofs through the first calendar.
+        # Only that connection needs guest free/busy access.
+        verified = [
+            await people.verify(self.hass, self.user, refs[0], person.binding, person.proof())
+            for person in guests
+        ]
         args = self.args
-        via = self.calendar()
-        guests = self.guests(via)
         hours = (args["first_hour"], args["last_hour"]) if "first_hour" in args else None
-        times = (args["start"], args["end"], args["minutes"])
+        return await calendars.async_common_slots(
+            self.hass, self.user, refs, verified, args["start"], args["end"], args["minutes"],
+            hours=hours,
+        )
+
+    async def availability(self):
+        refs = list(self.read_calendars())
+        guests = self.guests(refs[0])
         if guests:
-            result = await self.checked(
-                people.async_openings(self.hass, self.user, via, guests, *times, hours=hours),
-                "calendar_read", "free_busy",
-            )
-        else:
-            result = await self.checked(
-                calendars.async_common_slots(self.hass, self.user, [via], [], *times, hours=hours),
-                "calendar_read",
-            )
-        limit = args.get("limit", 5)
-        return {
+            self.primary.required.add("free_busy")
+            self.check(recovery=True)
+        result = await self.checked(self.openings(refs, guests))
+        limit = self.args.get("limit", 5)
+        response = {
             "slots": [list(pair) for pair in result.slots[:limit]],
             "more": len(result.slots) > limit, "checked_at": result.checked_at.isoformat(),
         }
+        if "calendars" in self.args:
+            response["calendars"] = list(self.args["calendars"])
+        return response
 
     async def prepare_meeting(self):
         via = self.calendar()

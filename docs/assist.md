@@ -44,13 +44,13 @@ Each example shows the input object followed by result data. Every result also h
 
 ## secretary__search
 
-Supply `kind` and the fields in its row. Start with `profiles` and use the chosen nickname for every other search.
+Supply `kind` and the fields in its row. Start with `profiles`. For agenda and availability choose either `account` plus `calendar` or a `calendars` array of 1–5 handles for distinct calendars. The array can span readable accounts. Omit `account` and `calendar` with the array.
 
 | `kind` | Required besides `kind` | Optional |
 | --- | --- | --- |
 | `profiles` | — | `offset`, `limit` |
 | `calendars` | `account` | `offset`, `limit` |
-| `agenda` | `account`, `calendar`, `start`, `end` | `offset`, `limit` |
+| `agenda` | `start`, `end`, either `account` and `calendar` or `calendars` | `offset`, `limit` |
 | `contact` | `account`, `calendar`, `source`, `query` | `confirmed_email` required only for `email` and forbidden otherwise |
 | `mail` | `account` | `sender`, `topic`, `since`, `before`, `unread`, `limit`, `details` |
 | `lists` | `account`, `source` | `offset`, `limit` |
@@ -58,7 +58,9 @@ Supply `kind` and the fields in its row. Start with `profiles` and use the chose
 
 ### Profiles and calendars
 
-Profiles list readable connected accounts and their available features. Calendars appear in configured order. If a label is missing or inconclusive, ask the user to confirm the configured position before using its handle. Listing needs **List calendars** or, when that operation was omitted or not granted, **Read calendar events**.
+Profiles list readable connected accounts and their features. Calendars appear in configured order. **List calendars** allows labels. Listing alone returns no selection handle. With **Read calendar events** but no listing, only positions are available. If a label is missing or ambiguous, ask the user to confirm the configured position before using its handle. A temporary outage can leave a profile visible. Retry discovery when the connection recovers.
+
+For Yandex without Calendar API access, enable Calendars and Contacts locally, enter an allowed calendar ID manually and authorize **Read contacts** with a Contacts app password. The profile can show only `contacts`. Still call `kind: "calendars"` and confirm the position. A `contact_only: true` handle supports contact search only. Agenda and availability require event reads on every selected calendar.
 
 ```json
 {"kind":"profiles"}
@@ -80,7 +82,7 @@ Profiles list readable connected accounts and their available features. Calendar
 
 ### Agenda
 
-Agenda refreshes one allowed calendar. Private and confidential rows show times only. Use the exact `event` and `scope` returned for a selectable timed event. Matching titles can have distinct sources. On Google, `invitation` indicates a pending response. On Yandex it indicates attendee status only.
+Agenda refreshes the selected calendars. With `calendars`, each item lists its source handles in `calendars`. Copies of one invitation appear together before pagination. For multiple copies, ask which calendar to use and repeat agenda with that `account` and `calendar` to select one exact `event` and `scope`. Meeting proposals always use a single source. Private and confidential rows omit titles and event handles. On Google, `invitation` indicates a pending response. On Yandex it indicates attendee status only.
 
 ```json
 {"kind":"agenda","account":"demo","calendar":"aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa",
@@ -170,16 +172,18 @@ A `query` of up to 200 characters searches titles and notes case-insensitively. 
 
 ## secretary__availability
 
-Supply `account`, `calendar`, `start`, `end` and `minutes`. Optionally add `people`, `time_zone`, `first_hour`, `last_hour` and `limit`. Omit `people` for the calendar alone or pass 1–5 distinct person handles from that calendar. Guest checks need **Check availability** in addition to **Read calendar events**. Supply both hour bounds or neither, with `0 ≤ first_hour < last_hour ≤ 24`. They apply every day in the start time zone.
+Supply a [calendar selection](#secretary__search), `start`, `end` and `minutes`. A successful array query returns the checked handles in `calendars`. Optionally add `people`, `time_zone`, `first_hour`, `last_hour` and `limit`. Omit `people` for calendars alone or pass 1–5 distinct person handles from the first selected calendar. Only that profile needs **Check availability** for guests. Supply both hour bounds or neither, with `0 ≤ first_hour < last_hour ≤ 24`. They apply every day in the start time zone.
 
 ```json
-{"account":"demo","calendar":"aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa","start":"2027-03-15T09:00Z",
+{"calendars":["aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa","55555555555545558555555555555555"],
+  "start":"2027-03-15T09:00Z",
   "end":"2027-03-15T12:00Z","minutes":45,"time_zone":"UTC",
   "people":["bbbbbbbbbbbb4bbb8bbbbbbbbbbbbbbb"],"first_hour":9,"last_hour":17}
 ```
 
 ```json
-{"status":"ok","slots":[["2027-03-15T10:00:00+00:00","2027-03-15T11:00:00+00:00"]],"more":false,
+{"status":"ok","calendars":["aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa","55555555555545558555555555555555"],
+  "slots":[["2027-03-15T10:00:00+00:00","2027-03-15T11:00:00+00:00"]],"more":false,
   "checked_at":"2027-03-12T08:30:00+00:00"}
 ```
 

@@ -204,7 +204,7 @@
       }
     },
     "error": {
-      "invalid_name": "Enter a nonempty account name.",
+      "invalid_name": "Enter an account nickname with 1–128 printable characters.",
       "duplicate_account": "This name is in use. Choose another name or edit the existing profile.",
       "invalid_calendar": "Add the default calendar ID to the allowed list or clear the default.",
       "unknown_user": "A selected user is no longer available. Clear that selection or reopen Configure."
