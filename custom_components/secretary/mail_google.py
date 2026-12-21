@@ -168,6 +168,8 @@ class Gmail:
             "maxResults": str(query.limit),
             "fields": "messages(id,threadId)",
         }
+        if section == "sent":
+            params["fields"] += ",nextPageToken"
         terms = f"rfc822msgid:{receipt[1:-1]}" if receipt else _query(query)
         if terms:
             params["q"] = terms
@@ -175,6 +177,10 @@ class Gmail:
         rows = data.get("messages", [])
         if not isinstance(rows, list) or len(rows) > query.limit:
             raise Problem("mail_error")
+        # Only a complete page can establish a unique receipt. Even a malformed
+        # continuation leaves the result unknown. Never follow it or retry here.
+        if section == "sent" and "nextPageToken" in data:
+            return []
         messages = []
         malformed = False
         candidates = section in ("mail", "drafts") and receipt is None

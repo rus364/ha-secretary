@@ -352,14 +352,16 @@ class Reviews:
             return
         menu = self._channel.menu
         screen = menu.detail(request, notice)
-        if not screen.fits():
-            await self._channel.send(menu.back(menu.label("too_long")))
-            return
+        verbs = ("reject", "defer")
         if request.uncertain:
+            # A retained attempt needs a read-only way out even if labels grew.
+            if not screen.fits():
+                screen = menu.back(menu.label("uncertain"))
             verbs = ("check",)
-        elif request.proposal.builtin is None:
-            verbs = ("reject", "defer")
-        else:
+        elif not screen.fits() or not menu.can_display(request):
+            # Apply the same size limits to reopened drafts as to new proposals.
+            screen = menu.back(menu.label("too_long"))
+        elif request.proposal.builtin is not None:
             verbs = ("approve", "reject", "edit", "defer")
         buttons = {DECIDE + secrets.token_urlsafe(18): verb for verb in verbs}
         screen.rows[:0] = [

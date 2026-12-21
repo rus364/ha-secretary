@@ -10,7 +10,6 @@ import json
 
 from .approvals import BUILTIN_ACTIONS, Decision, Proposal, Request
 from .mail_model import Recipients
-from .planner import Problem
 from .settings import Settings
 
 COMMAND = "/secretary"
@@ -99,7 +98,10 @@ class Menu:
         return screen
 
     def action(self, item: Proposal | Decision) -> str:
-        if item.feature == "mail" and item.action in BUILTIN_ACTIONS["mail"]:
+        if (
+            item.feature == "mail" and item.action in BUILTIN_ACTIONS["mail"]
+            and (isinstance(item, Decision) or item.builtin)
+        ):
             return self.label(item.action)
         if item.feature == "tasks" and item.action in BUILTIN_ACTIONS["tasks"]:
             return self.label("task_" + item.action)
@@ -184,18 +186,13 @@ class Menu:
                 value = self.label(p.feature)
             elif key == "action":
                 value = self.action(p)
-            elif key == "destination" and p.feature == "mail":
-                try:
-                    recipients = Recipients.parse(value)
-                except Problem:
-                    # Other registered adapters may use a single canonical address.
-                    key = "mail_recipients"
-                else:
-                    lines.extend(
-                        quoted(f"{self.label(label)}: {group}")
-                        for label, group in recipients.fields()
-                    )
-                    continue
+            elif key == "destination" and p.feature == "mail" and p.builtin:
+                # Custom destinations are opaque, even when they look like our envelope.
+                lines.extend(
+                    quoted(f"{self.label(label)}: {group}")
+                    for label, group in Recipients.parse(value).fields()
+                )
+                continue
             elif p.feature == "tasks" and p.source in ("google", "local"):
                 if key == "source":
                     key, value = "task_source", self.label("task_" + p.source)

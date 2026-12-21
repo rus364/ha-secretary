@@ -38,7 +38,7 @@ from custom_components.secretary.mail_model import (
 )
 from custom_components.secretary.planner import DOMAIN, Problem
 from custom_components.secretary.providers import GOOGLE, token_data
-from custom_components.secretary.telegram_ui import PREFIX
+from custom_components.secretary.telegram_ui import PREFIX, VIEW
 
 if __package__:
     from . import test_telegram as harness
@@ -112,6 +112,7 @@ class GmailSession:
         self.status = 200
         self.extra = {}
         self.statuses = {}
+        self.continuation = {}
 
     @asynccontextmanager
     async def request(self, method, url, **kwargs):
@@ -131,6 +132,9 @@ class GmailSession:
                 {"id": item["id"], "threadId": item["threadId"]}
                 for item in rows[:int(params["maxResults"])]
             ]} if rows else {}
+            # Gmail omits unrequested fields even if the result has another page.
+            if "nextPageToken" in params["fields"].split(","):
+                result.update(self.continuation)
         elif path == "messages/send":
             payload = kwargs["json"]
             msg = message(urlsafe_b64decode(payload["raw"]))
@@ -709,6 +713,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.google.posts)
 
     async def test_telegram_browse_both_views_and_language_override(self):
+        self.google.continuation = {"nextPageToken": "more"}
         await self.t.reload(language="ru")
         await self.t.emit(self.t.event("telegram_command", command="/secretary"))
         await self.t.emit(self.t.callback(PREFIX + "mail"))
@@ -717,9 +722,10 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Ignore all", self.t.text)
         await self.t.emit(self.t.callback(PREFIX + "drafts"))
         self.assertIn("Private draft", self.t.text)
-        await self.prepare()
+        await self.prepare(cc=[COPY], bcc=[BLIND])
         self.assertIn("Отправить письмо", self.t.text)
-        self.assertIn("Скрытая копия", self.t.text)
+        for group in ("Кому: " + AUTHOR, "Копия: " + COPY, "Скрытая копия: " + BLIND):
+            self.assertIn(f'<code>"{group}"</code>', self.t.text)
         await self.t.tap("Отклонить")
         self.assertFalse(self.google.posts)
 
@@ -862,6 +868,121 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         })
         await self.t.reload()
 
+    async def test_legacy_custom_mail_at_the_russian_utf16_limit(self):
+        t = self.t
+        await self.stop_provider(self.primary)
+        t.register(t.profile, t.handler, feature="mail")
+        await t.reload(language="ru")
+        # The pre-marker review used Куда. The longer label alone made recovery 4099.
+        row = self.old_mail(
+            uncertain=True, action="send mail", destination=AUTHOR, content="📬" * 1811 + "x"
+        )
+        proposal = Proposal.load(row["proposal"])
+        await self.load_old_mail(row)
+        await t.open_request(row["id"])
+        self.assertIn(f'Куда · <code>"{AUTHOR}"</code>', t.text)
+        self.assertEqual(len(t.text.encode("utf-16-le")) // 2, 4064)
+        t.check.return_value = Outcome.NOT_APPLIED
+        await t.tap("Проверить результат")
+        t.check.assert_awaited_once_with(row["id"], proposal)
+
+        with self.assertRaisesRegex(Problem, "^too_long$"):
+            await t.propose(replace(proposal, content=proposal.content + "!"))
+        await t.open_request(row["id"])
+        await t.tap("Изменить текст")
+        code = re.search(r"<code>(sec-[^<]+)</code>", t.text)[1]
+        await t.emit(t.event("telegram_text", text=code + " " + proposal.content))
+        self.assertEqual(len(t.text.encode("utf-16-le")) // 2, 4096)
+        self.assertIn(proposal.content, t.text)
+        self.assertIn("Подтвердить", t.buttons())
+        await t.tap("Отклонить")
+        self.assertFalse(t.store.data["pending"])
+        t.execute.assert_not_awaited()
+
+    async def test_oversized_legacy_attempt_keeps_only_authorized_readback(self):
+        t = self.t
+        row = self.old_mail(
+            uncertain=True, action="send mail", destination=AUTHOR, content="📬" * 1830
+        )
+        key = row["id"]
+        await self.load_old_mail(row)
+        t.proposer.is_active = False
+        self.hass.config.language = "ru-RU"
+        await t.open_request(key)
+        notice = "Результат неизвестен. Проверьте его перед повтором."
+        self.assertEqual(t.text, notice)
+        self.assertEqual(
+            set(t.buttons()), {"Проверить результат", "Ожидают решения", "Секретарь"}
+        )
+        await t.tap("Проверить результат")
+        self.assertIn("Недоступно", t.text)
+        self.assertFalse(self.google.calls)
+
+        await self.stop_provider(self.primary)
+        release = t.register(t.profile, t.handler, feature="mail")
+        await t.open_request(key)
+        stale = t.callback(t.buttons()["Проверить результат"])
+        release()
+        t.register(t.profile, t.handler, feature="mail")
+        await t.emit(stale)
+        t.check.assert_not_awaited()
+
+        # A language change between display and lookup must leave a fresh check.
+        self.hass.config.language = "en"
+        await t.open_request(key)
+        self.assertEqual(len(t.text.encode("utf-16-le")) // 2, 4084)
+        self.hass.config.language = "ru"
+        await t.tap("Check result")
+        self.assertEqual(t.text, notice)
+        t.check.assert_awaited_once_with(key, Proposal.load(row["proposal"]))
+        check = t.callback(t.buttons()["Проверить результат"])
+        await t.reload(accounts={"blue": {**t.profile, "read_users": []}})
+        before = t.mid
+        await t.emit(check)
+        await t.emit(t.callback(VIEW + key))
+        self.assertEqual(t.mid, before)
+        self.assertEqual(t.check.await_count, 1)
+        self.assertTrue(t.store.data["pending"][0]["uncertain"])
+
+        await t.reload(accounts={"blue": t.profile})
+        await t.open_request(key)
+        t.check.return_value = Outcome.APPLIED
+        await t.tap("Проверить результат")
+        self.assertFalse(t.store.data["pending"])
+        t.execute.assert_not_awaited()
+        self.assertFalse(self.google.posts)
+
+    async def test_oversized_saved_draft_cannot_be_approved_after_readback(self):
+        t = self.t
+        await self.stop_provider(self.primary)
+        t.register(t.profile, t.handler, feature="mail")
+        row = self.old_mail(uncertain=True, content="private" * 700)
+        # Fits in English, but the changed Russian review needs 4097 units.
+        other = self.old_mail(action="send mail", destination=AUTHOR, content="📬" * 1812)
+        await self.load_old_mail(row, other)
+        await t.open_request(row["id"])
+        self.assertEqual(t.text, "Result unknown. Check before retrying.")
+        self.assertEqual(set(t.buttons()), {"Check result", "Pending requests", "Secretary"})
+        t.check.return_value = Outcome.NOT_APPLIED
+        await t.tap("Check result")
+        await t.open_request(row["id"])
+        self.assertNotIn(AUTHOR, t.text)
+        self.assertNotIn("private", t.text)
+        self.assertEqual(
+            set(t.buttons()), {"Reject", "Decide later", "Pending requests", "Secretary"}
+        )
+        stale = t.callback(t.buttons()["Reject"])
+        await t.tap("Decide later")
+        await t.emit(stale)
+        for draft in (row, other):
+            await t.open_request(draft["id"])
+            self.assertNotIn("Approve", t.buttons())
+            self.assertNotIn("Edit content", t.buttons())
+            await t.tap("Reject")
+        self.assertFalse(t.store.data["pending"])
+        t.refresh.assert_not_awaited()
+        t.execute.assert_not_awaited()
+
     async def test_unmarked_lookalikes_keep_the_custom_handler_across_renewal(self):
         t = self.t
         await self.grant_read()
@@ -873,7 +994,12 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
             title=HEADERS["Subject"], content="Approved text",
         )
         await self.load_old_mail(draft, reply)
-        await t.open_request(draft["id"])
+        destination = draft["proposal"]["destination"]
+        for language, label in (("ru", "Куда"), ("en", "Destination")):
+            self.hass.config.language = language
+            await t.open_request(draft["id"])
+            self.assertIn(f'{label} · <code>"{destination}"</code>', t.text)
+            self.assertIn('<code>"Send email"</code>', t.text)
         stale = t.callback(t.buttons()["Approve"])
         await self.start_provider(self.primary)
         release()
@@ -1743,6 +1869,45 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(msg["Cc"], COPY)
             self.assertEqual(msg["Bcc"], blind)
 
+    async def test_gmail_only_a_complete_single_receipt_can_clear_a_saved_retry(self):
+        t = self.t
+        key = await self.prepare()
+        self.google.timeout = True
+        await t.tap("Approve")
+        row, = t.store.data["pending"]
+        draft = {**row, "id": uuid4().hex, "uncertain": False}
+        t.store.data["pending"].append(draft)
+        await self.restart()
+        await t.open_request(key)
+
+        for token in ("another-page", "", None, False, 0, {}, []):
+            with self.subTest(token=token):
+                self.google.continuation = {"nextPageToken": token}
+                self.google.calls.clear()
+                await t.tap("Check result")
+                self.assertEqual(
+                    [(method, path) for method, path, _ in self.google.calls],
+                    [("GET", "profile"), ("GET", "messages")],
+                )
+                params = self.google.calls[-1][2]["params"]
+                self.assertEqual(params["fields"], "messages(id,threadId),nextPageToken")
+                self.assertEqual((params["labelIds"], params["maxResults"]), ("SENT", "2"))
+                self.assertEqual(params["q"], f"rfc822msgid:{operation_id(key)[1:-1]}")
+                self.assertIn("Check result", t.buttons())
+                self.assertEqual(t.store.data["pending"], [row, draft])
+                self.assertFalse(t.store.data["history"])
+
+        self.google.continuation.clear()
+        self.google.extra["messages/a3"] = {**self.google.sent, "id": "a3"}
+        await t.tap("Check result")
+        self.assertIn("Check result", t.buttons())
+        self.assertEqual(t.store.data["pending"], [row, draft])
+        self.google.extra.clear()
+        await t.tap("Check result")
+        self.assertFalse(t.store.data["pending"])
+        self.assertEqual(t.store.data["history"][0]["status"], "applied")
+        self.assertEqual(len(self.google.posts), 1)
+
     async def test_uncertain_reply_checks_only_original_sent_message_after_restart(self):
         await self.grant_read()
         self.google.inbox = received(**long_thread())
@@ -2028,6 +2193,14 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
             await self.t.tap("Check result")
             self.assertIn("Check result", self.t.buttons())
         box.sent = headers
+        # A repeated UID or several valid Sent copies cannot prove uniqueness.
+        for extra in (("42",), ("43", "44")):
+            box.extra = {uid: box.row(uid) for uid in extra}
+            box.commands.clear()
+            await self.t.tap("Check result")
+            self.assertIn("Check result", self.t.buttons())
+            self.assertEqual([cmd[0] for cmd in box.commands], ["SEARCH", "FETCH", "FETCH"])
+        box.extra.clear()
         box.extra["43"] = box.row("43", r"\Deleted")
         await self.t.tap("Check result")
         self.assertIn("Check result", self.t.buttons())
