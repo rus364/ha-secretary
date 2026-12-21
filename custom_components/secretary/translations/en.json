@@ -18,14 +18,14 @@
       },
       "permissions": {
         "title": "Choose provider permissions",
-        "description": "Select only what {account} needs. Select read and write separately. A write always requires separate approval. To enable more features use Secretary → Configure.",
+        "description": "Select only what {account} needs. Select read and write separately. A write always requires separate approval. To enable more features use Secretary → Configure. For an enabled HA local list you may leave operations empty to verify identity only.",
         "data": {
           "operations": "Operations"
         }
       },
       "google": {
         "title": "Google web sign-in",
-        "description": "Enable {apis}. Configure the [audience](https://console.cloud.google.com/auth/audience) and create or reuse a [Web application](https://console.cloud.google.com/auth/clients). With My Home Assistant register https://my.home-assistant.io/redirect/oauth exactly. Otherwise use the frontend base URL followed by /auth/external/callback.\n\n[Add Application Credentials](/config/application_credentials) for Secretary with a name like google:home. Submit to refresh the list or sign in. Check the selected Google account before consenting.\n\nRequested scopes — {scopes}",
+        "description": "Enable the APIs for the selected operations ({apis}). Configure the [audience](https://console.cloud.google.com/auth/audience) and create or reuse a [Web application](https://console.cloud.google.com/auth/clients). With My Home Assistant register https://my.home-assistant.io/redirect/oauth exactly. Otherwise use the frontend base URL followed by /auth/external/callback.\n\n[Add Application Credentials](/config/application_credentials) for Secretary with a name like google:home. Submit to refresh the list or sign in. Check the selected Google account before consenting.\n\nRequested scopes — {scopes}",
         "data": {
           "application": "Google application"
         }
@@ -129,14 +129,18 @@
           "default_calendar": "Default calendar ID",
           "default_task_list": "Default task list ID",
           "read_users": "Users who can read",
-          "propose_users": "Users who can propose changes"
+          "propose_users": "Users who can propose changes",
+          "local_tasks": "HA local list without sync",
+          "task_reader": "Share lists in HA using this reader"
         },
         "data_description": {
           "calendars": "Enter one provider calendar ID per line or use Discover and select calendars after sign-in. An empty list blocks user reads. Publishing calendars to Home Assistant is a separate choice.",
           "default_calendar": "Use an ID from the allowed list or leave blank to choose later.",
-          "default_task_list": "Leave blank to choose a list when needed.",
+          "default_task_list": "A hint only. Choose the source and list ID explicitly for every operation.",
           "read_users": "Allows reading data for enabled features only.",
-          "propose_users": "Allows proposing changes only. This grants neither read access nor permission to execute changes."
+          "propose_users": "Allows proposing changes only. This grants neither read access nor permission to execute changes.",
+          "local_tasks": "Enable Tasks. Yandex personal tasks are unavailable. This list stays in HA and never syncs with Yandex or Google.",
+          "task_reader": "Optional. Choose a user with read access to share all task lists and notes for this profile through HA entities. Viewers need no Secretary grant. Leave blank to keep sharing off."
         }
       },
       "remove_account": {
@@ -167,7 +171,7 @@
       },
       "status": {
         "title": "Account permissions",
-        "description": "Granted — {granted}\n\nMissing — {missing}\n\nUse Reconfigure to renew consent or change permissions. Deleting this account entry clears its user grants, published calendars, pending reviews and decision history."
+        "description": "Granted — {granted}\n\nMissing — {missing}\n\nUse Reconfigure to renew consent or change permissions. Deleting this account entry clears user grants and stops sharing calendars and task lists. It permanently deletes local tasks, write receipts, pending reviews and decision history for this account."
       },
       "discover": {
         "title": "Discover and select calendars",

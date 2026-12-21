@@ -2,7 +2,7 @@
 
 Secretary is a Home Assistant integration in development. The goal is to check schedules and prepare meetings, email and tasks across Google and Yandex accounts. Home Assistant manages access, voice assistants can request work, and the account owner reviews proposed actions in a private Telegram chat.
 
-**Development status** — The integration targets Home Assistant Core 2026.12.3 and includes local settings, guided account sign-in, calendar reads, availability checks and a private Telegram review queue. Provider acceptance is pending. Assist operations and adapters for browsing in Telegram and executing reviewed actions are still planned. Keep credentials out of the checkout and issues.
+**Development status** — The integration targets Home Assistant Core 2026.12.3 and includes local settings, guided account sign-in, calendar reads, availability checks and a private Telegram review queue. Google Tasks and optional local task lists support read-only dashboards and reviewed changes. Provider acceptance is pending. Assist operations and other provider adapters are still planned. Keep credentials out of the checkout and issues.
 
 ## User experience
 
@@ -13,7 +13,7 @@ In the planned workflow, ask for a shared 45-minute opening, choose a time and a
 1. For a development installation, copy the entire `custom_components/secretary` directory into the `custom_components` directory of an isolated Home Assistant configuration. Restart Home Assistant. If Secretary is missing, check that `custom_components/secretary/manifest.json` is present and refresh the browser.
 2. Open **Settings → Devices & services → Add integration**, search for **Secretary**, choose a language and submit. An empty setup is ready to use. No accounts, Telegram bot, separate server or YAML settings are required.
 3. Open **Configure** on the **Secretary** service entry to add account profiles. Use **Add entry** on the integration to sign in to each profile. Home Assistant saves each connection as a separate entry.
-4. Return to **Secretary → Configure** to select calendars, grant user access and optionally choose an approval chat. The service reloads automatically when its settings change. **Configure** on a connected account checks only that account.
+4. Return to **Secretary → Configure** to select calendars, grant user access and optionally choose dashboard sharing and an approval chat. The service reloads automatically when its settings change. **Configure** on a connected account checks only that account.
 
 ### Russian output with an English interface
 
@@ -23,7 +23,7 @@ The choice applies to Secretary messages, voice responses and menus. **Follow Ho
 
 ### Account profiles and access
 
-Choose **Add account profile**, give it a unique local name and select Google or Yandex. This stores preferences without connecting to the provider. Enable the features you need. Enter allowed calendar IDs one per line or discover them after sign-in. An empty list blocks user reads until you select calendars. To fix an invalid default, add its ID to the list or clear the default. You can also set a default task list ID. Leave either target blank to choose later.
+Choose **Add account profile**, give it a unique local name and select Google or Yandex. This stores preferences without connecting to the provider. Enable the features you need. Enter allowed calendar IDs one per line or discover them after sign-in. An empty calendar list blocks calendar reads until you select calendars. To fix an invalid default, add its ID to the list or clear the default. You can also set a default task list ID. Leave either target blank to choose later.
 
 Use **Add entry** on the integration to connect a configured profile. Follow [Google and Yandex sign-in](docs/accounts.md) for registration, permissions, troubleshooting and removal. First sign-in clears any previously assigned local grants. Use **Configure** on an account to check status or **Reconfigure** in the account menu to renew access.
 
@@ -32,6 +32,10 @@ Nobody has access initially. Select active Home Assistant users separately for r
 ### Calendars and availability
 
 Enable **Calendars** on each profile. At sign-in choose **List calendars** for discovery, **Read calendar events** for the agenda and **Check availability** for verified addresses. Use **Secretary → Configure → Discover and select calendars** after connecting a profile. **Publish calendars to Home Assistant** is a separate, optional setting. Published calendars can expose private titles through HA entities and history independently of Secretary user grants. See [calendar setup, trusted reads and availability](docs/calendars.md) before enabling publication.
+
+### Task lists
+
+See [Task lists and reviewed changes](docs/tasks.md) to enable Google Tasks or a separate HA local list. Yandex personal tasks are unavailable. Dashboard sharing is opt-in and exposes the lists to HA viewers without checking individual Secretary grants. Use Telegram approval for all task changes.
 
 ### Optional approval chat
 
@@ -43,12 +47,16 @@ Use `/secretary` in the selected chat to open pending requests, enabled views an
 
 ### Reload or remove
 
-Use the Secretary entry menu in **Devices & services** to **Reload** after troubleshooting. Preferences survive reloads and restarts. Before deleting the service, check uncertain outcomes with the provider. **Delete** removes all connected account entries, local preferences and the approval store, including unresolved attempts. Telegram bot settings and provider accounts are unaffected. To start over, add the integration again.
+Use the Secretary entry menu in **Devices & services** to **Reload** after troubleshooting. Preferences survive reloads and restarts.
+
+**Before you disconnect an account or delete Secretary**, copy any local tasks you want to keep and check [uncertain outcomes](docs/tasks.md#safety-and-recovery) with the provider. Changing identities requires deleting the old connection. Deleting a connection permanently erases its local tasks and write receipts. Deleting the service erases them for all accounts. Remote task lists stay intact.
+
+**Delete** on the service also removes all connected account entries, local preferences and the approval store, including unresolved attempts. Telegram bot settings and provider accounts are unaffected. To start over, add the integration again.
 
 ## Integration boundaries
 
 - Use Home Assistant config entries, Application Credentials and OAuth sessions. Keep provider authorization separate from permission to expose data to a voice assistant.
-- Combine calendar views locally without copying events between accounts. Publish only explicitly selected read-only calendars to Home Assistant. To-do entities are planned.
+- Combine calendar views locally without copying events between accounts. Publish only explicitly selected calendars to Home Assistant. Sharing task lists requires a separate reader selection. Both dashboards are read-only and can be enabled on the same profile.
 - Calendar reads and availability checks work without Telegram. Selecting an approval chat grants no account access and publishes no calendars. The calendar integration installs no Telegram browsing or write adapter.
 - Expose four Assist operations for search, availability, preparation and status. Only a separate approval handler may execute a pending external action.
 - Keep Telegram bindings, provider accounts, local addresses and installation details out of the repository. Use synthetic data in fixtures and bug reports.
@@ -57,4 +65,4 @@ Use the Secretary entry menu in **Devices & services** to **Reload** after troub
 
 The initial target is Home Assistant Core 2026.12.3. The Python modules under `custom_components/secretary/` are prototypes for calendar calculations, authentication and Yandex access. Their contracts still need to be verified with the providers.
 
-Run the offline planner, calendar, account, settings, Telegram and translation checks from the repository root with `python3 -m unittest discover -s tests`. The offline checks need no accounts or network access. Tests for HA flows and sessions run only with [Core and the integration dependencies](docs/accounts.md#validation) installed. For a Core check, use an isolated instance with two synthetic users. Set up an empty entry, check duplicate prevention, change the language, add a test profile, grant one user read access and the other proposal access, then reload and restart. Check the sample and grants again, revoke access, delete the entry and confirm a fresh setup starts empty. Track work in [GitHub Issues](https://github.com/rus364/ha-secretary/issues).
+Run the offline planner, calendar, account, settings, Telegram, task and translation checks from the repository root with `python3 -m unittest discover -s tests`. The offline checks need no accounts or network access. Tests for HA flows and sessions run only with [Core and the integration dependencies](docs/accounts.md#validation) installed. For a Core check, use an isolated instance with two synthetic users. Set up an empty entry, check duplicate prevention, change the language, add a test profile, grant one user read access and the other proposal access, then reload and restart. Check the sample and grants again, revoke access, delete the entry and confirm a fresh setup starts empty. Track work in [GitHub Issues](https://github.com/rus364/ha-secretary/issues).

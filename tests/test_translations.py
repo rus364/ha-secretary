@@ -48,6 +48,8 @@ class TranslationTest(unittest.TestCase):
                 "calendars",
                 "default_calendar",
                 "default_task_list",
+                "local_tasks",
+                "task_reader",
                 "read_users",
                 "propose_users",
             },

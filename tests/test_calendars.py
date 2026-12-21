@@ -86,6 +86,7 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
         self.user = SimpleNamespace(id=uuid4().hex, is_active=True, system_generated=False)
         self.service = SimpleNamespace(
             unique_id=DOMAIN, entry_id=uuid4().hex, data={},
+            state=SimpleNamespace(value="loaded"),
             add_update_listener=Mock(), async_on_unload=Mock(),
             options={"language": "ru", "accounts": {}},
         )
@@ -125,6 +126,7 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
         runtime._verify = AsyncMock(return_value=None)
         self.entries[ref.account] = SimpleNamespace(
             entry_id=uuid4().hex, unique_id=uid, runtime_data=runtime,
+            state=SimpleNamespace(value="loaded"), async_on_unload=Mock(),
             data={
                 "profile": ref.account, "binding": binding, "provider": provider,
                 "operations": ops, "service_id": self.service.entry_id,
@@ -603,6 +605,32 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(restored.events[0]["title"], "Restored")
                 self.assertEqual(runtime.calendar_roles[BLUE.calendar].role, "reader")
                 self.assertNotIn("syncToken", self.calls[-1][3]["params"])
+
+    async def test_task_identity_failure_revokes_titles_until_google_confirms_role(self):
+        profile = self.service.options["accounts"]["blue"]
+        profile.update(features=["calendars", "tasks"], published=[BLUE.calendar])
+        self.reload()
+        entry = self.entries["blue"]
+        entry.data["operations"].append("tasks_read")
+        entry.data["token"]["scope"] += " " + OPERATIONS["tasks_read"].google
+        runtime = entry.runtime_data
+        runtime.on_calendar_reset = Mock()
+        self.responses.extend([
+            {"accessRole": "owner", "items": [event()], "nextSyncToken": "old"},
+            {"items": [event()]},
+            {"accessRole": "reader", "items": [event(summary="Confirmed")]},
+        ])
+        self.assertEqual((await self.agenda()).status, "ok")
+        runtime._verify.side_effect = Problem("unavailable")
+        with self.assertRaisesRegex(Problem, "unavailable"):
+            await accounts.async_read_access(self.hass, "blue", "tasks_read", self.user.id)
+        runtime.on_calendar_reset.assert_called_once_with()
+        self.assertFalse(runtime.calendar_cache)
+        runtime._verify.side_effect = None
+        published = await calendars._read(self.hass, None, [BLUE], START, END, managed=True)
+        self.assertEqual((published.status, published.events), ("denied", ()))
+        self.assertNotIn("syncToken", self.calls[-1][3]["params"])
+        self.assertEqual((await self.agenda()).events[0]["title"], "Confirmed")
 
     async def test_google_publication_needs_event_role_after_reload_and_cold_start(self):
         self.hass.data = {}
@@ -1322,6 +1350,29 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(entity.available)
             self.assertIsNone(entity.event)
             self.assertEqual(len(self.calls), 4)
+
+    @unittest.skipUnless(find_spec("homeassistant"), "Requires Home Assistant Core")
+    async def test_old_entity_cannot_read_a_new_service_snapshot(self):
+        from homeassistant.exceptions import HomeAssistantError
+        from custom_components.secretary import calendar
+
+        self.service.options["accounts"]["blue"]["published"] = [BLUE.calendar]
+        self.reload()
+        add = Mock()
+        await calendar.async_setup_entry(self.hass, self.service, add)
+        entity, = add.call_args.args[0]
+        entity.hass = self.hass
+        self.responses.append({"accessRole": "reader", "items": [event()]})
+        with patch.object(calendar, "datetime") as clock:
+            clock.now.return_value = START
+            await entity.async_update()
+        self.assertEqual(entity.event.summary, "Review")
+        self.reload()
+        self.assertFalse(entity.available)
+        self.assertIsNone(entity.event)
+        with self.assertRaises(HomeAssistantError):
+            await entity.async_get_events(self.hass, START, END)
+        self.assertEqual(len(self.calls), 1)
 
     @unittest.skipUnless(find_spec("homeassistant"), "Requires Home Assistant Core")
     async def test_ha_filtered_list_and_interrupted_denial_clear_published_titles(self):

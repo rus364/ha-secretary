@@ -37,6 +37,7 @@ class Card:
 
     message_id: int
     buttons: dict[str, str]
+    handler: Handler | None
     edit_code: str = ""
 
 
@@ -58,6 +59,12 @@ class Reviews:
         self._cards: dict[str, Card] = {}
         self._page: Page | None = None
         self._lock = asyncio.Lock()
+        self._executing: Request | None = None
+
+    @property
+    def executing(self) -> Request | None:
+        """Expose the current reservation only while the selected chat is live."""
+        return self._executing if self._channel.live() else None
 
     async def close(self) -> None:
         self._channel.closed = True
@@ -126,6 +133,7 @@ class Reviews:
             return None
         if (
             type(current) is not Proposal
+            or not current.valid_fields()
             or current.account != proposal.account
             or not current.matches(self._settings)
             or current.feature != proposal.feature
@@ -250,8 +258,9 @@ class Reviews:
         screen.rows[:0] = [
             f"{menu.label(verb)}:{data}" for data, verb in buttons.items()
         ]
+        handler = self._handler(request)
         if message_id := await self._channel.send(screen):
-            self._cards[request.id] = Card(message_id, buttons)
+            self._cards[request.id] = Card(message_id, buttons, handler)
 
     async def _pending(self, notice: str = "") -> None:
         users = await self._channel.users()
@@ -365,6 +374,9 @@ class Reviews:
             if not self._visible(request, users):
                 return
             del self._cards[key]
+            if self._handler(request) is not card.handler:
+                # A provider reload requires reopening the retained request.
+                return
             if request.uncertain:
                 if verb == "check":
                     await self._reconcile(request)
@@ -387,8 +399,9 @@ class Reviews:
         code = "sec-" + secrets.token_urlsafe(18)
         menu = self._channel.menu
         prompt = menu.back(f"{menu.label('edit_prompt')}\n<code>{code}</code>")
+        handler = self._handler(request)
         if message_id := await self._channel.send(prompt):
-            self._cards[request.id] = Card(message_id, {}, code)
+            self._cards[request.id] = Card(message_id, {}, handler, code)
 
     async def _edit(self, request: Request, content: str) -> None:
         handler = self._handler(request)
@@ -446,10 +459,14 @@ class Reviews:
             await self._expire()
             await self._pending("unavailable")
             return
+        # Let adapters recheck the authenticated requester after provider I/O.
+        self._executing = request
         try:
             result = await handler.execute(request.id, request.proposal)
         except Exception:
             result = Outcome.UNKNOWN
+        finally:
+            self._executing = None
         await self._result(request, result)
 
     async def _reconcile(self, request: Request) -> None:

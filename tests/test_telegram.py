@@ -499,6 +499,20 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         entries.async_forward_entry_setups.assert_awaited_once()
         entries.async_unload_platforms.assert_awaited_once_with(self.entry, ["calendar"])
 
+    async def test_failed_reload_allows_a_later_options_update(self):
+        entries = self.hass.config_entries
+        entries.async_reload.side_effect = None
+        entries.async_reload.return_value = False
+        self.update_entry(self.entry, options={**self.entry.options, "language": "ru"})
+        await self.flush_updates()
+        self.assertIsNotNone(self.settings_updated)
+        entries.async_reload.side_effect = self.reload_service
+        self.update_entry(self.entry, options={**self.entry.options, "language": "en"})
+        await self.flush_updates()
+        self.assertEqual(entries.async_reload.await_count, 2)
+        self.assertEqual(self.entry.runtime_data.language, "en")
+        await self.assert_menu()
+
     async def test_store_error_rolls_back_forwarded_platform(self):
         entries = self.mock_calendar_platform()
         published = {**self.profile, "published": ["team"]}
@@ -808,6 +822,36 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         )
         self.execute.assert_not_awaited()
         handler.execute.assert_awaited_once()
+
+    async def test_reusing_handler_cannot_reuse_registration_or_edit_code(self):
+        key = await self.propose()
+        await self.tap("Edit content")
+        code = re.search(r"<code>(sec-[^<]+)</code>", self.text)[1]
+        self.unregister["calendars"]()
+        self.register(self.profile, self.handler)
+        await self.emit(self.event("telegram_text", text=code + " Replaced"))
+        self.refresh.assert_awaited_once()
+        await self.open_request(key)
+        await self.tap("Approve")
+        self.execute.assert_awaited_once_with(key, self.proposal)
+
+    async def test_mixed_proposal_fields_denied_at_intake_and_refresh(self):
+        for proposal in (
+            replace(self.proposal, list_title="Inbox"),
+            replace(self.proposal, scheduled="2026-06-09"),
+            replace(self.proposal, feature="tasks"),
+            replace(
+                self.proposal, feature="mail", attendees=(), start="", end="",
+                time_zone="", deadline="2026-06-09",
+            ),
+        ):
+            with self.assertRaisesRegex(Problem, "no_access"):
+                await self.propose(proposal)
+        self.refresh.assert_not_awaited()
+        await self.propose()
+        self.refresh.side_effect = lambda p: replace(p, deadline="2026-06-09")
+        await self.tap("Approve")
+        self.execute.assert_not_awaited()
 
     async def test_refresh_cannot_switch_the_bound_connection(self):
         await self.propose()

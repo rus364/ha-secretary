@@ -53,10 +53,14 @@ def set_binding(hass, service, name: str, **binding: str) -> None:
     profile = dict(accounts[name])
     for key in ("binding", "identity", "published"):
         profile.pop(key, None)
-    accounts[name] = {**profile, "read_users": [], "propose_users": [], **binding}
+    accounts[name] = {
+        **profile, "read_users": [], "propose_users": [], "task_reader": None, **binding
+    }
     options = {**service.options, "accounts": accounts}
+    previous = getattr(service, "runtime_data", None)
     hass.config_entries.async_update_entry(service, options=options)
-    if hasattr(service, "runtime_data"):
+    # An eager reload may already have forwarded a new snapshot to the platforms.
+    if previous is not None and getattr(service, "runtime_data", None) is previous:
         service.runtime_data = Settings.from_options(service.options)
 
 
@@ -95,6 +99,15 @@ class Connection:
         self.granted = ()
         self._card_failed = False
         self._invalid = False
+        self.tasks = None
+        self.task_hook = False
+        self.task_lock = asyncio.Lock()
+
+    def detach_tasks(self):
+        """Release only the registration owned by this connection."""
+        if self.tasks is not None:
+            self.tasks.unregister()
+            self.tasks = None
 
     def invalidate_calendar(self, calendar):
         """Discard every range and published projection for one calendar."""
@@ -133,13 +146,20 @@ class Connection:
         self._current(hass, entry)
         if self._invalid:
             raise Problem(self.status)
-        validate_session(entry.data.get("token"))
-        app = await resolve(hass, entry.data)
+        data = entry.data
+        validate_session(data.get("token"))
+        app = await resolve(hass, data)
         self._current(hass, entry)
+        if entry.data is not data:
+            raise Problem("detached")
         session = OAuth2Session(hass, entry, app)
         await session.async_ensure_token_valid()
         self._current(hass, entry)
+        verified = entry.data
         uid, email = await app.verify(session.token)
+        self._current(hass, entry)
+        if entry.data is not verified:
+            raise Problem("detached")
         if uid != entry.unique_id:
             raise Problem("identity_error")
         return email
@@ -204,14 +224,12 @@ class Connection:
 
 
 def connection(hass, name: str):
-    from homeassistant.config_entries import ConfigEntryState
-
     service = service_entry(hass)
-    if service and service.state is ConfigEntryState.LOADED:
+    if service and service.state.value == "loaded":
         for entry in hass.config_entries.async_entries(DOMAIN):
             if (
-                entry.state is ConfigEntryState.LOADED
-                and entry.data.get("profile") == name
+                entry.data.get("profile") == name
+                and entry.state.value == "loaded"
                 and bound(service, entry)
             ):
                 return service, entry
@@ -225,7 +243,9 @@ async def active_user(hass, user_id):
     return user
 
 
-async def _authorize(hass, name, operation, user_id, calendar, *, proposal):
+async def _authorize(
+    hass, name, operation, user_id, calendar, *, proposal, local=False
+):
     op = OPERATIONS.get(operation)
     if not op or op.write != proposal:
         raise Problem("no_access")
@@ -234,26 +254,50 @@ async def _authorize(hass, name, operation, user_id, calendar, *, proposal):
 
     def permitted():
         settings = Settings.from_options(service.options)
+        if local and (
+            op.feature != "tasks" or not settings.accounts[name].local_tasks
+        ):
+            return False
         check = settings.can_propose if proposal else settings.can_read
         return check(name, user_id, op.feature, calendar=calendar)
 
     if not permitted():
         raise Problem("no_access")
-    user = await active_user(hass, user_id)
-    if connection(hass, name)[1] is not entry or service.options is not options:
+    runtime = entry.runtime_data
+
+    def current():
+        active_service, active_entry = connection(hass, name)
+        return (
+            active_service is service and service.options is options
+            and active_entry is entry and entry.runtime_data is runtime
+            and permitted()
+        )
+
+    await active_user(hass, user_id)
+    if not current():
         raise Problem("no_access")
-    allowed, email = await entry.runtime_data.check(
+    allowed, email = await runtime.check(
         hass, entry, check_contacts=operation == "contacts_read"
     )
+    # A removed user can disappear from HA without mutating the old User object.
+    verified = entry.data
+    await active_user(hass, user_id)
     if (
-        connection(hass, name)[1] is not entry
-        or options is not service.options
-        or not permitted()
-        or not user.is_active
-        or operation not in allowed
+        not current()
+        or entry.data is not verified
+        or runtime.status not in ("ready", "partial")
+        or (not local and (operation not in allowed or operation not in runtime.granted))
     ):
         raise Problem("no_access")
     return entry, email
+
+
+async def async_check_local_tasks(hass, name, user_id, *, proposal: bool) -> None:
+    """Verify the connected identity and HA grant without releasing credentials."""
+    await _authorize(
+        hass, name, "tasks_write" if proposal else "tasks_read", user_id, None,
+        proposal=proposal, local=True,
+    )
 
 
 async def async_check_proposal(

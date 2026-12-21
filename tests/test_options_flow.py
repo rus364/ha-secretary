@@ -144,8 +144,15 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         await publisher.async_step_publish({"account": "blue"})
         self.save(await publisher.async_step_publish_calendars({"published": ["team"]}))
         editor = await self.edit_profile()
-        expanded = {**grants, "features": ["mail", "calendars", "tasks"]}
+        expanded = {
+            **grants, "features": ["mail", "calendars", "tasks"],
+            "local_tasks": True, "task_reader": self.user.id, "default_task_list": "queue",
+        }
         self.save(await editor.async_step_account(expanded))
+        self.assertEqual(self.entry.options["accounts"]["blue"]["published"], ["team"])
+        publisher = await self.open_dialog()
+        await publisher.async_step_publish({"account": "blue"})
+        self.save(await publisher.async_step_publish_calendars({"published": ["project"]}))
         language = await self.open_dialog()
         self.save(await language.async_step_language({"language": "ru"}))
 
@@ -158,7 +165,10 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(profile.propose_users, (proposer.id,))
         self.assertEqual(profile.calendars, ("team", "project"))
         self.assertEqual(profile.default_calendar, "team")
-        self.assertEqual(profile.published, ("team",))
+        self.assertEqual(profile.published, ("project",))
+        self.assertTrue(profile.local_tasks)
+        self.assertEqual(profile.task_reader, self.user.id)
+        self.assertEqual(profile.default_task_list, "queue")
         removal = await self.open_dialog()
         blocked = await removal.async_step_remove_account({"account": "blue"})
         self.assertEqual(blocked["reason"], "still_connected")

@@ -7,9 +7,13 @@ from typing import TYPE_CHECKING
 from .accounts import Connection, remove
 from .planner import DOMAIN
 from .settings import Settings
+from .tasks import setup_provider, setup_service
 
+_TODO = f"{DOMAIN}.todo"
+TODO_STOP = f"{DOMAIN}.todo_stop"
 CALENDAR_ENTRY = f"{DOMAIN}_calendar_entry"
 CALENDAR_RESET = f"{DOMAIN}_calendar_reset"
+_PLATFORM_KEYS = {"calendar": CALENDAR_ENTRY, "todo": _TODO}
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -36,45 +40,65 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 async_dispatcher_send(hass, CALENDAR_RESET, entry.data["profile"], calendar)
 
         entry.runtime_data.on_calendar_reset = invalidate
+        setup_provider(hass, entry)
         return True
 
-    # A binding can change during platform setup or an approval Store read.
-    # Start Telegram last. It only installs listeners for a current snapshot.
+    # A failed rollback must be drained before forwarding another snapshot.
+    if not await _async_unload_platforms(hass, entry):
+        return False
     while True:
         options = entry.options
         entry.runtime_data = settings = Settings.from_options(options)
-        if any(profile.published for profile in settings.accounts.values()):
-            await hass.config_entries.async_forward_entry_setups(entry, ["calendar"])
-            # set_binding can replace runtime_data before we unload the platform.
-            hass.data[CALENDAR_ENTRY] = entry.entry_id
+        platforms = []
+        if any(p.published for p in settings.accounts.values()):
+            platforms.append("calendar")
+        if any(p.connection and p.task_reader for p in settings.accounts.values()):
+            platforms.append("todo")
         try:
+            if platforms:
+                # Core can start one platform before another fails. The options
+                # and runtime may both be replaced while forwarding the group.
+                for platform in platforms:
+                    hass.data[_PLATFORM_KEYS[platform]] = entry.entry_id
+                await hass.config_entries.async_forward_entry_setups(entry, platforms)
             if entry.options is options and "telegram" in options:
                 from .telegram import async_start
 
                 await async_start(hass, entry)
+            if entry.options is options:
+                # Include providers loaded during either await. No further awaits
+                # before installing the single service options listener.
+                setup_service(hass, entry)
+                break
         except BaseException:
-            await _async_unload_calendar(hass, entry)
+            try:
+                await _async_unload_platforms(hass, entry)
+            finally:
+                await _async_stop_service(hass, entry)
             raise
-        if entry.options is options:
-            break
-        if not await _async_unload_calendar(hass, entry):
+        if not await _async_unload_platforms(hass, entry):
             return False
 
     # Both the options flow and accounts.set_binding replace the service options.
     # Core serializes reloads and drains this entry before starting its successor.
     active = True
+    reloading = False
 
     async def options_updated(hass: HomeAssistant, updated: ConfigEntry) -> None:
-        nonlocal active
+        nonlocal reloading
         if (
-            not active
+            not active or reloading
             or updated.options is options
             or updated.state.value != "loaded"
             or hass.config_entries.async_get_entry(updated.entry_id) is not updated
         ):
             return
-        active = False
-        await hass.config_entries.async_reload(updated.entry_id)
+        reloading = True
+        try:
+            await hass.config_entries.async_reload(updated.entry_id)
+        finally:
+            # A failed unload can leave this listener on the loaded entry.
+            reloading = False
 
     unsubscribe = entry.add_update_listener(options_updated)
 
@@ -87,33 +111,47 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     return True
 
 
-async def _async_unload_calendar(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Release only a platform that this service actually forwarded."""
-    if hass.data.get(CALENDAR_ENTRY) != entry.entry_id:
+async def _async_unload_platforms(hass: HomeAssistant, entry: ConfigEntry) -> bool:
+    """Use the forwarded group even if the current options no longer select it."""
+    platforms = [
+        name for name, key in _PLATFORM_KEYS.items()
+        if hass.data.get(key) == entry.entry_id
+    ]
+    if not platforms:
         return True
-    if not await hass.config_entries.async_unload_platforms(entry, ["calendar"]):
+    if not await hass.config_entries.async_unload_platforms(entry, platforms):
+        # Core reports aggregate success. Keep ownership for a teardown retry.
         return False
-    hass.data.pop(CALENDAR_ENTRY)
+    if "todo" in platforms and (stop := hass.data.pop(TODO_STOP, None)):
+        stop()
+    for platform in platforms:
+        hass.data.pop(_PLATFORM_KEYS[platform])
     return True
+
+
+async def _async_stop_service(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    from .telegram import async_stop
+
+    await async_stop(hass)
+    for child in hass.config_entries.async_entries(DOMAIN):
+        if child.data.get("service_id") == entry.entry_id and isinstance(
+            getattr(child, "runtime_data", None), Connection
+        ):
+            child.runtime_data.detach_tasks()
+            child.runtime_data.reset_calendars()
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Drain only the work owned by this entry."""
     runtime = getattr(entry, "runtime_data", None)
     if isinstance(runtime, Connection):
-        async with runtime.lock:
+        async with runtime.task_lock, runtime.lock:
+            runtime.detach_tasks()
             runtime.reset_calendars()
     elif isinstance(runtime, Settings):
-        from .telegram import async_stop
-
-        if not await _async_unload_calendar(hass, entry):
+        if not await _async_unload_platforms(hass, entry):
             return False
-        await async_stop(hass)
-        for child in hass.config_entries.async_entries(DOMAIN):
-            if child.data.get("service_id") == entry.entry_id and isinstance(
-                getattr(child, "runtime_data", None), Connection
-            ):
-                child.runtime_data.reset_calendars()
+        await _async_stop_service(hass, entry)
     return True
 
 
@@ -124,3 +162,7 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
         from .telegram import async_remove
 
         await async_remove(hass, entry.entry_id)
+    elif "operations" in entry.data:
+        from .task_data import store
+
+        await store(hass, entry).async_remove()

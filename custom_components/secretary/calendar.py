@@ -47,6 +47,8 @@ class PublishedCalendar(CalendarEntity):
     _attr_available = False
 
     def __init__(self, entry, refs, uid, name):
+        self._entry = entry
+        self._options = entry.options
         self._settings = entry.runtime_data
         self._refs = refs
         self._attr_name = name
@@ -76,21 +78,33 @@ class PublishedCalendar(CalendarEntity):
             self._event = self._checked = None
             self.async_write_ha_state()
 
+    def _current(self):
+        return (
+            self._entry.options is self._options
+            and getattr(self._entry, "runtime_data", None) is self._settings
+        )
+
+    @property
+    def available(self):
+        return self._attr_available and self._current()
+
     @property
     def event(self):
-        if self._checked and _fresh(self._checked):
+        if self.available and self._checked and _fresh(self._checked):
             return self._event
         return None
 
     @property
     def extra_state_attributes(self):
         attrs = dict(super().extra_state_attributes or {})
-        if self._checked:
+        if self.available and self._checked:
             attrs["checked_at"] = self._checked.isoformat()
         return attrs
 
     async def _events(self, hass, start, end):
         try:
+            if not self._current():
+                raise Problem("denied")
             result = await _read(hass, None, self._refs, start, end, managed=True)
         except Problem as err:
             raise HomeAssistantError(

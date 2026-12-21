@@ -75,6 +75,9 @@ class Proposal(ProfileScope):
     start: str = ""
     end: str = ""
     time_zone: str = ""
+    list_title: str = ""
+    scheduled: str = ""
+    deadline: str = ""
 
     def __post_init__(self) -> None:
         required = (
@@ -97,6 +100,9 @@ class Proposal(ProfileScope):
                     self.start,
                     self.end,
                     self.time_zone,
+                    self.list_title,
+                    self.scheduled,
+                    self.deadline,
                 )
             )
             or any(
@@ -122,10 +128,8 @@ class Proposal(ProfileScope):
             values[key] = tuple(values[key])
         return cls(**values)
 
-    def _attendee_key(self) -> set[str] | tuple[str, ...]:
+    def _attendee_key(self) -> set[str]:
         """Compare attendee sets only for calendar retries."""
-        if self.feature != "calendars":
-            return self.attendees
         attendees = set()
         for value in self.attendees:
             try:
@@ -139,23 +143,39 @@ class Proposal(ProfileScope):
         # An older attempt with no identity proof must still block a possible retry.
         if self.identity and other.identity and self.identity != other.identity:
             return False
-        if (
-            _time_key(self.start) != _time_key(other.start)
-            or _time_key(self.end) != _time_key(other.end)
-            or self._attendee_key() != other._attendee_key()
-        ):
+        if self.feature != other.feature:
             return False
+        candidate = self
+        if self.feature == "calendars":
+            if (
+                _time_key(self.start) != _time_key(other.start)
+                or _time_key(self.end) != _time_key(other.end)
+                or self._attendee_key() != other._attendee_key()
+            ):
+                return False
+            candidate = replace(
+                self, start=other.start, end=other.end, attendees=other.attendees
+            )
+        elif self.feature == "tasks":
+            candidate = replace(self, list_title=other.list_title)
         return replace(
-            self,
-            start=other.start,
-            end=other.end,
-            attendees=other.attendees,
+            candidate,
             account=other.account,
             binding=other.binding,
             identity=other.identity,
             revision=other.revision,
             conflicts=other.conflicts,
         ) == other
+
+    def valid_fields(self) -> bool:
+        """Keep legacy records loadable without accepting mixed-feature writes."""
+        if self.feature != "tasks" and (self.list_title or self.scheduled or self.deadline):
+            return False
+        if self.feature != "calendars" and (
+            self.attendees or self.start or self.end or self.time_zone
+        ):
+            return False
+        return True
 
     @property
     def calendar(self) -> str | None:
@@ -167,7 +187,7 @@ class Proposal(ProfileScope):
         )
 
     def permitted(self, settings: Settings, proposer: str, owner: str) -> bool:
-        return self.readable(settings, owner) and settings.can_propose(
+        return self.valid_fields() and self.readable(settings, owner) and settings.can_propose(
             self.account, proposer, self.feature, calendar=self.calendar
         )
 

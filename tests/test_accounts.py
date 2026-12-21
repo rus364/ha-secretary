@@ -25,9 +25,12 @@ from custom_components.secretary.settings import Settings
 
 class AccountTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.enterContext(
+            patch("custom_components.secretary.task_data.store", return_value=AsyncMock())
+        )
         self.entries = {}
         self.service = SimpleNamespace(
-            unique_id=DOMAIN, entry_id=uuid4().hex,
+            unique_id=DOMAIN, entry_id=uuid4().hex, state=SimpleNamespace(value="loaded"),
             options={"accounts": {}, "language": "ru"},
             data={}, add_update_listener=Mock(), async_on_unload=Mock(),
         )
@@ -78,7 +81,8 @@ class AccountTest(unittest.IsolatedAsyncioTestCase):
             ),
         }
         entry = SimpleNamespace(
-            entry_id=uuid4().hex, unique_id=uid, data=data, async_start_reauth=Mock()
+            entry_id=uuid4().hex, unique_id=uid, data=data, async_start_reauth=Mock(),
+            state=SimpleNamespace(value="loaded"), async_on_unload=Mock(),
         )
         self.entries[entry.entry_id] = entry
         return entry
@@ -118,6 +122,23 @@ class AccountTest(unittest.IsolatedAsyncioTestCase):
         profile = self.service.options["accounts"][first]
         self.assertNotIn("identity", profile)
         self.assertNotIn("binding", profile)
+
+    async def test_removal_preserves_settings_installed_by_eager_reload(self):
+        forwarded = None
+
+        def eager_update(entry, *, options):
+            nonlocal forwarded
+            entry.options = options
+            entry.runtime_data = forwarded = Settings.from_options(options)
+
+        self.hass.config_entries.async_update_entry = eager_update
+        self.entries.pop(self.first.entry_id)
+        await async_remove_entry(self.hass, self.first)
+
+        self.assertIs(self.service.runtime_data, forwarded)
+        can_read = self.service.runtime_data.can_read
+        self.assertFalse(can_read(self.first.data["profile"], self.user, "mail"))
+        self.assertTrue(can_read(self.second.data["profile"], self.user, "mail"))
 
     async def test_profile_reuse_cannot_inherit_or_lose_grants_to_old_entry(self):
         name = self.first.data["profile"]

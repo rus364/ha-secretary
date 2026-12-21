@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import timedelta
 import logging
 from typing import TYPE_CHECKING
@@ -46,7 +46,7 @@ def register_handler(
     ):
         raise ValueError("Duplicate or incomplete approval handler")
     # Distinguish registrations even if a provider reuses its Handler instance.
-    registration = (object(), handler)
+    registration = replace(handler)
     handlers[key] = registration
 
     def unregister() -> None:
@@ -146,8 +146,7 @@ class Telegram:
         if profile is None or profile.connection is None:
             return None
         key = (account, feature, profile.connection)
-        registration = self.hass.data.get(_HANDLERS, {}).get(key)
-        return registration[1] if registration else None
+        return self.hass.data.get(_HANDLERS, {}).get(key)
 
     async def users(self) -> set[str]:
         users = {

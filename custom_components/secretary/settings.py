@@ -41,6 +41,8 @@ class Account:
     binding: str = ""
     identity: str = ""
     published: tuple[str, ...] = ()
+    local_tasks: bool = False
+    task_reader: str | None = None
 
     @property
     def connection(self) -> tuple[str, str, str] | None:
@@ -64,6 +66,8 @@ class Account:
             binding = ""
         if not _identifier(identity):
             identity = ""
+        reader = data.get("task_reader")
+        readers = _identifiers(data.get("read_users"))
         features = tuple(
             feature for feature in _identifiers(data.get("features"))
             if feature in FEATURES
@@ -81,7 +85,9 @@ class Account:
             calendars=calendars,
             default_calendar=calendar if calendar in calendars else None,
             default_task_list=tasks if _identifier(tasks) else None,
-            read_users=_identifiers(data.get("read_users")),
+            read_users=readers,
+            local_tasks="tasks" in features and data.get("local_tasks") is True,
+            task_reader=reader if "tasks" in features and reader in readers else None,
             propose_users=_identifiers(data.get("propose_users")),
             published=published,
         )
@@ -215,4 +221,10 @@ def account_options(
         if any(user_id not in users for user_id in selected):
             raise Problem("unknown_user")
         updated[grant] = list(selected)
+    tasks = "tasks" in updated["features"]
+    updated["local_tasks"] = tasks and form.get("local_tasks") is True
+    reader = form.get("task_reader")
+    updated["task_reader"] = (
+        reader if tasks and reader in updated["read_users"] else None
+    )
     return updated
