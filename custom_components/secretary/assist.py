@@ -248,14 +248,22 @@ class _Call:
                 features.discard("contacts")
             if profile.local_tasks and entry.runtime_data.status in ("unchecked", "ready", "partial"):
                 features.add("tasks")
-            if not features:
+            if not features or len(name) > LENGTHS["account"] or not name.isprintable():
                 continue
-            if len(name) > LENGTHS["account"] or not name.isprintable():
-                raise Problem("partial")
             result.append({"account": name, "provider": profile.provider, "features": sorted(features)})
             if len(result) > offset + limit:
                 break
         return _page(result[offset:offset + limit], offset, len(result) > offset + limit)
+
+    async def calendar_info(self, via):
+        try:
+            return await calendars.async_calendar(self.hass, self.user, via)
+        except Problem as err:
+            if str(err) != "no_access":
+                raise
+            # A missing ID also raises no_access. Let checked() revalidate the
+            # caller and calendar_list grant before reporting it as unavailable.
+            return None
 
     async def calendars(self, offset, limit):
         items = []
@@ -264,16 +272,17 @@ class _Call:
             self.require("calendars", calendar)
             via = calendars.CalendarRef(self.account, calendar)
             item = {"position": index}
+            items.append(item)
             if accounts.operation_available(self.entry, "calendar_list"):
-                info = await self.checked(
-                    calendars.async_calendar(self.hass, self.user, via), "calendar_list"
-                )
+                info = await self.checked(self.calendar_info(via), "calendar_list")
+                if info is None:
+                    item["unavailable"] = True
+                    continue
                 if info.name != calendar:
                     item["untrusted_label"] = _preview(info.name)
             elif not accounts.operation_available(self.entry, "calendar_read"):
                 raise Problem("no_access")
             item["calendar"] = self.remember("calendar", via)
-            items.append(item)
         return _page(items, offset, len(allowed) > offset + limit)
 
     async def contact(self):

@@ -208,6 +208,62 @@ class Scheduling(Calls):
         error = await self.call("search", **args, error=True)
         self.assertEqual(error["status"], "select_again")
 
+    async def test_profiles_skip_unusable_nicknames(self):
+        profiles = self.f.service.options["accounts"]
+        for name in ("home\u00a0office", "x" * (assist_args.LENGTHS["account"] + 1)):
+            with self.subTest(name=name):
+                self.f.service.options["accounts"] = {
+                    name: profiles["green"], "blue": profiles["blue"],
+                }
+                self.f.providers["green"].data["profile"] = name
+                await self.f.restart()
+
+                result = await self.call("search", kind="profiles", limit=1)
+                item, = result["items"]
+                self.assertEqual(item["account"], "blue")
+                self.assertNotIn("next_offset", result)
+                self.assertNotIn(name, json.dumps(result, ensure_ascii=False))
+                await self.calendar(item["account"])
+
+    async def test_missing_calendar_preserves_position_and_other_agenda(self):
+        self.f.service.options["accounts"]["blue"]["calendars"].insert(0, "removed")
+        await self.f.restart()
+        self.f.blue.existing()
+
+        result = await self.call("search", kind="calendars", account="blue")
+        missing, available = result["items"]
+        self.assertEqual(missing, {"position": 1, "unavailable": True})
+        self.assertEqual(available["position"], 2)
+        agenda = await self.call(
+            "search", kind="agenda", account="blue", calendar=available["calendar"],
+            start=START, end=END,
+        )
+        event, = agenda["items"]
+        self.assertEqual(event["untrusted_title"], self.f.blue.row["summary"])
+
+    async def test_missing_calendar_does_not_mask_revoked_grants(self):
+        profile = self.f.service.options["accounts"]["blue"]
+        profile["calendars"] = ["removed"]
+        await self.f.restart()
+        entry = self.f.providers["blue"]
+        original = assist.calendars.async_calendar
+
+        async def revoke(*args):
+            try:
+                return await original(*args)
+            finally:
+                target[field] = remaining
+
+        for target, field, remaining in (
+            (profile, "read_users", [self.f.owner.id]),
+            (entry.data, "operations", ["calendar_read"]),
+        ):
+            with self.subTest(field=field), patch.dict(target):
+                with patch.object(assist.calendars, "async_calendar", revoke):
+                    denied = await self.call("search", kind="calendars", account="blue", error=True)
+                self.assertEqual(denied["status"], "no_access")
+                self.assertNotIn("items", denied)
+
     async def test_calendar_discovery_with_partial_consent(self):
         entry = self.f.providers["blue"]
         entry.data["operations"] = ["calendar_list", "calendar_read"]
