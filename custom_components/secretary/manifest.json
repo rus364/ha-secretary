@@ -8,6 +8,7 @@
     "@rus364"
   ],
   "config_flow": true,
+  "single_config_entry": true,
   "dependencies": [
     "application_credentials"
   ],

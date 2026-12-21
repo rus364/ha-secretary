@@ -1,0 +1,325 @@
+"""Set up and configure the Secretary service through Home Assistant."""
+
+from collections import Counter
+from collections.abc import Mapping
+from typing import Any
+
+import voluptuous as vol
+
+from homeassistant.config_entries import (
+    ConfigEntry,
+    ConfigEntryState,
+    ConfigFlow,
+    ConfigFlowResult,
+    OptionsFlowWithReload,
+)
+from homeassistant.core import callback
+from homeassistant.helpers import selector
+
+from .messages import LANGUAGES
+from .planner import DOMAIN, Problem
+from .settings import FEATURES, PROVIDERS, Settings, account_options, private_chats
+
+
+def _choices(
+    labels: dict[str, str], *, multiple: bool = False
+) -> selector.SelectSelector:
+    counts = Counter(labels.values())
+    return selector.SelectSelector(
+        selector.SelectSelectorConfig(
+            options=[
+                selector.SelectOptionDict(
+                    value=value,
+                    label=label if counts[label] == 1 else f"{label} ({value})",
+                )
+                for value, label in labels.items()
+            ],
+            multiple=multiple,
+            mode=selector.SelectSelectorMode.DROPDOWN,
+        )
+    )
+
+
+def _translated(
+    key: str, values: tuple[str, ...], *, multiple: bool = False
+) -> selector.SelectSelector:
+    return selector.SelectSelector(
+        selector.SelectSelectorConfig(
+            options=list(values),
+            translation_key=key,
+            multiple=multiple,
+            mode=selector.SelectSelectorMode.DROPDOWN,
+        )
+    )
+
+
+def _language_schema(current: str) -> vol.Schema:
+    return vol.Schema(
+        {vol.Required("language", default=current): _translated("language", LANGUAGES)}
+    )
+
+
+class SecretaryConfigFlow(ConfigFlow, domain=DOMAIN):
+    """One service entry, including installations with no accounts."""
+
+    VERSION = 1
+
+    async def async_step_user(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        if self._async_current_entries():
+            return self.async_abort(reason="single_instance_allowed")
+        if user_input is not None:
+            await self.async_set_unique_id(DOMAIN)
+            self._abort_if_unique_id_configured()
+            return self.async_create_entry(
+                title="Secretary", data={}, options={"language": user_input["language"]}
+            )
+        return self.async_show_form(
+            step_id="user", data_schema=_language_schema("follow")
+        )
+
+    @staticmethod
+    @callback
+    def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlowWithReload:
+        return SecretaryOptionsFlow()
+
+
+class SecretaryOptionsFlow(OptionsFlowWithReload):
+    """Save one section at a time. Core reloads the entry after a change."""
+
+    _initial_options: Mapping[str, Any]
+    _account: str
+    _provider: str
+    _owner: str
+    _bot: str
+
+    def _abort_if_changed(self) -> ConfigFlowResult | None:
+        """Check after any user lookup and before using the dialog's selections."""
+        if self.config_entry.options is not self._initial_options:
+            return self.async_abort(reason="options_changed")
+        return None
+
+    @property
+    def _settings(self) -> Settings:
+        return Settings.from_options(self.config_entry.options)
+
+    def _save(self, **changes: Any) -> ConfigFlowResult:
+        return self.async_create_entry(
+            title="", data={**self.config_entry.options, **changes}
+        )
+
+    async def _users(self) -> dict[str, str]:
+        return {
+            user.id: user.name or user.id
+            for user in await self.hass.auth.async_get_users()
+            if user.is_active and not user.system_generated
+        }
+
+    async def async_step_init(self, user_input=None) -> ConfigFlowResult:
+        # Core replaces the options mapping on change, including grant revocation.
+        self._initial_options = self.config_entry.options
+        items = ["language", "add_account"]
+        if self._settings.accounts:
+            items.extend(["edit_account", "remove_account"])
+        items.append("telegram")
+        if self.config_entry.options.get("telegram") is not None:
+            items.append("clear_telegram")
+        return self.async_show_menu(step_id="init", menu_options=items)
+
+    async def async_step_language(self, user_input=None) -> ConfigFlowResult:
+        if abort := self._abort_if_changed():
+            return abort
+        if user_input is not None:
+            return self._save(language=user_input["language"])
+        settings = self._settings
+        return self.async_show_form(
+            step_id="language",
+            data_schema=_language_schema(settings.language),
+            description_placeholders={
+                "preview": settings.message("welcome", self.hass.config.language)
+            },
+        )
+
+    async def async_step_add_account(self, user_input=None) -> ConfigFlowResult:
+        if abort := self._abort_if_changed():
+            return abort
+        errors = {}
+        if user_input is not None:
+            name = user_input["account"].strip()
+            if not name:
+                errors["account"] = "invalid_name"
+            elif name in self.config_entry.options.get("accounts", {}):
+                errors["account"] = "duplicate_account"
+            else:
+                self._account = name
+                self._provider = user_input["provider"]
+                return await self.async_step_account()
+        return self.async_show_form(
+            step_id="add_account",
+            data_schema=vol.Schema(
+                {
+                    vol.Required("account"): selector.TextSelector(),
+                    vol.Required("provider"): _translated("provider", PROVIDERS),
+                }
+            ),
+            errors=errors,
+        )
+
+    def _pick_account(self, step_id: str) -> ConfigFlowResult:
+        labels = {name: name for name in self._settings.accounts}
+        return self.async_show_form(
+            step_id=step_id,
+            data_schema=vol.Schema({vol.Required("account"): _choices(labels)}),
+        )
+
+    async def async_step_edit_account(self, user_input=None) -> ConfigFlowResult:
+        if abort := self._abort_if_changed():
+            return abort
+        if user_input is None:
+            return self._pick_account("edit_account")
+        self._account = user_input["account"]
+        self._provider = self._settings.accounts[self._account].provider
+        return await self.async_step_account()
+
+    async def async_step_remove_account(self, user_input=None) -> ConfigFlowResult:
+        if abort := self._abort_if_changed():
+            return abort
+        if user_input is None:
+            return self._pick_account("remove_account")
+        accounts = dict(self.config_entry.options["accounts"])
+        del accounts[user_input["account"]]
+        return self._save(accounts=accounts)
+
+    async def async_step_account(self, user_input=None) -> ConfigFlowResult:
+        users = await self._users()
+        if abort := self._abort_if_changed():
+            return abort
+        accounts = dict(self.config_entry.options.get("accounts", {}))
+        previous = accounts.get(self._account, {"provider": self._provider})
+        errors = {}
+        if user_input is not None:
+            try:
+                accounts[self._account] = account_options(previous, user_input, users)
+            except Problem as err:
+                errors["base"] = str(err)
+            else:
+                return self._save(accounts=accounts)
+
+        schema = vol.Schema(
+            {
+                vol.Optional("features"): _translated(
+                    "feature", FEATURES, multiple=True
+                ),
+                vol.Optional("calendars"): selector.TextSelector(
+                    selector.TextSelectorConfig(multiline=True)
+                ),
+                vol.Optional("default_calendar"): selector.TextSelector(),
+                vol.Optional("default_task_list"): selector.TextSelector(),
+                vol.Optional("read_users"): _choices(users, multiple=True),
+                vol.Optional("propose_users"): _choices(users, multiple=True),
+            }
+        )
+        account = self._settings.accounts.get(self._account)
+        values = {}
+        if account:
+            values = {
+                "features": list(account.features),
+                "calendars": "\n".join(account.calendars),
+                "default_calendar": account.default_calendar or "",
+                "default_task_list": account.default_task_list or "",
+                "read_users": [uid for uid in account.read_users if uid in users],
+                "propose_users": [uid for uid in account.propose_users if uid in users],
+            }
+        # Suggested values let the user clear a field without restoring a default.
+        return self.async_show_form(
+            step_id="account",
+            data_schema=self.add_suggested_values_to_schema(
+                schema, values if user_input is None else user_input
+            ),
+            description_placeholders={"account": self._account},
+            errors=errors,
+        )
+
+    def _bots(self) -> dict[str, tuple[str, dict[str, str]]]:
+        bots = {}
+        for entry in self.hass.config_entries.async_entries("telegram_bot"):
+            if entry.state is ConfigEntryState.LOADED:
+                chats = private_chats(entry.subentries)
+                if chats:
+                    bots[entry.entry_id] = (entry.title, chats)
+        return bots
+
+    async def async_step_telegram(self, user_input=None) -> ConfigFlowResult:
+        if user_input is not None:
+            self._owner = user_input["owner_id"]
+            self._bot = user_input["bot_entry_id"]
+            return await self.async_step_chat()
+
+        users = await self._users()
+        if abort := self._abort_if_changed():
+            return abort
+        bots = self._bots()
+        if not bots or not users:
+            return self.async_abort(reason="telegram_unavailable")
+        schema = vol.Schema(
+            {
+                vol.Required("owner_id"): _choices(users),
+                vol.Required("bot_entry_id"): _choices(
+                    {key: title for key, (title, _) in bots.items()}
+                ),
+            }
+        )
+        binding = self._settings.telegram
+        if binding and binding.owner_id in users and binding.bot_entry_id in bots:
+            schema = self.add_suggested_values_to_schema(
+                schema,
+                {"owner_id": binding.owner_id, "bot_entry_id": binding.bot_entry_id},
+            )
+        return self.async_show_form(step_id="telegram", data_schema=schema)
+
+    async def async_step_chat(self, user_input=None) -> ConfigFlowResult:
+        users = await self._users()
+        if abort := self._abort_if_changed():
+            return abort
+        bot = self._bots().get(self._bot)
+        if self._owner not in users or bot is None:
+            return self.async_abort(reason="telegram_unavailable")
+        title, chats = bot
+        if user_input is not None:
+            chat = user_input["chat_subentry_id"]
+            if chat not in chats:
+                return self.async_abort(reason="telegram_unavailable")
+            return self._save(
+                telegram={
+                    "owner_id": self._owner,
+                    "bot_entry_id": self._bot,
+                    "chat_subentry_id": chat,
+                }
+            )
+
+        schema = vol.Schema({vol.Required("chat_subentry_id"): _choices(chats)})
+        binding = self._settings.telegram
+        if (
+            binding
+            and binding.owner_id == self._owner
+            and binding.bot_entry_id == self._bot
+            and binding.chat_subentry_id in chats
+        ):
+            schema = self.add_suggested_values_to_schema(
+                schema, {"chat_subentry_id": binding.chat_subentry_id}
+            )
+        return self.async_show_form(
+            step_id="chat",
+            data_schema=schema,
+            description_placeholders={"owner": users[self._owner], "bot": title},
+        )
+
+    async def async_step_clear_telegram(self, user_input=None) -> ConfigFlowResult:
+        if abort := self._abort_if_changed():
+            return abort
+        if user_input is not None:
+            return self._save(telegram=None)
+        return self.async_show_form(
+            step_id="clear_telegram", data_schema=vol.Schema({})
+        )

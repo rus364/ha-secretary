@@ -1,0 +1,72 @@
+"""Offline checks for HA's forms and Secretary's independent output language."""
+
+import json
+import unittest
+from pathlib import Path
+from string import Formatter
+from unittest.mock import patch
+
+from custom_components.secretary.messages import ENGLISH, LANGUAGES, RUSSIAN
+from custom_components.secretary.settings import FEATURES, PROVIDERS, Settings
+
+COMPONENT = Path(__file__).resolve().parents[1] / "custom_components" / "secretary"
+
+
+def placeholders(tree):
+    if isinstance(tree, dict):
+        return {key: placeholders(value) for key, value in tree.items()}
+    if not tree.strip():
+        raise AssertionError("Empty translation")
+    return sorted(field for _, field, _, _ in Formatter().parse(tree) if field)
+
+
+class TranslationTest(unittest.TestCase):
+    def test_forms_have_matching_keys_placeholders_and_selectors(self):
+        source = json.loads((COMPONENT / "strings.json").read_text(encoding="utf-8"))
+        translations = COMPONENT / "translations"
+        en = json.loads((translations / "en.json").read_text(encoding="utf-8"))
+        ru = json.loads((translations / "ru.json").read_text(encoding="utf-8"))
+        self.assertEqual(source, en)
+        self.assertEqual(placeholders(en), placeholders(ru))
+        self.assertIn("Configure", en["options"]["abort"]["options_changed"])
+        self.assertIn("Настроить", ru["options"]["abort"]["options_changed"])
+        for name, values in (
+            ("language", LANGUAGES),
+            ("feature", FEATURES),
+            ("provider", PROVIDERS),
+        ):
+            self.assertCountEqual(en["selector"][name]["options"], values)
+        steps = en["options"]["step"]
+        self.assertTrue(set(steps["init"]["menu_options"]).issubset(steps))
+        self.assertEqual(
+            set(steps["account"]["data"]),
+            {
+                "features",
+                "calendars",
+                "default_calendar",
+                "default_task_list",
+                "read_users",
+                "propose_users",
+            },
+        )
+
+    def test_follow_system_or_override_for_every_output(self):
+        self.assertEqual(ENGLISH.keys(), RUSSIAN.keys())
+        follow = Settings.from_options({})
+        russian = Settings.from_options({"language": "ru"})
+        english = Settings.from_options({"language": "en"})
+        for key, text in ENGLISH.items():
+            with self.subTest(key=key):
+                self.assertTrue(RUSSIAN[key].strip())
+                self.assertEqual(follow.message(key, "ru-RU"), RUSSIAN[key])
+                self.assertEqual(follow.message(key, "de"), text)
+                self.assertEqual(english.message(key, "ru"), text)
+                self.assertEqual(russian.message(key, "en"), RUSSIAN[key])
+
+    def test_missing_translation_and_unknown_preference_use_english(self):
+        russian = Settings.from_options({"language": "ru"})
+        with patch.dict(RUSSIAN):
+            del RUSSIAN["welcome"]
+            self.assertEqual(russian.message("welcome", "ru"), ENGLISH["welcome"])
+        unknown = Settings.from_options({"language": "unknown"})
+        self.assertEqual(unknown.message("welcome", "ru"), ENGLISH["welcome"])

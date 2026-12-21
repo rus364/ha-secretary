@@ -1,0 +1,151 @@
+"""Offline checks with synthetic HA entry, user and Telegram references."""
+
+import json
+import unittest
+from types import SimpleNamespace
+from uuid import uuid4
+
+from custom_components.secretary import async_setup_entry, async_unload_entry
+from custom_components.secretary.planner import Problem
+from custom_components.secretary.settings import (
+    Settings,
+    account_options,
+    private_chats,
+)
+
+
+class LifecycleTest(unittest.IsolatedAsyncioTestCase):
+    async def test_empty_setup_reload_and_recreate_from_saved_options(self):
+        entry = SimpleNamespace(options={})
+        self.assertTrue(await async_setup_entry(None, entry))
+        self.assertEqual(entry.runtime_data.language, "follow")
+        self.assertEqual(entry.runtime_data.accounts, {})
+        self.assertIsNone(entry.runtime_data.telegram)
+        self.assertTrue(await async_unload_entry(None, entry))
+
+        entry.options = {"language": "ru"}
+        self.assertTrue(await async_setup_entry(None, entry))
+        current = entry.runtime_data
+        self.assertEqual(current.message("welcome", "en"), "Чем могу помочь?")
+        self.assertTrue(await async_unload_entry(None, entry))
+
+        restored = SimpleNamespace(options=json.loads(json.dumps(entry.options)))
+        self.assertTrue(await async_setup_entry(None, restored))
+        self.assertEqual(restored.runtime_data, current)
+        self.assertIsNot(restored.runtime_data, current)
+
+
+class AccessTest(unittest.TestCase):
+    def setUp(self):
+        self.reader = uuid4().hex
+        self.proposer = uuid4().hex
+        self.users = {self.reader: "Reader", self.proposer: "Proposer"}
+        self.form = {
+            "features": ["calendars", "mail", "tasks"],
+            "calendars": " team \n\nteam\nproject ",
+            "default_calendar": "team",
+            "default_task_list": "queue",
+            "read_users": [self.reader],
+            "propose_users": [self.proposer],
+        }
+        self.saved = account_options({"provider": "google"}, self.form, self.users)
+
+    def test_access_is_scoped_to_account_feature_and_calendar(self):
+        options = {
+            "accounts": {
+                "blue": self.saved,
+                "green": {"provider": "yandex", "features": ["mail"]},
+            }
+        }
+        settings = Settings.from_options(json.loads(json.dumps(options)))
+        self.assertTrue(settings.can_read("blue", self.reader, "mail"))
+        self.assertFalse(settings.can_propose("blue", self.reader, "mail"))
+        self.assertTrue(settings.can_propose("blue", self.proposer, "mail"))
+        self.assertFalse(settings.can_read("blue", self.proposer, "mail"))
+        self.assertFalse(settings.can_read("blue", self.reader, "contacts"))
+        self.assertFalse(settings.can_propose("blue", self.proposer, "contacts"))
+        for name in ("green", "missing"):
+            self.assertFalse(settings.can_read(name, self.reader, "mail"))
+            self.assertFalse(settings.can_propose(name, self.proposer, "mail"))
+
+        profile = settings.accounts["blue"]
+        self.assertEqual(profile.calendars, ("team", "project"))
+        self.assertEqual(profile.default_calendar, "team")
+        self.assertEqual(profile.default_task_list, "queue")
+        for calendar, expected in (("team", True), ("other", False), (None, False)):
+            self.assertEqual(
+                settings.can_read("blue", self.reader, "calendars", calendar=calendar),
+                expected,
+            )
+            self.assertEqual(
+                settings.can_propose(
+                    "blue", self.proposer, "calendars", calendar=calendar
+                ),
+                expected,
+            )
+
+    def test_malformed_grants_deny_even_when_they_contain_the_user(self):
+        for grant in (
+            None,
+            True,
+            self.reader,
+            {self.reader: True},
+            [self.reader, None],
+            [self.reader, ""],
+            [self.reader, {"user": self.reader}],
+        ):
+            with self.subTest(grant=grant):
+                data = {**self.saved, "read_users": grant, "propose_users": grant}
+                settings = Settings.from_options({"accounts": {"blue": data}})
+                self.assertFalse(settings.can_read("blue", self.reader, "mail"))
+                self.assertFalse(settings.can_propose("blue", self.reader, "mail"))
+
+    def test_clear_grants_and_targets_without_losing_adapter_settings(self):
+        previous = {**self.saved, "adapter": {"extra": True}}
+        updated = account_options(
+            previous, {"features": ["mail"], "read_users": []}, self.users
+        )
+        self.assertEqual(updated["adapter"], previous["adapter"])
+        self.assertEqual(previous["read_users"], [self.reader])
+        settings = Settings.from_options({"accounts": {"blue": updated}})
+        self.assertFalse(settings.can_read("blue", self.reader, "mail"))
+        self.assertFalse(settings.can_propose("blue", self.proposer, "mail"))
+        self.assertIsNone(settings.accounts["blue"].default_calendar)
+        self.assertIsNone(settings.accounts["blue"].default_task_list)
+
+    def test_bad_default_or_removed_user_cannot_be_saved(self):
+        with self.assertRaisesRegex(Problem, "invalid_calendar"):
+            account_options(self.saved, {"default_calendar": "unlisted"}, self.users)
+        with self.assertRaisesRegex(Problem, "unknown_user"):
+            account_options(self.saved, self.form, {self.reader: "Reader"})
+
+    def test_unknown_provider_and_empty_calendar_list_deny_access(self):
+        profiles = {
+            "blue": {**self.saved, "calendars": []},
+            "green": {**self.saved, "provider": "unknown"},
+        }
+        settings = Settings.from_options({"accounts": profiles})
+        self.assertFalse(settings.can_read("green", self.reader, "mail"))
+        self.assertFalse(
+            settings.can_read("blue", self.reader, "calendars", calendar="team")
+        )
+        self.assertIsNone(settings.accounts["blue"].default_calendar)
+
+
+class TelegramTest(unittest.TestCase):
+    def test_only_private_chats_and_complete_references(self):
+        sample = (uuid4().int >> 80) + 1
+        reference = uuid4().hex
+        chats = {
+            reference: SimpleNamespace(title="Private", data={"chat_id": sample}),
+            uuid4().hex: SimpleNamespace(title="Group", data={"chat_id": -sample}),
+            uuid4().hex: SimpleNamespace(title="Missing", data={}),
+            uuid4().hex: SimpleNamespace(title="Invalid", data={"chat_id": True}),
+        }
+        self.assertEqual(private_chats(chats), {reference: "Private"})
+        binding = {"bot_entry_id": uuid4().hex, "owner_id": uuid4().hex}
+        self.assertIsNone(Settings.from_options({"telegram": binding}).telegram)
+        binding["chat_subentry_id"] = reference
+        settings = Settings.from_options({"telegram": binding})
+        self.assertEqual(settings.telegram.chat_subentry_id, reference)
+        self.assertFalse(settings.can_read("blue", binding["owner_id"], "mail"))

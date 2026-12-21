@@ -1,0 +1,174 @@
+"""Exercise Secretary's options steps with concurrent synthetic HA dialogs."""
+
+import unittest
+from importlib.util import find_spec
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+from uuid import uuid4
+
+HAS_HA = find_spec("homeassistant") is not None
+if HAS_HA:
+    from homeassistant.config_entries import ConfigEntryState
+    from homeassistant.data_entry_flow import FlowResultType
+
+    from custom_components.secretary.config_flow import (
+        SecretaryConfigFlow,
+        SecretaryOptionsFlow,
+    )
+
+
+@unittest.skipUnless(HAS_HA, "Requires Home Assistant Core")
+class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.user = SimpleNamespace(
+            id=uuid4().hex, name="Reader", is_active=True, system_generated=False
+        )
+        self.grants = {"features": ["mail"], "read_users": [self.user.id]}
+        self.entry = SimpleNamespace(
+            entry_id=uuid4().hex,
+            options={
+                "language": "en",
+                "accounts": {"blue": {"provider": "google", **self.grants}},
+            },
+        )
+        self.hass = SimpleNamespace(
+            config=SimpleNamespace(language="en"),
+            auth=SimpleNamespace(async_get_users=AsyncMock(return_value=[self.user])),
+        )
+        self.enterContext(
+            patch.object(SecretaryOptionsFlow, "config_entry", self.entry)
+        )
+
+    async def open_dialog(self):
+        flow = SecretaryConfigFlow.async_get_options_flow(self.entry)
+        flow.hass = self.hass
+        flow.handler = self.entry.entry_id
+        flow.flow_id = uuid4().hex
+        flow.context = {"source": "init"}
+        await flow.async_step_init()
+        return flow
+
+    def save(self, result):
+        """Apply a successful flow result as Core would, replacing the mapping."""
+        self.assertEqual(result["type"], FlowResultType.CREATE_ENTRY)
+        self.entry.options = result["data"]
+
+    def save_during_user_lookup(self, result):
+        """Finish another dialog while the pending step is awaiting HA users."""
+
+        def finish_dialog():
+            self.save(result)
+            return [self.user]
+
+        self.hass.auth.async_get_users.side_effect = finish_dialog
+
+    def assert_stale(self, result):
+        self.assertEqual(result["type"], FlowResultType.ABORT)
+        self.assertEqual(result["reason"], "options_changed")
+
+    async def edit_profile(self):
+        flow = await self.open_dialog()
+        await flow.async_step_edit_account()
+        form = await flow.async_step_edit_account({"account": "blue"})
+        self.assertEqual(form["step_id"], "account")
+        return flow
+
+    async def test_removal_invalidates_open_editor_and_both_pickers(self):
+        editor = await self.edit_profile()
+        edit_picker = await self.open_dialog()
+        await edit_picker.async_step_edit_account()
+        remove_picker = await self.open_dialog()
+        await remove_picker.async_step_remove_account()
+
+        removal = await self.open_dialog()
+        await removal.async_step_remove_account()
+        selection = {"account": "blue"}
+        self.save(await removal.async_step_remove_account(selection))
+
+        self.assert_stale(await editor.async_step_account(self.grants))
+        self.assert_stale(await edit_picker.async_step_edit_account(selection))
+        self.assert_stale(await remove_picker.async_step_remove_account(selection))
+        self.assertEqual(self.entry.options["accounts"], {})
+
+    async def test_concurrent_add_cannot_replace_new_profile(self):
+        self.entry.options = {"language": "en"}
+        first = await self.open_dialog()
+        second = await self.open_dialog()
+        for flow, provider in ((first, "google"), (second, "yandex")):
+            await flow.async_step_add_account()
+            form = await flow.async_step_add_account(
+                {"account": "blue", "provider": provider}
+            )
+            self.assertEqual(form["step_id"], "account")
+
+        self.save(await first.async_step_account({}))
+        self.assert_stale(await second.async_step_account(self.grants))
+        profile = self.entry.options["accounts"]["blue"]
+        self.assertEqual(profile["provider"], "google")
+        self.assertEqual(profile["read_users"], [])
+
+    async def test_revocation_during_user_lookup_invalidates_submission(self):
+        editor = await self.edit_profile()
+        revoker = await self.edit_profile()
+        revoked = await revoker.async_step_account({"features": ["mail"]})
+        self.save_during_user_lookup(revoked)
+        self.assert_stale(await editor.async_step_account(self.grants))
+        self.assertEqual(self.entry.options["accounts"]["blue"]["read_users"], [])
+
+    async def test_language_change_invalidates_open_menu_and_language_form(self):
+        menu = await self.open_dialog()
+        stale = await self.open_dialog()
+        await stale.async_step_language()
+        current = await self.open_dialog()
+        await current.async_step_language()
+        self.save(await current.async_step_language({"language": "ru"}))
+        self.assert_stale(await menu.async_step_add_account())
+        self.assert_stale(await stale.async_step_language({"language": "en"}))
+
+        fresh = await self.open_dialog()
+        form = await fresh.async_step_language()
+        self.assertEqual(
+            form["description_placeholders"]["preview"], "Чем могу помочь?"
+        )
+        unchanged = await fresh.async_step_language({"language": "ru"})
+        self.assertEqual(unchanged["type"], FlowResultType.CREATE_ENTRY)
+        self.assertEqual(unchanged["data"], self.entry.options)
+
+    async def test_chat_change_and_disconnect_invalidate_each_other(self):
+        first, second = uuid4().hex, uuid4().hex
+        bot = SimpleNamespace(
+            entry_id=uuid4().hex,
+            title="Bot",
+            state=ConfigEntryState.LOADED,
+            subentries={
+                key: SimpleNamespace(
+                    title=label, data={"chat_id": (uuid4().int >> 80) + 1}
+                )
+                for key, label in ((first, "First"), (second, "Second"))
+            },
+        )
+        self.hass.config_entries = SimpleNamespace(async_entries=lambda domain: [bot])
+        owner = {"owner_id": self.user.id, "bot_entry_id": bot.entry_id}
+
+        async def choose_chat():
+            flow = await self.open_dialog()
+            await flow.async_step_telegram()
+            form = await flow.async_step_telegram(owner)
+            self.assertEqual(form["step_id"], "chat")
+            return flow
+
+        initial = await choose_chat()
+        self.save(await initial.async_step_chat({"chat_subentry_id": first}))
+        disconnect = await self.open_dialog()
+        await disconnect.async_step_clear_telegram()
+        change = await choose_chat()
+        self.save(await change.async_step_chat({"chat_subentry_id": second}))
+        self.assert_stale(await disconnect.async_step_clear_telegram({}))
+        self.assertEqual(self.entry.options["telegram"]["chat_subentry_id"], second)
+
+        stale = await choose_chat()
+        clear = await self.open_dialog()
+        await clear.async_step_clear_telegram()
+        self.save_during_user_lookup(await clear.async_step_clear_telegram({}))
+        self.assert_stale(await stale.async_step_chat({"chat_subentry_id": first}))
+        self.assertIsNone(self.entry.options["telegram"])

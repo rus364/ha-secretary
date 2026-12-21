@@ -1,0 +1,134 @@
+{
+  "title": "Secretary",
+  "config": {
+    "step": {
+      "user": {
+        "title": "Set up Secretary",
+        "description": "Choose the language for Secretary messages, voice responses and menus. Follow Home Assistant uses the system language. This does not change the interface language. You can add account profiles later in Configure.",
+        "data": {
+          "language": "Secretary language"
+        }
+      }
+    },
+    "abort": {
+      "single_instance_allowed": "Secretary is already set up. Open the existing entry and select Configure.",
+      "already_configured": "Secretary is already set up. Open the existing entry and select Configure.",
+      "already_in_progress": "Setup is already in progress. Finish the other setup dialog first."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Secretary settings",
+        "menu_options": {
+          "language": "Secretary language",
+          "add_account": "Add account profile",
+          "edit_account": "Edit features and access",
+          "remove_account": "Remove account profile",
+          "telegram": "Choose Telegram approval chat",
+          "clear_telegram": "Disconnect approval chat"
+        }
+      },
+      "language": {
+        "title": "Secretary language",
+        "description": "With the saved language, Secretary says “{preview}”\n\nChoose a language for messages, voice responses and menus. Follow Home Assistant uses the system language. The interface keeps your profile language.",
+        "data": {
+          "language": "Secretary language"
+        }
+      },
+      "add_account": {
+        "title": "Add account profile",
+        "description": "Choose a unique local name for this account. Use a nickname, never a password or token. This saves preferences only. Provider sign-in is not available yet.",
+        "data": {
+          "account": "Account name",
+          "provider": "Provider"
+        }
+      },
+      "edit_account": {
+        "title": "Edit features and access",
+        "description": "Select the account to change. Other accounts keep their settings.",
+        "data": {
+          "account": "Account"
+        }
+      },
+      "account": {
+        "title": "Features and access",
+        "description": "Choose features and access for {account}. All features and access start disabled. Clear a selection to revoke it. Requests to make changes still require separate approval.",
+        "data": {
+          "features": "Enabled features",
+          "calendars": "Allowed calendar IDs",
+          "default_calendar": "Default calendar ID",
+          "default_task_list": "Default task list ID",
+          "read_users": "Users who can read",
+          "propose_users": "Users who can propose changes"
+        },
+        "data_description": {
+          "calendars": "Enter one provider calendar ID per line. An empty list blocks calendar access.",
+          "default_calendar": "Use an ID from the allowed list or leave blank to choose later.",
+          "default_task_list": "Leave blank to choose a list when needed.",
+          "read_users": "Allows reading data for enabled features only.",
+          "propose_users": "Allows proposing changes only. This grants neither read access nor permission to execute changes."
+        }
+      },
+      "remove_account": {
+        "title": "Remove account profile",
+        "description": "Submitting deletes the selected profile, its targets and all its grants from Secretary. The provider account is unaffected.",
+        "data": {
+          "account": "Account to remove"
+        }
+      },
+      "telegram": {
+        "title": "Choose an approval owner and bot",
+        "description": "Select the person responsible for approvals and an existing Telegram bot with an allowed private chat. This saves a preference only. No message will be sent.",
+        "data": {
+          "owner_id": "Home Assistant user responsible for approvals",
+          "bot_entry_id": "Telegram bot"
+        }
+      },
+      "chat": {
+        "title": "Choose a private chat",
+        "description": "Select the private chat for {owner} with {bot}. Verify ownership before saving. Secretary cannot verify who controls this chat.",
+        "data": {
+          "chat_subentry_id": "Allowed private chat"
+        }
+      },
+      "clear_telegram": {
+        "title": "Disconnect approval chat",
+        "description": "Submit to clear the approval owner, bot and chat in Secretary. The Telegram bot configuration stays in Home Assistant."
+      }
+    },
+    "error": {
+      "invalid_name": "Enter a nonempty account name.",
+      "duplicate_account": "This name is in use. Choose another name or edit the existing profile.",
+      "invalid_calendar": "Add the default calendar ID to the allowed list or clear the default.",
+      "unknown_user": "A selected user is no longer available. Clear that selection or reopen Configure."
+    },
+    "abort": {
+      "options_changed": "Secretary settings changed. Your changes were not saved. Reopen Configure, review the current settings and try again.",
+      "telegram_unavailable": "Check that the owner is active and the Telegram bot is loaded with an allowed private chat. Add the chat in Telegram bot settings, then reopen Configure. You can leave Telegram disconnected."
+    }
+  },
+  "selector": {
+    "language": {
+      "options": {
+        "follow": "Follow Home Assistant",
+        "en": "English",
+        "ru": "Русский"
+      }
+    },
+    "provider": {
+      "options": {
+        "google": "Google",
+        "yandex": "Yandex"
+      }
+    },
+    "feature": {
+      "options": {
+        "calendars": "Calendars",
+        "contacts": "Contacts",
+        "mail": "Mail",
+        "tasks": "Tasks"
+      }
+    }
+  }
+}
