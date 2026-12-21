@@ -19,7 +19,7 @@ from .approvals import (
     Request,
 )
 from .planner import Problem
-from .telegram_ui import COMMAND, DECIDE, PREFIX, VIEW, quoted
+from .telegram_ui import COMMAND, DECIDE, PAGE, PREFIX, VIEW
 
 if TYPE_CHECKING:
     from homeassistant.core import Event
@@ -40,6 +40,15 @@ class Card:
     edit_code: str = ""
 
 
+@dataclass(frozen=True)
+class Page:
+    """Only the latest delivered browse screen can advance to a new target."""
+
+    message_id: int
+    section: str
+    buttons: dict[str, int]
+
+
 class Reviews:
     def __init__(self, channel: Telegram, book: Book) -> None:
         self._channel = channel
@@ -47,12 +56,14 @@ class Reviews:
         self._owner = channel.binding.owner_id
         self._book = book
         self._cards: dict[str, Card] = {}
+        self._page: Page | None = None
         self._lock = asyncio.Lock()
 
     async def close(self) -> None:
         self._channel.closed = True
         async with self._lock:
             self._cards.clear()
+            self._page = None
 
     async def invalidate(self) -> None:
         """A changed bot subentry requires a new binding and fresh proposals."""
@@ -60,8 +71,8 @@ class Reviews:
             self._channel.closed = True
             async with self._lock:
                 self._cards.clear()
-                self._book.disconnect()
-                await self._channel.save(self._book)
+                self._page = None
+                await self._channel.discard(self._book)
 
     async def expire(self) -> None:
         async with self._lock:
@@ -81,12 +92,21 @@ class Reviews:
             await self._channel.save(self._book)
 
     def _allowed(self, request: Request, users: set[str]) -> bool:
+        """Require both grants even after saving the uncertain reservation."""
         return (
-            request.proposer in users
+            self._owner in users
+            and request.proposer in users
             and request.proposal.permitted(
                 self._settings, request.proposer, self._owner
             )
         )
+
+    def _visible(self, request: Request, users: set[str]) -> bool:
+        if request.uncertain:
+            return self._owner in users and request.proposal.readable(
+                self._settings, self._owner
+            )
+        return self._allowed(request, users)
 
     def _handler(self, request: Request) -> Handler | None:
         p = request.proposal
@@ -101,7 +121,7 @@ class Reviews:
         if (
             type(current) is not Proposal
             or current.account != proposal.account
-            or current.provider != proposal.provider
+            or not current.matches(self._settings)
             or current.feature != proposal.feature
             or current.source != proposal.source
             or current.destination != proposal.destination
@@ -125,7 +145,17 @@ class Reviews:
         for key, prior in list(self._book.unresolved.items()):
             if not prior.same_write(request.proposal):
                 continue
-            result = await self._lookup(handler, key, prior)
+            if not prior.identity or not prior.binding:
+                # No evidence that the current adapter owns this legacy attempt.
+                raise Problem("uncertain")
+            # Never forward another connection's revision or conflict details.
+            lookup = (
+                prior
+                if prior.account == request.proposal.account
+                and prior.matches(self._settings)
+                else request.proposal
+            )
+            result = await self._lookup(handler, key, lookup)
             if result is not Outcome.APPLIED and result is not Outcome.NOT_APPLIED:
                 raise Problem("uncertain")
             del self._book.unresolved[key]
@@ -160,7 +190,10 @@ class Reviews:
                     continue
                 if prior.uncertain:
                     raise Problem("uncertain")
-                if prior.proposer != proposer:
+                if (
+                    prior.proposer != proposer
+                    or prior.proposal.account != current.account
+                ):
                     raise Problem("unavailable")
                 if prior.proposal == current:
                     await self._show(prior)
@@ -181,7 +214,7 @@ class Reviews:
 
     async def _show(self, request: Request, notice: str = "") -> None:
         self._cards.pop(request.id, None)
-        if not self._allowed(request, await self._channel.users()):
+        if not self._visible(request, await self._channel.users()):
             return
         menu = self._channel.menu
         screen = menu.detail(request, notice)
@@ -202,7 +235,7 @@ class Reviews:
         users = await self._channel.users()
         if users:
             visible = [
-                r for r in self._book.pending.values() if self._allowed(r, users)
+                r for r in self._book.pending.values() if self._visible(r, users)
             ]
             await self._channel.send(self._channel.menu.pending(visible, notice))
 
@@ -215,34 +248,35 @@ class Reviews:
                 ):
                     yield account, calendar
 
-    async def _browse(self, section: str) -> None:
-        menu = self._channel.menu
+    async def _browse(self, section: str, index: int = 0) -> None:
+        self._page = None
         feature = SECTIONS[section]
-        lines = [menu.label(section)]
-        for account, calendar in self._targets(feature):
-            handler = self._channel.handler(account, feature)
-            result = None
-            if handler and handler.browse:
-                if not await self._channel.users():
-                    return
-                try:
-                    result = await handler.browse(section, calendar)
-                except Exception:
-                    result = None
-                if self._channel.handler(account, feature) is not handler:
-                    return
-            lines.append(quoted(account))
-            if calendar:
-                lines.append(quoted(calendar))
-            if not isinstance(result, str):
-                lines.append(menu.label("unavailable"))
-            else:
-                lines.append(quoted(result) if result else menu.label("empty"))
-        if len(lines) > 1 and await self._channel.users():
-            screen = menu.back("\n".join(lines))
-            if not screen.fits():
-                screen = menu.back(menu.label("too_long"))
-            await self._channel.send(screen)
+        targets = list(self._targets(feature))
+        if not 0 <= index < len(targets) or not await self._channel.users():
+            return
+        account, calendar = targets[index]
+        handler = self._channel.handler(account, feature)
+        result = None
+        if handler and handler.browse:
+            try:
+                result = await handler.browse(section, calendar)
+            except Exception:
+                result = None
+        if (
+            not await self._channel.users()
+            or self._channel.handler(account, feature) is not handler
+        ):
+            return
+        menu = self._channel.menu
+        screen = menu.target(section, account, calendar, result, index, len(targets))
+        buttons = {}
+        for label, target in (("next", index + 1), ("previous", index - 1)):
+            if 0 <= target < len(targets):
+                token = PAGE + secrets.token_urlsafe(18)
+                buttons[token] = target
+                screen.rows.insert(0, f"{menu.label(label)}:{token}")
+        if message_id := await self._channel.send(screen):
+            self._page = Page(message_id, section, buttons)
 
     async def receive(self, event: Event) -> None:
         """Authenticate even navigation. Only a current capability can decide."""
@@ -263,6 +297,7 @@ class Reviews:
                 return
             menu = self._channel.menu
             if value == COMMAND:
+                self._page = None
                 sections = [
                     key for key, feature in SECTIONS.items()
                     if any(self._targets(feature))
@@ -273,10 +308,10 @@ class Reviews:
             elif value == PREFIX + "recent":
                 decisions = [
                     d for d in self._book.history
-                    if self._settings.can_read(
+                    if d.matches(self._settings)
+                    and self._settings.can_read(
                         d.account, self._owner, d.feature, calendar=d.calendar
                     )
-                    and self._settings.accounts[d.account].provider == d.provider
                 ]
                 await self._channel.send(menu.recent(decisions))
             elif value.startswith(VIEW):
@@ -284,6 +319,10 @@ class Reviews:
                     await self._show(request)
             elif value.startswith(PREFIX) and value[len(PREFIX):] in SECTIONS:
                 await self._browse(value[len(PREFIX):])
+            elif value.startswith(PAGE):
+                page = self._page
+                if page and message_id == page.message_id and value in page.buttons:
+                    await self._browse(page.section, page.buttons[value])
             elif value.startswith(DECIDE) or value.startswith("sec-"):
                 await self._consume(value, message_id, users)
 
@@ -301,9 +340,13 @@ class Reviews:
             else:
                 continue
             request = self._book.pending[key]
-            if not self._allowed(request, users):
+            if not self._visible(request, users):
                 return
             del self._cards[key]
+            if request.uncertain:
+                if verb == "check":
+                    await self._reconcile(request)
+                return
             if verb == "defer":
                 await self._pending()
             elif verb == "reject":
@@ -314,9 +357,7 @@ class Reviews:
                 await self._prompt(request)
             elif verb == "replace":
                 await self._edit(request, content)
-            elif verb == "check" and request.uncertain:
-                await self._reconcile(request)
-            elif verb == "approve" and not request.uncertain:
+            elif verb == "approve":
                 await self._approve(request)
             return
 
@@ -408,7 +449,10 @@ class Reviews:
             await self._channel.save(self._book)
             await self._pending("applied")
         elif checked and result is Outcome.NOT_APPLIED:
-            request.uncertain = False
+            if self._allowed(request, await self._channel.users()):
+                request.uncertain = False
+            else:
+                self._book.finish(request, "not_applied", _now())
             await self._channel.save(self._book)
             await self._expire()
             await self._pending("not_applied")

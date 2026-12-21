@@ -87,7 +87,7 @@
       },
       "chat": {
         "title": "Choose a private chat",
-        "description": "Select the private chat for {owner} with {bot}. Verify ownership before saving. Secretary cannot verify who controls this chat. Changing the owner, bot or chat clears pending requests and recent decisions.",
+        "description": "Select the private chat for {owner} with {bot}. Verify ownership before saving. Secretary cannot verify who controls this chat. Every save clears pending requests and recent decisions, even for the same chat. If the destination changes in Telegram bot settings, select it again here.",
         "data": {
           "chat_subentry_id": "Allowed private chat"
         }
@@ -105,6 +105,7 @@
     },
     "abort": {
       "options_changed": "Secretary settings changed. Your changes were not saved. Reopen Configure, review the current settings and try again.",
+      "chat_changed": "The private destination changed. Reopen Configure and verify the chat ID before saving.",
       "telegram_unavailable": "Check that the owner is active and the Telegram bot is loaded with an allowed private chat. Add the chat in Telegram bot settings, then reopen Configure. You can leave Telegram disconnected."
     }
   },

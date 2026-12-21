@@ -28,11 +28,11 @@ Nobody has access initially. Select active Home Assistant users separately for r
 
 ### Optional approval chat
 
-In Home Assistant's **Telegram bot** integration, configure the bot and allow the intended owner's private chat. In **Secretary → Configure → Choose Telegram approval chat**, select the responsible Home Assistant user, the bot and then the private chat. Verify the recipient yourself. Saving the selection sends no message. The owner needs read access for each account and feature they review. The person requesting a change needs proposal access.
+In Home Assistant's **Telegram bot** integration, configure the bot and allow the intended owner's private chat. In **Secretary → Configure → Choose Telegram approval chat**, select the responsible Home Assistant user, the bot and then the private chat. Verify the recipient and chat ID yourself. Saving the selection sends no message. Every save starts a new queue, even if you select the same chat. The owner needs read access for each account and feature they review. The person requesting a change needs proposal access.
 
-If a chat is unavailable, check that the bot is loaded, the chat is allowed and private, and the selected user is active. Groups cannot be selected. Reopen Configure after correcting the bot settings. **Disconnect approval chat** clears the binding even if the bot has been removed.
+If a chat is unavailable, check that the bot is loaded, the chat is allowed and private, and the selected user is active. Groups cannot be selected. If you changed the destination in the bot's allowlist or configured the chat before Secretary saved the exact destination, select it again in Configure. **Disconnect approval chat** clears the binding even if the bot has been removed.
 
-Use `/secretary` in the selected chat to open pending requests, enabled views and recent decisions. See [Private Telegram approvals](docs/telegram-approvals.md) for adding a button to an existing menu, editing a request, checking uncertain outcomes and connecting account adapters. Changing the binding invalidates pending decisions.
+Use `/secretary` in the selected chat to open pending requests, enabled views and recent decisions. See [Private Telegram approvals](docs/telegram-approvals.md) for adding a button to an existing menu, editing a request, checking uncertain outcomes and connecting account adapters. Reusing an account name does not transfer pending decisions, history or adapter access to the replacement profile.
 
 ### Reload or remove
 

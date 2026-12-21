@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 from .approvals import SECTIONS, Book, Handler
 from .planner import DOMAIN
 from .review import Reviews
-from .settings import Settings, private_chat_id
+from .settings import Account, Settings, private_chat_id
 from .telegram_ui import COMMAND, PREFIX, Menu, Screen
 
 if TYPE_CHECKING:
@@ -25,11 +25,18 @@ BOT = "telegram_bot"
 
 
 def register_handler(
-    hass: HomeAssistant, account: str, feature: str, handler: Handler
+    hass: HomeAssistant,
+    account: str,
+    feature: str,
+    handler: Handler,
+    *,
+    profile: Account,
 ) -> Callable[[], None]:
-    """Register on provider setup, independently of Secretary service reloads."""
+    """Register against the adapter's connection, even before service setup."""
+    if profile.connection is None:
+        raise ValueError("A connected account profile is required")
     handlers = hass.data.setdefault(_HANDLERS, {})
-    key = (account, feature)
+    key = (account, feature, profile.connection)
     if (
         key in handlers
         or feature not in SECTIONS.values()
@@ -38,10 +45,12 @@ def register_handler(
         )
     ):
         raise ValueError("Duplicate or incomplete approval handler")
-    handlers[key] = handler
+    # Distinguish registrations even if a provider reuses its Handler instance.
+    registration = (object(), handler)
+    handlers[key] = registration
 
     def unregister() -> None:
-        if handlers.get(key) is handler:
+        if handlers.get(key) is registration:
             del handlers[key]
 
     return unregister
@@ -60,6 +69,23 @@ def _store(hass: HomeAssistant, entry_id: str):
     )
 
 
+async def _persist(
+    hass: HomeAssistant, entry_id: str, binding: dict | None, book: Book
+) -> bool:
+    """Check a fresh Store, including when invalidating a previous selection."""
+    store = _store(hass, entry_id)
+    if binding is None and not book.unresolved:
+        await store.async_remove()
+        return await _store(hass, entry_id).async_load() is None
+    await store.async_save({"binding": binding, **book.dump()})
+    saved = await _store(hass, entry_id).async_load()
+    return (
+        saved is not None
+        and saved.get("binding") == binding
+        and Book.load(saved) == book
+    )
+
+
 def _schedule_expiry(hass: HomeAssistant, reviews: Reviews) -> Callable[[], None]:
     from homeassistant.helpers.event import async_track_time_interval
 
@@ -74,7 +100,7 @@ def _positive(value: object) -> bool:
 
 
 class Telegram:
-    """Pin the actual chat behind the configured HA references at load time."""
+    """Require the selected destination even when HA reuses a subentry ID."""
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry[Settings]) -> None:
         self.hass = hass
@@ -83,37 +109,45 @@ class Telegram:
         self.settings = entry.runtime_data
         self.binding = self.settings.telegram
         assert self.binding is not None
-        self.chat_id = self._destination()
-        self.identity = {**asdict(self.binding), "chat_id": self.chat_id}
+        self.chat_id = self.binding.chat_id
+        self.identity = asdict(self.binding)
         self.closed = False
+        self.revoked = False
 
-    def _destination(self, *, loaded: bool = False) -> int | None:
-        bot = self.hass.config_entries.async_get_entry(self.binding.bot_entry_id)
+    def selected(self, *, loaded: bool = False) -> bool:
+        """Revoke a changed destination independently of approval Store cleanup."""
+        entries = self.hass.config_entries
         if (
-            bot is None
-            or bot.domain != BOT
-            or (loaded and bot.state.value != "loaded")
+            self.revoked
+            or self.entry.options is not self.options
+            or entries.async_get_entry(self.entry.entry_id) is not self.entry
         ):
-            return None
-        chat = bot.subentries.get(self.binding.chat_subentry_id)
-        return private_chat_id(chat) if chat else None
+            return False
+        bot = entries.async_get_entry(self.binding.bot_entry_id)
+        if bot is not None and bot.domain == BOT:
+            chat = bot.subentries.get(self.binding.chat_subentry_id)
+            if chat and private_chat_id(chat) == self.chat_id:
+                return not loaded or bot.state.value == "loaded"
+        self.revoked = True
+        entries.async_update_entry(
+            self.entry, options={**self.options, "telegram": None}
+        )
+        return False
 
     def live(self) -> bool:
-        current = self.hass.config_entries.async_get_entry(self.entry.entry_id)
-        return (
-            not self.closed
-            and self.chat_id is not None
-            and self.entry.options is self.options
-            and current is self.entry
-            and self._destination(loaded=True) == self.chat_id
-        )
+        return not self.closed and self.selected(loaded=True)
 
     @property
     def menu(self) -> Menu:
         return Menu(self.settings, self.hass.config.language)
 
     def handler(self, account: str, feature: str) -> Handler | None:
-        return self.hass.data.get(_HANDLERS, {}).get((account, feature))
+        profile = self.settings.accounts.get(account)
+        if profile is None or profile.connection is None:
+            return None
+        key = (account, feature, profile.connection)
+        registration = self.hass.data.get(_HANDLERS, {}).get(key)
+        return registration[1] if registration else None
 
     async def users(self) -> set[str]:
         users = {
@@ -222,41 +256,49 @@ class Telegram:
 
     async def save(self, book: Book) -> None:
         """Read back each transition before offering buttons or executing."""
-        data = {"binding": self.identity, **book.dump()}
         try:
-            await _store(self.hass, self.entry.entry_id).async_save(data)
-            saved = await _store(self.hass, self.entry.entry_id).async_load()
-            if (
-                not saved
-                or saved.get("binding") != self.identity
-                or Book.load(saved) != book
-            ):
+            if not await _persist(self.hass, self.entry.entry_id, self.identity, book):
                 raise RuntimeError("Approval state was not persisted")
         except BaseException:
             self.closed = True
             raise
 
+    async def discard(self, book: Book) -> None:
+        book.prune(None)
+        if not await _persist(self.hass, self.entry.entry_id, None, book):
+            _LOGGER.warning("Secretary could not clear the revoked approval store")
+
 
 async def async_start(hass: HomeAssistant, entry: ConfigEntry[Settings]) -> None:
     """Invalidate previous decisions before accepting events for a new binding."""
-    store = _store(hass, entry.entry_id)
+    options = entry.options
+    data = await _store(hass, entry.entry_id).async_load()
+    if options is not entry.options:
+        return
     channel = Telegram(hass, entry) if entry.runtime_data.telegram else None
-    data = await store.async_load()
+    if channel and not channel.selected():
+        channel = None
     book = Book.load(data) if data else Book()
-    if data and (channel is None or data.get("binding") != channel.identity):
-        book.disconnect()
-        if book.unresolved:
-            await store.async_save({"binding": None, **book.dump()})
-        else:
-            await store.async_remove()
+    if data:
+        same = channel is not None and data.get("binding") == channel.identity
+        changed = book.prune(entry.runtime_data if same else None)
+        if changed or (not same and data.get("binding") is not None):
+            binding = data["binding"] if same else None
+            if not await _persist(hass, entry.entry_id, binding, book):
+                _LOGGER.warning("Secretary could not verify approval store cleanup")
+                return
     if channel is None:
         return
     reviews = Reviews(channel, book)
     await reviews.expire()
+    if not channel.selected():
+        if channel.revoked:
+            await reviews.invalidate()
+        return
     hass.data[_SERVICE] = reviews
 
     async def bot_updated(_hass: HomeAssistant, _bot: ConfigEntry) -> None:
-        if channel._destination() != channel.chat_id:
+        if not channel.selected() and channel.revoked:
             await reviews.invalidate()
 
     bot = hass.config_entries.async_get_entry(channel.binding.bot_entry_id)

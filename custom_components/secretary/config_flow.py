@@ -3,6 +3,7 @@
 from collections import Counter
 from collections.abc import Mapping
 from typing import Any
+from uuid import uuid4
 
 import voluptuous as vol
 
@@ -18,7 +19,14 @@ from homeassistant.helpers import selector
 
 from .messages import LANGUAGES
 from .planner import DOMAIN, Problem
-from .settings import FEATURES, PROVIDERS, Settings, account_options, private_chats
+from .settings import (
+    FEATURES,
+    PROVIDERS,
+    Settings,
+    account_options,
+    private_chat_id,
+    private_chats,
+)
 
 
 def _choices(
@@ -93,6 +101,7 @@ class SecretaryOptionsFlow(OptionsFlowWithReload):
     _provider: str
     _owner: str
     _bot: str
+    _chat_ids: dict[str, int | None]
 
     def _abort_if_changed(self) -> ConfigFlowResult | None:
         """Check after any user lookup and before using the dialog's selections."""
@@ -241,13 +250,13 @@ class SecretaryOptionsFlow(OptionsFlowWithReload):
             errors=errors,
         )
 
-    def _bots(self) -> dict[str, tuple[str, dict[str, str]]]:
+    def _bots(self) -> dict[str, tuple[ConfigEntry, dict[str, str]]]:
         bots = {}
         for entry in self.hass.config_entries.async_entries("telegram_bot"):
             if entry.state is ConfigEntryState.LOADED:
                 chats = private_chats(entry.subentries)
                 if chats:
-                    bots[entry.entry_id] = (entry.title, chats)
+                    bots[entry.entry_id] = (entry, chats)
         return bots
 
     async def async_step_telegram(self, user_input=None) -> ConfigFlowResult:
@@ -266,7 +275,7 @@ class SecretaryOptionsFlow(OptionsFlowWithReload):
             {
                 vol.Required("owner_id"): _choices(users),
                 vol.Required("bot_entry_id"): _choices(
-                    {key: title for key, (title, _) in bots.items()}
+                    {key: entry.title for key, (entry, _) in bots.items()}
                 ),
             }
         )
@@ -285,26 +294,32 @@ class SecretaryOptionsFlow(OptionsFlowWithReload):
         bot = self._bots().get(self._bot)
         if self._owner not in users or bot is None:
             return self.async_abort(reason="telegram_unavailable")
-        title, chats = bot
+        entry, chats = bot
+        ids = {key: private_chat_id(entry.subentries[key]) for key in chats}
         if user_input is not None:
             chat = user_input["chat_subentry_id"]
-            if chat not in chats:
-                return self.async_abort(reason="telegram_unavailable")
+            chat_id = ids.get(chat)
+            if chat_id is None or chat_id != self._chat_ids.get(chat):
+                return self.async_abort(reason="chat_changed")
             return self._save(
                 telegram={
                     "owner_id": self._owner,
                     "bot_entry_id": self._bot,
                     "chat_subentry_id": chat,
+                    "chat_id": chat_id,
+                    "nonce": uuid4().hex,
                 }
             )
 
-        schema = vol.Schema({vol.Required("chat_subentry_id"): _choices(chats)})
+        self._chat_ids = ids
+        labels = {key: f"{title} ({ids[key]})" for key, title in chats.items()}
+        schema = vol.Schema({vol.Required("chat_subentry_id"): _choices(labels)})
         binding = self._settings.telegram
         if (
             binding
             and binding.owner_id == self._owner
             and binding.bot_entry_id == self._bot
-            and binding.chat_subentry_id in chats
+            and ids.get(binding.chat_subentry_id) == binding.chat_id
         ):
             schema = self.add_suggested_values_to_schema(
                 schema, {"chat_subentry_id": binding.chat_subentry_id}
@@ -312,7 +327,7 @@ class SecretaryOptionsFlow(OptionsFlowWithReload):
         return self.async_show_form(
             step_id="chat",
             data_schema=schema,
-            description_placeholders={"owner": users[self._owner], "bot": title},
+            description_placeholders={"owner": users[self._owner], "bot": entry.title},
         )
 
     async def async_step_clear_telegram(self, user_input=None) -> ConfigFlowResult:

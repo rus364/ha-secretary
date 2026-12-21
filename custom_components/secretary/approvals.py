@@ -23,12 +23,26 @@ SECTIONS = {
 
 
 @dataclass(frozen=True, kw_only=True)
-class Proposal:
-    """The complete, immutable write. All identifiers must be non-secret."""
+class ProfileScope:
+    """Unbound legacy records can block a retry but never grant access."""
 
     account: str
     provider: str
     feature: str
+    binding: str = ""
+    identity: str = ""
+
+    def matches(self, settings: Settings) -> bool:
+        profile = settings.accounts.get(self.account)
+        return profile is not None and profile.connection == (
+            self.provider, self.binding, self.identity
+        )
+
+
+@dataclass(frozen=True, kw_only=True)
+class Proposal(ProfileScope):
+    """The complete, immutable write. All identifiers must be non-secret."""
+
     action: str
     source: str
     destination: str
@@ -86,24 +100,31 @@ class Proposal:
         return cls(**values)
 
     def same_write(self, other: Proposal) -> bool:
-        """Changes in verification evidence alone cannot bypass reconciliation."""
-        return replace(self, revision=other.revision, conflicts=other.conflicts) == other
+        """A new local name, connection or revision cannot undo a provider write."""
+        # An older attempt with no identity proof must still block a possible retry.
+        if self.identity and other.identity and self.identity != other.identity:
+            return False
+        return replace(
+            self,
+            account=other.account,
+            binding=other.binding,
+            identity=other.identity,
+            revision=other.revision,
+            conflicts=other.conflicts,
+        ) == other
 
     @property
     def calendar(self) -> str | None:
         return self.destination if self.feature == "calendars" else None
 
+    def readable(self, settings: Settings, owner: str) -> bool:
+        return self.matches(settings) and settings.can_read(
+            self.account, owner, self.feature, calendar=self.calendar
+        )
+
     def permitted(self, settings: Settings, proposer: str, owner: str) -> bool:
-        profile = settings.accounts.get(self.account)
-        return (
-            profile is not None
-            and profile.provider == self.provider
-            and settings.can_propose(
-                self.account, proposer, self.feature, calendar=self.calendar
-            )
-            and settings.can_read(
-                self.account, owner, self.feature, calendar=self.calendar
-            )
+        return self.readable(settings, owner) and settings.can_propose(
+            self.account, proposer, self.feature, calendar=self.calendar
         )
 
 
@@ -134,11 +155,8 @@ class Request:
     uncertain: bool = False
 
 
-@dataclass(frozen=True)
-class Decision:
-    account: str
-    provider: str
-    feature: str
+@dataclass(frozen=True, kw_only=True)
+class Decision(ProfileScope):
     calendar: str | None
     action: str
     status: str
@@ -165,13 +183,23 @@ class Book:
         }
         return book
 
-    def disconnect(self) -> None:
-        """Keep only lookup information for attempts that may have succeeded."""
-        for request in self.pending.values():
+    def prune(self, settings: Settings | None) -> bool:
+        """Detach uncertain attempts and forget reviews outside this binding."""
+        changed = False
+        for key, request in list(self.pending.items()):
+            if settings is not None and request.proposal.matches(settings):
+                continue
             if request.uncertain:
-                self.unresolved[request.id] = request.proposal
-        self.pending.clear()
-        self.history.clear()
+                self.unresolved[key] = request.proposal
+            del self.pending[key]
+            changed = True
+        history = [
+            d for d in self.history if settings is not None and d.matches(settings)
+        ]
+        if len(history) != len(self.history):
+            self.history = history
+            changed = True
+        return changed
 
     def dump(self) -> dict[str, Any]:
         return {
@@ -185,6 +213,16 @@ class Book:
         p = request.proposal
         self.history.insert(
             0,
-            Decision(p.account, p.provider, p.feature, p.calendar, p.action, status, now),
+            Decision(
+                account=p.account,
+                provider=p.provider,
+                binding=p.binding,
+                identity=p.identity,
+                feature=p.feature,
+                calendar=p.calendar,
+                action=p.action,
+                status=status,
+                when=now,
+            ),
         )
         del self.history[MAX_HISTORY:]

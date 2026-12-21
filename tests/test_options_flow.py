@@ -160,7 +160,20 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
             return flow
 
         initial = await choose_chat()
-        self.save(await initial.async_step_chat({"chat_subentry_id": first}))
+        pick = {"chat_subentry_id": first}
+        self.save(await initial.async_step_chat(pick))
+        binding = self.entry.options["telegram"]
+        self.assertEqual(binding["chat_id"], bot.subentries[first].data["chat_id"])
+        again = await choose_chat()
+        self.save(await again.async_step_chat(pick))
+        self.assertTrue(binding["nonce"])
+        self.assertNotEqual(binding["nonce"], self.entry.options["telegram"]["nonce"])
+
+        changed = await choose_chat()
+        bot.subentries[first].data["chat_id"] = (uuid4().int >> 80) + 1
+        result = await changed.async_step_chat(pick)
+        self.assertEqual(result["type"], FlowResultType.ABORT)
+        self.assertEqual(result["reason"], "chat_changed")
         disconnect = await self.open_dialog()
         await disconnect.async_step_clear_telegram()
         change = await choose_chat()

@@ -15,6 +15,7 @@ COMMAND = "/secretary"
 PREFIX = COMMAND + "_"
 VIEW = PREFIX + "view_"
 DECIDE = PREFIX + "do_"
+PAGE = PREFIX + "page_"
 
 
 def quoted(value: object) -> str:
@@ -61,6 +62,34 @@ class Menu:
 
     def back(self, text: str) -> Screen:
         return Screen(text, [self.button("pending"), self.button("secretary")])
+
+    def target(
+        self,
+        section: str,
+        account: str,
+        calendar: str | None,
+        result: str | None,
+        index: int,
+        total: int,
+    ) -> Screen:
+        """Keep navigation available even for a single oversized target."""
+        heading = self.label(section)
+        if total > 1:
+            heading += f" · {index + 1}/{total}"
+        lines = [heading, quoted(account)]
+        if calendar:
+            lines.append(quoted(calendar))
+        if isinstance(result, str):
+            lines.append(quoted(result) if result else self.label("empty"))
+        else:
+            lines.append(self.label("unavailable"))
+        screen = self.back("\n".join(lines))
+        if not screen.fits():
+            lines[-1] = self.label("summary_too_long")
+            screen.text = "\n".join(lines)
+            if not screen.fits():
+                screen.text = f"{heading}\n{lines[-1]}"
+        return screen
 
     def pending(self, requests: list[Request], notice: str = "") -> Screen:
         lines = [self.label(notice)] if notice else []

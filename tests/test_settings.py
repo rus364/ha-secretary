@@ -101,7 +101,12 @@ class AccessTest(unittest.TestCase):
                 self.assertFalse(settings.can_propose("blue", self.reader, "mail"))
 
     def test_clear_grants_and_targets_without_losing_adapter_settings(self):
-        previous = {**self.saved, "adapter": {"extra": True}}
+        previous = {
+            **self.saved,
+            "adapter": {"extra": True},
+            "binding": uuid4().hex,
+            "identity": "google:" + uuid4().hex,
+        }
         updated = account_options(
             previous, {"features": ["mail"], "read_users": []}, self.users
         )
@@ -112,6 +117,10 @@ class AccessTest(unittest.TestCase):
         self.assertFalse(settings.can_propose("blue", self.proposer, "mail"))
         self.assertIsNone(settings.accounts["blue"].default_calendar)
         self.assertIsNone(settings.accounts["blue"].default_task_list)
+        self.assertEqual(
+            settings.accounts["blue"].connection,
+            ("google", previous["binding"], previous["identity"]),
+        )
 
     def test_bad_default_or_removed_user_cannot_be_saved(self):
         with self.assertRaisesRegex(Problem, "invalid_calendar"):
@@ -156,6 +165,15 @@ class TelegramTest(unittest.TestCase):
         binding = {"bot_entry_id": uuid4().hex, "owner_id": uuid4().hex}
         self.assertIsNone(Settings.from_options({"telegram": binding}).telegram)
         binding["chat_subentry_id"] = reference
+        self.assertIsNone(Settings.from_options({"telegram": binding}).telegram)
+        binding["chat_id"] = sample
+        self.assertIsNone(Settings.from_options({"telegram": binding}).telegram)
+        binding["nonce"] = uuid4().hex
+        for value in (None, True, -sample, 0, str(sample)):
+            invalid = {**binding, "chat_id": value}
+            self.assertIsNone(Settings.from_options({"telegram": invalid}).telegram)
         settings = Settings.from_options({"telegram": binding})
+        self.assertEqual(settings.telegram.chat_id, sample)
+        self.assertEqual(settings.telegram.nonce, binding["nonce"])
         self.assertEqual(settings.telegram.chat_subentry_id, reference)
         self.assertFalse(settings.can_read("blue", binding["owner_id"], "mail"))

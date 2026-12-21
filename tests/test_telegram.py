@@ -25,7 +25,8 @@ from custom_components.secretary.approvals import (
     Proposal,
 )
 from custom_components.secretary.planner import Problem
-from custom_components.secretary.telegram_ui import COMMAND, DECIDE, PREFIX, VIEW
+from custom_components.secretary.settings import Account
+from custom_components.secretary.telegram_ui import COMMAND, DECIDE, PAGE, PREFIX, VIEW
 
 
 class MemoryStore:
@@ -42,7 +43,8 @@ class MemoryStore:
             self.data = json.loads(json.dumps(data))
 
     async def async_remove(self):
-        self.data = None
+        if not self.drop:
+            self.data = None
 
 
 def user():
@@ -79,13 +81,11 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         )
         self.chat = self.bot.subentries[self.selected].data["chat_id"]
         self.other = self.bot.subentries[self.first].data["chat_id"]
-        self.binding = {
-            "owner_id": self.owner.id,
-            "bot_entry_id": self.bot.entry_id,
-            "chat_subentry_id": self.selected,
-        }
+        self.binding = self.selection(self.selected)
         self.profile = {
             "provider": "google",
+            "binding": uuid4().hex,
+            "identity": "google:" + uuid4().hex,
             "features": ["calendars", "mail", "tasks"],
             "calendars": ["team"],
             "read_users": [self.owner.id],
@@ -100,7 +100,10 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.hass = NS(
             data={},
             config=NS(language="en"),
-            config_entries=NS(async_get_entry=entries.get),
+            config_entries=NS(
+                async_get_entry=entries.get,
+                async_update_entry=self.update_entry,
+            ),
             auth=NS(
                 async_get_users=AsyncMock(return_value=[self.owner, self.proposer])
             ),
@@ -110,6 +113,8 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.proposal = Proposal(
             account="blue",
             provider="google",
+            binding=self.profile["binding"],
+            identity=self.profile["identity"],
             feature="calendars",
             action="create invitation",
             source="organizer@example.invalid",
@@ -129,10 +134,29 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.browse = AsyncMock(side_effect=lambda section, cal: f"<{section}>")
         self.handler = Handler(self.refresh, self.execute, self.check, self.browse)
         self.unregister = {
-            f: telegram.register_handler(self.hass, "blue", f, self.handler)
+            f: self.register(self.profile, self.handler, feature=f)
             for f in self.profile["features"]
         }
         await self.start()
+
+    def selection(self, subentry):
+        return {
+            "owner_id": self.owner.id,
+            "bot_entry_id": self.bot.entry_id,
+            "chat_subentry_id": subentry,
+            "chat_id": self.bot.subentries[subentry].data["chat_id"],
+            "nonce": uuid4().hex,
+        }
+
+    def update_entry(self, entry, *, options):
+        self.assertIs(entry, self.entry)
+        entry.options = options
+        return True
+
+    def register(self, profile, handler, account="blue", feature="calendars"):
+        return telegram.register_handler(
+            self.hass, account, feature, handler, profile=Account.from_options(profile)
+        )
 
     def listen(self, event, callback):
         self.assertNotIn(event, self.listeners)
@@ -386,6 +410,151 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(Problem):
             await self.propose()
 
+    async def test_profile_scope_is_required_at_registration_and_submission(self):
+        for field in ("binding", "identity"):
+            for invalid in ("", " ", {}, None):
+                profile = {**self.profile, field: invalid}
+                with self.assertRaisesRegex(ValueError, "connected"):
+                    self.register(profile, self.handler)
+                await self.reload(accounts={"blue": profile})
+                await self.emit(self.event("telegram_command", command=COMMAND))
+                await self.tap("Agenda")
+                self.assertIn("Unavailable", self.text)
+                with self.assertRaisesRegex(Problem, "no_access"):
+                    await self.propose()
+        await self.reload(accounts={"blue": self.profile})
+        with self.assertRaisesRegex(Problem, "no_access"):
+            await self.propose(replace(self.proposal, binding=""))
+        self.refresh.assert_not_awaited()
+        self.browse.assert_not_awaited()
+        self.execute.assert_not_awaited()
+
+    async def test_reused_profile_name_cannot_restore_adapter_reviews_or_history(self):
+        for change in (
+            {"provider": "yandex"},
+            {"identity": "google:" + uuid4().hex},
+            {"binding": uuid4().hex},
+            {"binding": uuid4().hex, "identity": "google:" + uuid4().hex},
+        ):
+            with self.subTest(change=change):
+                await self.reload(accounts={"blue": self.profile})
+                await self.propose(replace(self.proposal, action="old decision"))
+                await self.tap("Reject")
+                key = await self.propose()
+                old = self.callback(self.buttons()["Approve"])
+                profile = {**self.profile, **change}
+                await self.reload(accounts={"blue": profile})
+                await self.reload()
+                await self.emit(old)
+                await self.emit(self.callback(PREFIX + "pending"))
+                self.assertNotIn(VIEW + key, self.buttons().values())
+                before = self.mid
+                await self.emit(self.callback(VIEW + key))
+                self.assertEqual(self.mid, before)
+                await self.emit(self.callback(PREFIX + "recent"))
+                self.assertNotIn("old decision", self.text)
+                await self.emit(self.callback(PREFIX + "agenda"))
+                self.assertIn("Unavailable", self.text)
+                self.assertNotIn("Planning", str(self.store.data))
+                with self.assertRaisesRegex(Problem, "no_access"):
+                    await self.propose()
+                with self.assertRaisesRegex(Problem, "unavailable"):
+                    await self.propose(replace(self.proposal, **change))
+        self.browse.assert_not_awaited()
+        self.execute.assert_not_awaited()
+
+    async def test_new_adapter_survives_old_unload_and_unrelated_profile_removal(self):
+        new = {
+            "provider": "yandex",
+            "binding": uuid4().hex,
+            "identity": "yandex:" + uuid4().hex,
+        }
+        profile = {**self.profile, **new, "adapter": {"private": uuid4().hex}}
+        await self.reload(accounts={"blue": profile, "green": self.profile})
+        handler = Handler(
+            AsyncMock(side_effect=lambda p: p),
+            AsyncMock(side_effect=self.write),
+            AsyncMock(),
+            AsyncMock(return_value="New agenda"),
+        )
+        release = self.register(profile, handler)
+        self.unregister["calendars"]()
+        release()
+        self.register(profile, handler)
+        release()
+        await self.emit(self.event("telegram_command", command=COMMAND))
+        await self.tap("Agenda")
+        self.assertIn("New agenda", self.text)
+        self.browse.assert_not_awaited()
+        proposal = replace(self.proposal, **new)
+        key = await self.propose(proposal)
+        self.assertNotIn(profile["adapter"]["private"], str(self.store.data))
+        self.assertNotIn(new["identity"], self.text)
+        await self.tap("Edit content")
+        code = re.search(r"<code>(sec-[^<]+)</code>", self.text)[1]
+        await self.emit(self.event("telegram_text", text=code + " Revised"))
+        await self.reload(accounts={"blue": profile})
+        await self.open_request(key)
+        await self.tap("Approve")
+        self.assertEqual(len(self.writes), 1)
+        self.assertEqual(
+            self.writes[0][:2], (key, replace(proposal, content="Revised"))
+        )
+        self.execute.assert_not_awaited()
+        handler.execute.assert_awaited_once()
+
+    async def test_refresh_cannot_switch_the_bound_connection(self):
+        await self.propose()
+        self.refresh.side_effect = lambda p: replace(p, binding=uuid4().hex)
+        await self.tap("Approve")
+        self.assertIn("Unavailable", self.text)
+        self.execute.assert_not_awaited()
+
+    async def test_uncertain_attempt_follows_only_the_same_provider_identity(self):
+        self.execute.side_effect = TimeoutError
+        key = await self.propose()
+        await self.tap("Approve")
+        other = {"binding": uuid4().hex, "identity": "google:" + uuid4().hex}
+        profile = {**self.profile, **other}
+        await self.reload(accounts={"blue": profile})
+        check = AsyncMock(return_value=Outcome.UNKNOWN)
+        self.register(profile, replace(self.handler, reconcile=check))
+        await self.emit(self.callback(PREFIX + "pending"))
+        self.assertNotIn(VIEW + key, self.buttons().values())
+        await self.propose(replace(self.proposal, **other))
+        await self.tap("Reject")
+        check.assert_not_awaited()
+        self.check.assert_not_awaited()
+        self.assertIn(key, self.store.data["unresolved"])
+
+        # A fresh connection to the same provider identity cannot bypass a lookup.
+        binding = uuid4().hex
+        restored = {**self.profile, "binding": binding}
+        await self.reload(accounts={"renamed": restored})
+        self.register(restored, replace(self.handler, reconcile=check), "renamed")
+        current = replace(
+            self.proposal, binding=binding, account="renamed", revision="next",
+            conflicts=("Rechecked",),
+        )
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await self.propose(current)
+        check.assert_awaited_once_with(key, current)
+        self.check.assert_not_awaited()
+        self.execute.assert_awaited_once()
+
+    async def test_legacy_attempt_without_profile_proof_is_never_forwarded(self):
+        self.execute.side_effect = TimeoutError
+        key = await self.propose()
+        await self.tap("Approve")
+        row = self.store.data["pending"][0]["proposal"]
+        del row["binding"], row["identity"]
+        await self.reload()
+        self.assertIn(key, self.store.data["unresolved"])
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await self.propose()
+        self.check.assert_not_awaited()
+        self.execute.assert_awaited_once()
+
     async def test_config_change_while_refreshing_and_revocation(self):
         key = await self.propose()
         revoked = {"blue": {**self.profile, "propose_users": []}}
@@ -412,13 +581,15 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.bot.subentries[self.selected] = private_chat()
         await self.emit(original)
         await self.bot_updated(self.hass, self.bot)
-        self.assertFalse(self.store.data["pending"])
+        self.assertIsNone(self.store.data)
+        self.assertIsNone(self.entry.options["telegram"])
         self.bot.subentries[self.selected].data["chat_id"] = self.chat
         await self.reload()
+        self.assertIsNone(self.reviews)
+        await self.reload(telegram=self.selection(self.selected))
         await self.propose()
         previous = self.callback(self.buttons()["Approve"])
-        other_binding = {**self.binding, "chat_subentry_id": self.first}
-        await self.reload(telegram=other_binding)
+        await self.reload(telegram=self.selection(self.first))
         self.chat = self.other
         await self.emit(previous)
         await self.emit(self.callback(PREFIX + "pending"))
@@ -430,13 +601,107 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.reviews)
         self.assertIsNone(self.store.data)
         await stale_listener(stale)
-        await self.reload(telegram=other_binding)
+        await self.reload(telegram=self.selection(self.first))
         await self.emit(stale)
         self.assertFalse(self.writes)
         await self.propose()
         await self.stop()
         await async_remove_entry(self.hass, self.entry)
         self.assertIsNone(self.store.data)
+
+    async def test_changed_destination_while_offline_requires_reselection(self):
+        await self.propose()
+        old = self.callback(self.buttons()["Approve"])
+        listener = self.listeners["telegram_callback"]
+        await self.stop()
+        self.store.drop = True
+        subentry = self.bot.subentries[self.selected]
+        subentry.data["chat_id"] = self.other
+        await self.start()
+        self.assertIsNone(self.entry.options["telegram"])
+        self.assertIsNone(self.reviews)
+        self.assertFalse(self.listeners)
+        await listener(old)
+        self.assertEqual(self.mid, 1)
+        self.assertTrue(self.store.data["pending"])
+
+        subentry.data["chat_id"] = self.chat
+        await self.reload()
+        self.assertIsNone(self.reviews)
+        self.store.drop = False
+        await self.reload(telegram=self.selection(self.selected))
+        await self.emit(old)
+        await self.emit(self.callback(PREFIX + "pending"))
+        self.assertIn("Nothing here", self.text)
+        self.execute.assert_not_awaited()
+
+        subentry.data["chat_id"] = self.other
+        await self.reload()
+        self.assertIsNone(self.reviews)
+        self.assertFalse(self.listeners)
+        self.chat = self.other
+        await self.reload(telegram=self.selection(self.selected))
+        await self.emit(self.event("telegram_command", command=COMMAND))
+        self.assertEqual(self.sent[self.mid]["chat_id"], self.other)
+
+    async def test_legacy_chat_reference_never_infers_the_recipient(self):
+        await self.propose()
+        for missing in ("chat_id", "nonce"):
+            legacy = dict(self.binding)
+            del legacy[missing]
+            await self.reload(telegram=legacy)
+            self.assertIsNone(self.reviews)
+            self.assertFalse(self.listeners)
+        self.assertIsNone(self.store.data)
+        self.assertEqual(self.mid, 1)
+        self.execute.assert_not_awaited()
+
+    async def test_dropped_removal_and_same_recipient_reselection_do_not_revive(self):
+        for disconnect in (True, False):
+            with self.subTest(disconnect=disconnect):
+                key = await self.propose()
+                old = self.callback(self.buttons()["Approve"])
+                listener = self.listeners["telegram_callback"]
+                self.store.drop = True
+                if disconnect:
+                    await self.reload(telegram=None)
+                await self.reload(telegram=self.selection(self.selected))
+                self.assertIsNone(self.reviews)
+                self.assertTrue(self.store.data["pending"])
+                self.store.drop = False
+                await self.reload()
+                await listener(old)
+                await self.emit(old)
+                await self.emit(self.callback(PREFIX + "pending"))
+                self.assertNotIn(VIEW + key, self.buttons().values())
+                self.assertIn("Nothing here", self.text)
+        self.execute.assert_not_awaited()
+
+    async def test_dropped_invalidation_keeps_only_uncertain_attempt_on_recovery(self):
+        self.execute.side_effect = TimeoutError
+        key = await self.propose()
+        await self.tap("Approve")
+        await self.propose(replace(self.proposal, action="another action"))
+        old = self.callback(self.buttons()["Approve"])
+        self.store.drop = True
+        self.bot.subentries[self.selected].data["chat_id"] = self.other
+        await self.bot_updated(self.hass, self.bot)
+        self.assertIsNone(self.entry.options["telegram"])
+        self.assertEqual(len(self.store.data["pending"]), 2)
+        await self.emit(old)
+        await self.reload(telegram=self.selection(self.first))
+        self.assertIsNone(self.reviews)
+        self.chat = self.other
+        self.store.drop = False
+        await self.reload()
+        await self.emit(self.callback(PREFIX + "pending"))
+        self.assertIn("Nothing here", self.text)
+        self.assertEqual(self.store.data["pending"], [])
+        self.assertIn(key, self.store.data["unresolved"])
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await self.propose()
+        self.check.assert_awaited_once_with(key, self.proposal)
+        self.execute.assert_awaited_once()
 
     async def test_missing_or_mismatched_response_never_arms_buttons(self):
         async def wrong(*args, **kwargs):
@@ -518,7 +783,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         key = await self.propose()
         await self.tap("Approve")
         await self.reload(telegram=None)
-        await self.reload(telegram={**self.binding, "chat_subentry_id": self.first})
+        await self.reload(telegram=self.selection(self.first))
         self.chat = self.other
         await self.emit(self.callback(PREFIX + "pending"))
         self.assertNotIn(VIEW + key, self.buttons().values())
@@ -532,6 +797,76 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.execute.await_count, 1)
         self.assertFalse(self.store.data["pending"])
         self.assertFalse(self.store.data["unresolved"])
+
+    async def test_revoked_proposer_allows_only_owner_lookup_after_restart(self):
+        key = await self.propose()
+        self.execute.side_effect = TimeoutError
+        original = self.callback(self.buttons()["Approve"])
+        await self.emit(original)
+        revoked = {**self.profile, "propose_users": []}
+        await self.reload(accounts={"blue": revoked})
+        await self.emit(original)
+        await self.open_request(key)
+        self.assertEqual(
+            set(self.buttons()), {"Check result", "Pending requests", "Secretary"}
+        )
+        await self.tap("Check result")
+        self.check.assert_awaited_once_with(key, self.proposal)
+        self.assertIn("Check result", self.buttons())
+        with self.assertRaisesRegex(Problem, "no_access"):
+            await self.propose()
+
+        self.hass.auth.async_get_users.return_value = [self.owner]
+        await self.reload(accounts={"blue": self.profile})
+        await self.open_request(key)
+        self.check.return_value = Outcome.NOT_APPLIED
+        await self.tap("Check result")
+        self.assertEqual(self.check.await_count, 2)
+        self.assertIn("No change confirmed", self.text)
+        self.assertNotIn("Approve", self.buttons())
+        self.assertFalse(self.store.data["pending"])
+        await self.emit(original)
+        self.execute.assert_awaited_once()
+
+    async def test_lookup_needs_active_owner_and_current_read_rights(self):
+        self.execute.side_effect = TimeoutError
+        key = await self.propose()
+        await self.tap("Approve")
+        check = self.callback(self.buttons()["Check result"])
+        self.owner.is_active = False
+        await self.emit(check)
+        self.owner.is_active = True
+        self.proposer.is_active = False
+        await self.reload(accounts={"blue": {**self.profile, "read_users": []}})
+        await self.emit(self.callback(PREFIX + "pending"))
+        self.assertNotIn(VIEW + key, self.buttons().values())
+        before = self.mid
+        await self.emit(self.callback(VIEW + key))
+        await self.emit(check)
+        self.assertEqual(self.mid, before)
+        self.check.assert_not_awaited()
+
+        await self.reload(accounts={"blue": self.profile})
+        await self.open_request(key)
+        self.check.return_value = Outcome.APPLIED
+        await self.tap("Check result")
+        self.check.assert_awaited_once_with(key, self.proposal)
+        self.assertFalse(self.store.data["pending"])
+        self.execute.assert_awaited_once()
+
+    async def test_proposer_revoked_during_reservation_cannot_write(self):
+        await self.propose()
+        save = self.store.async_save
+
+        async def revoke(data):
+            await save(data)
+            self.proposer.is_active = False
+
+        self.store.async_save = revoke
+        await self.tap("Approve")
+        self.execute.assert_not_awaited()
+        self.assertNotIn("Check result", self.buttons())
+        self.assertFalse(self.store.data["pending"][0]["uncertain"])
 
     async def test_only_confirmed_absence_allows_a_new_manual_attempt(self):
         self.execute.side_effect = [Outcome.UNKNOWN, Outcome.APPLIED]
@@ -548,6 +883,98 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             self.execute.await_args_list[0], self.execute.await_args_list[1]
         )
+
+    async def test_eleven_calendar_pages_fit_and_navigate_in_both_languages(self):
+        calendars = [f"calendar-{n}" for n in range(11)]
+        accounts = {"blue": {**self.profile, "calendars": calendars}}
+        self.browse.side_effect = lambda section, cal: f"<{cal}>" + "x" * 400
+        for language, title, forward, back in (
+            ("en", "Agenda", "Next", "Previous"),
+            ("ru", "Расписание", "Далее", "Назад"),
+        ):
+            await self.reload(accounts=accounts, language=language)
+            await self.emit(self.event("telegram_command", command=COMMAND))
+            await self.tap(title)
+            self.assertNotIn(back, self.buttons())
+            for index, calendar in enumerate(calendars, 1):
+                if index > 1:
+                    await self.tap(forward)
+                self.assertIn(f"{title} · {index}/11", self.text)
+                self.assertIn(f"&lt;{calendar}&gt;" + "x" * 400, self.text)
+                self.assertLessEqual(len(self.text.encode("utf-16-le")), 4096 * 2)
+                for token in self.buttons().values():
+                    self.assertLessEqual(len(token.encode()), 64)
+                    self.assertNotIn(calendar, token)
+                self.browse.assert_awaited_with("agenda", calendar)
+            self.assertNotIn(forward, self.buttons())
+            await self.tap(back)
+            self.assertIn("&lt;calendar-9&gt;", self.text)
+        self.assertEqual(self.browse.await_count, 24)
+        self.execute.assert_not_awaited()
+
+    async def test_browse_rejects_stale_forged_or_unauthorized_navigation(self):
+        profile = {**self.profile, "calendars": ["team", "other"]}
+        await self.reload(accounts={"blue": profile})
+        await self.emit(self.event("telegram_command", command=COMMAND))
+        await self.tap("Invitations")
+        token = self.buttons()["Next"]
+        next_page = self.callback(token)
+        await self.emit(self.callback(token, mid=self.mid + 1))
+        await self.emit(self.callback(PAGE + uuid4().hex))
+        await self.emit(self.callback(token, user_id=self.other))
+        self.owner.is_active = False
+        await self.emit(next_page)
+        self.owner.is_active = True
+        self.assertEqual(self.browse.await_count, 1)
+        await asyncio.gather(self.emit(next_page), self.emit(next_page))
+        self.assertEqual(self.browse.await_count, 2)
+        self.browse.assert_awaited_with("invitations", "other")
+        back = self.callback(self.buttons()["Previous"])
+        await self.reload()
+        await self.emit(back)
+        self.assertEqual(self.browse.await_count, 2)
+
+        # The selected target loses access while the read is in flight.
+        async def revoke(section, calendar):
+            self.entry.options = {**self.entry.options, "accounts": {}}
+            return "private result"
+
+        self.browse.side_effect = revoke
+        before = self.mid
+        await self.emit(self.callback(PREFIX + "agenda"))
+        self.assertEqual(self.browse.await_count, 3)
+        self.assertEqual(self.mid, before)
+        self.execute.assert_not_awaited()
+
+    async def test_mixed_accounts_and_one_oversized_summary_leave_navigation(self):
+        green = {
+            **self.profile,
+            "provider": "yandex",
+            "binding": uuid4().hex,
+            "identity": "yandex:" + uuid4().hex,
+        }
+        hidden = {**self.profile, "read_users": []}
+        other = AsyncMock(return_value="Other summary")
+        self.register(green, replace(self.handler, browse=other), "green", "mail")
+        self.browse.side_effect = lambda *_: "😀" * 3000
+        await self.reload(
+            accounts={"blue": self.profile, "hidden": hidden, "green": green},
+            language="ru",
+        )
+        await self.emit(self.event("telegram_command", command=COMMAND))
+        await self.tap("Почта")
+        self.assertIn("1/2", self.text)
+        self.assertIn("Сводка слишком длинная", self.text)
+        self.assertNotIn("hidden", self.text)
+        other.assert_not_awaited()
+        await self.tap("Далее")
+        other.assert_awaited_once_with("mail", None)
+        self.assertIn("green", self.text)
+        self.assertIn("Other summary", self.text)
+        self.assertNotIn("blue", self.text)
+        self.assertNotIn("Далее", self.buttons())
+        self.browse.assert_awaited_once_with("mail", None)
+        self.execute.assert_not_awaited()
 
     async def test_both_languages_and_existing_menu_coexist(self):
         await self.emit(self.callback("/lighting", mid=1))
@@ -598,6 +1025,8 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             proposal = Proposal(
                 account="blue",
                 provider="google",
+                binding=self.profile["binding"],
+                identity=self.profile["identity"],
                 feature=feature,
                 source="organizer@example.invalid",
                 destination=destination,

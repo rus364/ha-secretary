@@ -38,14 +38,31 @@ class Account:
     default_task_list: str | None
     read_users: tuple[str, ...]
     propose_users: tuple[str, ...]
+    binding: str = ""
+    identity: str = ""
+
+    @property
+    def connection(self) -> tuple[str, str, str] | None:
+        """Only a connected profile can own a handler or a review."""
+        if (
+            self.provider in PROVIDERS
+            and _identifier(self.binding)
+            and _identifier(self.identity)
+        ):
+            return self.provider, self.binding, self.identity
+        return None
 
     @classmethod
     def from_options(cls, data: Mapping[str, Any]) -> Account:
         calendars = _identifiers(data.get("calendars"))
         calendar = data.get("default_calendar")
         tasks = data.get("default_task_list")
+        binding = data.get("binding")
+        identity = data.get("identity")
         return cls(
             provider=data["provider"],
+            binding=binding if _identifier(binding) else "",
+            identity=identity if _identifier(identity) else "",
             features=tuple(
                 feature
                 for feature in _identifiers(data.get("features"))
@@ -87,20 +104,25 @@ def private_chats(subentries: Mapping[str, ConfigSubentry]) -> dict[str, str]:
 
 @dataclass(frozen=True)
 class TelegramBinding:
-    """References only. Recheck the user, bot and chat before any future delivery."""
+    """The private destination explicitly selected in this options flow."""
 
     owner_id: str
     bot_entry_id: str
     chat_subentry_id: str
+    nonce: str
+    chat_id: int
 
     @classmethod
     def from_options(cls, data: object) -> TelegramBinding | None:
-        keys = ("owner_id", "bot_entry_id", "chat_subentry_id")
+        keys = ("owner_id", "bot_entry_id", "chat_subentry_id", "nonce")
         if not isinstance(data, Mapping) or not all(
             _identifier(data.get(key)) for key in keys
         ):
             return None
-        return cls(*(data[key] for key in keys))
+        chat_id = data.get("chat_id")
+        if type(chat_id) is not int or chat_id <= 0:
+            return None
+        return cls(*(data[key] for key in keys), chat_id=chat_id)
 
 
 @dataclass(frozen=True)
