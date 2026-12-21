@@ -12,7 +12,9 @@ import re
 from . import accounts, calendar_api, calendars, meeting_api as api, people
 from .approvals import Handler, Meeting, Outcome, Proposal
 from .calendar_api import CalendarRef, Occurrence
-from .planner import DOMAIN, MAX_WINDOW, Problem, address, instant, local, provider_datetime
+from .planner import (
+    DOMAIN, MAX_WINDOW, Problem, address, instant, literal_address, local, provider_datetime,
+)
 from .providers import EMAIL, digest, organizer_key, permissions
 from .settings import Account
 from .telegram import get_reviews, register_builtin
@@ -127,8 +129,9 @@ def _proposal(
             previous_zones = (before.time_zone, before.end_time_zone)
     else:
         attendees = tuple(row[0] for row in proofs)
-        if not attendees or (google and organizer.lower() in attendees):
-            raise Problem("clarify_person")
+    attendee_keys = tuple(map(address, attendees))
+    if not before and (not attendees or (google and organizer.lower() in attendee_keys)):
+        raise Problem("clarify_person")
     if action in ("create", "reschedule"):
         start, end = _interval(start, minutes, time_zone)
         api.times(google, start, end, time_zone)
@@ -148,7 +151,8 @@ def _proposal(
         not isinstance(title, str) or not isinstance(location, str)
         or (action == "create" and (not title.strip() or not location.strip()))
         or (not release and len(attendees) > 25)
-        or tuple(sorted({address(a) for a in attendees})) != attendees
+        or tuple(sorted(set(attendee_keys))) != attendee_keys
+        or any(literal_address(a) != a for a in attendees)
     ):
         raise Problem("invalid_meeting")
     return Proposal(
@@ -191,7 +195,7 @@ async def async_prepare(
     p = _proposal(
         adapter, via, action, target.event, notification=notification, start=start,
         minutes=minutes, time_zone=time_zone, title=title, location=location,
-        proofs=tuple(sorted(proofs)),
+        proofs=tuple(sorted(proofs, key=lambda proof: address(proof[0]))),
     )
     reviews = get_reviews(hass)
     if not reviews or not p.permitted(adapter.settings, user_id, adapter.owner):
@@ -528,7 +532,7 @@ class MeetingAdapter:
             if (
                 reply.get("decision") != api.RESPONSES[p.action].upper()
                 or reply.get("participation_type") != "ATTENDEE"
-                or address(reply.get("email")) != p.meeting.responding_as
+                or address(reply.get("email")) != address(p.meeting.responding_as)
             ):
                 raise Problem("partial")
             return before.event_id
@@ -550,11 +554,14 @@ class MeetingAdapter:
         return (
             event.revision != p.revision
             and event.title == p.title and event.location == p.content
-            and event.attendees == p.attendees
+            and tuple(map(address, event.attendees)) == tuple(map(address, p.attendees))
             and event.original == p.meeting.original
             and event.host == (p.action not in api.RESPONSES)
             and (p.action == "create" or event.organizer == p.meeting.organizer)
-            and event.self_email == p.meeting.responding_as
+            and (
+                address(event.self_email) == address(p.meeting.responding_as)
+                if p.action in api.RESPONSES else event.self_email == p.meeting.responding_as
+            )
             and (p.action not in api.RESPONSES or event.decision == api.RESPONSES[p.action])
             and event.start.isoformat() == p.start and event.end.isoformat() == p.end
             and (event.time_zone, event.end_time_zone) == zones

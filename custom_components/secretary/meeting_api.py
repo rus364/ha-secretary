@@ -10,7 +10,7 @@ from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 from . import calendar_api as api
-from .planner import Problem, address, instant, provider_datetime, ydate
+from .planner import Problem, address, instant, literal_address, provider_datetime, ydate
 from .providers import digest
 
 RESPONSES = {"accept": "accepted", "decline": "declined", "tentative": "tentative"}
@@ -93,8 +93,12 @@ class Event:
     instance: str | None
 
 
-def _email(row):
-    return address(row.get("email") if isinstance(row, dict) else row)
+def _email(row, normalize=literal_address):
+    return normalize(row.get("email") if isinstance(row, dict) else row)
+
+
+def _email_key(row):
+    return _email(row, address)
 
 
 def _google(row, role):
@@ -137,27 +141,30 @@ async def _yandex(get, url, params, row, calendar):
     relation = row.get("relation_type")
     if relation not in api.YANDEX_PARTICIPANT_ROLES:
         raise Problem("denied")
-    organizer = _email(row["organizer"])
+    organizer = _email_key(row["organizer"])
     guests = []
     async for _, items, _ in api._pages(get, False, url + "/participants", params):
         for item in items:
             api._complete(item)
             if item.get("participation_type") == "ORGANIZER":
-                if _email(item) != organizer:
+                if _email_key(item) != organizer:
                     raise Problem("partial")
             elif (
                 item.get("participation_type") != "ATTENDEE"
-                or _email(item) == organizer
+                or _email_key(item) == organizer
             ):
                 raise Problem("partial")
             guests.append(item)
-    guests.sort(key=_email)
+    guests.sort(key=_email_key)
     mine = {}
     if relation == "ATTENDEE":
         mine = await get(url + "/participants/me", params=params)
-        if mine.get("participation_type") != "ATTENDEE" or _email(mine) == organizer:
+        if (
+            mine.get("participation_type") != "ATTENDEE"
+            or (self_key := _email_key(mine)) == organizer
+        ):
             raise Problem("denied")
-        matches = [a for a in guests if _email(a) == _email(mine)]
+        matches = [a for a in guests if _email_key(a) == self_key]
         if len(matches) != 1 or matches[0].get("decision") != mine.get("decision"):
             raise Problem("partial")
     return None, relation == "ORGANIZER", guests, mine
@@ -187,18 +194,25 @@ async def read_event(get, google, ref, eid, original, role):
         if (row.get("recurrence_id") or "") != original:
             raise Problem("invalid_meeting")
         etag, host, guests, mine = await _yandex(get, url, params, row, ref.calendar)
-    organizer = _email(row["organizer"])
+    organizer = _email_key(row["organizer"])
     responding_as = _email(mine) if mine and not host else ""
     if google and host and organizer != ref.calendar.lower():
         raise Problem("denied")
-    if google and not host and (
-        responding_as != address(ref.calendar) or responding_as == organizer
-        or mine.get("organizer", False) is not False
-    ):
-        raise Problem("denied")
-    emails = [_email(a) for a in guests]
-    if len(set(emails)) != len(emails):
-        raise Problem("partial")
+    if google and not host:
+        self_key = address(responding_as)
+        if (
+            self_key != address(ref.calendar) or self_key == organizer
+            or mine.get("organizer", False) is not False
+        ):
+            raise Problem("denied")
+    emails = {}
+    for guest in guests:
+        email = _email(guest)
+        key = address(email)
+        if key in emails:
+            raise Problem("partial")
+        emails[key] = email
+    emails.pop(organizer, None)
     decision = mine.get("responseStatus" if google else "decision", "")
     if not host and (not isinstance(decision, str) or not decision):
         raise Problem("partial")
@@ -215,7 +229,7 @@ async def read_event(get, google, ref, eid, original, role):
     revision = digest(json.dumps([row, guests, mine], sort_keys=True))
     return Event(
         eid, original, revision, etag, title, row.get("location", ""),
-        organizer, host, tuple(sorted(set(emails) - {organizer})),
+        organizer, host, tuple(emails[key] for key in sorted(emails)),
         responding_as, decision.lower(),
         start, end.astimezone(zone(end_name)), name, end_name, instance,
     )

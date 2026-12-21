@@ -11,7 +11,7 @@ from email.utils import format_datetime
 import re
 from typing import TYPE_CHECKING
 
-from .planner import Problem, address
+from .planner import Problem, literal_address
 from .providers import digest
 
 if TYPE_CHECKING:
@@ -38,7 +38,7 @@ _UID = r"[1-9][0-9]{0,9}"
 
 def mailbox(value: str) -> str:
     """An explicit ASCII mailbox, without names, routes, groups or quoting."""
-    address(value)  # Validate the whole literal. Calendar normalization folds both parts.
+    value = literal_address(value)
     local, domain = value.split("@")
     if (
         len(local) > 64 or local.startswith(".") or local.endswith(".") or ".." in local
@@ -46,7 +46,7 @@ def mailbox(value: str) -> str:
                for label in domain.split("."))
     ):
         raise Problem("invalid_email")
-    return f"{local}@{domain.lower()}"
+    return value
 
 
 def _group(values) -> tuple[str, ...]:

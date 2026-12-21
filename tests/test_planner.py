@@ -5,10 +5,21 @@ from datetime import UTC, date, datetime, timedelta
 
 from zoneinfo import ZoneInfo
 
-from custom_components.secretary.planner import Problem, free, local, merge, window
+from custom_components.secretary.planner import (
+    Problem, address, free, literal_address, local, merge, window,
+)
 
 
 class PlannerTest(unittest.TestCase):
+    def test_address_literal_and_comparison_key(self):
+        email = "Taylor+Team@EXAMPLE.INVALID"
+        self.assertEqual(literal_address(email), "Taylor+Team@example.invalid")
+        self.assertEqual(address(email), "taylor+team@example.invalid")
+        for parse in (literal_address, address):
+            for invalid in (None, "Taylor", " " + email, "x" * 239 + "@example.invalid"):
+                with self.assertRaisesRegex(Problem, "invalid_email"):
+                    parse(invalid)
+
     def test_both_sides_of_the_repeated_hour_follow_elapsed_time(self):
         zone = ZoneInfo("America/New_York")
         start = datetime(2026, 11, 1, 1, 40, tzinfo=zone)

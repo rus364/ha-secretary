@@ -14,7 +14,8 @@ class Problem(Exception):
     """A short, non-sensitive user-facing error code."""
 
 
-def address(value):
+def literal_address(value: str) -> str:
+    """Validate a simple address and preserve the local part for display and delivery."""
     if (
         not isinstance(value, str)
         or len(value) > 254
@@ -23,7 +24,13 @@ def address(value):
         )
     ):
         raise Problem("invalid_email")
-    return value.lower()
+    local_part, domain = value.split("@")
+    return f"{local_part}@{domain.lower()}"
+
+
+def address(value: str) -> str:
+    """Case-insensitive comparison key for simple addresses, never a delivery target."""
+    return literal_address(value).casefold()
 
 
 def _boundaries(day, tz, hour):

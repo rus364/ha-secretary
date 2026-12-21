@@ -26,7 +26,8 @@ else:
     import test_tasks as harness
 
 HOST = "calendar+blue@example.invalid"
-GUEST = "guest@example.invalid"
+GUEST = "Guest@example.invalid"
+GUEST_DOMAIN = "Guest@EXAMPLE.INVALID"
 START = (datetime.now(UTC) + timedelta(days=2)).replace(hour=12, minute=0, second=0, microsecond=0)
 END = START + timedelta(hours=1)
 CONTACT = {
@@ -54,6 +55,8 @@ class Provider:
         self.search_error = None
         self.contacts = [CONTACT]
         self.busy = False
+        self.expected_guests = {GUEST}
+        self.busy_queries = []
         self.partial = False
         self.failure = None
         self.more = []
@@ -147,15 +150,18 @@ class Provider:
                 },
             }]}
         if url == GOOGLE + "/freeBusy":
-            assert body["items"] == [{"id": GUEST}]
+            item, = body["items"]
+            assert set(item) == {"id"} and item["id"] in self.expected_guests
+            self.busy_queries.append(item["id"])
             return 200, {
                 **body, "partial": self.partial,
-                "calendars": {GUEST: {"busy": [
+                "calendars": {item["id"]: {"busy": [
                     {"start": START.isoformat(), "end": END.isoformat()}
                 ] if self.busy else []}},
             }
         if url == YANDEX + "/free-busy/users/search":
-            assert body["user_email"] == GUEST
+            assert body["user_email"] in self.expected_guests
+            self.busy_queries.append(body["user_email"])
             return 200, {"items": [], "partial": self.partial}
         if url == self.events and method == "GET":
             return 200, {
@@ -329,13 +335,28 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
             if person is None:
                 person = await people.async_resolve(
                     self.hass, self.writer.id, backend.ref, GUEST,
-                    source="email", confirmed_email=GUEST.upper(),
+                    source="email", confirmed_email=GUEST_DOMAIN,
                 )
             fields.update(title="Design", location="Room", attendees=[person])
         if action in ("create", "reschedule"):
             fields.update(start=START if action == "create" else END, minutes=60, time_zone="UTC")
         return await meetings.async_prepare(
             self.hass, self.writer.id, target, action=action, notification=backend.notify, **fields
+        )
+
+    async def prepare_addresses(self, backend, *emails):
+        target = await self.select(backend, new=True)
+        guests = [
+            await people.async_resolve(
+                self.hass, self.writer.id, backend.ref, email,
+                source="email", confirmed_email=email,
+            )
+            for email in emails
+        ]
+        return await meetings.async_prepare(
+            self.hass, self.writer.id, target, action="create", notification=backend.notify,
+            title="Planning", location="Studio", attendees=guests,
+            start=START, minutes=60, time_zone="UTC",
         )
 
     def resolve(self, query, **kwargs):
@@ -346,6 +367,8 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
             ([], "unknown_person"),
             ([CONTACT, dict(CONTACT, resourceName="people/2")], "clarify_person"),
             ([dict(CONTACT, emailAddresses=[{"value": GUEST}, {"value": HOST}])], "clarify_address"),
+            ([dict(CONTACT, emailAddresses=[{"value": GUEST}, {"value": GUEST.lower()}])],
+             "clarify_address"),
             ([CONTACT] * 30, "clarify_person"),
         ):
             self.blue.contacts = rows
@@ -370,6 +393,38 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         data["token"]["scope"] = " ".join(scopes("google", data["operations"]))
         self.assertEqual((await self.resolve("Lee", source="directory")).email, GUEST)
         self.assertIn("searchDirectoryPeople", self.blue.searches[-1][0])
+
+    async def test_confirmation_preserves_exact_local_part(self):
+        for backend in (self.blue, self.green):
+            for confirmation in (GUEST.lower(), GUEST.upper()):
+                with self.assertRaisesRegex(Problem, "clarify_address"):
+                    await people.async_resolve(
+                        self.hass, self.writer.id, backend.ref, GUEST,
+                        source="email", confirmed_email=confirmation,
+                    )
+            person = await people.async_resolve(
+                self.hass, self.writer.id, backend.ref, GUEST_DOMAIN,
+                source="email", confirmed_email=GUEST,
+            )
+            self.assertEqual((person.email, person.query), (GUEST, GUEST))
+            self.assertFalse(backend.writes)
+        self.assertFalse(self.sent)
+
+    async def test_contact_local_part_change_blocks_approval(self):
+        person = await self.resolve("Lee")
+        self.assertEqual(person.email, GUEST)
+        self.blue.contacts = [
+            dict(CONTACT, emailAddresses=[{"value": GUEST}, {"value": GUEST_DOMAIN}])
+        ]
+        self.assertEqual(await self.resolve("Lee"), person)
+        self.blue.contacts = [CONTACT]
+        await self.prepare(self.blue, person=person)
+        self.blue.contacts = [dict(CONTACT, emailAddresses=[{"value": GUEST.lower()}])]
+        changed = await self.resolve("Lee")
+        self.assertNotEqual(changed.fingerprint, person.fingerprint)
+        await self.tap("Approve")
+        self.assertFalse(self.blue.writes)
+        self.assertFalse(self.blue.notifications)
 
     async def test_contact_changed_after_review_and_openings(self):
         person = await self.resolve("lee")
@@ -397,6 +452,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(self.tap("Approve"), self.tap("Approve"))
             self.assertEqual(self.book.data["history"][0]["status"], "applied")
             self.assertEqual(backend.notifications, [GUEST])
+            self.assertEqual(set(backend.busy_queries), {GUEST})
             self.assertEqual(await meetings.async_status(
                 self.hass, self.writer.id, backend.ref, result.request_id
             ), "applied")
@@ -413,6 +469,48 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(body["participants"], [{"participation_type": "ATTENDEE", "email": GUEST}])
                 self.assertEqual(body["start"]["date_time"], START.replace(tzinfo=None).isoformat())
 
+    async def test_guest_order_and_lowercased_provider_readback(self):
+        first = "alex@example.invalid"
+        for backend in (self.blue, self.green):
+            backend.expected_guests.add(first)
+            result = await self.prepare_addresses(backend, GUEST, first)
+            pending = telegram.get_reviews(self.hass)._book.pending[result.request_id]
+            self.assertEqual(pending.proposal.attendees, (first, GUEST))
+            self.assertEqual(set(backend.busy_queries), {first, GUEST})
+
+            def lowercase_guests():
+                if backend.google:
+                    backend.row["attendees"] = [
+                        dict(a, email=a["email"].lower()) for a in backend.row["attendees"]
+                    ]
+                else:
+                    backend.guests = [dict(a, email=a["email"].lower()) for a in backend.guests]
+
+            backend.on_read = lowercase_guests
+            await self.tap("Approve")
+            self.assertEqual(await meetings.async_status(
+                self.hass, self.writer.id, backend.ref, result.request_id
+            ), "applied")
+            (_, _, _, body, _), = backend.writes
+            sent = body["attendees" if backend.google else "participants"]
+            self.assertEqual([a["email"] for a in sent], [first, GUEST])
+            saved = backend.row["attendees"] if backend.google else backend.guests
+            self.assertEqual([a["email"] for a in saved], [first, GUEST.lower()])
+
+    async def test_reject_duplicate_guests_and_self_by_comparison_key(self):
+        for backend in (self.blue, self.green):
+            with self.assertRaisesRegex(Problem, "invalid_meeting"):
+                await self.prepare_addresses(backend, GUEST, GUEST.lower())
+            with self.assertRaisesRegex(Problem, "clarify_person"):
+                await self.prepare_addresses(backend, HOST.upper())
+            backend.existing()
+            backend.add_guests([GUEST.lower()])
+            with self.assertRaisesRegex(Problem, "partial"):
+                await self.select(backend)
+            self.assertFalse(backend.busy_queries)
+            self.assertFalse(backend.writes)
+        self.assertFalse(self.sent)
+
     async def test_yandex_default_address_is_never_a_guest(self):
         entry = self.providers["green"]
         entry.runtime_data._verify.return_value = HOST.upper()
@@ -420,7 +518,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         organizer, other = [
             await people.async_resolve(
                 self.hass, self.writer.id, self.green.ref, email,
-                source="email", confirmed_email=email.upper(),
+                source="email", confirmed_email=email.replace("@example.invalid", "@EXAMPLE.INVALID"),
             )
             for email in (HOST, GUEST)
         ]
@@ -516,6 +614,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         result = await self.prepare(self.green)
         p = self.book.data["pending"][0]["proposal"]
         self.assertEqual((p["source"], p["destination"]), ("42", "42"))
+        self.assertEqual(p["revision"], digest(entry.data["binding"] + "\n" + HOST))
         self.assertNotIn(p["revision"], str(self.sent))
         self.assertNotIn(HOST, str((
             self.sent, self.book.data, entry.data, accounts.summary(entry)
@@ -903,9 +1002,12 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         for backend in (self.blue, self.green):
             backend.existing(recurring=True)
             await self.prepare(backend, "reschedule")
+            self.assertIn(GUEST, self.sent[-1]["message"])
+            self.assertEqual(set(backend.busy_queries), {GUEST})
             await self.tap("Approve")
             self.assertEqual(self.book.data["history"][0]["status"], "applied")
             await self.prepare(backend, "cancel")
+            self.assertIn(GUEST, self.sent[-1]["message"])
             await self.tap("Approve")
             self.assertEqual(self.book.data["history"][0]["status"], "applied")
             self.assertEqual(backend.notifications, [GUEST, GUEST])
@@ -1066,16 +1168,22 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
             backend.existing(invited=True)
             if backend.google:
                 backend.row["attendees"][0]["email"] = HOST.upper()
+            else:
+                backend.guests[0]["email"] = HOST.upper()
+                backend.on_write = lambda: backend.guests[0].update(email=HOST)
             adapter = self.providers[backend.ref.account].runtime_data.meetings
             for section in ("agenda", "invitations"):
                 self.assertIn("Design", await adapter.browse(section, backend.ref.calendar))
-            await self.prepare(backend, "accept")
+            result = await self.prepare(backend, "accept")
             await self.tap("Approve")
-            self.assertEqual(self.book.data["history"][0]["status"], "applied")
+            self.assertEqual(await meetings.async_status(
+                self.hass, self.writer.id, backend.ref, result.request_id
+            ), "applied")
             (_, url, _, body, _), = backend.writes
             if backend.google:
                 self.assertEqual(body, {
-                    "attendeesOmitted": True, "attendees": [{"email": HOST, "responseStatus": "accepted"}],
+                    "attendeesOmitted": True,
+                    "attendees": [{"email": "CALENDAR+BLUE@example.invalid", "responseStatus": "accepted"}],
                 })
             else:
                 self.assertTrue(url.endswith("/participants/me"))
@@ -1690,11 +1798,18 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
                 await self.prepare(self.green, person=organizer)
             self.assertFalse(self.sent)
             self.assertFalse(self.green.writes)
+            lookup.return_value = [("one", ["Leslie Reed"], [GUEST, GUEST.lower()])]
+            with self.assertRaisesRegex(Problem, "clarify_address"):
+                await people.async_resolve(self.hass, self.writer.id, self.green.ref, "Leslie Reed")
             lookup.return_value = rows
             person = await people.async_resolve(
                 self.hass, self.writer.id, self.green.ref, "Leslie Reed"
             )
+            self.assertEqual(person.email, GUEST)
             result = await self.prepare(self.green, person=person)
+            lookup.return_value = [("one", ["Leslie Reed"], [GUEST.lower()])]
+            await self.tap("Approve")
+            self.assertFalse(self.green.writes)
             lookup.return_value = [("different", ["Leslie Reed"], [GUEST])]
             await self.click(VIEW + result.request_id)
             self.assert_redacted()

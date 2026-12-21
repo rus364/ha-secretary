@@ -10,7 +10,7 @@ from unicodedata import normalize
 from . import accounts, calendars
 from .bounded import read_json
 from .calendar_api import CalendarRef, _complete, _items
-from .planner import Problem, address
+from .planner import Problem, literal_address
 from .providers import digest
 
 _PEOPLE = "https://people.googleapis.com/v1/people:"
@@ -47,7 +47,7 @@ def _match(query, rows):
         labels = sorted({_fold(n) for n in names})
         if _fold(query) not in labels:
             continue
-        values = sorted({address(value) for value in emails})
+        values = sorted({literal_address(value) for value in emails})
         if len(values) != 1:
             raise Problem("clarify_address")
         matches.append((values[0], digest(json.dumps([key, labels, values]))))
@@ -143,10 +143,13 @@ async def async_resolve(
         return result
 
     if source == "email":
-        if confirmed_email is None or address(query) != address(confirmed_email):
+        if confirmed_email is None:
+            raise Problem("clarify_address")
+        email = literal_address(query)
+        if email != literal_address(confirmed_email):
             raise Problem("clarify_address")
         await current()
-        return Person(user_id, via, binding, address(query), source, address(query), "")
+        return Person(user_id, via, binding, email, source, email, "")
     if confirmed_email is not None or "@" in query:
         raise Problem("clarify_address")
     if source not in ("contacts", "directory"):

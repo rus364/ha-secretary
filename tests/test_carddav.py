@@ -80,11 +80,13 @@ class CardDAVTest(unittest.IsolatedAsyncioTestCase):
                 "<href>one.vcf</href><c:address-data>BEGIN:VCARD\n"
                 "FN:Lee\\, Robin\nNICKNAME:Lee,Robin\n"
                 "item1.EMAIL;TYPE=work:one@examp\n le.invalid\n"
-                "EMAIL:two@example.invalid\nEND:VCARD\n</c:address-data>"
+                "EMAIL:One@example.invalid\nEMAIL:two@example.invalid\nEND:VCARD\n</c:address-data>"
             ),
         ])
         cards = await yandex.contacts(self, self.user, self.password, "A & <B>")
         self.assertEqual(cards[0][1], ["Lee, Robin", "Lee", "Robin"])
-        self.assertEqual(cards[0][2], ["one@example.invalid", "two@example.invalid"])
+        self.assertEqual(cards[0][2], [
+            "one@example.invalid", "One@example.invalid", "two@example.invalid",
+        ])
         self.assertIn(b"A &amp; &lt;B&gt;", self.calls[-1][2])
         self.assertIn(b"NICKNAME", self.calls[-1][2])

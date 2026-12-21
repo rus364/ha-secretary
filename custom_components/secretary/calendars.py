@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 from . import accounts, calendar_api
 from .bounded import read_json
 from .calendar_api import CalendarInfo, CalendarRef
-from .planner import Problem, address, free, instant, local, merge, window
+from .planner import Problem, free, instant, literal_address, local, merge, window
 
 FRESH = timedelta(seconds=60)
 CACHE_SIZE = 8
@@ -445,7 +445,7 @@ async def _read(
             readers.append(reader)
             busy.extend(
                 await reader.run(
-                    calendar_api.busy, address(person.email), start, end,
+                    calendar_api.busy, literal_address(person.email), start, end,
                     replacing if replacing and replacing.ref == ref else None,
                 )
             )
