@@ -1,4 +1,4 @@
-"""User-selected Yandex app passwords. TLS only, fixed service endpoints."""
+"""CardDAV app password and mail OAuth. TLS only, fixed service endpoints."""
 
 import email
 import imaplib
@@ -23,6 +23,27 @@ def safe_path(base, href):
     if not target.startswith(DAV):
         raise Problem("contact_server")
     return target
+
+
+async def verify_contacts(session, user, password):
+    """Only retain an app password after checking the authenticated principal."""
+    try:
+        async with session.request(
+            "PROPFIND",
+            DAV,
+            data=b'<propfind xmlns="DAV:"><prop><current-user-principal/></prop></propfind>',
+            headers={"Depth": "0", "Content-Type": "application/xml; charset=utf-8"},
+            auth=BasicAuth(user, password, encoding="utf-8"),
+            allow_redirects=False,
+            timeout=ClientTimeout(total=15),
+        ) as response:
+            if response.status == 207:
+                root = fromstring(await response.read())
+                if root.findtext(".//{DAV:}current-user-principal/{DAV:}href"):
+                    return
+    except Exception:
+        pass
+    raise Problem("invalid_app_password")
 
 
 async def contacts(session, user, password, query):
@@ -88,11 +109,17 @@ async def contacts(session, user, password, query):
     return found
 
 
-def inbox(user, password, query):
+def _xoauth(user, token):
+    return f"user={user}\x01auth=Bearer {token}\x01\x01"
+
+
+def inbox(user, token, query):
     with imaplib.IMAP4_SSL(
         "imap.yandex.ru", 993, ssl_context=ssl.create_default_context(), timeout=13
     ) as box:
-        box.login(user, password)
+        box.authenticate(
+            "XOAUTH2", lambda challenge: b"" if challenge else _xoauth(user, token).encode()
+        )
         if box.select("INBOX", readonly=True)[0] != "OK":
             raise Problem("mail_error")
         if query:
@@ -135,10 +162,13 @@ def letter(sender, recipients, subject, text):
     return msg
 
 
-def send(user, password, msg):
+def send(user, token, msg):
     with smtplib.SMTP_SSL(
         "smtp.yandex.ru", 465, context=ssl.create_default_context(), timeout=20
     ) as conn:
-        conn.login(user, password)
+        conn.auth(
+            "XOAUTH2",
+            lambda challenge=None: "" if challenge else _xoauth(user, token),
+        )
         if conn.send_message(msg):
             raise Problem("partial_send")

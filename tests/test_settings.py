@@ -3,6 +3,7 @@
 import json
 import unittest
 from types import SimpleNamespace
+from unittest.mock import Mock
 from uuid import uuid4
 
 from custom_components.secretary import async_setup_entry, async_unload_entry
@@ -16,21 +17,27 @@ from custom_components.secretary.settings import (
 
 class LifecycleTest(unittest.IsolatedAsyncioTestCase):
     async def test_empty_setup_reload_and_recreate_from_saved_options(self):
-        entry = SimpleNamespace(options={})
-        self.assertTrue(await async_setup_entry(None, entry))
+        def service(options):
+            return SimpleNamespace(
+                options=options, add_update_listener=Mock(), async_on_unload=Mock()
+            )
+
+        hass = SimpleNamespace(data={})
+        entry = service({})
+        self.assertTrue(await async_setup_entry(hass, entry))
         self.assertEqual(entry.runtime_data.language, "follow")
         self.assertEqual(entry.runtime_data.accounts, {})
         self.assertIsNone(entry.runtime_data.telegram)
-        self.assertTrue(await async_unload_entry(None, entry))
+        self.assertTrue(await async_unload_entry(hass, entry))
 
         entry.options = {"language": "ru"}
-        self.assertTrue(await async_setup_entry(None, entry))
+        self.assertTrue(await async_setup_entry(hass, entry))
         current = entry.runtime_data
         self.assertEqual(current.message("welcome", "en"), "Чем могу помочь?")
-        self.assertTrue(await async_unload_entry(None, entry))
+        self.assertTrue(await async_unload_entry(hass, entry))
 
-        restored = SimpleNamespace(options=json.loads(json.dumps(entry.options)))
-        self.assertTrue(await async_setup_entry(None, restored))
+        restored = service(json.loads(json.dumps(entry.options)))
+        self.assertTrue(await async_setup_entry(hass, restored))
         self.assertEqual(restored.runtime_data, current)
         self.assertIsNot(restored.runtime_data, current)
 

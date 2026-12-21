@@ -6,6 +6,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
+from custom_components.secretary.accounts import bound, set_binding
+from custom_components.secretary.planner import DOMAIN
+from custom_components.secretary.settings import Settings
+
 HAS_HA = find_spec("homeassistant") is not None
 if HAS_HA:
     from homeassistant.config_entries import ConfigEntryState
@@ -72,6 +76,53 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         form = await flow.async_step_edit_account({"account": "blue"})
         self.assertEqual(form["step_id"], "account")
         return flow
+
+    async def test_connected_profile_binding_and_separate_grants_survive_edits(self):
+        self.entry.unique_id = DOMAIN
+        self.entry.data = {}
+        proposer = SimpleNamespace(
+            id=uuid4().hex, name="Proposer", is_active=True, system_generated=False
+        )
+        self.hass.auth.async_get_users.return_value = [self.user, proposer]
+        provider = SimpleNamespace(
+            unique_id="google:" + uuid4().hex,
+            data={
+                "service_id": self.entry.entry_id,
+                "provider": "google",
+                "binding": uuid4().hex,
+                "profile": "blue",
+            },
+        )
+        self.hass.config_entries = SimpleNamespace(
+            async_entries=lambda domain: [self.entry, provider],
+            async_update_entry=lambda entry, **changes: vars(entry).update(changes),
+        )
+        stale = await self.edit_profile()
+        set_binding(
+            self.hass, self.entry, "blue",
+            identity=provider.unique_id, binding=provider.data["binding"],
+        )
+        self.assert_stale(await stale.async_step_account(self.grants))
+        self.assertFalse(self.entry.options["accounts"]["blue"]["read_users"])
+        grants = {**self.grants, "propose_users": [proposer.id]}
+        editor = await self.edit_profile()
+        self.save(await editor.async_step_account(grants))
+        editor = await self.edit_profile()
+        expanded = {**grants, "features": ["mail", "tasks"]}
+        self.save(await editor.async_step_account(expanded))
+        language = await self.open_dialog()
+        self.save(await language.async_step_language({"language": "ru"}))
+
+        self.assertTrue(bound(self.entry, provider))
+        profile = Settings.from_options(self.entry.options).accounts["blue"]
+        self.assertEqual(
+            profile.connection, ("google", provider.data["binding"], provider.unique_id)
+        )
+        self.assertEqual(profile.read_users, (self.user.id,))
+        self.assertEqual(profile.propose_users, (proposer.id,))
+        removal = await self.open_dialog()
+        blocked = await removal.async_step_remove_account({"account": "blue"})
+        self.assertEqual(blocked["reason"], "still_connected")
 
     async def test_removal_invalidates_open_editor_and_both_pickers(self):
         editor = await self.edit_profile()

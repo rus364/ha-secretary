@@ -8,14 +8,17 @@
     "@rus364"
   ],
   "config_flow": true,
-  "single_config_entry": true,
   "dependencies": [
-    "application_credentials"
+    "application_credentials",
+    "http"
   ],
   "documentation": "https://github.com/rus364/ha-secretary",
   "integration_type": "service",
   "iot_class": "cloud_polling",
-  "requirements": [],
+  "requirements": [
+    "defusedxml==0.7.1",
+    "segno==1.6.6"
+  ],
   "version": "0.1.0",
   "issue_tracker": "https://github.com/rus364/ha-secretary/issues"
 }

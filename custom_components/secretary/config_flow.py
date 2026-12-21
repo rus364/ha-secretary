@@ -1,6 +1,5 @@
 """Set up and configure the Secretary service through Home Assistant."""
 
-from collections import Counter
 from collections.abc import Mapping
 from typing import Any
 from uuid import uuid4
@@ -12,11 +11,13 @@ from homeassistant.config_entries import (
     ConfigEntryState,
     ConfigFlow,
     ConfigFlowResult,
-    OptionsFlowWithReload,
+    OptionsFlow,
 )
 from homeassistant.core import callback
 from homeassistant.helpers import selector
 
+from .accounts import bound, service_entry
+from .forms import choices, translated
 from .messages import LANGUAGES
 from .planner import DOMAIN, Problem
 from .settings import (
@@ -27,47 +28,16 @@ from .settings import (
     private_chat_id,
     private_chats,
 )
-
-
-def _choices(
-    labels: dict[str, str], *, multiple: bool = False
-) -> selector.SelectSelector:
-    counts = Counter(labels.values())
-    return selector.SelectSelector(
-        selector.SelectSelectorConfig(
-            options=[
-                selector.SelectOptionDict(
-                    value=value,
-                    label=label if counts[label] == 1 else f"{label} ({value})",
-                )
-                for value, label in labels.items()
-            ],
-            multiple=multiple,
-            mode=selector.SelectSelectorMode.DROPDOWN,
-        )
-    )
-
-
-def _translated(
-    key: str, values: tuple[str, ...], *, multiple: bool = False
-) -> selector.SelectSelector:
-    return selector.SelectSelector(
-        selector.SelectSelectorConfig(
-            options=list(values),
-            translation_key=key,
-            multiple=multiple,
-            mode=selector.SelectSelectorMode.DROPDOWN,
-        )
-    )
+from .sign_in import AccountStatusFlow, SignIn
 
 
 def _language_schema(current: str) -> vol.Schema:
     return vol.Schema(
-        {vol.Required("language", default=current): _translated("language", LANGUAGES)}
+        {vol.Required("language", default=current): translated("language", LANGUAGES)}
     )
 
 
-class SecretaryConfigFlow(ConfigFlow, domain=DOMAIN):
+class SecretaryConfigFlow(SignIn, ConfigFlow, domain=DOMAIN):
     """One service entry, including installations with no accounts."""
 
     VERSION = 1
@@ -75,8 +45,10 @@ class SecretaryConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
-        if self._async_current_entries():
-            return self.async_abort(reason="single_instance_allowed")
+        if service_entry(self.hass) is not None:
+            if user_input is not None:
+                return self.async_abort(reason="single_instance_allowed")
+            return await self.async_step_connect()
         if user_input is not None:
             await self.async_set_unique_id(DOMAIN)
             self._abort_if_unique_id_configured()
@@ -89,12 +61,14 @@ class SecretaryConfigFlow(ConfigFlow, domain=DOMAIN):
 
     @staticmethod
     @callback
-    def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlowWithReload:
+    def async_get_options_flow(config_entry: ConfigEntry) -> OptionsFlow:
+        if getattr(config_entry, "unique_id", DOMAIN) != DOMAIN:
+            return AccountStatusFlow()
         return SecretaryOptionsFlow()
 
 
-class SecretaryOptionsFlow(OptionsFlowWithReload):
-    """Save one section at a time. Core reloads the entry after a change."""
+class SecretaryOptionsFlow(OptionsFlow):
+    """Save one section at a time. The service listens for options changes."""
 
     _initial_options: Mapping[str, Any]
     _account: str
@@ -169,7 +143,7 @@ class SecretaryOptionsFlow(OptionsFlowWithReload):
             data_schema=vol.Schema(
                 {
                     vol.Required("account"): selector.TextSelector(),
-                    vol.Required("provider"): _translated("provider", PROVIDERS),
+                    vol.Required("provider"): translated("provider", PROVIDERS),
                 }
             ),
             errors=errors,
@@ -179,7 +153,7 @@ class SecretaryOptionsFlow(OptionsFlowWithReload):
         labels = {name: name for name in self._settings.accounts}
         return self.async_show_form(
             step_id=step_id,
-            data_schema=vol.Schema({vol.Required("account"): _choices(labels)}),
+            data_schema=vol.Schema({vol.Required("account"): choices(labels)}),
         )
 
     async def async_step_edit_account(self, user_input=None) -> ConfigFlowResult:
@@ -197,7 +171,13 @@ class SecretaryOptionsFlow(OptionsFlowWithReload):
         if user_input is None:
             return self._pick_account("remove_account")
         accounts = dict(self.config_entry.options["accounts"])
-        del accounts[user_input["account"]]
+        name = user_input["account"]
+        if accounts[name].get("binding") and any(
+            entry.data.get("profile") == name and bound(self.config_entry, entry)
+            for entry in self.hass.config_entries.async_entries(DOMAIN)
+        ):
+            return self.async_abort(reason="still_connected")
+        del accounts[name]
         return self._save(accounts=accounts)
 
     async def async_step_account(self, user_input=None) -> ConfigFlowResult:
@@ -215,25 +195,32 @@ class SecretaryOptionsFlow(OptionsFlowWithReload):
             else:
                 return self._save(accounts=accounts)
 
+        account = self._settings.accounts.get(self._account)
+        # Keep existing local task preferences editable on older Yandex profiles.
+        show_tasks = self._provider == "google" or bool(
+            account and ("tasks" in account.features or account.default_task_list)
+        )
+        features = tuple(key for key in FEATURES if key != "tasks" or show_tasks)
         schema = vol.Schema(
             {
-                vol.Optional("features"): _translated(
-                    "feature", FEATURES, multiple=True
-                ),
+                vol.Optional("features"): translated("feature", features, multiple=True),
                 vol.Optional("calendars"): selector.TextSelector(
                     selector.TextSelectorConfig(multiline=True)
                 ),
                 vol.Optional("default_calendar"): selector.TextSelector(),
-                vol.Optional("default_task_list"): selector.TextSelector(),
-                vol.Optional("read_users"): _choices(users, multiple=True),
-                vol.Optional("propose_users"): _choices(users, multiple=True),
+                **(
+                    {vol.Optional("default_task_list"): selector.TextSelector()}
+                    if "tasks" in features
+                    else {}
+                ),
+                vol.Optional("read_users"): choices(users, multiple=True),
+                vol.Optional("propose_users"): choices(users, multiple=True),
             }
         )
-        account = self._settings.accounts.get(self._account)
         values = {}
         if account:
             values = {
-                "features": list(account.features),
+                "features": [key for key in account.features if key in features],
                 "calendars": "\n".join(account.calendars),
                 "default_calendar": account.default_calendar or "",
                 "default_task_list": account.default_task_list or "",
@@ -273,8 +260,8 @@ class SecretaryOptionsFlow(OptionsFlowWithReload):
             return self.async_abort(reason="telegram_unavailable")
         schema = vol.Schema(
             {
-                vol.Required("owner_id"): _choices(users),
-                vol.Required("bot_entry_id"): _choices(
+                vol.Required("owner_id"): choices(users),
+                vol.Required("bot_entry_id"): choices(
                     {key: entry.title for key, (entry, _) in bots.items()}
                 ),
             }
@@ -313,7 +300,7 @@ class SecretaryOptionsFlow(OptionsFlowWithReload):
 
         self._chat_ids = ids
         labels = {key: f"{title} ({ids[key]})" for key, title in chats.items()}
-        schema = vol.Schema({vol.Required("chat_subentry_id"): _choices(labels)})
+        schema = vol.Schema({vol.Required("chat_subentry_id"): choices(labels)})
         binding = self._settings.telegram
         if (
             binding

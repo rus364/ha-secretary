@@ -16,6 +16,7 @@ from custom_components.secretary import (
     review,
     telegram,
 )
+from custom_components.secretary.accounts import Connection, bound, set_binding
 from custom_components.secretary.approvals import (
     LIFETIME,
     MAX_HISTORY,
@@ -24,7 +25,7 @@ from custom_components.secretary.approvals import (
     Outcome,
     Proposal,
 )
-from custom_components.secretary.planner import Problem
+from custom_components.secretary.planner import DOMAIN, Problem
 from custom_components.secretary.settings import Account
 from custom_components.secretary.telegram_ui import COMMAND, DECIDE, PAGE, PREFIX, VIEW
 
@@ -63,6 +64,9 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.first, self.selected = uuid4().hex, uuid4().hex
         self.listeners = {}
         self.unload = []
+        self.settings_updated = None
+        self.reload_started = asyncio.Event()
+        self.pending_updates = []
         self.sent = {}
         self.answered = []
         self.writes = []
@@ -92,16 +96,26 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             "propose_users": [self.proposer.id],
         }
         self.entry = NS(
+            domain=DOMAIN,
+            unique_id=DOMAIN,
+            state=NS(value="not_loaded"),
             entry_id=uuid4().hex,
+            data={},
+            add_update_listener=self.watch_settings,
             options={"accounts": {"blue": self.profile}, "telegram": self.binding},
             async_on_unload=self.unload.append,
         )
-        entries = {e.entry_id: e for e in (self.bot, self.entry)}
+        self.entries = {e.entry_id: e for e in (self.bot, self.entry)}
         self.hass = NS(
             data={},
             config=NS(language="en"),
             config_entries=NS(
-                async_get_entry=entries.get,
+                async_entries=lambda domain: [
+                    e for e in self.entries.values() if e.domain == domain
+                ],
+                async_get_entry=self.entries.get,
+                async_reload=AsyncMock(side_effect=self.reload_service),
+                async_remove=self.delete_entry,
                 async_update_entry=self.update_entry,
             ),
             auth=NS(
@@ -151,6 +165,8 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
     def update_entry(self, entry, *, options):
         self.assertIs(entry, self.entry)
         entry.options = options
+        if self.settings_updated:
+            self.pending_updates.append(self.settings_updated)
         return True
 
     def register(self, profile, handler, account="blue", feature="calendars"):
@@ -167,15 +183,63 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.bot_updated = callback
         return lambda: None
 
+    def watch_settings(self, callback):
+        self.assertIsNone(self.settings_updated)
+        self.settings_updated = callback
+        return lambda: setattr(self, "settings_updated", None)
+
+    async def flush_updates(self):
+        callbacks, self.pending_updates = self.pending_updates, []
+        await asyncio.gather(*(cb(self.hass, self.entry) for cb in callbacks))
+
+    async def reload_service(self, entry_id):
+        self.assertEqual(entry_id, self.entry.entry_id)
+        self.reload_started.set()
+        await self.stop()
+        await self.start()
+        return True
+
+    async def load_provider(self, name):
+        profile = self.entry.options["accounts"][name]
+        entry = NS(
+            domain=DOMAIN,
+            unique_id=profile["identity"],
+            entry_id=uuid4().hex,
+            data={
+                "service_id": self.entry.entry_id,
+                "profile": name,
+                "provider": profile["provider"],
+                "binding": profile["binding"],
+            },
+        )
+        self.entries[entry.entry_id] = entry
+        self.assertTrue(await async_setup_entry(self.hass, entry))
+        self.assertIsInstance(entry.runtime_data, Connection)
+        self.assertTrue(bound(self.entry, entry))
+        return entry
+
+    async def delete_entry(self, entry_id):
+        entry = self.entries.pop(entry_id)
+        if entry is self.entry:
+            await self.stop()
+        else:
+            self.assertTrue(await async_unload_entry(self.hass, entry))
+        await async_remove_entry(self.hass, entry)
+
     async def start(self):
+        self.entry.state.value = "setup_in_progress"
         self.assertTrue(await async_setup_entry(self.hass, self.entry))
+        self.entry.state.value = "loaded"
         self.reviews = telegram.get_reviews(self.hass)
 
     async def stop(self):
+        self.entry.state.value = "unload_in_progress"
         self.assertTrue(await async_unload_entry(self.hass, self.entry))
         while self.unload:
             self.unload.pop()()
         self.assertFalse(self.listeners)
+        self.assertIsNone(self.settings_updated)
+        self.entry.state.value = "not_loaded"
 
     async def reload(self, **updates):
         self.entry.options = {**self.entry.options, **updates}
@@ -252,6 +316,171 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         await self.emit(self.callback(PREFIX + "pending"))
         self.assertIn(VIEW + key, self.buttons().values())
         await self.emit(self.callback(VIEW + key))
+
+    async def assert_menu(self):
+        before = self.mid
+        await self.emit(self.event("telegram_command", command=COMMAND))
+        self.assertEqual(self.mid, before + 1)
+        self.assertEqual(self.sent[self.mid]["chat_id"], self.chat)
+        self.assertIn(PREFIX + "pending", self.buttons().values())
+
+    async def test_connect_and_delete_one_account_preserves_other_reviews(self):
+        local = dict(self.profile)
+        del local["identity"], local["binding"]
+        await self.reload(accounts={"blue": self.profile, "green": local})
+        blue = await self.load_provider("blue")
+        await self.assert_menu()
+        await self.propose(replace(self.proposal, action="blue history"))
+        await self.tap("Reject")
+        key = await self.propose()
+        old = self.callback(self.buttons()["Approve"])
+        previous = self.reviews
+
+        connection = {"identity": "google:" + uuid4().hex, "binding": uuid4().hex}
+        set_binding(self.hass, self.entry, "green", **connection)
+        green = await self.load_provider("green")
+        self.assertIsNot(blue.runtime_data, green.runtime_data)
+        self.assertIs(telegram.get_reviews(self.hass), previous)
+        await self.emit(old)
+        await self.flush_updates()
+        self.assertIsNot(self.reviews, previous)
+        await self.assert_menu()
+        await self.emit(old)
+        self.execute.assert_not_awaited()
+
+        current = self.entry.runtime_data
+        self.assertEqual(current.accounts["blue"], Account.from_options(self.profile))
+        self.assertFalse(current.can_propose("blue", self.owner.id, "mail"))
+        self.assertFalse(current.can_read("blue", self.proposer.id, "mail"))
+        self.assertEqual(current.accounts["green"].read_users, ())
+        self.assertEqual(current.accounts["green"].propose_users, ())
+        profile = self.entry.options["accounts"]["green"]
+        unregister = self.register(profile, self.handler, "green")
+        other = replace(self.proposal, account="green", **connection)
+        with self.assertRaisesRegex(Problem, "no_access"):
+            await self.propose(other)
+
+        # Regrant only after connection, through an ordinary options update.
+        accounts = {"blue": self.profile, "green": {**local, **connection}}
+        self.update_entry(
+            self.entry, options={**self.entry.options, "accounts": accounts}
+        )
+        await self.flush_updates()
+        await self.propose(replace(other, action="green history"))
+        await self.tap("Reject")
+        await self.propose(other)
+        removed = self.callback(self.buttons()["Approve"])
+        previous = self.reviews
+        async with green.runtime_data.lock:
+            deletion = asyncio.create_task(self.delete_entry(green.entry_id))
+            await asyncio.sleep(0)
+            self.assertFalse(deletion.done())
+        await deletion
+        unregister()
+        self.assertIs(telegram.get_reviews(self.hass), previous)
+        self.assertEqual(len(self.store.data["pending"]), 2)
+        await self.emit(removed)
+        await self.flush_updates()
+        await self.assert_menu()
+        await self.reload()
+        await self.assert_menu()
+        await self.emit(removed)
+        await self.emit(old)
+        self.execute.assert_not_awaited()
+        self.assertTrue(bound(self.entry, blue))
+        self.assertFalse(bound(self.entry, green))
+        detached = self.entry.runtime_data.accounts["green"]
+        self.assertIsNone(detached.connection)
+        self.assertEqual((detached.read_users, detached.propose_users), ((), ()))
+        self.assertEqual([r["id"] for r in self.store.data["pending"]], [key])
+        self.assertEqual(
+            [d["action"] for d in self.store.data["history"]], ["blue history"]
+        )
+        await self.open_request(key)
+        await self.tap("Approve")
+        self.execute.assert_awaited_once_with(key, self.proposal)
+        self.assertEqual(len(self.writes), 1)
+
+        await self.delete_entry(self.entry.entry_id)
+        self.assertNotIn(blue.entry_id, self.entries)
+        self.assertIsNone(telegram.get_reviews(self.hass))
+        self.assertIsNone(self.store.data)
+        self.assertIn(self.bot.entry_id, self.entries)
+
+    async def test_deletion_during_reservation_drains_before_reloading(self):
+        provider = await self.load_provider("blue")
+        await self.propose()
+        old = self.callback(self.buttons()["Approve"])
+        save = self.store.async_save
+        reserved = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def pause_reservation(data):
+            await save(data)
+            if data["pending"] and data["pending"][0]["uncertain"]:
+                reserved.set()
+                await finish.wait()
+
+        self.store.async_save = pause_reservation
+        approval = asyncio.create_task(self.emit(old))
+        try:
+            await asyncio.wait_for(reserved.wait(), timeout=2)
+            await self.delete_entry(provider.entry_id)
+            reloading = asyncio.create_task(self.flush_updates())
+            await asyncio.wait_for(self.reload_started.wait(), timeout=2)
+            self.assertIsNone(telegram.get_reviews(self.hass))
+            self.assertFalse(reloading.done())
+        finally:
+            finish.set()
+        await asyncio.gather(approval, reloading)
+        await self.emit(old)
+        await self.assert_menu()
+        self.execute.assert_not_awaited()
+        self.assertFalse(self.store.data["pending"])
+        self.assertFalse(self.store.data["unresolved"])
+
+    async def test_rapid_binding_changes_during_reload_use_last_snapshot(self):
+        await self.propose()
+        old = self.callback(self.buttons()["Approve"])
+        stale = self.listeners["telegram_callback"]
+        set_binding(self.hass, self.entry, "blue")
+        set_binding(
+            self.hass, self.entry, "blue",
+            identity=self.profile["identity"], binding=uuid4().hex,
+        )
+        load = self.store.async_load
+        final = {"identity": "google:" + uuid4().hex, "binding": uuid4().hex}
+
+        async def change_during_load():
+            self.store.async_load = load
+            set_binding(self.hass, self.entry, "blue", **final)
+            return await load()
+
+        self.store.async_load = change_during_load
+        await self.flush_updates()
+        self.hass.config_entries.async_reload.assert_awaited_once_with(
+            self.entry.entry_id
+        )
+        await self.assert_menu()
+        await stale(old)
+        await self.emit(old)
+        self.execute.assert_not_awaited()
+        self.assertFalse(self.store.data["pending"])
+        current = self.entry.runtime_data.accounts["blue"]
+        self.assertEqual(
+            current.connection, ("google", final["binding"], final["identity"])
+        )
+        self.assertEqual((current.read_users, current.propose_users), ((), ()))
+        with self.assertRaisesRegex(Problem, "no_access"):
+            await self.propose(replace(self.proposal, **final))
+
+        # A queued notification must not recreate a removed service.
+        set_binding(self.hass, self.entry, "blue")
+        await self.delete_entry(self.entry.entry_id)
+        await self.flush_updates()
+        self.hass.config_entries.async_reload.assert_awaited_once()
+        self.assertFalse(self.listeners)
+        self.assertIsNone(self.store.data)
 
     async def test_exact_private_delivery_and_one_durable_write(self):
         key = await self.propose()

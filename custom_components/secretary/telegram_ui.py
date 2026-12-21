@@ -48,6 +48,8 @@ class Menu:
         self.language = language
 
     def label(self, key: str) -> str:
+        if key in ("unavailable", "expired"):
+            key = f"telegram_{key}"
         return self.settings.message(key, self.language)
 
     def button(self, key: str) -> str:

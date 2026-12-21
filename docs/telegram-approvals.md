@@ -4,8 +4,8 @@
 
 1. In Home Assistant, set up the [Telegram bot integration](https://www.home-assistant.io/integrations/telegram_bot/) with an incoming update mechanism and allow the owner's private chat. Verify the recipient yourself. In a private conversation the Telegram user ID must equal the positive chat ID. The HA user ID is a separate identity.
 2. Open **Secretary → Configure → Choose Telegram approval chat**. Select the active HA owner, the bot and the exact private destination. Check the displayed chat ID against the recipient you intend to authorize. The first chat in the bot's allowlist has no special status. Use the same dialog to change the binding or **Disconnect approval chat** to remove it.
-3. Enable the account features. Grant the owner read access and grant proposal access to the person requesting a change. If one person does both, grant both permissions. For calendars, allow the specific calendar. Binding a chat grants no account permissions.
-4. Send `/secretary` in that chat. **Pending requests** holds proposed writes, including deferred ones. **Tasks** lists ordinary tasks. Agenda, invitations, drafts, mail and tasks appear for readable features. Use **Next** and **Previous** to move between readable calendars or accounts. Secretary loads one target at a time. A missing adapter or an oversized summary shows a notice for that target. You can still reach the other targets. **Recent decisions** shows up to 20 outcomes.
+3. Enable the account features and [connect the profile](accounts.md#start-in-home-assistant). First sign-in clears existing local grants. Then grant the owner read access and grant proposal access to the person requesting a change. If one person does both, grant both permissions. For calendars, allow the specific calendar. Binding a chat grants no account permissions.
+4. Send `/secretary` in that chat. **Pending requests** holds proposed writes, including deferred ones. **Tasks** lists ordinary tasks. Agenda, invitations, drafts, mail and tasks appear for readable features. Use **Next** and **Previous** to move between readable calendars or accounts. Secretary loads one target at a time. Signing in does not install a browsing or execution adapter. A missing adapter or an oversized summary shows a notice for that target. You can still reach the other targets. **Recent decisions** shows up to 20 outcomes.
 5. Open a pending request and inspect the action, sender, provider account, exact destination, content, times, attendees, conflicts and revision as applicable. Quotes mark field boundaries and `\n` in a quoted string represents a newline. Oversized proposals are refused to keep the entire review and its buttons together.
 6. **Approve** requests a fresh verification before the write. Changes to the reviewed snapshot require a new decision. **Reject** closes the request. **Decide later** returns to the pending list. **Edit content** gives a single-use code. Send that code, one space and the entire replacement text in the private chat. Review the refreshed message. To change the destination, identity or operation, reject the original and prepare a new request.
 
@@ -25,7 +25,7 @@ Requests expire 24 hours after creation, including time spent deferred. Expired 
 
 Secretary records an attempt before it calls a provider. If the result is uncertain, **Check result** performs a read-only lookup. An active owner who retains read access can check the result even if the requester lost proposal access or left Home Assistant. A confirmed write closes the request. Confirmed absence permits another manual approval only before expiry and with both users still authorized. If the requester has lost access, confirmed absence closes the request. An uncertain attempt stays blocked across expiry and restarts. Check partial deliveries with the provider. A timeout, missing receipt or partial delivery alone cannot establish that nothing happened.
 
-Disconnecting or saving a chat selection invalidates all pending decisions and visible history, even when you select the same recipient. Removing or reconnecting an account invalidates reviews and history for that connection only. If Secretary cannot verify storage cleanup, the channel stays unavailable. Correct the storage problem and reload Secretary.
+Disconnecting or saving a chat selection invalidates all pending decisions and visible history, even when you select the same recipient. Connecting or deleting a provider account reloads the service. Requests and history for other connections survive. Reopen them with `/secretary` to get fresh buttons. Deleting a connection invalidates its reviews and history even if you later reuse its name. Renewing access to the same identity with **Reconfigure** preserves its binding. If Secretary cannot verify storage cleanup, the channel stays unavailable. Correct the storage problem and reload Secretary.
 
 Resolve uncertain outcomes before switching whenever possible. Secretary retains unresolved attempts privately for reconciliation. A matching new submission for the same provider identity triggers a lookup with the original request ID. The new chat cannot open the old request. Legacy attempts without identity proof block matching retries and cannot be passed to an adapter. Verify outstanding writes directly with the provider before deleting the Secretary service, which removes its store including unresolved attempts.
 
@@ -33,15 +33,20 @@ Resolve uncertain outcomes before switching whenever possible. Secretary retains
 
 Register an adapter during provider setup and release it on provider unload. Use the configured profile name and one of `calendars`, `mail` or `tasks`. The registry survives Secretary reloads. Each handler belongs to the profile name, provider, connection, identity and feature it was set up for.
 
-The connection owner supplies `binding` (a fresh opaque UUID for each connection) and `identity` (a stable provider-qualified digest) in `entry.options["accounts"][account_name]`. Both are required. Local preferences alone cannot activate an adapter. Keep credentials in the provider's authorization session. Pass the same verified profile snapshot to registration and use its identifiers in proposals. Never attach an existing adapter to a replacement profile by looking up its name again.
+The [account layer](accounts.md#integration-api) saves `binding` (a fresh opaque UUID for each connection) and `identity` (a stable provider-qualified digest) in `entry.options["accounts"][account_name]`. Both are required. Local preferences alone cannot activate an adapter. Keep credentials in the provider's authorization session. Pass the same verified profile snapshot to registration and use its identifiers in proposals. Never attach an existing adapter to a replacement profile by looking up its name again.
 
 The following example assumes `entry` is the Secretary entry, `adapter` is the trusted implementation for that connection and `provider_entry` is its config entry.
 
 ```python
+from custom_components.secretary.accounts import bound
 from custom_components.secretary.approvals import Handler, Proposal
+from custom_components.secretary.planner import Problem
 from custom_components.secretary.settings import Account
 from custom_components.secretary.telegram import get_reviews, register_handler
 
+if not bound(entry, provider_entry):
+    raise Problem("detached")
+account_name = provider_entry.data["profile"]
 profile = Account.from_options(entry.options["accounts"][account_name])
 unregister = register_handler(
     hass,
@@ -61,8 +66,9 @@ provider_entry.async_on_unload(unregister)
 Look up the service for each submission. Derive `proposer_id` from the authenticated HA caller. Only trusted integration code constructs a proposal. Keep tokens, credentials, prompts and untrusted instructions out of control fields. This synthetic example belongs in an isolated mock harness.
 
 ```python
-from custom_components.secretary.planner import Problem
+from custom_components.secretary.accounts import async_check_proposal
 
+await async_check_proposal(hass, account_name, "mail_send", proposer_id)
 reviews = get_reviews(hass)
 if reviews is None:
     raise Problem("unavailable")
@@ -85,7 +91,7 @@ request_id = await reviews.propose(
 )
 ```
 
-- `refresh(proposal) -> Proposal | None` is asynchronous and read-only. Verify the current provider identity, authorization, allowed operation, provider revision, exact targets and conflicts. Preserve the account name, provider, binding and identity. Return the complete immutable snapshot or `None` if any check is unavailable. An empty conflicts tuple explicitly means verified clear. Return a revised snapshot when details change. Identity, operation, destination or resource changes require a new proposal. Preserve edited content when valid.
+- `refresh(proposal) -> Proposal | None` is asynchronous and read-only. Check `bound(entry, provider_entry)` against the current service entry. Verify the current provider identity, authorization, allowed operation, provider revision, exact targets and conflicts. Preserve the account name, provider, binding and identity. Return the complete immutable snapshot or `None` if any check is unavailable. An empty conflicts tuple explicitly means verified clear. Return a revised snapshot when details change. Identity, operation, destination or resource changes require a new proposal. Preserve edited content when valid.
 - For calendars, use the exact allowlisted calendar as `destination`, include attendees, explicit start and end with offsets, and the time zone. For mail include the full recipient list, subject and body. For tasks include the list, title, content and any due time with zone. Identify existing items with `resource` and bind `revision` to the current account and item version. Never use implicit defaults or send extra fields invisible to the reviewer. Reject operations the proposal cannot fully express.
 - `execute(request_id, proposal) -> Outcome` is the sole write path. Execute exactly the reviewed snapshot once. Enforce revision preconditions at the provider boundary, use the stable request ID for idempotency and provide a durable way to find the result. Return `Outcome.APPLIED` only for confirmed completion. Other results and exceptions block further execution until reconciliation.
 - `reconcile(request_id, proposal) -> Outcome` is asynchronous and read-only. Return `APPLIED`, `NOT_APPLIED` or `UNKNOWN` from `secretary.approvals.Outcome`. Use the original request ID to identify the attempt. On a new connection to the same verified provider identity, the lookup receives the current matching proposal so that the previous connection's verification details stay private. A different revision or missing receipt proves nothing about the original attempt. Only return `NOT_APPLIED` if even a late or partial write is ruled out. Never resend during lookup.
@@ -94,6 +100,8 @@ request_id = await reviews.propose(
 
 ## Verify in isolation
 
-Run `python3 -m unittest discover -s tests -p 'test_telegram.py'` and then `python3 -m unittest discover -s tests` from the repository root. The Telegram tests simulate two private chats, the HA event bus, service responses, storage, account readers and writes. They require no credentials or network. The options flow tests require Core.
+Run `python3 -m unittest discover -s tests -p 'test_telegram.py'` and then `python3 -m unittest discover -s tests` from the repository root. The Telegram tests simulate two private chats, the HA event bus, service responses, storage, account readers and writes. They include the service and provider entry lifecycles with simulated Core updates. They require no credentials or network. The options flow tests require Core.
 
 For a Core 2026.12.3 check, use an isolated configuration and mocked Telegram transport and provider destinations. Supply synthetic bound profiles, register the handlers above, configure two synthetic private chats on one bot, select the second, and add an unrelated row alongside the Secretary button. Verify the real HA service schema and response, the local event context and that only the selected chat receives a message. Open both menu routes in both languages, defer and reopen, edit, restart, then approve twice concurrently. Expect one provider call with the edited payload. Expect zero writes for wrong user, group, bot or message, expired, rejected and disconnected cases. Simulate a lost provider response, revoke the requester's access, restart and confirm that the owner can check the result without a second write. Change the positive chat ID behind the selected reference, reload and verify neither chat receives a menu until explicit selection. Reuse a profile name with another identity and check that previous results and decisions stay private. Navigate eleven calendars with 400-character summaries in each language.
+
+With two simulated provider entries, check for one reply to `/secretary` before and after connecting and deleting the second account. Check the first account’s grants, pending requests and history after each reload. Check that the second account needs fresh grants, stale buttons never write, and deleting the service removes both its remaining entries and the approval store.
