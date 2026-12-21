@@ -520,6 +520,10 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
             (GREEN, {"from": early, "to": at(17), "items": []}),
             (GREEN, {"items": [ybusy(start={"date_time": early})]}),
             (GREEN, {"items": [ybusy(recurrence_id=early)]}),
+            (GREEN, {"items": [ybusy(recurrence_id="2026-03-03T15:00:00+04:00")]}),
+            (GREEN, {"items": [ybusy(end={
+                "date_time": "2026-03-03T15:45:00+02:00", "time_zone": "Europe/Moscow",
+            })]}),
         ):
             with self.subTest(via=via, page=page):
                 self.responses.append(page)
@@ -529,6 +533,9 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
             (BLUE, {"accessRole": "reader", "items": [
                 event(originalStartTime={"dateTime": early}),
             ]}),
+            (BLUE, {"accessRole": "reader", "items": [event(originalStartTime={
+                "dateTime": "2026-03-03T09:00:00-04:00", "timeZone": "America/New_York",
+            })]}),
             (BLUE, {"accessRole": "reader", "items": [
                 {"id": "1", "status": "cancelled", "originalStartTime": {"dateTime": early}},
             ]}),

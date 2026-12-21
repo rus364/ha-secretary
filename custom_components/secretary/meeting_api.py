@@ -61,7 +61,11 @@ def endpoint(google, calendar, eid="", original="", suffix=""):
     if eid:
         path += "/" + quote(identifier(eid), safe="")
     params = {}
-    if original and not google:
+    if original and google:
+        # The agenda identifies timed Google instances by canonical UTC instant.
+        if instant(provider_datetime(original)).isoformat() != original:
+            raise Problem("invalid_meeting")
+    elif original:
         if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}", original):
             raise Problem("invalid_meeting")
         provider_datetime(original)
@@ -85,6 +89,7 @@ class Event:
     start: datetime
     end: datetime
     time_zone: str
+    end_time_zone: str
     instance: str | None
 
 
@@ -172,7 +177,8 @@ async def read_event(get, google, ref, eid, original, role):
     if google:
         series = row.get("recurringEventId")
         if (
-            bool(series) != bool(instance) or series == eid
+            (series is not None) != (instance is not None)
+            or (series is not None and identifier(series) == eid)
             or (instance or "") != original
         ):
             raise Problem("invalid_meeting")
@@ -197,11 +203,11 @@ async def read_event(get, google, ref, eid, original, role):
     if not host and (not isinstance(decision, str) or not decision):
         raise Problem("partial")
     key = "timeZone" if google else "time_zone"
-    name = row["start"].get(key) or ("UTC" if google else None)
-    tz = zone(name)
-    start, end = api._bounds(row, google, tz)
+    name = row["start"].get(key, "UTC" if google else None)
+    end_name = row["end"].get(key, name)
+    start, end = api._bounds(row, google, zone(name))
     if (
-        not isinstance(start, datetime) or row["end"].get(key, name) != name
+        not isinstance(start, datetime)
         or not isinstance(row.get("summary"), str) or not row["summary"].strip()
         or not isinstance(row.get("location", ""), str)
     ):
@@ -211,7 +217,7 @@ async def read_event(get, google, ref, eid, original, role):
         eid, original, revision, etag, row["summary"], row.get("location", ""),
         organizer, host, tuple(sorted(set(emails) - {organizer})),
         responding_as, decision.lower(),
-        start, end, name, instance,
+        start, end.astimezone(zone(end_name)), name, end_name, instance,
     )
 
 

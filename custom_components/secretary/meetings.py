@@ -14,7 +14,7 @@ from .approvals import Handler, Meeting, Outcome, Proposal
 from .calendar_api import CalendarRef, Occurrence
 from .planner import DOMAIN, MAX_WINDOW, Problem, address, instant, local, provider_datetime
 from .providers import EMAIL, digest, organizer_key, permissions
-from .telegram import get_reviews, register_handler
+from .telegram import get_reviews, register_meetings
 
 
 @dataclass(frozen=True, repr=False)
@@ -106,6 +106,7 @@ def _proposal(
         raise Problem("invalid_meeting")
     release = action in ("cancel", "decline")
     original = resource = previous_start = previous_end = responding_as = ""
+    previous_zones = ()
     organizer = via.calendar
     revision = "new"
     if before:
@@ -121,6 +122,8 @@ def _proposal(
         revision, attendees = before.revision, before.attendees
         title, location = before.title, before.location
         previous_start, previous_end = before.start.isoformat(), before.end.isoformat()
+        if before.time_zone != before.end_time_zone:
+            previous_zones = (before.time_zone, before.end_time_zone)
     else:
         attendees = tuple(row[0] for row in proofs)
         if not attendees or (google and organizer.lower() in attendees):
@@ -156,7 +159,8 @@ def _proposal(
         meeting=Meeting(
             scope="instance" if original else "single", original=original,
             notification=notification, organizer=organizer, responding_as=responding_as,
-            previous_start=previous_start, previous_end=previous_end, proofs=proofs,
+            previous_start=previous_start, previous_end=previous_end,
+            previous_zones=previous_zones, proofs=proofs,
         ),
     )
 
@@ -247,8 +251,8 @@ class MeetingAdapter:
         self.name = entry.data["profile"]
         self.profile = self.settings.accounts[self.name]
         self.google = self.profile.provider == "google"
-        self.unregister = register_handler(
-            hass, self.name, "calendars",
+        self.unregister = register_meetings(
+            hass, self.name,
             Handler(self.refresh, self.execute, self.reconcile, self.browse),
             profile=self.profile,
         )
@@ -259,6 +263,9 @@ class MeetingAdapter:
             service is not self.service or service.options is not self.options
             or service.runtime_data is not self.settings or entry is not self.entry
             or entry.runtime_data is not self.runtime or self.runtime.meetings is not self
+            or self.profile.connection != (
+                entry.data["provider"], entry.data["binding"], entry.unique_id
+            )
         ):
             raise Problem("detached")
 
@@ -300,7 +307,13 @@ class MeetingAdapter:
                 if str(err) == "missing_event":
                     return True
                 raise
-            return google and row.get("id") == eid and row.get("status") == "cancelled"
+            return (
+                google and row.get("id") == eid and row.get("status") == "cancelled"
+                and (
+                    "originalStartTime" not in row
+                    or calendar_api._original(row, True, UTC) == original
+                )
+            )
 
         result = await reader.run(fetch)
         await accounts.active_user(self.hass, user)
@@ -512,6 +525,9 @@ class MeetingAdapter:
             proof = self.runtime.calendar_organizer if p.revision == "new" else p.revision
             if proof and proof != organizer_key(p.binding, event.organizer):
                 return False
+        zones = (p.time_zone, p.time_zone)
+        if p.action in api.RESPONSES and p.meeting.previous_zones:
+            zones = p.meeting.previous_zones
         return (
             event.revision != p.revision
             and event.title == p.title and event.location == p.content
@@ -521,9 +537,8 @@ class MeetingAdapter:
             and (p.action == "create" or event.organizer == p.meeting.organizer)
             and event.self_email == p.meeting.responding_as
             and (p.action not in api.RESPONSES or event.decision == api.RESPONSES[p.action])
-            and instant(event.start) == instant(provider_datetime(p.start))
-            and instant(event.end) == instant(provider_datetime(p.end))
-            and event.time_zone == p.time_zone
+            and event.start.isoformat() == p.start and event.end.isoformat() == p.end
+            and (event.time_zone, event.end_time_zone) == zones
         )
 
     async def _confirmed(self, p, eid):
@@ -557,7 +572,11 @@ class MeetingAdapter:
 
     @staticmethod
     def _signature(p):
-        return digest(json.dumps(asdict(p), sort_keys=True))
+        snapshot = asdict(p)
+        # Single-zone receipts predate endpoint zone pairs. Keep their exact digest.
+        if not p.meeting.previous_zones:
+            del snapshot["meeting"]["previous_zones"]
+        return digest(json.dumps(snapshot, sort_keys=True))
 
     def _negative(self, p, receipt) -> bool:
         # Only Google edits with If-Match have a definitive negative receipt.

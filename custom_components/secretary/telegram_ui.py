@@ -118,7 +118,7 @@ class Menu:
             if request.uncertain:
                 name = self.label("check")
             line = f"{i}. {name}"
-            if not (request.uncertain and p.meeting):
+            if not p.meeting:
                 line += f" · {quoted(p.account[:24])} · {quoted(self.action(p)[:32])}"
             lines.append(line)
             rows.append(f"{i}. {name}:{VIEW}{request.id}")
@@ -189,6 +189,12 @@ class Menu:
                 elif key in ("scheduled", "deadline") and not value:
                     value = self.label("task_no_date")
             if p.meeting:
+                if p.meeting.previous_zones and p.action != "reschedule":
+                    if key == "time_zone":
+                        continue
+                    if key in ("start", "end"):
+                        zone = p.meeting.previous_zones[0 if key == "start" else 1]
+                        value = f"{value} [{zone}]"
                 if key == "revision" and p.action == "create":
                     value = "new"  # The organizer proof stays private.
                 elif key == "action":
@@ -222,9 +228,12 @@ class Menu:
                 if value:
                     lines.append(f"{self.label(key)} · {quoted(value)}")
             if m.previous_start and p.action == "reschedule":
+                start, end = m.previous_start, m.previous_end
+                if m.previous_zones:
+                    start = f"{start} [{m.previous_zones[0]}]"
+                    end = f"{end} [{m.previous_zones[1]}]"
                 lines.append(
-                    f"{self.label('meeting_previous')} · {quoted(m.previous_start)}"
-                    f" → {quoted(m.previous_end)}"
+                    f"{self.label('meeting_previous')} · {quoted(start)} → {quoted(end)}"
                 )
             for email, source, query, _ in m.proofs:
                 label = self.label("meeting_" + source)

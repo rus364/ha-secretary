@@ -324,23 +324,25 @@ async def async_check_local_tasks(hass, name, user_id, *, proposal: bool) -> Non
 
 
 def calendar_review_available(hass, settings, name: str, *, recovery=False) -> bool:
-    """Filter stored meeting summaries without fetching credentials or contacting providers."""
+    """Allow local recovery during an outage, never event details or write access."""
     try:
         service, entry = connection(hass, name)
+        runtime = entry.runtime_data
+        if runtime.meetings is None:
+            return False
+        runtime.meetings.current()
     except Problem:
         return False
-    runtime = entry.runtime_data
     token = entry.data.get("token")
     return (
         service.runtime_data is settings
-        and runtime.meetings is not None
         and isinstance(token, Mapping) and isinstance(token.get("scope"), str)
         and "calendar_read" in permissions(entry.data, None)
         and not runtime._invalid
         and (
-            runtime.status == "unchecked" or "calendar_read" in runtime.granted
-            # A failed probe clears grants. Only a redacted status check can
-            # proceed until read authorization succeeds again.
+            runtime.status == "unchecked"
+            or (runtime.status in ("ready", "partial") and "calendar_read" in runtime.granted)
+            # A temporary failure clears grants. Reopening must verify them live.
             or (recovery and runtime.status == "unavailable")
         )
     )
@@ -364,7 +366,8 @@ def calendar_review_guard(hass, name: str, calendar: str, *, create=False):
         return (
             getattr(entry, "runtime_data", None) is runtime and entry.data is data
             and data.get("token") is token and token.get("scope") == scope
-            and runtime.granted == granted
+            and runtime.status in ("ready", "partial") and not runtime._invalid
+            and runtime.granted == granted and "calendar_read" in granted
             and (not create or runtime.calendar_organizer == organizer)
             and runtime.calendar_cache is cache and runtime.calendar_roles.get(calendar) is projection
         )

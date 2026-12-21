@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import timedelta
 import logging
 from typing import TYPE_CHECKING
@@ -24,6 +24,12 @@ _HANDLERS = f"{DOMAIN}.handlers"
 BOT = "telegram_bot"
 
 
+@dataclass(frozen=True)
+class _Registration:
+    handler: Handler
+    meetings: bool
+
+
 def register_handler(
     hass: HomeAssistant,
     account: str,
@@ -33,12 +39,21 @@ def register_handler(
     profile: Account,
 ) -> Callable[[], None]:
     """Register against the adapter's connection, even before service setup."""
+    return _register(hass, account, feature, handler, profile, meetings=False)
+
+
+def register_meetings(hass, account, handler, *, profile):
+    """Claim the calendar slot for the built-in meeting adapter."""
+    return _register(hass, account, "calendars", handler, profile, meetings=True)
+
+
+def _register(hass, account, feature, handler, profile, *, meetings):
     if profile.connection is None:
         raise ValueError("A connected account profile is required")
     handlers = hass.data.setdefault(_HANDLERS, {})
     key = (account, feature, profile.connection)
     if (
-        key in handlers
+        (key in handlers and (not meetings or handlers[key].meetings))
         or feature not in SECTIONS.values()
         or not all(
             callable(f) for f in (handler.refresh, handler.execute, handler.reconcile)
@@ -46,7 +61,8 @@ def register_handler(
     ):
         raise ValueError("Duplicate or incomplete approval handler")
     # Distinguish registrations even if a provider reuses its Handler instance.
-    registration = replace(handler)
+    # Replacing a generic calendar registration retires its capabilities permanently.
+    registration = _Registration(replace(handler), meetings)
     handlers[key] = registration
 
     def unregister() -> None:
@@ -141,12 +157,18 @@ class Telegram:
     def menu(self) -> Menu:
         return Menu(self.settings, self.hass.config.language)
 
-    def handler(self, account: str, feature: str) -> Handler | None:
+    def handler(
+        self, account: str, feature: str, *, meeting: bool | None = None
+    ) -> Handler | None:
+        """Browsing uses the active slot. Reviews must also match its payload type."""
         profile = self.settings.accounts.get(account)
         if profile is None or profile.connection is None:
             return None
         key = (account, feature, profile.connection)
-        return self.hass.data.get(_HANDLERS, {}).get(key)
+        registration = self.hass.data.get(_HANDLERS, {}).get(key)
+        if not registration or (meeting is not None and meeting != registration.meetings):
+            return None
+        return registration.handler
 
     async def users(self) -> set[str]:
         users = {

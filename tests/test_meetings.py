@@ -14,7 +14,7 @@ from uuid import uuid4
 from custom_components.secretary import (
     accounts, calendars, meeting_api, meetings, people, review, telegram,
 )
-from custom_components.secretary.approvals import Proposal
+from custom_components.secretary.approvals import Handler, Outcome, Proposal
 from custom_components.secretary.calendar_api import GOOGLE, YANDEX, CalendarRef
 from custom_components.secretary.planner import DOMAIN, Problem
 from custom_components.secretary.providers import digest, scopes
@@ -94,6 +94,25 @@ class Provider:
             if recurring:
                 self.original = START.replace(tzinfo=None).isoformat()
                 self.row.update(recurrence_id=self.original)
+
+    def cross_zone(self, *, recurring=False, invited=False):
+        self.existing(recurring=recurring, invited=invited)
+        wall = "2026-01-15T09:00:00"
+        if self.google:
+            self.row.update(
+                start={"dateTime": wall + "-05:00", "timeZone": "America/New_York"},
+                end={"dateTime": wall + "-06:00", "timeZone": "America/Chicago"},
+            )
+            if recurring:
+                self.row["originalStartTime"] = dict(self.row["start"])
+                self.original = "2026-01-15T14:00:00+00:00"
+        else:
+            self.row.update(
+                start={"date_time": wall, "time_zone": "America/New_York"},
+                end={"date_time": wall, "time_zone": "America/Chicago"},
+            )
+            if recurring:
+                self.row["recurrence_id"] = self.original = wall
 
     def add_guests(self, emails):
         for email in emails:
@@ -550,6 +569,175 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(Problem, "partial"):
             await self.prepare(self.blue)
         self.assertFalse(self.blue.writes)
+
+    async def test_cross_zone_agenda_to_cancellation_in_both_languages(self):
+        start = datetime(2026, 1, 15, 14, tzinfo=UTC)
+        for backend in (self.blue, self.green):
+            backend.cross_zone()
+            agenda = await calendars.async_agenda(
+                self.hass, self.writer.id, [backend.ref], start, start + timedelta(hours=1)
+            )
+            source, = agenda.events[0]["sources"]
+            target = await meetings.async_select(
+                self.hass, self.writer.id, backend.ref, scope="single", event_id=source["id"]
+            )
+            result = await meetings.async_prepare(
+                self.hass, self.writer.id, target, action="cancel", notification=backend.notify
+            )
+            for language, labels in (
+                ("en", ("Start", "End", "Duration in minutes")),
+                ("ru", ("Начало", "Окончание", "Длительность в минутах")),
+            ):
+                self.service.options["language"] = language
+                await self.restart()
+                await self.click(VIEW + result.request_id)
+                lines = self.sent[-1]["message"].splitlines()
+                for label, value in zip(labels, (
+                    "09:00:00-05:00 [America/New_York]",
+                    "09:00:00-06:00 [America/Chicago]", "60",
+                )):
+                    self.assertTrue(any(line.startswith(label) and value in line for line in lines))
+            await self.tap("Подтвердить")
+            self.assertEqual(self.book.data["history"][0]["status"], "applied")
+            self.assertEqual([write[0] for write in backend.writes], ["DELETE"])
+            self.assertEqual(backend.notifications, [GUEST])
+
+    async def test_cross_zone_instance_move_preserves_before_and_books_new_zone(self):
+        for backend in (self.blue, self.green):
+            backend.cross_zone(recurring=True)
+            target = await self.select(backend)
+            start = datetime(2026, 1, 15, 14, 30, tzinfo=UTC)
+
+            async def move():
+                return await meetings.async_prepare(
+                    self.hass, self.writer.id, target, action="reschedule",
+                    notification=backend.notify, start=start, minutes=45, time_zone="Europe/Paris",
+                )
+
+            backend.more = [
+                dict(backend.row, id="sibling") if backend.google
+                else dict(backend.row, recurrence_id="2026-01-14T09:00:00")
+            ]
+            self.assertEqual((await move()).status, "meeting_conflict")
+            backend.more.clear()
+            result = await move()
+            self.assertEqual(result.status, "pending")  # Overlaps only this occurrence.
+            await self.restart()
+            await self.click(VIEW + result.request_id)
+            for value in (
+                "09:00:00-05:00 [America/New_York]", "09:00:00-06:00 [America/Chicago]",
+                "15:30:00+01:00", "16:15:00+01:00", "Europe/Paris", backend.original,
+            ):
+                self.assertIn(value, self.sent[-1]["message"])
+            await self.tap("Approve")
+            self.assertEqual(self.book.data["history"][0]["status"], "applied")
+            (method, _, params, body, etag), = backend.writes
+            self.assertEqual((method, set(body)), ("PATCH", {"start", "end"}))
+            key = "timeZone" if backend.google else "time_zone"
+            self.assertEqual([row[key] for row in body.values()], ["Europe/Paris"] * 2)
+            if backend.google:
+                self.assertEqual(etag, '"old"')
+            else:
+                self.assertEqual(params, {"recurrence_id": backend.original})
+            self.assertEqual(backend.notifications, [GUEST])
+
+    async def test_independent_folds_require_exact_rsvp_readback_after_restart(self):
+        self.blue.use_primary_calendar()
+        for backend in (self.blue, self.green):
+            backend.cross_zone(invited=True)
+            field = "dateTime" if backend.google else "date_time"
+            zone = "timeZone" if backend.google else "time_zone"
+            backend.row["start"][field] = "2026-11-01T01:15:00-04:00"
+            backend.row["end"][field] = "2026-11-01T01:15:00-06:00"
+            result = await self.prepare(backend, "accept")
+            self.assertIn("120", self.sent[-1]["message"])
+            entry = self.providers[backend.ref.account]
+
+            def interrupt(*args):
+                if backend.writes:
+                    raise TimeoutError
+                return HOST if not backend.google else None
+
+            entry.runtime_data._verify.side_effect = interrupt
+            await self.tap("Approve")
+            self.assertTrue(self.book.data["pending"][0]["uncertain"])
+            self.assertEqual(len(backend.writes), 1)
+            self.assertFalse({"start", "end"}.intersection(backend.writes[0][3]))
+            await self.restart()
+            await self.click(VIEW + result.request_id)
+            backend.row["end"][zone] = "America/Winnipeg"  # Same instant, different zone.
+            await self.tap("Check result")
+            self.assertTrue(self.book.data["pending"][0]["uncertain"])
+            backend.row["end"][zone] = "America/Chicago"
+            await self.tap("Check result")
+            self.assertEqual(self.book.data["history"][0]["status"], "applied")
+            self.assertEqual(backend.notifications, [GUEST])
+
+    async def test_invalid_endpoints_and_occurrences_stop_selection_and_dispatch(self):
+        for backend in (self.blue, self.green):
+            field = "dateTime" if backend.google else "date_time"
+            zone = "timeZone" if backend.google else "time_zone"
+            for side, stamp in (
+                ("start", "2026-01-15T09:00:00-04:00"),
+                ("end", "2026-01-15T09:00:00-07:00"),
+                ("end", "2026-01-15T09:00:00-06:60"),
+                ("end", "2026-01-15T08:00:00-06:00"),
+                ("start", "2026-03-08T02:15:00-05:00"),
+            ):
+                backend.cross_zone(recurring=True)
+                backend.row[side][field] = stamp
+                with self.assertRaises(Problem):
+                    await self.select(backend)
+            backend.cross_zone(recurring=True)
+            if backend.google:
+                backend.row["originalStartTime"][field] = "2026-01-15T10:00:00-04:00"
+            else:
+                backend.row["recurrence_id"] = backend.original = "2026-11-01T01:15:00"
+            with self.assertRaises(Problem):
+                await self.select(backend)
+            reviews = telegram.get_reviews(self.hass)
+            for change in ("zone", "occurrence"):
+                backend.cross_zone(recurring=True)
+                result = await self.prepare(backend, "cancel")
+
+                def change_before_dispatch():
+                    if not reviews.executing:
+                        return
+                    if change == "zone":
+                        backend.row["end"][zone] = "America/Winnipeg"
+                    elif backend.google:
+                        backend.row["originalStartTime"][field] = "2026-01-15T10:00:00-04:00"
+                    else:
+                        backend.row["recurrence_id"] = "2026-01-16T09:00:00"
+
+                backend.on_read = change_before_dispatch
+                await self.tap("Approve")
+                await self.click(VIEW + result.request_id)
+                self.assert_redacted()
+                await self.tap("Reject")
+                self.assertFalse(backend.writes)
+
+    async def test_old_single_zone_receipt_uses_original_digest(self):
+        self.green.existing()
+        result = await self.prepare(self.green, "reschedule")
+        entry = self.providers["green"]
+
+        def interrupt(*args):
+            if self.green.writes:
+                raise TimeoutError
+            return HOST
+
+        entry.runtime_data._verify.side_effect = interrupt
+        await self.tap("Approve")
+        saved = self.book.data["pending"][0]["proposal"]
+        del saved["meeting"]["previous_zones"]
+        receipt = self.receipts[entry.entry_id].data[result.request_id]
+        self.assertEqual(receipt[0], digest(json.dumps(saved, sort_keys=True)))
+        await self.restart()
+        await self.click(VIEW + result.request_id)
+        await self.tap("Check result")
+        self.assertEqual(self.book.data["history"][0]["status"], "applied")
+        self.assertEqual(len(self.green.writes), 1)
 
     async def test_one_instance_then_cancel(self):
         for backend in (self.blue, self.green):
@@ -1016,6 +1204,124 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.book.data["pending"])
         self.assertFalse(self.blue.writes)
 
+    def custom_calendar(self, profile, handler, name="blue"):
+        return telegram.register_handler(
+            self.hass, name, "calendars", handler, profile=profile
+        )
+
+    async def test_reload_claims_only_an_eligible_calendar_and_retires_old_buttons(self):
+        result = await self.prepare(self.blue)
+        stale = self.decision("Approve")
+        entry = self.providers["blue"]
+        old = entry.runtime_data.meetings.unregister
+        profiles = self.service.runtime_data.accounts
+        await self.stop(self.service)
+        self.providers["green"].data["operations"].remove("calendar_read")
+        custom = Handler(AsyncMock(), AsyncMock(), AsyncMock(), AsyncMock())
+        release = self.custom_calendar(profiles["blue"], custom)
+        self.custom_calendar(profiles["green"], custom, "green")
+        with self.assertRaises(ValueError):
+            self.custom_calendar(profiles["blue"], custom)
+
+        await self.start(self.service)
+        reviews = telegram.get_reviews(self.hass)
+        self.assertIs(reviews._channel.handler("green", "calendars").refresh, custom.refresh)
+        self.assertIsNone(self.providers["green"].runtime_data.meetings)
+        release()
+        old()
+        with self.assertRaises(ValueError):
+            self.custom_calendar(profiles["blue"], custom)
+        proposal = reviews._book.pending[result.request_id].proposal
+        with self.assertRaisesRegex(Problem, "unavailable"):
+            await reviews.propose(self.writer.id, replace(proposal, meeting=None))
+        await self.click(*stale)
+        await self.click(VIEW + result.request_id)
+        stale = self.decision("Approve")
+        replaced = entry.runtime_data.meetings.unregister
+        meetings.setup_provider(self.hass, entry)
+        replaced()
+        release()
+        await self.click(*stale)
+        self.assertFalse(self.blue.writes)
+        await self.click(VIEW + result.request_id)
+        await self.tap("Approve")
+        self.assertEqual(self.blue.notifications, [GUEST])
+        custom.refresh.assert_not_awaited()
+        custom.execute.assert_not_awaited()
+        custom.reconcile.assert_not_awaited()
+
+    async def test_custom_attempt_cannot_be_reconciled_or_retried_by_meetings(self):
+        await self.prepare(self.blue)
+        meeting = Proposal.load(self.book.data["pending"][0]["proposal"])
+        await self.tap("Reject")
+        entry = self.providers["blue"]
+        await self.stop(entry)
+        profile = self.service.runtime_data.accounts["blue"]
+        custom = Handler(
+            AsyncMock(side_effect=lambda p: p), AsyncMock(return_value=Outcome.UNKNOWN),
+            AsyncMock(return_value=Outcome.APPLIED),
+        )
+        release = self.custom_calendar(profile, custom)
+        reviews = telegram.get_reviews(self.hass)
+        with self.assertRaisesRegex(Problem, "unavailable"):
+            await reviews.propose(self.writer.id, meeting)
+        custom.refresh.assert_not_awaited()
+        generic = replace(meeting, meeting=None)
+        pending = await reviews.propose(self.writer.id, replace(generic, title="Custom draft"))
+        approve = self.decision("Approve")
+        key = await reviews.propose(self.writer.id, generic)
+        await self.tap("Approve")
+        check = self.decision("Check result")
+        await self.start(entry)
+        release()
+        first = len(self.sent)
+        await self.click(*approve)
+        await self.click(*check)
+        for link in (VIEW + pending, VIEW + key, PREFIX + "pending"):
+            await self.click(link)
+        for value in (pending, key, "Custom draft", "Check result"):
+            self.assertNotIn(value, str(self.sent[first:]))
+        for detached in (False, True):
+            if detached:
+                self.service.options["telegram"]["nonce"] = uuid4().hex
+                await self.restart()
+            with self.assertRaisesRegex(Problem, "unavailable"):
+                await self.prepare(self.blue)
+            if detached:
+                self.assertIn(key, self.book.data["unresolved"])
+            else:
+                self.assertTrue(self.book.data["pending"][1]["uncertain"])
+            self.assertNotIn(entry.entry_id, self.receipts)
+        self.assertFalse(self.blue.writes)
+        custom.execute.assert_awaited_once_with(key, generic)
+        custom.reconcile.assert_not_awaited()
+
+    async def test_generic_registration_never_gets_meeting_receipt_or_private_details(self):
+        result = await self.prepare(self.blue, person=await self.resolve("Lee"))
+        self.blue.failure = "lost"
+        await self.tap("Approve")
+        check = self.decision("Check result")
+        generic = replace(Proposal.load(self.book.data["pending"][0]["proposal"]), meeting=None)
+        entry = self.providers["blue"]
+        await self.stop(entry)
+        custom = Handler(AsyncMock(), AsyncMock(), AsyncMock(return_value=Outcome.APPLIED))
+        self.custom_calendar(self.service.runtime_data.accounts["blue"], custom)
+        first = len(self.sent)
+        await self.click(*check)
+        await self.click(VIEW + result.request_id)
+        await self.click(PREFIX + "pending")
+        self.assertNotIn(result.request_id, str(self.sent[first:]))
+        await self.stop(self.service)
+        self.service.options["telegram"]["nonce"] = uuid4().hex
+        await self.start(self.service)
+        with self.assertRaisesRegex(Problem, "unavailable"):
+            await telegram.get_reviews(self.hass).propose(self.writer.id, generic)
+        self.assertIn(result.request_id, self.book.data["unresolved"])
+        custom.reconcile.assert_not_awaited()
+        custom.refresh.assert_not_awaited()
+        custom.execute.assert_not_awaited()
+        self.assertEqual(self.blue.notifications, [GUEST])
+
     async def test_registration_replaced_mid_execution(self):
         self.blue.existing()
         await self.prepare(self.blue, "cancel")
@@ -1153,19 +1459,22 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         await self.tap("Reject")
         self.assertFalse(self.blue.writes)
 
-    async def test_contact_edit_and_reopen_revalidate_identity(self):
-        result = await self.prepare(self.blue, person=await self.resolve("Lee"))
-        await self.tap("Edit content")
-        reviews = telegram.get_reviews(self.hass)
-        code = reviews._cards[result.request_id].edit_code
+    async def reply_edit(self, code):
         chat = self.chat.data["chat_id"]
-        self.blue.searches.clear()
-        await reviews.receive(NS(
+        await telegram.get_reviews(self.hass).receive(NS(
             event_type="telegram_text", context=NS(user_id=None, parent_id=None),
             origin=NS(value="LOCAL"),
             data={"bot": {"config_entry_id": self.bot.entry_id}, "chat_id": chat,
                   "user_id": chat, "text": code + " New office"},
         ))
+
+    async def test_contact_edit_and_reopen_revalidate_identity(self):
+        result = await self.prepare(self.blue, person=await self.resolve("Lee"))
+        await self.tap("Edit content")
+        reviews = telegram.get_reviews(self.hass)
+        code = reviews._cards[result.request_id].edit_code
+        self.blue.searches.clear()
+        await self.reply_edit(code)
         self.assertIn("New office", self.sent[-1]["message"])
         self.assertEqual([p["query"] for _, p in self.blue.searches], ["", "Lee"])
         approve = self.decision("Approve")
@@ -1225,6 +1534,131 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.book.data["unresolved"])
         self.assertEqual(len(self.blue.writes), 1)
 
+    async def test_pending_saved_link_retries_identity_without_exposing_the_draft(self):
+        entry = self.providers["blue"]
+        runtime = entry.runtime_data
+        result = await self.prepare(self.blue, person=await self.resolve("Lee"))
+        approve = self.decision("Approve")
+        edit = self.decision("Edit content")
+        await self.click(*edit)
+        code = telegram.get_reviews(self.hass)._cards[result.request_id].edit_code
+        await self.click(PREFIX + "pending")
+        link = self.decision("1. Calendars")
+        self.assertEqual(link[0], VIEW + result.request_id)
+        secret = entry.data["token"]["access_token"]
+        runtime._verify.side_effect = TimeoutError(secret)
+        runtime._verify.reset_mock()
+        first = len(self.sent)
+        await self.click(*link)
+        self.assertEqual((runtime.status, runtime.granted), ("unavailable", ()))
+        self.assert_redacted()
+        reject = self.decision("Reject")
+        await self.tap("Decide later")
+        self.assertEqual(self.decision("1. Calendars")[0], link[0])
+        runtime._verify.assert_awaited_once()
+        await self.click(*link)
+        self.assert_redacted()
+        self.assertEqual(runtime._verify.await_count, 2)
+        for screen in self.sent[first:]:
+            for detail in ("blue", "Design", HOST, GUEST, "Lee", "Room", "Approve", secret):
+                self.assertNotIn(detail, screen["message"])
+
+        runtime._verify.side_effect = None
+        self.blue.search_error = (403, {})
+        await self.click(*link)
+        self.assert_redacted()
+        self.blue.search_error = None
+        await self.click(*link)
+        self.assertIn(GUEST, self.sent[-1]["message"])
+        for stale in (approve, edit, reject):
+            await self.click(*stale)
+        await self.reply_edit(code)
+        self.assertNotIn("New office", self.sent[-1]["message"])
+        self.assertFalse(self.blue.writes)
+        self.assertFalse(self.book.data["history"])
+
+        runtime._verify.side_effect = TimeoutError(secret)
+        await self.tap("Edit content")
+        self.assertEqual(self.decision("1. Calendars")[0], link[0])
+        self.assertNotIn("sec-", str(self.sent[-1]))
+        await self.stop(self.service)
+        await self.start(self.service)
+        await self.click(*link)
+        self.assert_redacted()
+        runtime._verify.side_effect = None
+        await self.click(*link)
+        await self.tap("Approve")
+        self.assertEqual(self.blue.notifications, [GUEST])
+        self.assertEqual(self.book.data["history"][0]["status"], "applied")
+        self.assertNotIn(secret, json.dumps(self.sent))
+
+    async def test_outage_while_saving_reservation_requires_a_fresh_decision(self):
+        entry = self.providers["blue"]
+        runtime = entry.runtime_data
+        result = await self.prepare(self.blue)
+        approve = self.decision("Approve")
+        save = self.book.async_save
+
+        async def interrupt(data):
+            await save(data)
+            if data["pending"] and data["pending"][0]["uncertain"]:
+                runtime._verify.side_effect = TimeoutError
+                with self.assertRaisesRegex(Problem, "unavailable"):
+                    await runtime.check(self.hass, entry)
+                runtime._verify.side_effect = None
+
+        with patch.object(self.book, "async_save", interrupt):
+            await self.click(*approve)
+        self.assertFalse(self.book.data["pending"][0]["uncertain"])
+        self.assertFalse(self.blue.writes)
+        await self.click(VIEW + result.request_id)
+        await self.click(*approve)
+        self.assertFalse(self.blue.writes)
+        await self.tap("Approve")
+        self.assertEqual(self.blue.notifications, [GUEST])
+
+    async def test_pending_rejection_needs_no_probe_but_loss_of_read_blocks_old_buttons(self):
+        entry = self.providers["green"]
+        verify = entry.runtime_data._verify
+        result = await self.prepare(self.green)
+        verify.side_effect = TimeoutError
+        await self.tap("Approve")
+        self.assertEqual(self.decision("1. Calendars")[0], VIEW + result.request_id)
+        await self.restart()
+        verify = entry.runtime_data._verify
+        verify.side_effect = TimeoutError
+        await self.click(VIEW + result.request_id)
+        self.assert_redacted()
+        verify.reset_mock()
+        await self.tap("Reject")
+        verify.assert_not_awaited()
+        self.assertEqual(self.book.data["history"][0]["status"], "rejected")
+
+        verify.side_effect = None
+        result = await self.prepare(self.green)
+        verify.side_effect = TimeoutError
+        await self.click(VIEW + result.request_id)
+        self.assert_redacted()
+        reject = self.decision("Reject")
+        token = entry.data["token"]
+        scope = token["scope"]
+        token["scope"] = " ".join(scopes("yandex", ["calendar_list"]))
+        first = len(self.sent)
+        await self.click(*reject)
+        await self.click(VIEW + result.request_id)
+        await self.click(PREFIX + "pending")
+        self.assertNotIn(result.request_id, str(self.sent[first:]))
+        token["scope"] = scope
+        await self.click(*reject)
+        entry.async_start_reauth = Mock()
+        verify.side_effect = Problem("identity_error")
+        await self.click(VIEW + result.request_id)
+        entry.async_start_reauth.assert_called_once_with(self.hass)
+        await self.click(PREFIX + "pending")
+        self.assertNotIn(result.request_id, str(self.sent[first:]))
+        self.assertEqual(self.book.data["pending"][0]["id"], result.request_id)
+        self.assertFalse(self.green.writes)
+
     async def test_transient_identity_failure_keeps_only_redacted_recovery(self):
         entry = self.providers["blue"]
         runtime = entry.runtime_data
@@ -1266,9 +1700,10 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(Problem, "no_access"):
                 await meetings.async_status(self.hass, self.writer.id, self.blue.ref, key)
         await self.click(PREFIX + "pending")
-        self.assertEqual(self.decision("1. Check result")[0], view[0])
-        self.assertNotIn(other.request_id, str(self.sent[-1]))
-        for link in (self.decision("1. Check result"), view):
+        self.assertEqual(self.decision("1. Calendars")[0], VIEW + other.request_id)
+        self.assertEqual(self.decision("2. Check result")[0], view[0])
+        self.assertNotIn("blue", self.sent[-1]["message"])
+        for link in (self.decision("2. Check result"), view):
             await self.click(*link)
             check = self.decision("Check result")
             await self.click(*check)

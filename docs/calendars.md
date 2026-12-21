@@ -56,7 +56,7 @@ Selecting a meeting checks the individual event and its participants. A successf
 
 For meeting changes, choose one exact agenda source. Google uses its `id` and canonical `instance`. Yandex uses its `id` and raw local `recurrence_id`. See [the scheduling API](meetings.md#trusted-python-api) for the per-occurrence availability exception.
 
-Each Google event boundary must supply exactly one valid `date` or `dateTime`. Both providers use the same timestamp checks for events, recurrence instances, busy intervals and reported coverage. Invalid offsets such as `+00:75` make coverage partial and prevent confirmation of any opening.
+Each Google event boundary must supply exactly one valid `date` or `dateTime`. Both providers use the same timestamp checks for events, recurrence instances, busy intervals and reported coverage. Each endpoint can have its own time zone. An explicit offset must agree with the named zone at that instant, including on the original occurrence. Invalid offsets such as `+00:75` or contradictory zone and offset pairs make coverage partial and prevent confirmation of any opening.
 
 [Google Freebusy](https://developers.google.com/workspace/calendar/api/v3/reference/freebusy/query) must cover the full range and return the requested calendar with an explicit busy list and no errors.
 

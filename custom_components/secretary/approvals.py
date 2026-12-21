@@ -71,6 +71,7 @@ class Meeting:
     responding_as: str = ""
     previous_start: str = ""
     previous_end: str = ""
+    previous_zones: tuple[str, ...] = ()
     proofs: tuple[tuple[str, str, str, str], ...] = ()
 
     @property
@@ -152,6 +153,7 @@ class Proposal(ProfileScope):
         if values.get("meeting") is not None:
             details = dict(values["meeting"])
             details["proofs"] = tuple(tuple(row) for row in details["proofs"])
+            details["previous_zones"] = tuple(details.get("previous_zones", ()))
             values["meeting"] = Meeting(**details)
         return cls(**values)
 
@@ -199,6 +201,8 @@ class Proposal(ProfileScope):
 
     def valid_fields(self) -> bool:
         """Keep legacy records loadable without accepting mixed-feature writes."""
+        if self.meeting is not None and type(self.meeting) is not Meeting:
+            return False
         if self.feature != "tasks" and (self.list_title or self.scheduled or self.deadline):
             return False
         if self.feature != "calendars" and (
@@ -217,6 +221,8 @@ class Proposal(ProfileScope):
         )
 
     def permitted(self, settings: Settings, proposer: str, owner: str) -> bool:
+        if not self.valid_fields():
+            return False
         if self.meeting:
             if not self.readable(settings, proposer):
                 return False
@@ -224,7 +230,7 @@ class Proposal(ProfileScope):
                 settings.can_read(self.account, user, "contacts") for user in (owner, proposer)
             ):
                 return False
-        return self.valid_fields() and self.readable(settings, owner) and settings.can_propose(
+        return self.readable(settings, owner) and settings.can_propose(
             self.account, proposer, self.feature, calendar=self.calendar
         )
 

@@ -42,6 +42,13 @@ class Refreshed:
     handler: Handler
     unchanged: Callable[[], bool] | None
 
+    def verifies(self, proposal: Proposal, handler: Handler | None) -> bool:
+        """Only release the exact meeting verified during this interaction."""
+        return (
+            self.handler is handler and self.proposal == proposal and not proposal.conflicts
+            and self.unchanged is not None and self.unchanged()
+        )
+
 
 @dataclass(frozen=True)
 class Card:
@@ -109,6 +116,7 @@ class Reviews:
             request = self._book.pending.get(key)
             if (
                 self._owner not in users or proposer not in users
+                or self._channel.handler(account, "calendars", meeting=True) is None
                 or not accounts.calendar_review_available(
                     self._channel.hass, self._settings, account,
                     recovery=bool(request and request.uncertain and request.proposal.meeting),
@@ -178,10 +186,12 @@ class Reviews:
             )
         )
 
-    def _visible(self, request: Request, users: set[str]) -> bool:
-        if request.proposal.meeting and not accounts.calendar_review_available(
-            self._channel.hass, self._settings, request.proposal.account,
-            recovery=request.uncertain,
+    def _visible(self, request: Request, users: set[str], *, recovery=True) -> bool:
+        p = request.proposal
+        if p.feature == "calendars" and self._handler(request) is None:
+            return False
+        if p.meeting and not accounts.calendar_review_available(
+            self._channel.hass, self._settings, p.account, recovery=recovery,
         ):
             return False
         if request.uncertain:
@@ -192,12 +202,18 @@ class Reviews:
 
     def _handler(self, request: Request) -> Handler | None:
         p = request.proposal
-        return self._channel.handler(p.account, p.feature)
+        return self._channel.handler(p.account, p.feature, meeting=p.meeting is not None)
 
-    async def _can_proceed(self, request: Request, handler: Handler) -> bool:
+    async def _can_proceed(
+        self, request: Request, handler: Handler, refreshed: Refreshed | None = None
+    ) -> bool:
         return (
             self._allowed(request, await self._channel.users())
             and self._handler(request) is handler
+            and (
+                not request.proposal.meeting or refreshed is None
+                or refreshed.verifies(request.proposal, handler)
+            )
         )
 
     async def _refresh(self, handler: Handler, proposal: Proposal) -> Refreshed | None:
@@ -239,14 +255,20 @@ class Reviews:
         except Exception:
             result = Outcome.UNKNOWN
         users = await self._channel.users()
-        if self._channel.handler(proposal.account, proposal.feature) is not handler:
+        if self._channel.handler(
+            proposal.account, proposal.feature, meeting=proposal.meeting is not None
+        ) is not handler:
             result = Outcome.UNKNOWN
         return result, users
 
     def _discard_retries(self, proposal: Proposal) -> None:
         """Older stores can contain an open retry of a now confirmed write."""
         for key, other in list(self._book.pending.items()):
-            if not other.uncertain and other.proposal.same_write(proposal):
+            if (
+                not other.uncertain
+                and (other.proposal.meeting is None) == (proposal.meeting is None)
+                and other.proposal.same_write(proposal)
+            ):
                 self._cards.pop(key, None)
                 del self._book.pending[key]
 
@@ -255,6 +277,8 @@ class Reviews:
         for other in self._book.pending.values():
             if not other.proposal.same_write(request.proposal):
                 continue
+            if (other.proposal.meeting is None) != (request.proposal.meeting is None):
+                raise Problem("unavailable")
             if request.proposal.meeting and other.proposer != request.proposer:
                 raise Problem("unavailable")
             if other.uncertain:
@@ -263,6 +287,10 @@ class Reviews:
         for key, prior in list(self._book.unresolved.items()):
             if not prior.same_write(request.proposal):
                 continue
+            # Equivalent writes can block a retry across adapters. They cannot
+            # establish who owns a receipt, even after a change of connection.
+            if (prior.meeting is None) != (request.proposal.meeting is None):
+                raise Problem("unavailable")
             private = request.proposal.meeting is not None and (
                 self._book.meeting_callers.get(key) != digest(key + request.proposer)
             )
@@ -363,11 +391,7 @@ class Reviews:
             if request.expires <= _now():
                 await self._expire()
                 return
-            verified = (
-                refreshed is not None and refreshed.handler is handler
-                and refreshed.proposal == p and not p.conflicts
-                and refreshed.unchanged is not None and refreshed.unchanged()
-            )
+            verified = refreshed is not None and refreshed.verifies(p, handler)
         else:
             verified = True
 
@@ -471,6 +495,9 @@ class Reviews:
                 decisions = [
                     d for d in self._book.history
                     if d.matches(self._settings)
+                    and (d.feature != "calendars" or self._channel.handler(
+                        d.account, d.feature, meeting=bool(d.meeting_key)
+                    ) is not None)
                     and (not d.meeting_key or accounts.calendar_review_available(
                         self._channel.hass, self._settings, d.account
                     ))
@@ -505,9 +532,9 @@ class Reviews:
             else:
                 continue
             request = self._book.pending[key]
-            if not self._visible(request, users):
-                return
             del self._cards[key]
+            if not self._visible(request, users, recovery=verb in ("reject", "defer", "check")):
+                return
             if self._handler(request) is not card.handler:
                 # A provider reload requires reopening the retained request.
                 return
@@ -533,10 +560,20 @@ class Reviews:
             return
 
     async def _prompt(self, request: Request) -> None:
+        handler = self._handler(request)
+        if request.proposal.meeting:
+            if not handler:
+                return
+            refreshed = await self._refresh(handler, request.proposal)
+            if (
+                not refreshed or not await self._can_proceed(request, handler, refreshed)
+                or request.expires <= _now()
+            ):
+                await self._pending("unavailable")
+                return
         code = "sec-" + secrets.token_urlsafe(18)
         menu = self._channel.menu
         prompt = menu.back(f"{menu.label('edit_prompt')}\n<code>{code}</code>")
-        handler = self._handler(request)
         if message_id := await self._channel.send(prompt):
             self._cards[request.id] = Card(message_id, {}, handler, code)
 
@@ -548,7 +585,7 @@ class Reviews:
             if (
                 refreshed is not None
                 and refreshed.proposal.content == content
-                and await self._can_proceed(request, handler)
+                and await self._can_proceed(replace(request, proposal=draft), handler, refreshed)
             ):
                 await self._revise(request, refreshed)
                 return
@@ -581,7 +618,7 @@ class Reviews:
             await self._pending("unavailable")
             return
         refreshed = await self._refresh(handler, request.proposal)
-        if refreshed is None or not await self._can_proceed(request, handler):
+        if refreshed is None or not await self._can_proceed(request, handler, refreshed):
             await self._pending("unavailable")
             return
         if request.expires <= _now():
@@ -594,7 +631,7 @@ class Reviews:
         # A crash or cancellation from this point leaves only a status check.
         request.uncertain = True
         await self._channel.save(self._book)
-        if not await self._can_proceed(request, handler) or request.expires <= _now():
+        if not await self._can_proceed(request, handler, refreshed) or request.expires <= _now():
             request.uncertain = False
             await self._channel.save(self._book)
             await self._expire()

@@ -103,6 +103,9 @@ def _provider_time(value, zone, tz):
     parsed = provider_datetime(value)
     source = ZoneInfo(zone) if zone is not None else None
     if parsed.tzinfo:
+        # An offset selects one fold. It must also be valid in the declared zone.
+        if source is not None and parsed.astimezone(source).utcoffset() != parsed.utcoffset():
+            raise Problem("partial")
         return parsed.astimezone(tz)
     if source is None:
         raise Problem("missing_time")
