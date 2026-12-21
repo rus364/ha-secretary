@@ -8,12 +8,79 @@
         "data": {
           "language": "Secretary language"
         }
+      },
+      "connect": {
+        "title": "Connect an account",
+        "description": "Choose a local profile. Signing in clears any access assigned before the first connection. Grant access again in Secretary → Configure after verifying the account.",
+        "data": {
+          "account": "Profile"
+        }
+      },
+      "permissions": {
+        "title": "Choose provider permissions",
+        "description": "Select only what {account} needs. Select read and write separately. A write always requires separate approval. To enable more features use Secretary → Configure.",
+        "data": {
+          "operations": "Operations"
+        }
+      },
+      "google": {
+        "title": "Google web sign-in",
+        "description": "Enable {apis}. Configure the [audience](https://console.cloud.google.com/auth/audience) and create or reuse a [Web application](https://console.cloud.google.com/auth/clients). With My Home Assistant register https://my.home-assistant.io/redirect/oauth exactly. Otherwise use the frontend base URL followed by /auth/external/callback.\n\n[Add Application Credentials](/config/application_credentials) for Secretary with a name like google:home. Submit to refresh the list or sign in. Check the selected Google account before consenting.\n\nRequested scopes — {scopes}",
+        "data": {
+          "application": "Google application"
+        }
+      },
+      "yandex": {
+        "title": "Yandex device sign-in",
+        "description": "Create or reuse a [Yandex ID app](https://oauth.yandex.ru/) supporting [device codes](https://yandex.ru/dev/id/doc/ru/codes/screen-code-oauth). Enable only the scopes below. No callback is used. For Calendar check [access requirements](https://yandex.ru/dev/yandex-360/calendar/ru/access).\n\n[Add Application Credentials](/config/application_credentials) for Secretary with a name like yandex:home. Submit to refresh the list or request a code.\n\nRequested scopes — {scopes}",
+        "data": {
+          "application": "Yandex application"
+        }
+      },
+      "device": {
+        "title": "Confirm in Yandex ID",
+        "description": "Scan the QR or [open Yandex](https://oauth.yandex.ru/device). Check the account, enter **{code}** and approve. Keep this temporary code private. Return here and submit to check. Wait at least {interval} seconds between checks.\n\n![Yandex](/api/secretary/device.png)"
+      },
+      "contacts": {
+        "title": "Optional Yandex contacts",
+        "description": "Create a [Contacts app password](https://id.yandex.ru/security/app-passwords) for this account only. Never enter your main password. Leave blank to skip CardDAV or remove its saved password when reconnecting.",
+        "data": {
+          "app_password": "Contacts app password",
+          "generated": "I generated a separate app password for Contacts"
+        }
+      },
+      "confirm": {
+        "title": "Review consent",
+        "description": "Granted — {granted}\n\nMissing — {missing}\n\nSubmit to save these permissions only. Cancel to keep the existing setup. Use Reconfigure to request missing access later."
       }
     },
     "abort": {
       "single_instance_allowed": "Secretary is already set up. Open the existing entry and select Configure.",
-      "already_configured": "Secretary is already set up. Open the existing entry and select Configure.",
-      "already_in_progress": "Setup is already in progress. Finish the other setup dialog first."
+      "already_configured": "This account is connected. Use Reconfigure on the existing entry.",
+      "already_in_progress": "Setup is already in progress. Finish the other setup dialog first.",
+      "app_missing": "Application Credentials are missing or changed. Check the provider prefix and reconnect.",
+      "expired": "This session or code expired. Start sign-in again.",
+      "reauth_required": "Access expired or was revoked. Check the app and reconnect.",
+      "identity_error": "Could not verify the original account. Reconnect with the same account and allow identity access.",
+      "detached": "Check that the service and account are loaded and linked. Delete an orphan account entry before connecting again.",
+      "invalid_response": "Unexpected provider response. Check the registration and try again.",
+      "unavailable": "Could not contact the provider. Try again later.",
+      "cancelled": "Sign-in was cancelled.",
+      "invalid_scope": "Check that the app and account allow all requested permissions.",
+      "pending": "Authorization pending. Wait before checking again.",
+      "slow_down": "Authorization pending. Wait before checking again.",
+      "options_changed": "Secretary settings changed. Your changes were not saved. Reopen Configure, review the current settings and try again.",
+      "no_profile": "Open Secretary → Configure and add a profile with supported features. For an existing connection use Reconfigure on the account.",
+      "unsupported": "Select supported features for this provider.",
+      "mismatch": "Wrong account, provider or callback. Start again with the correct account.",
+      "reauth_successful": "Account reconnected."
+    },
+    "error": {
+      "select_operations": "Select at least one operation.",
+      "add_credential": "Add a correctly named credential in another tab, then submit here.",
+      "pending": "Authorization pending. Wait before checking again.",
+      "temporary": "No refresh token was issued. Reconnect when this session expires.",
+      "invalid_app_password": "Check the generated Contacts password or leave blank to skip."
     }
   },
   "options": {
@@ -38,7 +105,7 @@
       },
       "add_account": {
         "title": "Add account profile",
-        "description": "Choose a unique local name for this account. Use a nickname, never a password or token. This saves preferences only. Provider sign-in is not available yet.",
+        "description": "Choose a unique nickname and provider. Never enter a password here. Enable features, then use Add entry to sign in.",
         "data": {
           "account": "Account name",
           "provider": "Provider"
@@ -95,6 +162,10 @@
       "clear_telegram": {
         "title": "Disconnect approval chat",
         "description": "Submit to clear the approval owner, bot and chat in Secretary. The Telegram bot configuration stays in Home Assistant."
+      },
+      "status": {
+        "title": "Account permissions",
+        "description": "Granted — {granted}\n\nMissing — {missing}\n\nUse Reconfigure to renew consent or change permissions. Delete this account entry to disconnect it and clear its user grants."
       }
     },
     "error": {
@@ -105,7 +176,20 @@
     },
     "abort": {
       "options_changed": "Secretary settings changed. Your changes were not saved. Reopen Configure, review the current settings and try again.",
-      "telegram_unavailable": "Check that the owner is active and the Telegram bot is loaded with an allowed private chat. Add the chat in Telegram bot settings, then reopen Configure. You can leave Telegram disconnected."
+      "telegram_unavailable": "Check that the owner is active and the Telegram bot is loaded with an allowed private chat. Add the chat in Telegram bot settings, then reopen Configure. You can leave Telegram disconnected.",
+      "app_missing": "Application Credentials are missing or changed. Check the provider prefix and reconnect.",
+      "expired": "This session or code expired. Start sign-in again.",
+      "reauth_required": "Access expired or was revoked. Check the app and reconnect.",
+      "identity_error": "Could not verify the original account. Reconnect with the same account and allow identity access.",
+      "detached": "Check that the service and account are loaded and linked. Delete an orphan account entry before connecting again.",
+      "invalid_response": "Unexpected provider response. Check the registration and try again.",
+      "unavailable": "Could not contact the provider. Try again later.",
+      "cancelled": "Sign-in was cancelled.",
+      "invalid_scope": "Check that the app and account allow all requested permissions.",
+      "pending": "Authorization pending. Wait before checking again.",
+      "slow_down": "Authorization pending. Wait before checking again.",
+      "checked": "Account checked.",
+      "still_connected": "Delete the connected account entry first to clear its credentials and grants."
     }
   },
   "selector": {
@@ -128,6 +212,19 @@
         "contacts": "Contacts",
         "mail": "Mail",
         "tasks": "Tasks"
+      }
+    },
+    "operation": {
+      "options": {
+        "calendar_list": "List calendars",
+        "calendar_read": "Read calendar events",
+        "free_busy": "Check availability",
+        "calendar_write": "Change calendar events",
+        "contacts_read": "Read contacts",
+        "mail_read": "Read mail",
+        "mail_send": "Send mail",
+        "tasks_read": "Read tasks",
+        "tasks_write": "Change tasks"
       }
     }
   }

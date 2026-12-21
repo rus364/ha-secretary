@@ -7,6 +7,7 @@ from string import Formatter
 from unittest.mock import patch
 
 from custom_components.secretary.messages import ENGLISH, LANGUAGES, RUSSIAN
+from custom_components.secretary.providers import OPERATIONS, VERIFY
 from custom_components.secretary.settings import FEATURES, PROVIDERS, Settings
 
 COMPONENT = Path(__file__).resolve().parents[1] / "custom_components" / "secretary"
@@ -31,6 +32,7 @@ class TranslationTest(unittest.TestCase):
         self.assertIn("Configure", en["options"]["abort"]["options_changed"])
         self.assertIn("Настроить", ru["options"]["abort"]["options_changed"])
         for name, values in (
+            ("operation", OPERATIONS),
             ("language", LANGUAGES),
             ("feature", FEATURES),
             ("provider", PROVIDERS),
@@ -49,6 +51,17 @@ class TranslationTest(unittest.TestCase):
                 "propose_users",
             },
         )
+
+    def test_qr_and_clickable_fallback_are_public_and_constant(self):
+        for lang in ("en", "ru"):
+            path = COMPONENT / "translations" / f"{lang}.json"
+            forms = json.loads(path.read_text(encoding="utf-8"))["config"]["step"]
+            device = forms["device"]["description"]
+            self.assertIn(f"]({VERIFY})", device)
+            self.assertIn("](/api/secretary/device.png)", device)
+            self.assertCountEqual(placeholders(device), ["code", "interval"])
+        image = (COMPONENT / "qr.py").read_text(encoding="utf-8")
+        self.assertIn("segno.make_qr(VERIFY)", image)
 
     def test_follow_system_or_override_for_every_output(self):
         self.assertEqual(ENGLISH.keys(), RUSSIAN.keys())
