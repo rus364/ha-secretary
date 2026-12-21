@@ -73,7 +73,7 @@ async def async_select(
         info = await adapter.calendar(user_id, via, create=not event_id)
         event = None
         if event_id:
-            event = await adapter.read(user_id, via, event_id, original, info.relation)
+            event = await adapter.read(user_id, via, event_id, original, info)
     return Target(user_id, via, adapter.profile.binding, scope, event)
 
 
@@ -104,6 +104,7 @@ def _proposal(
         or notification != ("all" if google else "provider")
     ):
         raise Problem("invalid_meeting")
+    release = action in ("cancel", "decline")
     original = resource = previous_start = previous_end = responding_as = ""
     organizer = via.calendar
     revision = "new"
@@ -133,7 +134,7 @@ def _proposal(
         if start is not None or minutes is not None or time_zone is not None:
             raise Problem("invalid_meeting")
         start, end, time_zone = before.start, before.end, before.time_zone
-        if action in ("cancel", "decline"):
+        if release:
             api.zone(time_zone)
             if instant(start) >= instant(end):
                 raise Problem("bad_interval")
@@ -142,7 +143,8 @@ def _proposal(
     if (
         not isinstance(title, str) or not title.strip() or not isinstance(location, str)
         or (action == "create" and not location.strip())
-        or len(attendees) > 25 or tuple(sorted({address(a) for a in attendees})) != attendees
+        or (not release and len(attendees) > 25)
+        or tuple(sorted({address(a) for a in attendees})) != attendees
     ):
         raise Problem("invalid_meeting")
     return Proposal(
@@ -280,15 +282,15 @@ class MeetingAdapter:
             raise Problem("denied")
         return info
 
-    async def read(self, user, via, eid, original, role, *, deleted=False):
+    async def read(self, user, via, eid, original, info, *, readback=False, deleted=False):
         self.current()
         reader = calendars._Reader(
-            self.hass, self.name, via.calendar, "calendar_read", user, event_role=role
+            self.hass, self.name, via.calendar, "calendar_read", user, event_role=info.relation
         )
 
         async def fetch(get, google):
             if not deleted:
-                return await api.read_event(get, google, via, eid, original, role)
+                return await api.read_event(get, google, via, eid, original, info.relation)
             url, params = api.endpoint(google, via.calendar, eid, original)
             try:
                 row = await get(url, params=params)
@@ -304,6 +306,12 @@ class MeetingAdapter:
         self.current()
         if "calendar_read" not in self.runtime.granted:
             raise Problem("no_access")
+        # Google marks the attendee for this calendar copy as self, even when
+        # the signed-in user is editing another person's calendar.
+        if self.google and not deleted and not result.host and (
+            info.primary is not True or (not readback and info.relation != "owner")
+        ):
+            raise Problem("denied")
         return result
 
     async def verify_selection(self, user, p):
@@ -331,7 +339,7 @@ class MeetingAdapter:
         via = CalendarRef(self.name, p.destination)
         before = None
         if p.action != "create":
-            before = await self.read(user, via, api.event_id(p), p.meeting.original, info.relation)
+            before = await self.read(user, via, api.event_id(p), p.meeting.original, info)
             if before.revision != p.revision:
                 raise Problem("stale")
         moving = p.action in ("create", "reschedule")
@@ -377,12 +385,36 @@ class MeetingAdapter:
                 raise Problem("denied")
         return result
 
+    def _check_access(self, p, info, data, projection):
+        """Keep the listing and grants valid through later reads and awaits."""
+        self.current()
+        required = {"calendar_list", "calendar_read", "calendar_write"}
+        if p.action in ("create", "reschedule") and p.attendees:
+            required.add("free_busy")
+        required.update(p.meeting.contact_operations)
+        # CardDAV authorization is verified by the account check, outside OAuth.
+        scoped = required if self.google else required - {"contacts_read"}
+        if (
+            data is not self.entry.data or self.runtime.status not in ("ready", "partial")
+            or not required.issubset(self.runtime.granted)
+            or not scoped.issubset(permissions(data, None))
+            or self.runtime.calendar_settings is not self.settings
+            or (self.google and (
+                not projection or projection.role != info.relation
+                or projection is not self.runtime.calendar_roles.get(p.destination)
+            ))
+        ):
+            raise Problem("no_access")
+
     async def _check(self, p):
         info, verified = await self.verify_selection(self.owner, p)
+        data = self.entry.data
+        projection = self.runtime.calendar_roles.get(p.destination)
         before = await self.snapshot(self.owner, p, info)
         result = await self.availability(self.owner, p, before, verified)
         if result is not None and not result.slots:
             raise Problem("meeting_conflict")
+        self._check_access(p, info, data, projection)
         return before
 
     async def refresh(self, p):
@@ -406,35 +438,19 @@ class MeetingAdapter:
         info = await self.calendar(self.owner, via, create=before is None)
         if before:
             latest = await self.read(
-                self.owner, via, before.event_id, before.original, info.relation
+                self.owner, via, before.event_id, before.original, info
             )
             if latest != before:
                 raise Problem("stale")
         data = self.entry.data
-        required = {"calendar_list", "calendar_read", "calendar_write"}
-        if p.action in ("create", "reschedule") and p.attendees:
-            required.add("free_busy")
-        required.update(p.meeting.contact_operations)
         # Finish all calendar reads before taking the transport lock. Check the
         # same projection and consume the private reservation inside that lock.
         projection = self.runtime.calendar_roles.get(via.calendar)
         async with self.runtime.calendar_lock:
             await reviews.claim_execution(key, p, self.execute)
-            self.current()
+            self._check_access(p, info, data, projection)
             calendars.check_cooldown(self.runtime)
-            if (
-                reviews is not get_reviews(self.hass) or reviews.executing is not request
-                or data is not self.entry.data or self.runtime.status not in ("ready", "partial")
-                or not required.issubset(self.runtime.granted)
-                or not {"calendar_list", "calendar_read", "calendar_write"}.issubset(
-                    permissions(data, None)
-                )
-                or self.runtime.calendar_settings is not self.settings
-                or (self.google and (
-                    not projection or projection.role != info.relation
-                    or projection is not self.runtime.calendar_roles.get(via.calendar)
-                ))
-            ):
+            if reviews is not get_reviews(self.hass) or reviews.executing is not request:
                 raise Problem("no_access")
             yield data["token"]["access_token"], info.relation
 
@@ -488,7 +504,7 @@ class MeetingAdapter:
         via = CalendarRef(self.name, p.destination)
         info = await self.calendar(self.owner, via, create=None)
         if p.action != "cancel":
-            event = await self.read(self.owner, via, eid, p.meeting.original, info.relation)
+            event = await self.read(self.owner, via, eid, p.meeting.original, info, readback=True)
             return self._matches(p, event)
         # Absence is meaningful only after an acknowledged delete and a complete
         # fresh range read with the original account's event access intact.
@@ -496,7 +512,7 @@ class MeetingAdapter:
         if start >= end:
             return False
         while start < end:
-            stop = min(start + MAX_WINDOW, end)
+            stop = start + min(MAX_WINDOW, end - start)
             agenda = await calendars.async_agenda(
                 self.hass, self.owner, [via], start, stop, refresh=True
             )
@@ -510,7 +526,7 @@ class MeetingAdapter:
                 return False
             start = stop
         return await self.read(
-            self.owner, via, eid, p.meeting.original, info.relation, deleted=True
+            self.owner, via, eid, p.meeting.original, info, deleted=True
         )
 
     @staticmethod

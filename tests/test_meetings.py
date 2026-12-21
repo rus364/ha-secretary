@@ -39,6 +39,7 @@ class Provider:
         self.events = GOOGLE + "/calendars/calendar%2Bblue%40example.invalid/events" if google else YANDEX + "/events"
         self.notify = "all" if google else "provider"
         self.role = "writer"
+        self.primary = None
         self.row = None
         self.calls = []
         self.writes = []
@@ -46,6 +47,7 @@ class Provider:
         self.read_error = None
         self.notifications = []
         self.searches = []
+        self.search_error = None
         self.contacts = [CONTACT]
         self.busy = False
         self.partial = False
@@ -55,6 +57,10 @@ class Provider:
         self.guests = []
         self.original = ""
         self.on_read = None
+
+    def use_primary_calendar(self):
+        self.role = "owner"
+        self.primary = True
 
     def existing(self, *, recurring=False, invited=False):
         self.row = {
@@ -85,16 +91,30 @@ class Provider:
                 self.original = START.replace(tzinfo=None).isoformat()
                 self.row.update(recurrence_id=self.original)
 
+    def add_guests(self, emails):
+        for email in emails:
+            if self.google:
+                self.row["attendees"].append({"email": email})
+            else:
+                self.guests.append({
+                    "participation_type": "ATTENDEE", "email": email, "decision": "ACCEPTED",
+                })
+
     def respond(self, method, url, headers, params, body):
         self.calls.append((method, url))
         if "people.googleapis.com" in url:
             self.searches.append((url, params))
             assert method == "GET" and "readMask" in params
+            if self.search_error:
+                return self.search_error
             if "Directory" in url:
                 return 200, {"people": self.contacts}
             return 200, {"results": [{"person": c} for c in self.contacts]}
         if url == GOOGLE + "/users/me/calendarList":
-            return 200, {"items": [{"id": HOST, "accessRole": self.role}]}
+            item = {"id": HOST, "accessRole": self.role}
+            if self.primary is not None:
+                item["primary"] = self.primary
+            return 200, {"items": [item]}
         if url == YANDEX + "/user-calendars":
             return 200, {"items": [{
                 "calendar_id": "42", "name": "Home", "relation_type": "OWNER", "type": "USER",
@@ -399,30 +419,40 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(set(body), {"start", "end"})
 
     async def test_long_occurrence_cancel_and_decline_once(self):
+        self.blue.use_primary_calendar()
         for backend in (self.blue, self.green):
+            data = self.providers[backend.ref.account].data
+            data["operations"].remove("free_busy")
+            data["token"]["scope"] = " ".join(scopes(data["provider"], data["operations"]))
             for action in ("cancel", "decline"):
                 with self.subTest(provider=backend.ref.account, action=action):
                     backend.existing(recurring=True, invited=action == "decline")
+                    extra = [f"guest{i}@example.invalid" for i in range(25)]
+                    backend.add_guests(extra)
                     backend.writes.clear()
                     backend.notifications.clear()
                     end = START + timedelta(hours=48)
                     backend.row.update(meeting_api.times(backend.google, START, end, "UTC"))
                     result = await self.prepare(backend, action)
                     self.assertEqual(result.status, "pending")
-                    for text in (START.isoformat(), end.isoformat(), "2880", "Only this occurrence"):
+                    for text in (START.isoformat(), end.isoformat(), "2880", "Only this occurrence", *extra):
                         self.assertIn(text, self.sent[-1]["message"])
                     await self.tap("Reject")
                     self.assertEqual(self.book.data["history"][0]["status"], "rejected")
                     stale = await self.prepare(backend, action)
-                    backend.row["summary"] = "Updated"
+                    # The last participant changes without a new event etag.
+                    guests = backend.row["attendees"] if backend.google else backend.guests
+                    guests[-1]["email"] = "changed@example.invalid"
                     await self.tap("Approve")
                     self.assertFalse(backend.writes)
                     self.assertFalse(backend.notifications)
                     await self.click(VIEW + stale.request_id)
+                    self.assert_redacted()
                     await self.tap("Reject")
                     result = await self.prepare(backend, action)
                     await self.restart()
                     await self.click(VIEW + result.request_id)
+                    self.assertIn("changed@example.invalid", self.sent[-1]["message"])
                     approve = self.decision("Approve")
                     await self.click(*approve)
                     await self.click(*approve)
@@ -442,6 +472,40 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(params, {"recurrence_id": backend.original})
                         if action == "decline":
                             self.assertEqual(body, {"decision": "DECLINED"})
+
+            self.assertFalse(any("free" in url for _, url in backend.calls))
+
+    async def test_large_release_needs_complete_review(self):
+        self.blue.use_primary_calendar()
+        for backend in (self.blue, self.green):
+            for action in ("cancel", "decline"):
+                backend.existing(invited=action == "decline")
+                backend.add_guests(f"p{i}@example.invalid" for i in range(25))
+                prepared = await self.prepare(backend, action)
+                self.assertEqual(prepared.status, "pending")
+                self.assertIn("p24@example.invalid", self.sent[-1]["message"])
+                backend.row["summary"] = "Updated"
+                await self.tap("Approve")
+                await self.click(VIEW + prepared.request_id)
+                self.assert_redacted()
+                await self.tap("Reject")
+
+                backend.add_guests(f"{'g' * 50}{i}@example.invalid" for i in range(55))
+                with self.assertRaisesRegex(Problem, "too_long"):
+                    await self.prepare(backend, action)
+                self.assertFalse(self.book.data["pending"])
+            self.assertFalse(backend.writes)
+
+    async def test_booking_attendee_limit_still_applies(self):
+        self.blue.use_primary_calendar()
+        for backend in (self.blue, self.green):
+            for action in ("reschedule", "accept", "tentative"):
+                backend.existing(invited=action != "reschedule")
+                backend.add_guests(f"p{i}@example.invalid" for i in range(25))
+                with self.assertRaisesRegex(Problem, "invalid_meeting"):
+                    await self.prepare(backend, action)
+            self.assertFalse(backend.writes)
+        self.assertFalse(self.sent)
 
     async def test_long_delete_readback_requires_every_window(self):
         self.blue.existing()
@@ -471,6 +535,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.blue.writes), 1)
 
     async def test_long_booking_and_invalid_release_intervals_still_rejected(self):
+        self.blue.use_primary_calendar()
         self.blue.existing(invited=True)
         self.blue.row.update(meeting_api.times(True, START, START + timedelta(days=2), "UTC"))
         for action in ("accept", "tentative"):
@@ -494,8 +559,11 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.blue.writes)
 
     async def test_self_only_rsvp_and_browse(self):
+        self.blue.use_primary_calendar()
         for backend in (self.blue, self.green):
             backend.existing(invited=True)
+            if backend.google:
+                backend.row["attendees"][0]["email"] = HOST.upper()
             adapter = self.providers[backend.ref.account].runtime_data.meetings
             for section in ("agenda", "invitations"):
                 self.assertIn("Design", await adapter.browse(section, backend.ref.calendar))
@@ -511,7 +579,90 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(url.endswith("/participants/me"))
                 self.assertEqual(body, {"decision": "ACCEPTED"})
 
+    async def test_google_reply_requires_one_primary_and_exact_self_attendee(self):
+        self.blue.existing(invited=True)
+        for role, primary in (
+            ("writer", None), ("owner", False), ("owner", "true"), ("owner", 1),
+            ("reader", True), ("writer", True), ("writerWithoutPrivateAccess", True),
+        ):
+            with self.subTest(role=role, primary=primary):
+                self.blue.role, self.blue.primary = role, primary
+                with self.assertRaises(Problem):
+                    await self.select(self.blue)
+
+        self.blue.use_primary_calendar()
+        mine, = self.blue.row["attendees"]
+        for rows in (
+            [dict(mine, email="other@example.invalid")], [dict(mine, self=False)],
+            [mine, dict(mine, email="other@example.invalid")],
+            [mine, dict(mine, email=HOST.upper(), self=False)],
+            [dict(mine, organizer=True)],
+        ):
+            self.blue.row["attendees"] = rows
+            with self.assertRaises(Problem):
+                await self.select(self.blue)
+        self.assertFalse(self.sent)
+        self.assertFalse(self.blue.writes)
+
+    async def test_google_reply_rechecks_primary_before_approval_and_dispatch(self):
+        self.blue.use_primary_calendar()
+        self.blue.existing(invited=True)
+        selected = await self.select(self.blue)
+        self.blue.primary = False
+        with self.assertRaises(Problem):
+            await meetings.async_prepare(
+                self.hass, self.writer.id, selected, action="decline", notification="all"
+            )
+        self.blue.primary = True
+        result = await self.prepare(self.blue, "decline")
+        self.blue.role = "writer"
+        await self.tap("Approve")
+        await self.restart()
+        await self.click(VIEW + result.request_id)
+        self.assert_redacted()
+        self.blue.role = "owner"
+        self.blue.primary = False
+        await self.click(VIEW + result.request_id)
+        self.assert_redacted()
+        self.blue.primary = True
+        await self.click(VIEW + result.request_id)
+        reviews = telegram.get_reviews(self.hass)
+
+        def lose_primary_after_reserved_read():
+            if reviews.executing:
+                self.blue.primary = False
+
+        self.blue.on_read = lose_primary_after_reserved_read
+        await self.tap("Approve")
+        self.assertIs(self.blue.primary, False)
+        self.assertFalse(self.book.data["pending"][0]["uncertain"])
+        await self.click(VIEW + result.request_id)
+        self.assert_redacted()
+        await self.tap("Reject")
+        self.assertFalse(self.blue.writes)
+
+    async def test_primary_decline_readback_with_read_only_access(self):
+        self.blue.use_primary_calendar()
+        self.blue.existing(invited=True)
+        self.blue.row["visibility"] = "public"
+        await self.prepare(self.blue, "decline")
+
+        def interrupt_readback():
+            if self.blue.writes:
+                self.blue.read_error = (403, {})
+
+        self.blue.on_read = interrupt_readback
+        await self.tap("Approve")
+        self.assertTrue(self.book.data["pending"][0]["uncertain"])
+        self.assertNotIn(HOST, self.sent[-1]["message"])
+        self.blue.on_read = self.blue.read_error = None
+        self.read_only(self.blue)
+        await self.tap("Check result")
+        self.assertEqual(self.book.data["history"][0]["status"], "applied")
+        self.assertEqual(len(self.blue.writes), 1)
+
     async def test_overlap_excludes_only_the_selected_event(self):
+        self.blue.use_primary_calendar()
         self.blue.existing(invited=True)
         self.blue.more = [dict(self.blue.row, id="second")]
         result = await self.prepare(self.blue, "accept")
@@ -532,6 +683,90 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         await self.tap("Approve")
         self.assertFalse(self.green.writes)
         self.assertFalse(self.blue.writes)
+
+    async def test_reopen_private_event_after_role_loss_only_allows_dismissal(self):
+        self.blue.existing()
+        self.blue.row["visibility"] = "private"
+        result = await self.prepare(self.blue, "cancel")
+        old = self.decision("Approve")
+        self.blue.role = "reader"
+        agenda = await calendars.async_agenda(
+            self.hass, self.owner.id, [self.blue.ref], START, END, refresh=True
+        )
+        self.assertEqual(agenda.events[0]["title"], "")
+        await self.click(VIEW + result.request_id)
+        self.assert_redacted()
+        self.blue.role = "writer"
+        await self.click(*old)
+        self.assertFalse(self.blue.writes)
+        await self.tap("Decide later")
+        self.blue.role = "writerWithoutPrivateAccess"
+        await self.restart()
+        await self.click(VIEW + result.request_id)
+        self.assert_redacted()
+        await self.tap("Reject")
+        self.assertEqual(self.book.data["history"][0]["status"], "rejected")
+        self.assertFalse(self.blue.writes)
+
+    async def test_private_review_loses_projection_during_save_and_availability(self):
+        self.blue.existing()
+        self.blue.row["visibility"] = "private"
+        save = self.book.async_save
+
+        async def restrict_while_saving(data):
+            await save(data)
+            self.blue.role = "writerWithoutPrivateAccess"
+            agenda = await calendars.async_agenda(
+                self.hass, self.owner.id, [self.blue.ref], START, END, refresh=True
+            )
+            self.assertEqual(agenda.events[0]["title"], "")
+
+        with patch.object(self.book, "async_save", restrict_while_saving):
+            result = await self.prepare(self.blue, "reschedule")
+        self.assert_redacted()
+        self.blue.role = "writer"
+        self.blue.on_read = lambda: setattr(self.blue, "role", "writerWithoutPrivateAccess")
+        count = len(self.sent)
+        await self.click(VIEW + result.request_id)
+        self.assertEqual(len(self.sent), count + 1)
+        self.assert_redacted()
+        await self.tap("Reject")
+        self.assertFalse(self.blue.writes)
+
+    async def test_reopen_rechecks_both_users_registration_and_expiry_after_event_read(self):
+        self.green.existing()
+        result = await self.prepare(self.green, "cancel")
+        for user in (self.owner, self.writer):
+            count = len(self.sent)
+            self.green.on_read = lambda user=user: setattr(user, "is_active", False)
+            await self.click(VIEW + result.request_id)
+            self.assertFalse(user.is_active)
+            self.assertEqual(len(self.sent), count)
+            user.is_active = True
+
+        self.green.on_read = lambda: meetings.setup_provider(self.hass, self.providers["green"])
+        await self.click(VIEW + result.request_id)
+        self.assertEqual(len(self.sent), count)
+        expires = self.book.data["pending"][0]["expires"]
+        with patch.object(review, "_now", return_value=expires - 1) as now:
+            self.green.on_read = lambda: setattr(now, "return_value", expires)
+            await self.click(VIEW + result.request_id)
+        self.assertEqual(len(self.sent), count)
+        self.assertEqual(self.book.data["history"][0]["status"], "expired")
+        self.assertFalse(self.green.writes)
+
+    async def test_reopen_busy_creation_invalidates_old_approval_until_fresh_review(self):
+        result = await self.prepare(self.blue)
+        old = self.decision("Approve")
+        self.blue.busy = True
+        await self.click(VIEW + result.request_id)
+        self.assert_redacted()
+        self.blue.busy = False
+        await self.click(*old)
+        self.assertFalse(self.blue.writes)
+        await self.click(VIEW + result.request_id)
+        await self.tap("Approve")
+        self.assertEqual(len(self.blue.writes), 1)
 
     async def test_wrong_scope_and_mismatched_target(self):
         self.green.existing(recurring=True)
@@ -562,6 +797,15 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         await self.click(VIEW + request.id)
         await self.tap("Approve")
         self.assertEqual(self.blue.notifications, [GUEST])
+
+    def assert_redacted(self):
+        self.assertIn("Unavailable", self.sent[-1]["message"])
+        for detail in ("Design", "Room", HOST, GUEST, "Lee", "Leslie Reed", START.isoformat()):
+            self.assertNotIn(detail, self.sent[-1]["message"])
+        labels = {row.split(":", 1)[0] for row in self.sent[-1]["inline_keyboard"]}
+        self.assertFalse(labels.intersection({"Approve", "Edit content", "Check result"}))
+        self.decision("Reject")
+        self.decision("Decide later")
 
     def decision(self, label):
         buttons = dict(row.split(":", 1) for row in self.sent[-1]["inline_keyboard"])
@@ -702,6 +946,11 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
                 self.hass, self.writer.id, self.green.ref, "Leslie Reed"
             )
             result = await self.prepare(self.green, person=person)
+            lookup.return_value = [("different", ["Leslie Reed"], [GUEST])]
+            await self.click(VIEW + result.request_id)
+            self.assert_redacted()
+            lookup.return_value = rows
+            await self.click(VIEW + result.request_id)
             self.green.failure = "lost"
             await self.tap("Approve")
             lookup.reset_mock()
@@ -718,6 +967,53 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(detail, json.dumps(self.sent[first:], ensure_ascii=False))
             lookup.assert_not_awaited()
         self.assertEqual(len(self.green.writes), 1)
+
+    async def test_retained_directory_review_repeats_exact_query_after_restart(self):
+        data = self.providers["blue"].data
+        data["operations"].append("directory_read")
+        data["token"]["scope"] = " ".join(scopes("google", data["operations"]))
+        person = await self.resolve("Lee", source="directory")
+        self.blue.searches.clear()
+        result = await self.prepare(self.blue, person=person)
+        self.assertEqual(len(self.blue.searches), 2)  # Requester, then owner.
+        repeated = await self.prepare(self.blue, person=person)
+        self.assertEqual(repeated, result)
+        self.assertEqual(len(self.blue.searches), 4)
+        await self.restart()
+        self.blue.search_error = (403, {})
+        self.blue.searches.clear()
+        await self.click(VIEW + result.request_id)
+        self.assert_redacted()
+        (url, params), = self.blue.searches
+        self.assertTrue(url.endswith(":searchDirectoryPeople"))
+        self.assertEqual(params["query"], "Lee")
+        await self.tap("Reject")
+        self.assertFalse(self.blue.writes)
+
+    async def test_contact_edit_and_reopen_revalidate_identity(self):
+        result = await self.prepare(self.blue, person=await self.resolve("Lee"))
+        await self.tap("Edit content")
+        reviews = telegram.get_reviews(self.hass)
+        code = reviews._cards[result.request_id].edit_code
+        chat = self.chat.data["chat_id"]
+        self.blue.searches.clear()
+        await reviews.receive(NS(
+            event_type="telegram_text", context=NS(user_id=None, parent_id=None),
+            origin=NS(value="LOCAL"),
+            data={"bot": {"config_entry_id": self.bot.entry_id}, "chat_id": chat,
+                  "user_id": chat, "text": code + " New office"},
+        ))
+        self.assertIn("New office", self.sent[-1]["message"])
+        self.assertEqual([p["query"] for _, p in self.blue.searches], ["", "Lee"])
+        approve = self.decision("Approve")
+        self.blue.contacts = [dict(CONTACT, resourceName="people/new")]
+        await self.click(VIEW + result.request_id)
+        self.assert_redacted()
+        self.assertNotIn("New office", self.sent[-1]["message"])
+        self.blue.contacts = [CONTACT]
+        await self.click(*approve)
+        self.assertFalse(self.blue.writes)
+        await self.tap("Reject")
 
     async def test_retained_directory_review_requires_current_scope(self):
         data = self.providers["blue"].data

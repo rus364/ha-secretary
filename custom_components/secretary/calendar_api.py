@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from urllib.parse import quote
 
@@ -32,6 +32,7 @@ class CalendarInfo:
     relation: str
     can_create: bool
     can_edit: bool
+    primary: bool = False
 
 
 @dataclass
@@ -124,6 +125,7 @@ async def calendars(request, google, selected=None, observe=None):
     """Only the administrator's settings flow can omit the selection."""
     url = GOOGLE + "/users/me/calendarList" if google else YANDEX + "/user-calendars"
     result = []
+    primaries = []
     params = {"showHidden": "true", "showDeleted": "true"} if google else {}
 
     def observe_roles(page):
@@ -140,9 +142,12 @@ async def calendars(request, google, selected=None, observe=None):
     ):
         for item in items:
             cid = _id(item["id" if google else "calendar_id"])
-            if selected is not None and cid != selected:
-                continue
             if item.get("deleted"):
+                continue
+            # Check uniqueness across the complete list, including unselected pages.
+            if google and item.get("primary", False) is not False:
+                primaries.append(cid if item["primary"] is True else None)
+            if selected is not None and cid != selected:
                 continue
             if google:
                 name = item.get("summaryOverride") or item.get("summary")
@@ -158,6 +163,8 @@ async def calendars(request, google, selected=None, observe=None):
                 create = user_calendar and caps.get("can_create_events") is True
                 edit = user_calendar and caps.get("can_edit_events") is True
             result.append(CalendarInfo(cid, name or cid, role, create, edit))
+    if len(primaries) == 1:
+        return [replace(info, primary=info.id == primaries[0]) for info in result]
     return result
 
 

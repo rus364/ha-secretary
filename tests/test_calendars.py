@@ -195,6 +195,24 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(info.name, "Shared")
         self.assertFalse(info.can_create)
 
+    async def test_google_primary_must_be_unique_across_all_list_pages(self):
+        selected = {"id": BLUE.calendar, "accessRole": "owner", "primary": True}
+        other = {"id": "unselected", "accessRole": "owner", "primary": True}
+        for first, second, expected in (
+            (selected, dict(other, primary=False), True),
+            (dict(selected, primary=False), other, False),
+            (selected, other, False),
+            (other, selected, False),
+        ):
+            self.responses.extend([
+                {"items": [first], "nextPageToken": "more"},
+                {"items": [second]},
+            ])
+            info = await async_calendar(self.hass, self.user.id, BLUE)
+            self.assertEqual(info.id, BLUE.calendar)
+            self.assertIs(info.primary, expected)
+            self.assertTrue(info.can_edit)
+
     async def test_yandex_discovery_relations_and_capabilities(self):
         page = {"items": [
             {

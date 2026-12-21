@@ -107,10 +107,14 @@ def _google(row, role):
     etag = identifier(row.get("etag"))
     if not re.fullmatch(r'"[^"\\,\s]+"', etag):
         raise Problem("partial")
+    if type(row["organizer"].get("self", False)) is not bool:
+        raise Problem("partial")
     host = row["organizer"].get("self") is True
     guests = api._items(row, "attendees") if "attendees" in row else []
     for guest in guests:
         api._complete(guest)
+        if type(guest.get("self", False)) is not bool:
+            raise Problem("partial")
     mine = [a for a in guests if a.get("self") is True]
     if len(mine) > 1 or (
         not host and (not mine or row.get("guestsCanSeeOtherGuests", True) is not True)
@@ -174,7 +178,13 @@ async def read_event(get, google, ref, eid, original, role):
             raise Problem("invalid_meeting")
         etag, host, guests, mine = await _yandex(get, url, params, row, ref.calendar)
     organizer = _email(row["organizer"])
+    responding_as = _email(mine) if mine and not host else ""
     if google and host and organizer != ref.calendar.lower():
+        raise Problem("denied")
+    if google and not host and (
+        responding_as != address(ref.calendar) or responding_as == organizer
+        or mine.get("organizer", False) is not False
+    ):
         raise Problem("denied")
     emails = [_email(a) for a in guests]
     if len(set(emails)) != len(emails):
@@ -196,7 +206,7 @@ async def read_event(get, google, ref, eid, original, role):
     return Event(
         eid, original, revision, etag, row["summary"], row.get("location", ""),
         organizer, host, tuple(sorted(set(emails) - {organizer})),
-        _email(mine) if mine and not host else "", decision.lower(),
+        responding_as, decision.lower(),
         start, end, name, instance,
     )
 

@@ -325,12 +325,28 @@ def calendar_review_available(hass, settings, name: str) -> bool:
     )
 
 
-async def async_check_contact_reads(hass, name, user_id, operations: set[str]) -> None:
-    """Recheck address book grants for a full review without releasing credentials."""
-    for operation in operations:
-        entry, _ = await _authorize(hass, name, operation, user_id, None, proposal=False)
-        if not operations.issubset(entry.runtime_data.granted):
-            raise Problem("no_access")
+def calendar_review_guard(hass, name: str, calendar: str):
+    """Detect invalidation between a live meeting refresh and Telegram delivery."""
+    _, entry = connection(hass, name)
+    runtime = entry.runtime_data
+    data = entry.data
+    token = data.get("token")
+    if not isinstance(token, Mapping) or not isinstance(token.get("scope"), str):
+        raise Problem("no_access")
+    scope = token["scope"]
+    granted = runtime.granted
+    cache = runtime.calendar_cache
+    projection = runtime.calendar_roles.get(calendar)
+
+    def unchanged():
+        return (
+            getattr(entry, "runtime_data", None) is runtime and entry.data is data
+            and data.get("token") is token and token.get("scope") == scope
+            and runtime.granted == granted
+            and runtime.calendar_cache is cache and runtime.calendar_roles.get(calendar) is projection
+        )
+
+    return unchanged
 
 
 async def async_check_proposal(

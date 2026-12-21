@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 import secrets
 import time
@@ -31,6 +32,15 @@ if TYPE_CHECKING:
 
 def _now() -> int:
     return int(time.time())
+
+
+@dataclass(frozen=True)
+class Refreshed:
+    """Only reusable within the queue operation that verified this proposal."""
+
+    proposal: Proposal
+    handler: Handler
+    unchanged: Callable[[], bool] | None
 
 
 @dataclass(frozen=True)
@@ -185,7 +195,7 @@ class Reviews:
             and self._handler(request) is handler
         )
 
-    async def _refresh(self, handler: Handler, proposal: Proposal) -> Proposal | None:
+    async def _refresh(self, handler: Handler, proposal: Proposal) -> Refreshed | None:
         """Require an authoritative snapshot with verified conflicts and revision."""
         try:
             current = await handler.refresh(proposal)
@@ -197,13 +207,22 @@ class Reviews:
             or current.account != proposal.account
             or not current.matches(self._settings)
             or current.feature != proposal.feature
+            or (current.meeting is None) != (proposal.meeting is None)
             or current.source != proposal.source
             or current.destination != proposal.destination
             or current.resource != proposal.resource
             or current.action != proposal.action
         ):
             return None
-        return current
+        guard = None
+        if current.meeting:
+            try:
+                guard = accounts.calendar_review_guard(
+                    self._channel.hass, current.account, current.destination
+                )
+            except Problem:
+                return None
+        return Refreshed(current, handler, guard)
 
     async def _lookup(
         self, handler: Handler, key: str, proposal: Proposal
@@ -289,10 +308,10 @@ class Reviews:
         """Persist a proposal from a trusted HA caller. Never execute at intake."""
         async with self._lock:
             request, handler = await self._intake(proposer, proposal, execute)
-            current = await self._refresh(handler, proposal)
-            if current is None or not await self._can_proceed(request, handler):
+            refreshed = await self._refresh(handler, proposal)
+            if refreshed is None or not await self._can_proceed(request, handler):
                 raise Problem("unavailable")
-            request.proposal = current
+            current = request.proposal = refreshed.proposal
             if current != proposal:
                 await self._check_previous(handler, request)
             if not self._channel.menu.can_display(request):
@@ -306,45 +325,61 @@ class Reviews:
                 ):
                     raise Problem("unavailable")
                 if prior.proposal == current:
-                    await self._show(prior)
+                    await self._show(prior, refreshed=refreshed)
                 else:
-                    await self._revise(prior, current)
+                    await self._revise(prior, refreshed)
                 return prior.id
             if len(self._book.pending) + len(self._book.unresolved) >= MAX_PENDING:
                 raise Problem("unavailable")
             self._book.pending[request.id] = request
             await self._channel.save(self._book)
-            await self._show(request)
+            await self._show(request, refreshed=refreshed)
             return request.id
 
-    async def _show(self, request: Request, notice: str = "") -> None:
+    async def _show(
+        self, request: Request, notice: str = "", *, refreshed: Refreshed | None = None
+    ) -> None:
         self._cards.pop(request.id, None)
         if not self._visible(request, await self._channel.users()):
             return
         p = request.proposal
         handler = self._handler(request)
-        if not request.uncertain and p.meeting and (operations := p.meeting.contact_operations):
-            try:
-                await accounts.async_check_contact_reads(
-                    self._channel.hass, p.account, self._owner, operations
-                )
-            except Problem:
-                await self._pending("unavailable")
-                return
-            users = await self._channel.users()
-            if not self._visible(request, users) or self._handler(request) is not handler:
-                return
         menu = self._channel.menu
-        screen = menu.detail(request, notice)
+        if not request.uncertain and p.meeting:
+            # Never reuse a refresh across callbacks, even for the same draft.
+            if refreshed is None and handler:
+                refreshed = await self._refresh(handler, p)
+                if (
+                    not self._visible(request, await self._channel.users())
+                    or self._handler(request) is not handler
+                ):
+                    return
+            if request.expires <= _now():
+                await self._expire()
+                return
+            verified = (
+                refreshed is not None and refreshed.handler is handler
+                and refreshed.proposal == p and not p.conflicts
+                and refreshed.unchanged is not None and refreshed.unchanged()
+            )
+        else:
+            verified = True
+
+        if not verified:
+            # Keep stale requests dismissible without exposing the old copy.
+            screen = menu.back(menu.label("unavailable"))
+            verbs = ("reject", "defer")
+        else:
+            screen = menu.detail(request, notice)
+            if request.uncertain:
+                verbs = ("check",)
+            elif p.meeting and p.action != "create":
+                verbs = ("approve", "reject", "defer")
+            else:
+                verbs = ("approve", "reject", "edit", "defer")
         if not screen.fits():
             await self._channel.send(menu.back(menu.label("too_long")))
             return
-        verbs = (
-            ("check",) if request.uncertain
-            else ("approve", "reject", "defer")
-            if request.proposal.meeting and request.proposal.action != "create"
-            else ("approve", "reject", "edit", "defer")
-        )
         buttons = {DECIDE + secrets.token_urlsafe(18): verb for verb in verbs}
         screen.rows[:0] = [
             f"{menu.label(verb)}:{data}" for data, verb in buttons.items()
@@ -474,6 +509,9 @@ class Reviews:
                 if verb == "check":
                     await self._reconcile(request)
                 return
+            if request.expires <= _now():
+                await self._expire()
+                return
             if verb == "defer":
                 await self._pending()
             elif verb == "reject":
@@ -500,13 +538,13 @@ class Reviews:
         handler = self._handler(request)
         if handler:
             draft = replace(request.proposal, content=content)
-            current = await self._refresh(handler, draft)
+            refreshed = await self._refresh(handler, draft)
             if (
-                current is not None
-                and current.content == content
+                refreshed is not None
+                and refreshed.proposal.content == content
                 and await self._can_proceed(request, handler)
             ):
-                await self._revise(request, current)
+                await self._revise(request, refreshed)
                 return
         await self._pending("unavailable")
 
@@ -518,7 +556,8 @@ class Reviews:
             for r in self._book.pending.values()
         )
 
-    async def _revise(self, request: Request, current: Proposal) -> None:
+    async def _revise(self, request: Request, refreshed: Refreshed) -> None:
+        current = refreshed.proposal
         if self._duplicate(request, current):
             await self._pending("unavailable")
             return
@@ -528,19 +567,22 @@ class Reviews:
             return
         self._book.pending[request.id] = revised
         await self._channel.save(self._book)
-        await self._show(revised, "changed")
+        await self._show(revised, "changed", refreshed=refreshed)
 
     async def _approve(self, request: Request) -> None:
         handler = self._handler(request)
         if handler is None or self._duplicate(request, request.proposal):
             await self._pending("unavailable")
             return
-        current = await self._refresh(handler, request.proposal)
-        if current is None or not await self._can_proceed(request, handler):
+        refreshed = await self._refresh(handler, request.proposal)
+        if refreshed is None or not await self._can_proceed(request, handler):
             await self._pending("unavailable")
             return
-        if current != request.proposal:
-            await self._revise(request, current)
+        if request.expires <= _now():
+            await self._expire()
+            return
+        if refreshed.proposal != request.proposal:
+            await self._revise(request, refreshed)
             return
 
         # A crash or cancellation from this point leaves only a status check.
