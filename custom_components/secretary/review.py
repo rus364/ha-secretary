@@ -112,6 +112,12 @@ class Reviews:
         p = request.proposal
         return self._channel.handler(p.account, p.feature)
 
+    async def _can_proceed(self, request: Request, handler: Handler) -> bool:
+        return (
+            self._allowed(request, await self._channel.users())
+            and self._handler(request) is handler
+        )
+
     async def _refresh(self, handler: Handler, proposal: Proposal) -> Proposal | None:
         """Require an authoritative snapshot with verified conflicts and revision."""
         try:
@@ -131,17 +137,34 @@ class Reviews:
             return None
         return current
 
-    async def _lookup(self, handler: Handler, key: str, proposal: Proposal) -> Outcome:
+    async def _lookup(
+        self, handler: Handler, key: str, proposal: Proposal
+    ) -> tuple[Outcome, set[str]]:
+        """Revalidate the caller and adapter after the read-only provider call."""
         try:
             result = await handler.reconcile(key, proposal)
         except Exception:
-            return Outcome.UNKNOWN
+            result = Outcome.UNKNOWN
+        users = await self._channel.users()
         if self._channel.handler(proposal.account, proposal.feature) is not handler:
-            return Outcome.UNKNOWN
-        return result
+            result = Outcome.UNKNOWN
+        return result, users
+
+    def _discard_retries(self, proposal: Proposal) -> None:
+        """Older stores can contain an open retry of a now confirmed write."""
+        for key, other in list(self._book.pending.items()):
+            if not other.uncertain and other.proposal.same_write(proposal):
+                self._cards.pop(key, None)
+                del self._book.pending[key]
 
     async def _check_previous(self, handler: Handler, request: Request) -> None:
         """A binding change cannot turn an ambiguous attempt into a safe retry."""
+        if any(
+            r.uncertain and r.proposal.same_write(request.proposal)
+            for r in self._book.pending.values()
+        ):
+            # Active attempts belong to the owner's Check result flow.
+            raise Problem("uncertain")
         for key, prior in list(self._book.unresolved.items()):
             if not prior.same_write(request.proposal):
                 continue
@@ -155,11 +178,17 @@ class Reviews:
                 and prior.matches(self._settings)
                 else request.proposal
             )
-            result = await self._lookup(handler, key, lookup)
+            result, users = await self._lookup(handler, key, lookup)
+            if not self._allowed(request, users):
+                raise Problem("unavailable")
             if result is not Outcome.APPLIED and result is not Outcome.NOT_APPLIED:
                 raise Problem("uncertain")
             del self._book.unresolved[key]
+            if result is Outcome.APPLIED:
+                self._discard_retries(prior)
             await self._channel.save(self._book)
+            if not await self._can_proceed(request, handler):
+                raise Problem("unavailable")
             if result is Outcome.APPLIED:
                 raise Problem("applied")
 
@@ -175,21 +204,19 @@ class Reviews:
             handler = self._handler(request)
             if handler is None:
                 raise Problem("unavailable")
+            # A successful deletion can make refresh impossible. Check its ID first.
+            await self._check_previous(handler, request)
             current = await self._refresh(handler, proposal)
-            if (
-                current is None
-                or not self._allowed(request, await self._channel.users())
-                or self._handler(request) is not handler
-            ):
+            if current is None or not await self._can_proceed(request, handler):
                 raise Problem("unavailable")
             request.proposal = current
+            if current != proposal:
+                await self._check_previous(handler, request)
             if not self._channel.menu.can_display(request):
                 raise Problem("too_long")
             for prior in self._book.pending.values():
                 if not prior.proposal.same_write(current):
                     continue
-                if prior.uncertain:
-                    raise Problem("uncertain")
                 if (
                     prior.proposer != proposer
                     or prior.proposal.account != current.account
@@ -200,12 +227,7 @@ class Reviews:
                 else:
                     await self._revise(prior, current)
                 return prior.id
-            await self._check_previous(handler, request)
-            if (
-                len(self._book.pending) + len(self._book.unresolved) >= MAX_PENDING
-                or not self._allowed(request, await self._channel.users())
-                or self._handler(request) is not handler
-            ):
+            if len(self._book.pending) + len(self._book.unresolved) >= MAX_PENDING:
                 raise Problem("unavailable")
             self._book.pending[request.id] = request
             await self._channel.save(self._book)
@@ -376,20 +398,22 @@ class Reviews:
             if (
                 current is not None
                 and current.content == content
-                and self._allowed(request, await self._channel.users())
-                and self._handler(request) is handler
+                and await self._can_proceed(request, handler)
             ):
                 await self._revise(request, current)
                 return
         await self._pending("unavailable")
 
-    async def _revise(self, request: Request, current: Proposal) -> None:
-        if any(
+    def _duplicate(self, request: Request, current: Proposal) -> bool:
+        return any(
             p.same_write(current) for p in self._book.unresolved.values()
         ) or any(
             r is not request and r.proposal.same_write(current)
             for r in self._book.pending.values()
-        ):
+        )
+
+    async def _revise(self, request: Request, current: Proposal) -> None:
+        if self._duplicate(request, current):
             await self._pending("unavailable")
             return
         revised = replace(request, proposal=current)
@@ -402,12 +426,11 @@ class Reviews:
 
     async def _approve(self, request: Request) -> None:
         handler = self._handler(request)
-        current = await self._refresh(handler, request.proposal) if handler else None
-        if (
-            current is None
-            or not self._allowed(request, await self._channel.users())
-            or self._handler(request) is not handler
-        ):
+        if handler is None or self._duplicate(request, request.proposal):
+            await self._pending("unavailable")
+            return
+        current = await self._refresh(handler, request.proposal)
+        if current is None or not await self._can_proceed(request, handler):
             await self._pending("unavailable")
             return
         if current != request.proposal:
@@ -417,11 +440,7 @@ class Reviews:
         # A crash or cancellation from this point leaves only a status check.
         request.uncertain = True
         await self._channel.save(self._book)
-        if (
-            not self._allowed(request, await self._channel.users())
-            or self._handler(request) is not handler
-            or request.expires <= _now()
-        ):
+        if not await self._can_proceed(request, handler) or request.expires <= _now():
             request.uncertain = False
             await self._channel.save(self._book)
             await self._expire()
@@ -431,25 +450,27 @@ class Reviews:
             result = await handler.execute(request.id, request.proposal)
         except Exception:
             result = Outcome.UNKNOWN
-        await self._result(request, result, checked=False)
+        await self._result(request, result)
 
     async def _reconcile(self, request: Request) -> None:
         handler = self._handler(request)
         if handler is None:
             await self._pending("unavailable")
             return
-        result = await self._lookup(handler, request.id, request.proposal)
-        await self._result(request, result, checked=True)
+        result, users = await self._lookup(handler, request.id, request.proposal)
+        if self._visible(request, users):
+            await self._result(request, result, checked_users=users)
 
     async def _result(
-        self, request: Request, result: Outcome, *, checked: bool
+        self, request: Request, result: Outcome, *, checked_users: set[str] | None = None
     ) -> None:
         if result is Outcome.APPLIED:
             self._book.finish(request, "applied", _now())
+            self._discard_retries(request.proposal)
             await self._channel.save(self._book)
             await self._pending("applied")
-        elif checked and result is Outcome.NOT_APPLIED:
-            if self._allowed(request, await self._channel.users()):
+        elif checked_users is not None and result is Outcome.NOT_APPLIED:
+            if self._allowed(request, checked_users):
                 request.uncertain = False
             else:
                 self._book.finish(request, "not_applied", _now())

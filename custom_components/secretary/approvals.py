@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, field, replace
+from datetime import datetime
 from enum import Enum
+import re
 from typing import Any
 from uuid import uuid4
 
-from .settings import PROVIDERS, Settings
+from .settings import PROVIDERS, Settings, _identifier
 
 MAX_PENDING = 20
 MAX_HISTORY = 20
@@ -37,6 +39,23 @@ class ProfileScope:
         return profile is not None and profile.connection == (
             self.provider, self.binding, self.identity
         )
+
+
+def _time_key(value: str) -> str | tuple[datetime, str]:
+    """Compare offset times as instants and naive times only as wall times."""
+    match = re.fullmatch(
+        r"\d{4}-?\d\d-?\d\d[Tt ]\d\d:?\d\d(?::?\d\d(?:[.,](\d+))?)?"
+        r"(?:[Zz]|[+-]\d\d(?::?[0-5]\d)?)?",
+        value,
+    )
+    if not match:
+        return value  # Keep dates, empty fields and legacy text distinct.
+    try:
+        stamp = datetime.fromisoformat(value.replace("z", "Z"))
+    except ValueError:
+        return value
+    # fromisoformat truncates fractions beyond microseconds.
+    return stamp, (match[1] or "")[6:].rstrip("0")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -95,6 +114,9 @@ class Proposal(ProfileScope):
     @classmethod
     def load(cls, row: dict[str, Any]) -> Proposal:
         values = dict(row)
+        for key in ("binding", "identity"):
+            if not _identifier(values.get(key)):
+                values[key] = ""
         for key in ("attendees", "conflicts"):
             values[key] = tuple(values[key])
         return cls(**values)
@@ -104,8 +126,15 @@ class Proposal(ProfileScope):
         # An older attempt with no identity proof must still block a possible retry.
         if self.identity and other.identity and self.identity != other.identity:
             return False
+        if (
+            _time_key(self.start) != _time_key(other.start)
+            or _time_key(self.end) != _time_key(other.end)
+        ):
+            return False
         return replace(
             self,
+            start=other.start,
+            end=other.end,
             account=other.account,
             binding=other.binding,
             identity=other.identity,

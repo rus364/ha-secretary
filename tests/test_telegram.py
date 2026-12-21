@@ -778,9 +778,16 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         row = self.store.data["pending"][0]["proposal"]
         del row["binding"], row["identity"]
         await self.reload()
-        self.assertIn(key, self.store.data["unresolved"])
-        with self.assertRaisesRegex(Problem, "uncertain"):
-            await self.propose()
+        retry = replace(self.proposal, end="2026-06-09T09:45:00Z")
+        for proof in (
+            {},
+            {"binding": " ", "identity": self.proposal.identity},
+            {"binding": self.proposal.binding, "identity": ["invalid"]},
+        ):
+            self.store.data["unresolved"][key].update(proof)
+            await self.reload()
+            with self.assertRaisesRegex(Problem, "uncertain"):
+                await self.propose(retry)
         self.check.assert_not_awaited()
         self.execute.assert_awaited_once()
 
@@ -984,6 +991,251 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.execute.await_count, 0)
             self.assertEqual(self.store.data["history"][0]["status"], "expired")
             self.assertFalse(self.store.data["pending"])
+
+    def test_retry_identity_preserves_dates_wall_times_and_exact_fields(self):
+        def at(start):
+            return replace(self.proposal, start=start)
+
+        local = at("2026-06-09T09:00")
+        self.assertTrue(local.same_write(at("2026-06-09T09:00:00.000")))
+        self.assertFalse(local.same_write(self.proposal))
+        self.assertFalse(at("2026-06-09").same_write(at("2026-06-09T00:00")))
+        self.assertFalse(at("2026-06-09").same_write(at("2026-06-09T00:00Z")))
+        self.assertFalse(at("legacy start").same_write(at("legacy end")))
+        self.assertTrue(at("legacy start").same_write(at("legacy start")))
+        self.assertFalse(at("2026-06-09T10:00+00:60").same_write(self.proposal))
+        first = replace(
+            self.proposal, time_zone="America/New_York",
+            start="2026-11-01T01:30:00-04:00", end="2026-11-01T02:30:00-05:00",
+        )
+        second = replace(first, start="2026-11-01T01:30-05:00")
+        self.assertFalse(first.same_write(second))
+        for change in (
+            {"start": "2026-06-09T09:00:00.0000001Z"},
+            {"end": "2026-06-09T09:45:01Z"},
+            {"action": "delete"}, {"destination": "other"}, {"resource": "item"},
+            {"identity": "google:" + uuid4().hex}, {"time_zone": "Europe/London"},
+            {"content": self.proposal.content + " "},
+        ):
+            with self.subTest(change=change):
+                other = replace(self.proposal, **change)
+                self.assertFalse(self.proposal.same_write(other))
+
+    async def test_equivalent_intervals_stay_blocked_after_reload_and_rebinding(self):
+        retries = (
+            replace(self.proposal, start="2026-06-09T09:00:00.000+00:00"),
+            replace(self.proposal, end="2026-06-09T09:45:00Z"),
+            replace(
+                self.proposal, start="2026-06-09T14:30:00+05:30",
+                end="2026-06-09T05:45:00-04:00",
+            ),
+        )
+        self.execute.side_effect = TimeoutError
+        key = await self.propose()
+        await self.tap("Approve")
+        self.refresh.reset_mock()
+        for detached in (False, True):
+            if detached:
+                await self.reload(telegram=self.selection(self.first))
+                self.chat = self.other
+            for retry in retries:
+                with self.assertRaisesRegex(Problem, "uncertain"):
+                    await self.propose(retry)
+                await self.reload()
+            self.assertEqual(self.check.await_count, len(retries) if detached else 0)
+        for call in self.check.await_args_list:
+            self.assertEqual(call.args, (key, self.proposal))
+        self.refresh.assert_not_awaited()
+        self.execute.assert_awaited_once_with(key, self.proposal)
+        self.execute.side_effect = self.write
+        later = replace(retries[-1], end="2026-06-09T05:45:01-04:00")
+        new = await self.propose(later)
+        await self.tap("Approve")
+        self.assertEqual(self.execute.await_count, 2)
+        self.execute.assert_awaited_with(new, later)
+        self.assertIn(key, self.store.data["unresolved"])
+
+    async def test_equivalent_refresh_still_needs_exact_review(self):
+        key = await self.propose()
+        old = self.callback(self.buttons()["Approve"])
+        revised = replace(self.proposal, end="2026-06-09T09:45:00.000Z")
+        self.refresh.side_effect = lambda p: revised
+        await self.emit(old)
+        await self.emit(old)
+        self.execute.assert_not_awaited()
+        self.assertIn(revised.end, self.text)
+        await self.tap("Approve")
+        self.execute.assert_awaited_once_with(key, revised)
+
+    async def test_edits_and_refresh_cannot_converge_on_an_uncertain_interval(self):
+        self.execute.side_effect = TimeoutError
+        key = await self.propose()
+        await self.tap("Approve")
+        retry = replace(self.proposal, start="2026-06-09T09:00:00Z")
+        for detached in (False, True):
+            if detached:
+                await self.reload(telegram=self.selection(self.first))
+                self.chat = self.other
+            other = await self.propose(replace(retry, content="Different"))
+            await self.tap("Edit content")
+            code = re.search(r"<code>(sec-[^<]+)</code>", self.text)[1]
+            edit = self.event("telegram_text", text=code + " " + retry.content)
+            await self.emit(edit)
+            self.assertIn("Unavailable", self.text)
+            await self.open_request(other)
+            self.assertIn("Different", self.text)
+            self.refresh.side_effect = lambda p: retry
+            await self.tap("Approve")
+            self.assertIn("Unavailable", self.text)
+            with self.assertRaisesRegex(Problem, "uncertain"):
+                await self.propose(replace(retry, content="Before refresh"))
+            self.refresh.side_effect = lambda p: p
+            await self.open_request(other)
+            self.assertIn("Different", self.text)
+            await self.tap("Reject")
+        self.execute.assert_awaited_once_with(key, self.proposal)
+        self.check.assert_awaited_once_with(key, self.proposal)
+
+    async def test_saved_retry_cannot_execute_or_survive_a_positive_receipt(self):
+        self.execute.side_effect = TimeoutError
+        key = await self.propose()
+        await self.tap("Approve")
+        retry = await self.propose(replace(self.proposal, start="2026-06-09T09:01Z"))
+        # An older release could already have saved both spellings.
+        self.store.data["pending"][1]["proposal"]["start"] = "2026-06-09T09:00Z"
+        await self.reload()
+        await self.open_request(retry)
+        await self.tap("Approve")
+        self.assertIn("Unavailable", self.text)
+        await self.open_request(retry)
+        stale = self.callback(self.buttons()["Approve"])
+        await self.open_request(key)
+        self.check.return_value = Outcome.APPLIED
+        await self.tap("Check result")
+        await self.emit(stale)
+        self.assertFalse(self.store.data["pending"])
+        self.execute.assert_awaited_once_with(key, self.proposal)
+
+    async def uncertain_deletion(self, *, detached=True):
+        deletion = replace(self.proposal, action="delete event", resource="event-1")
+        self.execute.side_effect = TimeoutError
+        key = await self.propose(deletion)
+        await self.tap("Approve")
+        if detached:
+            await self.reload(telegram=self.selection(self.first))
+            self.chat = self.other
+        self.refresh.reset_mock()
+        self.refresh.side_effect = lambda p: None
+        return key, deletion
+
+    async def test_detached_deletion_receipt_precedes_missing_target_refresh(self):
+        key, deletion = await self.uncertain_deletion()
+        self.check.side_effect = [TimeoutError, None, Outcome.APPLIED]
+        before = self.mid
+        for status in ("uncertain", "uncertain", "applied"):
+            await self.reload()
+            with self.assertRaisesRegex(Problem, status):
+                await self.propose(replace(deletion, revision="gone"))
+            self.check.assert_awaited_with(key, deletion)
+            unresolved = self.store.data["unresolved"]
+            self.assertEqual(key in unresolved, status == "uncertain")
+        await self.reload()
+        self.assertEqual(self.check.await_count, 3)
+        self.assertEqual(self.mid, before)
+        self.assertFalse(self.store.data["unresolved"])
+        self.assertFalse(self.store.data["pending"])
+        self.assertFalse(self.store.data["history"])
+        self.refresh.assert_not_awaited()
+        self.execute.assert_awaited_once_with(key, deletion)
+
+    async def test_detached_absence_needs_fresh_snapshot_and_manual_approval(self):
+        key, deletion = await self.uncertain_deletion()
+        self.check.return_value = Outcome.NOT_APPLIED
+        with self.assertRaisesRegex(Problem, "unavailable"):
+            await self.propose(deletion)
+        self.refresh.assert_awaited_once_with(deletion)
+        await self.reload()
+        self.assertFalse(self.store.data["unresolved"])
+        self.assertFalse(self.store.data["pending"])
+        self.refresh.side_effect = lambda p: p
+        new = await self.propose(deletion)
+        self.assertNotEqual(key, new)
+        self.check.assert_awaited_once_with(key, deletion)
+        self.execute.assert_awaited_once_with(key, deletion)
+        self.execute.side_effect = self.write
+        await self.tap("Approve")
+        self.execute.assert_awaited_with(new, deletion)
+        self.assertEqual(self.execute.await_count, 2)
+
+    async def test_detached_lookup_requires_current_grants_binding_and_handler(self):
+        key, deletion = await self.uncertain_deletion()
+        for caller in (self.owner, self.proposer):
+            caller.is_active = False
+            with self.assertRaisesRegex(Problem, "no_access"):
+                await self.propose(deletion)
+            caller.is_active = True
+        with self.assertRaisesRegex(Problem, "no_access"):
+            await self.propose(replace(deletion, binding=uuid4().hex))
+        self.check.assert_not_awaited()
+        before = self.mid
+
+        async def revoke(*args):
+            self.proposer.is_active = False
+            return Outcome.APPLIED
+
+        self.check.side_effect = revoke
+        with self.assertRaisesRegex(Problem, "unavailable"):
+            await self.propose(deletion)
+        self.proposer.is_active = True
+
+        async def swap(*args):
+            self.unregister["calendars"]()
+            self.register(self.profile, replace(self.handler))
+            return Outcome.NOT_APPLIED
+
+        self.check.side_effect = swap
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await self.propose(deletion)
+        await self.reload()
+        self.assertIn(key, self.store.data["unresolved"])
+        self.assertEqual(self.mid, before)
+        self.assertEqual(self.check.await_count, 2)
+        self.refresh.assert_not_awaited()
+        self.execute.assert_awaited_once_with(key, deletion)
+
+    async def test_active_lookup_losing_owner_cannot_clear_uncertainty(self):
+        key, deletion = await self.uncertain_deletion(detached=False)
+
+        async def revoke(*args):
+            self.owner.is_active = False
+            return Outcome.APPLIED
+
+        self.check.side_effect = revoke
+        before = self.mid
+        await self.tap("Check result")
+        self.assertEqual(self.mid, before)
+        self.owner.is_active = True
+        await self.reload()
+        await self.open_request(key)
+        self.check.side_effect = [TimeoutError, Outcome.APPLIED]
+        await self.tap("Check result")
+        await self.tap("Check result")
+        self.assertEqual(self.check.await_count, 3)
+        self.assertFalse(self.store.data["pending"])
+        self.refresh.assert_not_awaited()
+        self.execute.assert_awaited_once_with(key, deletion)
+
+    async def test_detached_absence_must_be_durable_before_refresh(self):
+        key, deletion = await self.uncertain_deletion()
+        self.check.return_value = Outcome.NOT_APPLIED
+        self.store.drop = True
+        with self.assertRaisesRegex(RuntimeError, "not persisted"):
+            await self.propose(deletion)
+        self.store.drop = False
+        await self.reload()
+        self.assertIn(key, self.store.data["unresolved"])
+        self.refresh.assert_not_awaited()
+        self.execute.assert_awaited_once_with(key, deletion)
 
     async def test_uncertain_restart_reconcile_without_resend(self):
         key = await self.propose()
