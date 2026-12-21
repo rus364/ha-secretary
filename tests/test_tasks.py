@@ -57,6 +57,7 @@ class Google:
         self.calls = []
         self.writes = []
         self.failure = None
+        self.on_write = None
         self.row = {
             "id": "i#d", "etag": '"v1"', "title": "Open", "notes": "Window",
             "status": "needsAction", "due": "2026-02-02T00:00:00+14:00",
@@ -96,6 +97,8 @@ class Google:
         else:
             assert method == "POST" and url == ITEMS and "If-Match" not in headers
             self.row = {**json, "id": "i#d", "etag": uuid4().hex}
+        if self.on_write:
+            self.on_write()
         if self.failure == "lost":
             raise TimeoutError
         if self.failure == "mismatch":
@@ -437,6 +440,98 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(Problem, "uncertain"):
             await self.propose(target, action="create", title="No proof")
 
+    async def test_owner_can_confirm_insert_after_requester_deactivation(self):
+        _, target = await self.lists()
+        key = await self.propose(target, action="create", title="Private", notes="Details")
+        provider = self.providers["one"]
+        self.google.on_write = lambda: setattr(self.writer, "is_active", False)
+        await self.tap("Approve")
+        self.assertTrue(self.book.data["pending"][0]["uncertain"])
+        self.assertEqual(self.stores[provider.entry_id].data, {
+            "identity": provider.unique_id, "binding": target.binding, "items": {},
+            "receipts": {key: ["google", target.list_id, ""]},
+        })
+
+        await self.restart()
+        await self.click(VIEW + key)
+        await self.tap("Check result")
+        self.assertFalse(self.book.data["pending"])
+        self.assertEqual(self.book.data["history"][0]["status"], "applied")
+        self.assertEqual(len(self.google.writes), 1)
+        self.assertEqual(self.google.writes[0][0], "POST")
+
+    async def test_patch_receipt_needs_current_read_access_but_no_write_grant(self):
+        _, target = await self.lists()
+        hit, = await self.search(target)
+        key = await self.propose(
+            target, action="edit", task_id=hit.task_id, revision=hit.revision, notes="New"
+        )
+        provider = self.providers["one"]
+
+        def revoke_read():
+            provider.data["operations"] = ["tasks_write"]
+
+        self.google.on_write = revoke_read
+        await self.tap("Approve")
+        self.assertTrue(self.book.data["pending"][0]["uncertain"])
+        self.assertEqual(self.stores[provider.entry_id].data["receipts"], {
+            key: ["google", target.list_id, hit.task_id],
+        })
+        await self.tap("Check result")
+        self.assertTrue(self.book.data["pending"][0]["uncertain"])
+        provider.data["operations"] = ["tasks_read"]
+        await self.tap("Check result")
+        self.assertFalse(self.book.data["pending"])
+        self.assertEqual(self.book.data["history"][0]["status"], "applied")
+        self.assertEqual(self.google.writes, [("PATCH", ITEM, {"notes": "New"})])
+
+    async def test_post_response_status_loss_requires_fresh_owner_verification(self):
+        _, target = await self.lists()
+        await self.propose(target, action="create", title="Confirmed remotely")
+        runtime = self.providers["one"].runtime_data
+        self.google.on_write = lambda: setattr(runtime, "status", "unavailable")
+        await self.tap("Approve")
+        self.assertTrue(self.book.data["pending"][0]["uncertain"])
+        runtime._verify.side_effect = Problem("unavailable")
+        await self.tap("Check result")
+        self.assertTrue(self.book.data["pending"][0]["uncertain"])
+        runtime._verify.side_effect = None
+        await self.tap("Check result")
+        self.assertFalse(self.book.data["pending"])
+        self.assertEqual(len(self.google.writes), 1)
+
+    async def test_detached_insert_receipt_stays_with_original_connection(self):
+        _, target = await self.lists()
+        key = await self.propose(target, action="create", title="Only once")
+        original = self.providers["one"]
+        self.google.on_write = lambda: set_binding(self.hass, self.service, "one")
+        await self.tap("Approve")
+        self.assertTrue(self.book.data["pending"][0]["uncertain"])
+        saved = self.stores[original.entry_id].data
+        self.assertEqual(saved["binding"], target.binding)
+        self.assertIn(key, saved["receipts"])
+
+        await self.stop(self.service)
+        await self.stop(original)
+        self.entries.pop(original.entry_id)
+        self.add_profile("one")
+        replacement = self.providers["one"]
+        replacement.unique_id = original.unique_id
+        self.service.options["accounts"]["one"]["identity"] = original.unique_id
+        await self.start(replacement)
+        await self.start(self.service)
+        self.assertIn(key, self.book.data["unresolved"])
+        sent = len(self.sent)
+        await self.click(VIEW + key)
+        self.assertEqual(len(self.sent), sent)
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await self.propose(
+                replace(target, binding=replacement.data["binding"]),
+                action="create", title="Only once",
+            )
+        self.assertIsNone(self.stores[replacement.entry_id].data)
+        self.assertEqual(len(self.google.writes), 1)
+
     async def test_uncertain_insert_never_resends(self):
         _, target = await self.lists()
         self.google.failure = "lost"
@@ -455,7 +550,10 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
         self.google.failure = "mismatch"
         await self.propose(target, action="create", title="Check")
         await self.tap("Approve")
+        await self.tap("Check result")
         self.assertTrue(self.book.data["pending"][0]["uncertain"])
+        self.assertIsNone(self.stores[self.providers["one"].entry_id].data)
+        self.assertEqual(len(self.google.writes), 1)
 
     async def test_local_only_identity_restart_removal_and_reuse(self):
         e = self.providers["home"]
@@ -554,6 +652,30 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
                 operation.side_effect = asyncio.CancelledError
                 with self.assertRaises(asyncio.CancelledError):
                     await task_data.save(self.hass, e, data)
+
+    async def test_task_store_rejects_stale_binding_before_writing(self):
+        provider = self.providers["one"]
+        snapshot = await task_data.load(self.hass, provider)
+        provider.data = {**provider.data, "binding": uuid4().hex}
+        with self.assertRaisesRegex(Problem, "unavailable"):
+            await task_data.save(self.hass, provider, snapshot)
+        self.assertIsNone(self.stores[provider.entry_id].data)
+
+    async def test_dropped_google_receipt_never_confirms_or_retries(self):
+        _, target = await self.lists()
+        key = await self.propose(target, action="create", title="No receipt")
+        store = task_data.store(self.hass, self.providers["one"])
+        store.drop = True
+        await self.tap("Approve")
+        store.drop = False
+        self.assertIsNone(store.data)
+        await self.restart()
+        await self.click(VIEW + key)
+        await self.tap("Check result")
+        self.assertTrue(self.book.data["pending"][0]["uncertain"])
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await self.propose(target, action="create", title="No receipt")
+        self.assertEqual(len(self.google.writes), 1)
 
     async def test_failed_receipt_readback_blocks_until_reconciled(self):
         _, target = await self.lists()

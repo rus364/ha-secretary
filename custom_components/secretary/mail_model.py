@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from email import encoders, policy
 from email.message import EmailMessage
-from email.parser import BytesHeaderParser, BytesParser, HeaderParser
+from email.parser import BytesParser, HeaderParser
 from email.utils import format_datetime
 import re
 
@@ -133,13 +133,13 @@ class Query:
         if self.sender is not None:
             object.__setattr__(self, "sender", mailbox(self.sender))
 
-    def matches(self, hit: MailHit) -> bool:
+    def matches(self, sender: str, title: str, received: date, unread: bool) -> bool:
         return (
-            (self.sender is None or self.sender == hit.sender)
-            and (self.topic is None or self.topic.casefold() in hit.subject.casefold())
-            and (self.since is None or self.since <= hit.received)
-            and (self.before is None or hit.received < self.before)
-            and (self.unread is None or self.unread == hit.unread)
+            (self.sender is None or self.sender == sender)
+            and (self.topic is None or self.topic.casefold() in title.casefold())
+            and (self.since is None or self.since <= received)
+            and (self.before is None or received < self.before)
+            and (self.unread is None or self.unread == unread)
         )
 
 
@@ -176,11 +176,13 @@ def _parse(data: bytes, *, receipt=False) -> EmailMessage:
         or re.search(rb"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]|\r(?!\n)", data)
     ):
         raise Problem("mail_error")
-    if receipt:
-        # Gmail metadata may already contain the decoded Unicode subject.
-        msg = HeaderParser(policy=policy.default).parsestr(data.decode("utf-8"))
-    else:
-        msg = BytesHeaderParser(policy=policy.default).parsebytes(data)
+    # Gmail may supply decoded text and IMAP may carry UTF-8 headers. Leave
+    # ASCII encoded words intact for the header registry and its defect checks.
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Problem("mail_error") from None
+    msg = HeaderParser(policy=policy.default).parsestr(text)
     if msg.defects or msg.get_payload():
         raise Problem("mail_error")
     for name, value in msg.raw_items():
@@ -235,14 +237,17 @@ class Message:
     unread: bool
     headers: bytes
 
-    def hit(self, binding: str) -> MailHit:
+    def hit(self, binding: str, query: Query | None = None) -> MailHit | None:
         msg = _parse(self.headers)
         senders = _addresses(msg, "From")
         if len(senders) != 1:
             raise Problem("mail_stale")
+        sender = senders[0]
         title = str(_single(msg, "Subject") or "")
-        title = "".join(c if c.isprintable() else " " for c in title)[:200]
-        return MailHit(self._ref(binding), senders[0], title, self.received, self.unread)
+        if query is not None and not query.matches(sender, title, self.received, self.unread):
+            return None
+        preview = "".join(c if c.isprintable() else " " for c in title[:200])
+        return MailHit(self._ref(binding), sender, preview, self.received, self.unread)
 
     def _ref(self, binding):
         stamp = digest(f"{binding}:{self.location}:{self.headers.hex()}")

@@ -48,12 +48,14 @@ def _filter(messages, binding, query):
     hits = []
     for message in messages:
         try:
-            hit = message.hit(binding)
+            hit = message.hit(binding, query)
         except Exception:
             # A malformed or ambiguous message cannot supply a reply target.
             continue
-        if query.matches(hit):
+        if hit is not None:
             hits.append(hit)
+            if len(hits) == query.limit:
+                break
     return hits
 
 

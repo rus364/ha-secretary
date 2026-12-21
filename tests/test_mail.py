@@ -4,7 +4,7 @@ import asyncio
 from base64 import b64encode, urlsafe_b64decode
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime
 from email import message_from_bytes, policy
 from io import BytesIO
 import json
@@ -260,6 +260,72 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(Problem, "^mail_error$"):
             await self.search()
 
+    async def test_both_providers_match_beyond_the_private_subject_preview(self):
+        await self.grant_read()
+        await self.connect("red", "yandex")
+        box = Mailbox()
+        self.enterContext(patch.object(mail_yandex, "_Mailbox", return_value=box))
+        long_title = "A" * 210 + " =?utf-8?q?Late_phrase?="
+        self.google.inbox = received(Subject=long_title)
+        box.headers["Subject"] = long_title
+        for account in ("blue", "red"):
+            with self.subTest(account=account):
+                hit, = await self.search(account, topic="late PHRASE")
+                self.assertEqual(hit.subject, "A" * 200)
+                self.assertEqual(await self.search(account, topic="unrelated"), [])
+                with self.assertRaisesRegex(Problem, "mail_content"):
+                    await self.reply(hit, account)
+        self.assertFalse(self.google.posts)
+
+    async def test_unicode_headers_and_exact_folded_subject_survive_review_and_reply(self):
+        await self.grant_read()
+        await self.connect("red", "yandex")
+        box, smtp = Mailbox(), SMTP()
+        self.enterContext(patch.object(mail_yandex, "_Mailbox", return_value=box))
+        self.enterContext(patch.object(mail_yandex, "_SMTP", return_value=smtp))
+        for account in ("blue", "red"):
+            headers = {"From": f"Иван <{AUTHOR}>", "Subject": "Отчёт"}
+            self.google.inbox = received(**headers)
+            box.headers.update(headers)
+            hit, = await self.search(account, sender=AUTHOR, topic="отчёт")
+            self.assertEqual((hit.sender, hit.subject), (AUTHOR, "Отчёт"))
+            await self.reply(hit, account)
+            self.assertIn("Отчёт", self.t.text)
+            await self.t.tap("Approve")
+        for msg in (self.google.posts[0][1], message(smtp.messages[0])):
+            self.assertEqual(msg["Subject"], "Отчёт")
+            self.assertEqual(msg["To"], AUTHOR)
+            self.assertEqual(msg["In-Reply-To"], PARENT)
+
+        encoded = b64encode("Иван".encode()).decode("ascii")
+        self.google.inbox = received(
+            From=f"=?utf-8?b?{encoded}?= <{AUTHOR}>", Subject="Status\r\n  report"
+        )
+        hit, = await self.search(topic="Status  report")
+        self.assertEqual(hit.subject, "Status  report")
+        self.assertEqual(await self.search(topic="Status report"), [])
+        await self.reply(hit)
+        self.assertIn("Status  report", self.t.text)
+        await self.t.tap("Approve")
+        payload, msg = self.google.posts[1]
+        self.assertEqual(payload["threadId"], "b1")
+        self.assertEqual(msg["Subject"], "Status  report")
+        self.assertEqual(msg["To"], AUTHOR)
+
+    async def test_gmail_rejects_malformed_folds_and_ambiguous_unicode_senders(self):
+        await self.grant_read()
+        hit, = await self.search()
+        for separator in ("\r", "\n", "\r\n", "\n ", "\r "):
+            self.google.inbox = received(Subject=f"Status{separator}Bcc: {COPY}")
+            with self.subTest(separator=separator):
+                with self.assertRaisesRegex(Problem, "mail_error"):
+                    await self.search()
+                with self.assertRaisesRegex(Problem, "mail_error"):
+                    await self.reply(hit)
+        self.google.inbox = received(From=f"Иван <{AUTHOR}>, Друг <{COPY}>")
+        self.assertEqual(await self.search(), [])
+        self.assertFalse(self.google.posts)
+
     async def test_gmail_skips_only_ineligible_candidates_within_limit(self):
         await self.grant_read()
         hit, = await self.search()
@@ -289,6 +355,56 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(Problem, "mail_error"):
             await self.search()
         self.assertFalse(google.posts)
+
+    async def test_imap_before_does_not_lose_exact_day_to_next_day_flood(self):
+        await self.connect("red", "yandex")
+        box = DatedMailbox({
+            "1": "01-Jan-2026 12:00:00 +0000",
+            **{str(i): "02-Jan-2026 12:00:00 +0000" for i in range(2, 12)},
+        })
+        self.enterContext(patch.object(mail_yandex, "_Mailbox", return_value=box))
+        hit, = await self.search("red", before=date(2026, 1, 2), limit=10)
+        self.assertTrue(hit.ref.startswith("7:1/"))
+        self.assertEqual(hit.received, DAY)
+        self.assertEqual(box.commands[0], ("SEARCH", "BEFORE", "02-Jan-2026"))
+        self.assertEqual(box.commands[1][1], "1")
+        self.assertLessEqual(sum(cmd[0] == "FETCH" for cmd in box.commands), 20)
+
+    async def test_imap_bounded_utc_search_on_both_sides_of_midnight(self):
+        await self.connect("red", "yandex")
+        box = DatedMailbox({
+            **{str(i): "31-Dec-2025 12:00:00 +0000" for i in range(1, 20)},
+            "20": "31-Dec-2025 23:00:00 -0100",  # Inclusive UTC midnight.
+            "21": "01-Jan-2026 00:30:00 +0100",  # Too early.
+            "22": "01-Jan-2026 12:00:00 +0000",
+            "23": "01-Jan-2026 23:00:00 -0100",  # Exclusive UTC midnight.
+            "24": "02-Jan-2026 00:30:00 +0100",
+            **{str(i): "02-Jan-2026 12:00:00 +0000" for i in range(25, 45)},
+        })
+        self.enterContext(patch.object(mail_yandex, "_Mailbox", return_value=box))
+        options = dict(
+            since=DAY, before=date(2026, 1, 2), sender=AUTHOR, topic="Отчёт", unread=True
+        )
+        hits = await self.search("red", **options, limit=3)
+        self.assertEqual([h.ref.split("/")[0] for h in hits], ["7:22", "7:24", "7:20"])
+        self.assertTrue(all(h.received == DAY and h.unread for h in hits))
+        self.assertEqual(box.selection, ("INBOX", True))
+        self.assertEqual(box.literals, ["Отчёт".encode()] * 3)
+        fetches = [cmd for cmd in box.commands if cmd[0] == "FETCH"]
+        self.assertLessEqual(len(fetches), 9)
+        self.assertEqual(len({cmd[1] for cmd in fetches}), len(fetches))
+        for cmd in box.commands:
+            if cmd[0] == "SEARCH":
+                self.assertEqual(cmd[1:3], ("CHARSET", "UTF-8"))
+                self.assertIn("UNSEEN", cmd)
+                self.assertEqual(cmd[cmd.index("FROM") + 1], f'"{AUTHOR}"')
+                self.assertEqual(cmd[-1], "SUBJECT")
+            else:
+                self.assertIn("BODY.PEEK[HEADER.FIELDS", cmd[-1])
+        # Multiple qualifying windows must share one final result limit.
+        hits = await self.search("red", **options, limit=2)
+        self.assertEqual(len(hits), 2)
+        self.assertTrue(hits[0].ref.startswith("7:22/"))
 
     async def test_imap_skips_only_deleted_and_vanished_candidates(self):
         await self.grant_read()
@@ -769,6 +885,8 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("UNSEEN", box.commands[0])
         self.assertIn("SINCE", box.commands[0])
         self.assertEqual(box.literal, "Отчёт".encode())
+        # This fake returns the same UID for both date windows.
+        self.assertEqual(sum(cmd[0] == "FETCH" for cmd in box.commands), 1)
         self.assertIn("BODY.PEEK[HEADER.FIELDS", box.commands[1][-1])
         self.assertNotIn("TEXT", box.commands[1][-1])
         self.assertIn(provider.data["token"]["access_token"].encode(), box.auth)
@@ -1088,15 +1206,41 @@ class Mailbox:
             raise AssertionError
         return self.row("42")
 
-    def row(self, uid, flags=""):
+    def row(self, uid, flags="", stamp="01-Jan-2026 03:00:00 +0300"):
         data = (
-            (f'1 (UID {uid} FLAGS ({flags}) INTERNALDATE "01-Jan-2026 03:00:00 +0300" '
+            (f'1 (UID {uid} FLAGS ({flags}) INTERNALDATE "{stamp}" '
              'BODY[HEADER.FIELDS').encode(),
             self.sent or "".join(
                 f"{name}: {value}\r\n" for name, value in self.headers.items()
             ).encode() + b"\r\n",
         )
         return "OK", [data, b")"]
+
+
+class DatedMailbox(Mailbox):
+    """SEARCH sees calendar dates only. FETCH returns the offset as well."""
+
+    def __init__(self, stamps):
+        super().__init__()
+        self.stamps = stamps
+        self.literal = None
+        self.literals = []
+        self.extra = {uid: self.row(uid, stamp=stamp) for uid, stamp in stamps.items()}
+
+    def uid(self, *args):
+        if args[0] != "SEARCH":
+            return super().uid(*args)
+        self.commands.append(args)
+        self.literals.append(self.literal)
+        self.literal = None  # imaplib consumes it with this SEARCH.
+
+        def day(value):
+            return datetime.strptime(value.split()[0], "%d-%b-%Y").date()
+
+        since = day(args[args.index("SINCE") + 1]) if "SINCE" in args else date.min
+        before = day(args[args.index("BEFORE") + 1]) if "BEFORE" in args else date.max
+        ids = [uid for uid, stamp in self.stamps.items() if since <= day(stamp) < before]
+        return "OK", [" ".join(ids).encode()]
 
 
 class SMTP:
@@ -1161,6 +1305,16 @@ class MailModelTest(unittest.TestCase):
             row = Message("7:42", DAY, True, (raw + extra + "\r\n\r\n").encode())
             with self.subTest(header=extra[:20]), self.assertRaises(Problem):
                 row.reply(AUTHOR)
+
+    def test_invalid_utf8_and_encoded_mailboxes_cannot_supply_an_author(self):
+        for name in (b"\xff", b"=?utf-8?b?/w==?=", b"=?utf-8?q?other=40example.invalid?="):
+            headers = b"From: " + name + f" <{AUTHOR}>\r\nSubject: Test\r\n".encode()
+            row = Message("7:42", DAY, True, headers + f"Message-ID: {PARENT}\r\n\r\n".encode())
+            with self.subTest(name=name):
+                with self.assertRaises(Problem):
+                    row.hit("binding")
+                with self.assertRaises(Problem):
+                    row.reply(AUTHOR)
 
     def test_sent_field_limits_do_not_apply_to_search_or_parent_verification(self):
         for name in ("References", "To", "Cc", "Bcc", "Subject"):

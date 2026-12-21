@@ -60,7 +60,7 @@ def _date(day):
     return f"{day.day:02}-{_MONTHS[day.month-1]}-{day.year}"
 
 
-def _search(box, query, receipt, check):
+def _search_window(box, query, receipt, check, since, before, *, oldest=False):
     terms = []
     if receipt:
         terms.extend(("HEADER", "Message-ID", f'"{receipt}"'))
@@ -68,20 +68,41 @@ def _search(box, query, receipt, check):
         terms.extend(("FROM", f'"{query.sender}"'))
     if query.unread is not None:
         terms.append("UNSEEN" if query.unread else "SEEN")
-    # IMAP SEARCH uses the mailbox date without a time zone. Filter UTC
-    # boundaries again using INTERNALDATE after fetching the candidates.
-    if query.since:
-        terms.extend(("SINCE", _date(query.since - timedelta(days=1))))
-    if query.before:
-        terms.extend(("BEFORE", _date(query.before + timedelta(days=1))))
+    if since:
+        terms.extend(("SINCE", _date(since)))
+    if before:
+        terms.extend(("BEFORE", _date(before)))
+    check()
     if query.topic:
+        # imaplib consumes the literal on each command. SUBJECT must be last.
         terms = ["CHARSET", "UTF-8", *terms, "SUBJECT"]
         box.literal = query.topic.encode()
-    check()
     data = _ok(box.uid("SEARCH", *(terms or ["ALL"])))
     if len(data) != 1 or not isinstance(data[0], bytes):
         raise Problem("mail_error")
-    return [v.decode("ascii") for v in reversed(data[0].rsplit(None, query.limit)[-query.limit:])]
+    if oldest:
+        return data[0].split(None, query.limit)[:query.limit]
+    return reversed(data[0].rsplit(None, query.limit)[-query.limit:])
+
+
+def _search(box, query, receipt, check):
+    # SEARCH ignores the time zone. Give the requested mailbox dates their
+    # own budget, then sample each adjacent day near the relevant midnight.
+    # Query.matches checks the actual UTC date derived from INTERNALDATE.
+    windows = [(query.since, query.before, False)]
+    if query.before:
+        windows.append((query.before, query.before + timedelta(days=1), True))
+    if query.since:
+        windows.append((query.since - timedelta(days=1), query.since, False))
+    seen = set()
+    for since, before, oldest in windows:
+        ids = _search_window(box, query, receipt, check, since, before, oldest=oldest)
+        for uid in ids:
+            # Do not collapse duplicate evidence in an ordinary Sent lookup.
+            if len(windows) > 1 and uid in seen:
+                continue
+            seen.add(uid)
+            yield uid.decode("ascii")
 
 
 def _message(data, location, uid):

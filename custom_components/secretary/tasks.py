@@ -448,9 +448,9 @@ class TaskAdapter:
                     or saved.fields() != fields
                 ):
                     return Outcome.UNKNOWN
-                await check()
-            # A missing receipt can never authorize a resend. The queue already
-            # recorded this attempt before we made the single provider call.
+            # Record a verified Google write under the original entry and lock
+            # even if access changed in flight. Recheck before reporting success.
+            # Local items and their receipts still commit in one guarded save.
             data["receipts"][key] = [p.source, p.destination, p.resource]
             await task_data.save(self.hass, self.entry, data)
             await check()

@@ -82,11 +82,8 @@ def _metadata(data, location, section):
         name, value = item["name"], item["value"]
         if name.lower() not in _HEADERS:
             continue
-        if section == "sent":
-            # Unfold without collapsing reviewed whitespace in the subject.
-            value = re.sub(r"\r\n(?=[ \t])", "", value)
-        else:
-            value = re.sub(r"\r\n[ \t]+", " ", value)
+        # Unfold only the line break. The following whitespace is part of the value.
+        value = re.sub(r"\r\n(?=[ \t])", "", value)
         if not name.isascii() or "\r" in value or "\n" in value or "\0" in value:
             raise Problem("mail_error")
         lines.append(f"{name}: {value}\r\n")

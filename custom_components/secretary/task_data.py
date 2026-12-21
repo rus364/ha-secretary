@@ -183,25 +183,33 @@ def store(hass, entry):
     )
 
 
+def _validate(entry, data) -> None:
+    if (
+        not isinstance(data, dict)
+        or data.get("identity") != entry.unique_id
+        or data.get("binding") != entry.data["binding"]
+        or not isinstance(data.get("items"), dict)
+        or not isinstance(data.get("receipts"), dict)
+    ):
+        raise Problem("unavailable")
+
+
 async def load(hass, entry) -> dict:
     try:
         data = await store(hass, entry).async_load()
     except Exception:
         raise Problem("unavailable") from None
-    proof = {"identity": entry.unique_id, "binding": entry.data["binding"]}
     if data is None:
-        return {**proof, "items": {}, "receipts": {}}
-    if (
-        not isinstance(data, dict)
-        or any(data.get(k) != v for k, v in proof.items())
-        or not isinstance(data.get("items"), dict)
-        or not isinstance(data.get("receipts"), dict)
-    ):
-        raise Problem("unavailable")
+        return {
+            "identity": entry.unique_id, "binding": entry.data["binding"],
+            "items": {}, "receipts": {},
+        }
+    _validate(entry, data)
     return data
 
 
 async def save(hass, entry, data) -> None:
+    _validate(entry, data)
     try:
         await store(hass, entry).async_save(data)
     except Exception:
