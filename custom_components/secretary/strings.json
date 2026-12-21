@@ -79,7 +79,7 @@
       },
       "telegram": {
         "title": "Choose an approval owner and bot",
-        "description": "Select the person responsible for approvals and an existing Telegram bot with an allowed private chat. This saves a preference only. No message will be sent.",
+        "description": "Select the person responsible for approvals and an existing Telegram bot with an allowed private chat. Saving sends no message. The owner needs read access to review requests.",
         "data": {
           "owner_id": "Home Assistant user responsible for approvals",
           "bot_entry_id": "Telegram bot"
@@ -87,14 +87,14 @@
       },
       "chat": {
         "title": "Choose a private chat",
-        "description": "Select the private chat for {owner} with {bot}. Verify ownership before saving. Secretary cannot verify who controls this chat.",
+        "description": "Select the private chat for {owner} with {bot}. Verify ownership before saving. Secretary cannot verify who controls this chat. Changing the owner, bot or chat clears pending requests and recent decisions.",
         "data": {
           "chat_subentry_id": "Allowed private chat"
         }
       },
       "clear_telegram": {
         "title": "Disconnect approval chat",
-        "description": "Submit to clear the approval owner, bot and chat in Secretary. The Telegram bot configuration stays in Home Assistant."
+        "description": "Submit to clear the approval owner, bot and chat in Secretary. This clears pending requests and recent decisions. The Telegram bot configuration stays in Home Assistant."
       }
     },
     "error": {

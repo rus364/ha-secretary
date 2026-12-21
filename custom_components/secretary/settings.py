@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
@@ -68,13 +67,22 @@ class Account:
         return calendar is None
 
 
+def private_chat_id(chat: ConfigSubentry) -> int | None:
+    """Use the same allowlist check at selection and at delivery."""
+    if getattr(chat, "subentry_type", None) == "allowed_chat_ids":
+        value = chat.data.get("chat_id")
+        if type(value) is int and value > 0:
+            return value
+    return None
+
+
 def private_chats(subentries: Mapping[str, ConfigSubentry]) -> dict[str, str]:
-    """Offer HA references only for positive (private) Telegram chat IDs."""
-    chats = {}
-    for key, chat in subentries.items():
-        if re.fullmatch(r"[1-9][0-9]*", str(chat.data.get("chat_id"))):
-            chats[key] = chat.title
-    return chats
+    """Offer only private chats configured on this bot."""
+    return {
+        key: chat.title
+        for key, chat in subentries.items()
+        if private_chat_id(chat) is not None
+    }
 
 
 @dataclass(frozen=True)

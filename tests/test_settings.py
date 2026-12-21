@@ -136,11 +136,21 @@ class TelegramTest(unittest.TestCase):
     def test_only_private_chats_and_complete_references(self):
         sample = (uuid4().int >> 80) + 1
         reference = uuid4().hex
+
+        def allowed(label, **data):
+            return SimpleNamespace(
+                subentry_type="allowed_chat_ids", title=label, data=data
+            )
+
         chats = {
-            reference: SimpleNamespace(title="Private", data={"chat_id": sample}),
-            uuid4().hex: SimpleNamespace(title="Group", data={"chat_id": -sample}),
-            uuid4().hex: SimpleNamespace(title="Missing", data={}),
-            uuid4().hex: SimpleNamespace(title="Invalid", data={"chat_id": True}),
+            reference: allowed("Private", chat_id=sample),
+            uuid4().hex: allowed("Group", chat_id=-sample),
+            uuid4().hex: allowed("Missing"),
+            uuid4().hex: allowed("Invalid", chat_id=True),
+            uuid4().hex: allowed("String", chat_id=str(sample)),
+            uuid4().hex: SimpleNamespace(
+                subentry_type="other", title="Other", data={"chat_id": sample}
+            ),
         }
         self.assertEqual(private_chats(chats), {reference: "Private"})
         binding = {"bot_entry_id": uuid4().hex, "owner_id": uuid4().hex}

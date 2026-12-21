@@ -142,7 +142,9 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
             state=ConfigEntryState.LOADED,
             subentries={
                 key: SimpleNamespace(
-                    title=label, data={"chat_id": (uuid4().int >> 80) + 1}
+                    subentry_type="allowed_chat_ids",
+                    title=label,
+                    data={"chat_id": (uuid4().int >> 80) + 1},
                 )
                 for key, label in ((first, "First"), (second, "Second"))
             },
