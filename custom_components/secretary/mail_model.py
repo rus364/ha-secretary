@@ -341,7 +341,9 @@ class Message:
     unread: bool
     headers: bytes
 
-    def hit(self, binding: str, query: Query | None = None) -> MailHit | None:
+    def hit(
+        self, binding: str, query: Query | None = None, *, subject_preview=None,
+    ) -> MailHit | None:
         msg = _parse(self.headers)
         senders = _addresses(msg, "From")
         if len(senders) != 1:
@@ -350,7 +352,10 @@ class Message:
         title = str(_single(msg, "Subject") or "")
         if query is not None and not query.matches(sender, title, self.received, self.unread):
             return None
-        preview = "".join(c if c.isprintable() else " " for c in title[:200])
+        if subject_preview is None:
+            preview = "".join(c if c.isprintable() else " " for c in title[:200])
+        else:
+            preview = subject_preview(title)
         return MailHit(self._ref(binding), sender, preview, self.received, self.unread)
 
     def _ref(self, binding):

@@ -259,7 +259,7 @@ def mutation(p, key, before):
         google, p.destination, before.event_id if before else "", p.meeting.original, suffix
     )
     if google:
-        params["sendUpdates"] = "all"
+        params["sendUpdates"] = "none" if p.action == "create" and not p.attendees else "all"
     if p.action == "cancel":
         return "DELETE", url, params, None
     if p.action in RESPONSES:

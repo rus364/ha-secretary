@@ -208,7 +208,8 @@ class Provider:
         else:
             self.row.update(body)
         self.row["etag" if self.google else "updated_at"] = '"new"' if self.google else END.isoformat()
-        self.notifications.append(GUEST)
+        if method != "POST" or body.get("attendees") or body.get("participants"):
+            self.notifications.append(GUEST)
         if self.failure == "lost":
             raise TimeoutError
         if self.failure == "cancelled":
@@ -482,6 +483,87 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(body["calendar_id"], "42")
                 self.assertEqual(body["participants"], [{"participation_type": "ATTENDEE", "email": GUEST}])
                 self.assertEqual(body["start"]["date_time"], START.replace(tzinfo=None).isoformat())
+
+    def calendar_only(self, backend):
+        entry = self.providers[backend.ref.account]
+        operations = ["calendar_list", "calendar_read", "calendar_write"]
+        scope = scopes(entry.data["provider"], operations)
+        entry.data["operations"] = operations
+        entry.data["token"]["scope"] = " ".join(value for value in scope if value != "login:email")
+        entry.runtime_data._verify.return_value = None
+
+    async def prepare_solo(self, backend, **changes):
+        fields = {"title": "Personal appointment", "start": START, "minutes": 60, "time_zone": "UTC"}
+        return await meetings.async_prepare(
+            self.hass, self.writer.id, await self.select(backend, new=True),
+            action="create", notification=backend.notify, **{**fields, **changes},
+        )
+
+    async def test_solo_events_check_calendar_and_write_only_after_private_approval(self):
+        for backend, lang in ((self.blue, "en"), (self.green, "ru")):
+            with self.subTest(provider=backend.ref.account):
+                self.calendar_only(backend)
+                if not backend.google:
+                    with self.assertRaisesRegex(Problem, "yandex_organizer"):
+                        await self.prepare(backend)
+                self.hass.config.language = lang
+                backend.existing()
+                conflict = await self.prepare_solo(backend)
+                self.assertEqual(conflict.status, "meeting_conflict")
+                self.assertIsNone(conflict.request_id)
+                self.assertTrue(conflict.alternatives)
+                self.assertFalse(backend.writes)
+
+                backend.row = None
+                fields = {} if backend.google else {"attendees": [], "location": ""}
+                prepared = await self.prepare_solo(backend, **fields)
+                self.assertEqual(prepared.status, "pending")
+                status_args = (self.hass, self.writer.id, backend.ref, prepared.request_id)
+                self.assertEqual(await meetings.async_status(*status_args), "pending")
+                self.assertFalse(backend.writes)
+                screen = self.sent[-1]
+                self.assertEqual(screen["chat_id"], self.chat)
+                label = "Create calendar event" if backend.google else "Создать событие в календаре"
+                self.assertIn(label, screen["message"])
+                for field in ("attendees", "meeting_notification"):
+                    self.assertNotIn(self.service.runtime_data.message(field, lang), screen["message"])
+
+                await self.tap(self.service.runtime_data.message("approve", lang))
+                self.assertEqual(await meetings.async_status(*status_args), "applied")
+                (method, url, params, body, match), = backend.writes
+                self.assertEqual((method, url, match), ("POST", backend.events, None))
+                self.assertEqual(body["location"], "")
+                self.assertEqual(body["attendees" if backend.google else "participants"], [])
+                if backend.google:
+                    self.assertEqual(params["sendUpdates"], "none")
+                    self.assertEqual(body["id"], meeting_api.insert_id(prepared.request_id))
+                self.assertFalse(backend.searches)
+                self.assertFalse(backend.busy_queries)
+                self.assertFalse(backend.notifications)
+
+    async def test_solo_event_location_edit_is_reviewed_before_writing(self):
+        self.calendar_only(self.blue)
+        prepared = await self.prepare_solo(self.blue)
+        await self.tap("Edit content")
+        reviews = telegram.get_reviews(self.hass, account="blue")
+        await self.reply_edit(reviews._cards[prepared.request_id].edit_code)
+        self.assertIn("New office", self.sent[-1]["message"])
+        self.assertFalse(self.blue.writes)
+        await self.tap("Approve")
+        self.assertEqual(self.blue.writes[0][3]["location"], "New office")
+        self.assertEqual(await meetings.async_status(
+            self.hass, self.writer.id, self.blue.ref, prepared.request_id,
+        ), "applied")
+
+    async def test_solo_event_rejects_blank_title_and_invalid_location(self):
+        for fields in (
+            {"title": ""}, {"title": "   "}, {"location": "   "},
+            {"location": False}, {"location": 0},
+        ):
+            with self.subTest(fields=fields), self.assertRaisesRegex(Problem, "invalid_meeting"):
+                await self.prepare_solo(self.blue, **fields)
+        self.assertFalse(self.sent)
+        self.assertFalse(self.blue.writes)
 
     async def test_guest_order_and_lowercased_provider_readback(self):
         first = "alex@example.invalid"

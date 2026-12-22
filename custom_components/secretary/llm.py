@@ -17,7 +17,10 @@ _SAFETY = (
 )
 _DESCRIPTIONS = {
     "search": (
-        "Start with kind profiles. Use exact account except with a calendars array. "
+        "Start with kind profiles. Each readable profile has account, provider, features and "
+        "optional hint and owner display name. Use these to identify whose profile matches. "
+        "If multiple profiles could match and the user did not choose one, ask whose profile "
+        "to use. Use exact account except with a calendars array. "
         "kind calendars lists positions. Confirm unlabeled ones. Use contact_only handles "
         "only for contacts. agenda needs offset-aware start/end and account plus calendar "
         "or calendars (1-5 distinct handles across profiles, omit account). For merged "
@@ -41,9 +44,10 @@ _DESCRIPTIONS = {
     "prepare": (
         "Queue private Telegram review only. Never approve, execute or automatically retry. "
         "Use only user-specified details. Meetings require one exact calendar and notification "
-        "all (Google) or provider (Yandex). create needs title, location and 1-5 people "
-        "handles. All other meetings need agenda event and scope single/instance. "
-        "create and reschedule also need ISO start with offset, minutes and IANA time_zone. "
+        "all (Google) or provider (Yandex). create needs title, ISO start with offset, minutes "
+        "and IANA time_zone. It accepts optional location and 0-5 people handles. Omit people "
+        "for a solo calendar event without guests. Other calendar actions need an agenda event "
+        "and scope single/instance. reschedule also needs start, minutes and time_zone. "
         "cancel, accept, tentative, decline take no other fields. send requires to, subject, "
         "body. reply needs message handle, exact recipient and body. Optional cc and bcc "
         "for both. Confirm all addresses explicitly, never infer from headers. "

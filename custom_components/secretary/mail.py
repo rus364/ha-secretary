@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from datetime import date
 
@@ -42,11 +43,11 @@ def _caller(user_id):
     return user_id
 
 
-def _filter(messages, binding, query):
+def _filter(messages, binding, query, subject_preview):
     hits = []
     for message in messages:
         try:
-            hit = message.hit(binding, query)
+            hit = message.hit(binding, query, subject_preview=subject_preview)
         except Exception:
             # A malformed or ambiguous message cannot supply a reply target.
             continue
@@ -57,21 +58,22 @@ def _filter(messages, binding, query):
     return hits
 
 
-async def _hits(gate, query, section):
+async def _hits(gate, query, section, subject_preview=None):
     messages = await gate.client.search(query, section)
-    return await gate.parse(_filter, messages, gate.profile.binding, query)
+    return await gate.parse(_filter, messages, gate.profile.binding, query, subject_preview)
 
 
 async def async_search(
     hass, account: str, user_id: str, *, sender: str | None = None,
     topic: str | None = None, since: date | None = None, before: date | None = None,
     unread: bool | None = None, limit: int = 5,
+    subject_preview: Callable[[str], str] | None = None,
 ) -> list[MailHit]:
-    """Return private, bounded inbox metadata for one authenticated reader."""
+    """Return private inbox metadata. Subject formatters receive the full decoded subject."""
     async with _bounded():
         query = Query(sender, topic, since, before, unread, limit)
         gate = Gate(hass, account, reader=_caller(user_id))
-        return await _hits(gate, query, "mail")
+        return await _hits(gate, query, "mail", subject_preview)
 
 
 async def async_prepare(

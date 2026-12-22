@@ -109,6 +109,8 @@ class Menu:
             item.feature == "calendars" and item.action in BUILTIN_ACTIONS["calendars"]
             and (item.meeting_key if isinstance(item, Decision) else item.meeting)
         ):
+            if isinstance(item, Proposal) and item.action == "create" and not item.attendees:
+                return self.label("meeting_create_solo")
             return self.label("meeting_" + item.action)
         if item.feature == "tasks" and item.action in BUILTIN_ACTIONS["tasks"]:
             return self.label("task_" + item.action)
@@ -245,10 +247,12 @@ class Menu:
                 ("meeting_scope", self.label("meeting_" + m.scope)),
                 ("meeting_original", m.original),
                 ("meeting_as", m.responding_as),
-                ("meeting_notification", self.label("meeting_" + m.notification)),
             ):
                 if value:
                     lines.append(f"{self.label(key)} · {quoted(value)}")
+            if p.action != "create" or p.attendees:
+                notification = self.label("meeting_" + m.notification)
+                lines.append(f"{self.label('meeting_notification')} · {quoted(notification)}")
             if m.previous_start and p.action == "reschedule":
                 start, end = m.previous_start, m.previous_end
                 if m.previous_zones:

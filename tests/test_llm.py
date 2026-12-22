@@ -35,6 +35,17 @@ if HAS_HA:
 
 START = schedule.START.isoformat()
 END = schedule.END.isoformat()
+PREVIEW_CASES = (
+    ("Standup @ Office", "Standup @ Office"),
+    ("Lunch @ cafe @ 13:00", "Lunch @ cafe @ 13:00"),
+    ("@team sync", "@team sync"),
+    ("Email alice@example.invalid about Q2", "Email [redacted] about Q2"),
+    ("Contact: Bob <bob.smith+1@sub.domain.org>.", "Contact: Bob <[redacted]>."),
+    ("mailto:alice@example.invalid", "mailto:[redacted]"),
+    ("alice@example.invalid", "[redacted]"),
+    ("x" * 156 + " alice@example.invalid after", "x" * 156 + " [r…"),
+    ("x" * 156 + " " + "a" * 64 + "@example.invalid", "x" * 156 + " [r…"),
+)
 
 
 class Calls(unittest.IsolatedAsyncioTestCase):
@@ -147,6 +158,109 @@ class Scheduling(Calls):
         history = json.dumps(self.f.book.data["history"])
         for private in ("Project review", schedule.GUEST, "Room A", self.user.id, key):
             self.assertNotIn(private, history)
+
+    def solo_fields(self, calendar):
+        return {
+            **calendar, "action": "create",
+            "notification": "all" if calendar["account"] == "blue" else "provider",
+            "title": "Personal appointment", "start": START, "minutes": 60, "time_zone": "UTC",
+        }
+
+    async def test_solo_event_conflict_review_and_status_without_contact_or_guest_access(self):
+        for backend in (self.f.blue, self.f.green):
+            with self.subTest(provider=backend.ref.account):
+                self.f.calendar_only(backend)
+                calendar = await self.calendar(backend.ref.account)
+                fields = self.solo_fields(calendar)
+                if not backend.google:
+                    fields.update(people=[], location="")
+                backend.existing()
+                conflict = await self.call("prepare", **fields)
+                self.assertEqual(conflict["status"], "meeting_conflict")
+                self.assertTrue(conflict["alternatives"])
+                self.assertNotIn("request", conflict)
+                self.assertFalse(backend.writes)
+                backend.row = None
+
+                pending = await self.call("prepare", **fields)
+                key = pending["request"]
+                await self.status(key, "pending")
+                self.assertIn("Create calendar event", self.f.sent[-1]["message"])
+                self.assertFalse(backend.writes)
+                await self.f.tap("Approve")
+                await self.status(key, "applied")
+                self.assertFalse(backend.busy_queries)
+                self.assertFalse(backend.searches)
+
+    async def test_only_create_accepts_empty_people_and_empty_location(self):
+        calendar = await self.calendar()
+        invalid = await self.call(
+            "availability", **calendar, start=START, end=END, minutes=60, people=[], error=True,
+        )
+        self.assertEqual(invalid["status"], "invalid_arguments")
+        invalid = await self.call("prepare", **self.solo_fields(calendar), location="   ", error=True)
+        self.assertEqual(invalid["status"], "invalid_arguments")
+        self.assertFalse(self.f.sent)
+
+    async def test_shared_caller_queues_to_two_owners_and_only_caller_can_check_status(self):
+        second, unrelated = schedule.harness.user(), schedule.harness.user()
+        second_chat = schedule.harness.private_chat()
+        self.f.users.update({second.id: second, unrelated.id: unrelated})
+        options = self.f.service.options
+        options["telegram_channels"].update(
+            schedule.harness.telegram_options(second.id, second_chat)["telegram_channels"]
+        )
+        green_account = options["accounts"]["green"]
+        green_account["owner_id"] = second.id
+        for profile in options["accounts"].values():
+            profile["feature_read"]["calendars"].append(second.id)
+            profile["feature_propose"]["calendars"].extend([self.f.owner.id, second.id])
+        await self.f.restart()
+
+        blue_calendar, green_calendar = await asyncio.gather(self.calendar(), self.calendar("green"))
+        blue, green = await asyncio.gather(
+            self.call("prepare", **{**self.solo_fields(blue_calendar), "title": "First draft"}),
+            self.call("prepare", **{**self.solo_fields(green_calendar), "title": "Second draft"}),
+        )
+        screens = {screen["chat_id"]: screen for screen in self.f.sent}
+        self.assertEqual(len(self.f.sent), 2)
+        for chat, expected, absent in (
+            (self.f.chat, "First draft", "Second draft"),
+            (second_chat, "Second draft", "First draft"),
+        ):
+            self.assertIn(expected, screens[chat]["message"])
+            self.assertNotIn(absent, screens[chat]["message"])
+        for result in (blue, green):
+            await self.status(result["request"], "pending")
+            for user in (self.f.owner, second, unrelated):
+                await self.status(result["request"], "no_access", user=user.id)
+
+        for chat, decision in ((self.f.chat, "Approve"), (second_chat, "Reject")):
+            screen = screens[chat]
+            buttons = dict(row.rsplit(":", 1) for row in screen["inline_keyboard"])
+            event = schedule.harness.callback(chat, buttons[decision], screen["message_id"])
+            await self.hass.data[telegram._SERVICE].receive(event)
+        await self.f.restart()
+        await self.status(blue["request"], "applied")
+        await self.status(green["request"], "rejected")
+        for result in (blue, green):
+            for user in (self.f.owner, second, unrelated):
+                await self.status(result["request"], "no_access", user=user.id)
+        self.assertEqual(len(self.f.blue.writes), 1)
+        self.assertFalse(self.f.green.writes)
+
+        green_account["feature_read"]["calendars"].remove(self.user.id)
+        await self.f.restart()
+        await self.status(blue["request"], "applied")
+        await self.status(green["request"], "no_access")
+
+        green_account["feature_read"]["calendars"].append(self.user.id)
+        del options["telegram_channels"][second.id]
+        await self.f.restart()
+        await self.status(blue["request"], "applied")
+        await self.status(green["request"], "no_access")
+        result = await self.call("prepare", **self.solo_fields(await self.calendar("green")), error=True)
+        self.assertEqual(result["status"], "no_access")
 
     async def test_calendar_handle_expires_after_queueing(self):
         fields = await self.invitation()
@@ -270,6 +384,16 @@ class Scheduling(Calls):
         self.assertEqual(set(second["items"][0]), {"start", "end"})
         self.assertNotIn("private-uid", json.dumps(first))
         self.assertFalse(self.f.sent)
+
+    async def test_agenda_preserves_normal_at_signs_and_redacts_email_before_truncation(self):
+        self.f.blue.existing()
+        calendar = await self.calendar()
+        for raw, expected in PREVIEW_CASES:
+            with self.subTest(title=raw):
+                self.f.blue.row["summary"] = raw
+                result = await self.call("search", **calendar, kind="agenda", start=START, end=END)
+                event, = result["items"]
+                self.assertEqual(event["untrusted_title"], expected)
 
     async def test_cross_account_agenda_merges_before_paging_and_requires_exact_source(self):
         blue, green = await self.calendar(), await self.calendar("green")
@@ -540,6 +664,64 @@ class Scheduling(Calls):
         self.assertEqual(denied["status"], "no_access")
         self.assertFalse(self.f.blue.calls)
         self.assertFalse(self.f.green.calls)
+
+    async def test_profiles_only_expose_readable_features_and_safe_metadata(self):
+        profile = self.f.service.options["accounts"]["blue"]
+        profile["features"].extend(["mail", "tasks"])
+        profile["feature_read"].update({
+            "mail": [self.f.owner.id], "tasks": [self.f.owner.id],
+        })
+        profile["local_tasks"] = True
+        profile["hint"] = "Family calendar (family@example.invalid)"
+        self.f.owner.name = "  Casey <casey@example.invalid>  "
+        entry = self.f.providers["blue"]
+        entry.data["operations"].append("mail_read")
+        entry.data["token"]["scope"] = " ".join(scopes("google", entry.data["operations"]))
+        await self.f.restart()
+
+        result = await self.call("search", kind="profiles")
+        first, second = result["items"]
+        self.assertEqual(first, {
+            "account": "blue", "provider": "google", "features": ["calendars", "contacts"],
+            "hint": "Family calendar ([redacted])", "owner": "Casey <[redacted]>",
+        })
+        self.assertNotIn("hint", second)
+        self.assertNotIn(self.f.owner.id, json.dumps(result))
+        self.assertNotIn("@example.invalid", json.dumps(result))
+        owner_profiles = await self.call("search", kind="profiles", user=self.f.owner.id)
+        self.assertEqual(owner_profiles["items"][0]["features"], ["calendars", "contacts", "mail", "tasks"])
+
+        profile["feature_read"]["contacts"] = [self.f.owner.id]
+        await self.f.restart()
+        result = await self.call("search", kind="profiles")
+        self.assertEqual(result["items"][0]["features"], ["calendars"])
+
+        stranger = schedule.harness.user()
+        self.f.users[stranger.id] = stranger
+        result = await self.call("search", kind="profiles", user=stranger.id)
+        self.assertEqual(result["items"], [])
+
+    async def test_profiles_omit_missing_inactive_system_and_email_only_owners(self):
+        profile = self.f.service.options["accounts"]["blue"]
+        for fields in (
+            {}, {"name": "  "}, {"name": "casey@example.invalid"}, {"name": self.f.owner.id},
+            {"name": "Inactive", "is_active": False},
+            {"name": "System", "system_generated": True},
+        ):
+            with self.subTest(fields=fields), patch.dict(vars(self.f.owner), fields):
+                result = await self.call("search", kind="profiles")
+                for item in result["items"]:
+                    self.assertNotIn("owner", item)
+                    self.assertNotIn("hint", item)
+                self.assertNotIn(self.f.owner.id, json.dumps(result))
+
+        del profile["owner_id"]
+        self.f.owner.name = "Casey"
+        await self.f.restart()
+        result = await self.call("search", kind="profiles")
+        first, second = result["items"]
+        self.assertNotIn("owner", first)
+        self.assertEqual(second["owner"], "Casey")
 
     async def test_profiles_skip_unusable_nicknames(self):
         valid = "Team  ①"
@@ -1193,6 +1375,14 @@ class MailCalls(Calls):
         self.assertNotIn("Owner revision", json.dumps(self.t.store.data))
         self.assertFalse(self.f.google.posts)
 
+    async def test_mail_previews_preserve_normal_at_signs_and_redact_addresses(self):
+        for raw, expected in PREVIEW_CASES:
+            with self.subTest(subject=raw):
+                self.f.google.inbox = inbox.received(Subject=raw)
+                result = await self.call("search", kind="mail", account="blue", details=True)
+                row, = result["items"]
+                self.assertEqual(row["untrusted_subject"], expected)
+
     async def test_status_skips_another_owners_busy_queue(self):
         await self.t.pair_owners()
         busy = telegram.get_reviews(self.hass, account="green")
@@ -1289,6 +1479,20 @@ class MailCalls(Calls):
 
 
 class Contracts(unittest.TestCase):
+    def test_preview_handles_email_and_preserves_printable_metadata(self):
+        for raw, expected in (*PREVIEW_CASES, ("Line\n2\x00@ cafe", "Line 2 @ cafe")):
+            with self.subTest(raw=raw):
+                self.assertEqual(assist._preview(raw), expected)
+
+    def test_localized_assist_prompts_require_profile_disambiguation(self):
+        for messages, multiple, ask in (
+            (ENGLISH, "multiple Secretary profiles", "ask whose profile or which account"),
+            (RUSSIAN, "несколько профилей Secretary", "спросите, чей профиль или какой аккаунт"),
+        ):
+            self.assertIn(multiple, messages["assist_prompt"])
+            self.assertIn(ask, messages["assist_prompt"])
+
+
     def test_calendar_arrays_require_one_to_five_distinct_handles_and_no_account(self):
         keys = [uuid4().hex for _ in range(5)]
         for tool, extra in (("search", {"kind": "agenda"}), ("availability", {"minutes": 30})):

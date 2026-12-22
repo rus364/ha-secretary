@@ -128,9 +128,10 @@ def _proposal(
         if before.time_zone != before.end_time_zone:
             previous_zones = (before.time_zone, before.end_time_zone)
     else:
+        location = "" if location is None else location
         attendees = tuple(row[0] for row in proofs)
     attendee_keys = tuple(map(address, attendees))
-    if not before and (not attendees or (google and organizer.lower() in attendee_keys)):
+    if not before and google and organizer.lower() in attendee_keys:
         raise Problem("clarify_person")
     if action in ("create", "reschedule"):
         start, end = _interval(start, minutes, time_zone)
@@ -149,7 +150,7 @@ def _proposal(
             _duration(start, end)
     if (
         not isinstance(title, str) or not isinstance(location, str)
-        or (action == "create" and (not title.strip() or not location.strip()))
+        or (action == "create" and (not title.strip() or (location and not location.strip())))
         or (not release and len(attendees) > 25)
         or tuple(sorted(set(attendee_keys))) != attendee_keys
         or any(literal_address(a) != a for a in attendees)
@@ -344,8 +345,8 @@ class MeetingAdapter:
         return result
 
     def bind_organizer(self, p):
-        """Use the Yandex ID verified for this connection, never the calendar ID."""
-        if self.google or p.action != "create":
+        """Bind Yandex invitations to the verified account address."""
+        if self.google or p.action != "create" or not p.attendees:
             return p
         proof = self.runtime.calendar_organizer
         if not proof or EMAIL not in self.entry.data["token"]["scope"].split():

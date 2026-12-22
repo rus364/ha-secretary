@@ -28,7 +28,7 @@ _SEARCH = {
     "mail": ("account", "sender topic since before unread limit details"),
 }
 _PREPARE = {
-    "create": ("calendar notification title location start minutes time_zone people", ""),
+    "create": ("calendar notification title start minutes time_zone", "location people"),
     "reschedule": ("calendar notification event scope start minutes time_zone", ""),
     **{action: ("calendar notification event scope", "")
        for action in ("cancel", *meeting_api.RESPONSES)},
@@ -108,7 +108,7 @@ def _string(name, value):
         _require(value.replace("\r\n", "").replace("\n", "").isprintable())
     else:
         _require(value == value.strip() and value.isprintable())
-        _require(value or name in ("scheduled", "deadline"))
+        _require(value or name in ("scheduled", "deadline", "location"))
 
 
 def _timestamp(value, zone):
@@ -144,7 +144,9 @@ def validate(tool: str, args: dict) -> dict:
             low, high = NUMBERS[name]
             _require(type(value) is int and low <= value <= high)
         elif name in ARRAYS:
-            _require(type(value) is list and 1 <= len(value) <= (5 if name in HANDLE_LISTS else 10))
+            minimum = 0 if name == "people" and variant == "create" else 1
+            maximum = 5 if name in HANDLE_LISTS else 10
+            _require(type(value) is list and minimum <= len(value) <= maximum)
             for item in value:
                 _string(name, item)
             _require(len(set(value)) == len(value))

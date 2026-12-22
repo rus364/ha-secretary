@@ -7,6 +7,7 @@ from contextvars import Context
 from dataclasses import dataclass, replace
 from datetime import datetime
 import json
+import re
 import time
 from uuid import uuid4
 
@@ -21,6 +22,11 @@ from .telegram import all_reviews, get_reviews
 
 _CHOICE_SECONDS = 900
 _MAX_CHOICES = 128
+_EMAIL_RE = re.compile(
+    r"(?<![A-Za-z0-9.!#$%&'*+/=?^_`{|}~-])"
+    r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@"
+    r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"
+)
 _ERRORS = {
     "invalid_arguments", "select_again", "choose_calendar", "clarify_person",
     "clarify_address", "unknown_person", "invalid_email", "invalid_meeting",
@@ -44,9 +50,8 @@ def current_service(hass):
 
 def _preview(value: str) -> str:
     """Show only short printable metadata. Never infer recipients from it."""
-    if "@" in value:
-        return ""
-    text = "".join(c if c.isprintable() else " " for c in value[:161])
+    text = "".join(c if c.isprintable() else " " for c in value)
+    text = _EMAIL_RE.sub("[redacted]", text)
     return text if len(text) <= 160 else text[:159] + "…"
 
 
@@ -361,7 +366,20 @@ class _Call:
             raise Problem("select_again")
         return target
 
-    def profiles(self, offset, limit):
+    async def profiles(self, offset, limit):
+        users = await self.hass.auth.async_get_users()
+        self.check()
+        active = {u.id: u for u in users if u.is_active and not u.system_generated}
+        if self.user not in active:
+            raise Problem("no_access")
+        owner_names = {}
+        for uid, user in active.items():
+            raw = getattr(user, "name", None)
+            if isinstance(raw, str) and raw.strip():
+                display = _preview(raw.strip())
+                if display and display not in (uid, "[redacted]"):
+                    owner_names[uid] = display
+
         result = []
         for alias, name in self.aliases.items():
             profile = self.settings.accounts[name]
@@ -374,8 +392,8 @@ class _Call:
             features = {
                 OPERATIONS[op].feature for op in available(profile)
                 if not OPERATIONS[op].write
-                and self.user in profile.readers(OPERATIONS[op].feature)
                 and OPERATIONS[op].feature not in ("calendars", "contacts")
+                and self.settings.can_read(name, self.user, OPERATIONS[op].feature)
                 and accounts.operation_available(entry, op, recovery=True)
             }
             features.update(
@@ -383,7 +401,7 @@ class _Call:
                 for op in _calendar_operations(entry, profile, self.user, recovery=True)
             )
             runtime = entry.runtime_data
-            if profile.local_tasks and self.user in profile.readers("tasks") and (
+            if profile.local_tasks and self.settings.can_read(name, self.user, "tasks") and (
                 not runtime._invalid and runtime.status in (
                     "unchecked", "ready", "partial", "unavailable", "invalid_response",
                 )
@@ -391,7 +409,12 @@ class _Call:
                 features.add("tasks")
             if not features:
                 continue
-            result.append({"account": alias, "provider": profile.provider, "features": sorted(features)})
+            item = {"account": alias, "provider": profile.provider, "features": sorted(features)}
+            if profile.hint and (hint := _preview(profile.hint)):
+                item["hint"] = hint
+            if owner_name := owner_names.get(profile.owner_id):
+                item["owner"] = owner_name
+            result.append(item)
             if len(result) > offset + limit:
                 break
         return _page(result[offset:offset + limit], offset, len(result) > offset + limit)
@@ -570,10 +593,11 @@ class _Call:
 
     async def inbox(self):
         self.require("mail")
+        # Redact the full subject before the mail adapter clips its default preview.
         rows = await self.checked(
             mail.async_search(
                 self.hass, self.account, self.user,
-                **_pick(self.args, "sender topic since before unread limit"),
+                subject_preview=_preview, **_pick(self.args, "sender topic since before unread limit"),
             ), "mail_read",
         )
         # The inbox adapter samples candidates. Even zero hits is not exhaustive.
@@ -581,7 +605,7 @@ class _Call:
         if self.args.get("details"):
             result["items"] = [
                 {"message": self.remember("mail", row.ref), "received": row.received.isoformat(),
-                 "unread": row.unread, "untrusted_subject": _preview(row.subject)}
+                 "unread": row.unread, "untrusted_subject": row.subject}
                 for row in rows
             ]
         return result
@@ -591,7 +615,7 @@ class _Call:
         offset = self.args.get("offset", 0)
         limit = self.args.get("limit", 3 if kind == "calendars" else 5)
         if kind == "profiles":
-            return self.profiles(offset, limit)
+            return await self.profiles(offset, limit)
         if kind == "calendars":
             return await self.calendars(offset, limit)
         if kind == "contact":

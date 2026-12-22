@@ -30,7 +30,11 @@ ENGLISH = {
     "invalid_arguments": "Check the selected operation and its required fields.",
     "select_again": "Select the exact item again from a fresh search.",
     "invitation_conflict": "The invitation conflicts with your schedule.",
-    "assist_prompt": "Answer Secretary requests in English.",
+    "assist_prompt": (
+        "Answer Secretary requests in English. When multiple Secretary profiles are accessible "
+        "and the user did not specify one, ask whose profile or which account to use before "
+        "reading or preparing changes."
+    ),
     "invalid_app_password": "Contacts rejected the app password. Reconnect Contacts.",
     "choose_calendar": "Choose one connected account and an allowed calendar.",
     "clarify_person": "Give one full name or confirm the exact email address.",
@@ -41,6 +45,7 @@ ENGLISH = {
     "meeting_conflict": "Time is busy. Choose another opening.",
     "yandex_organizer": "To create invitations, reconnect Yandex with Change calendar events and allow access to the default email address (login:email).",
     "meeting_create": "Create meeting and invite",
+    "meeting_create_solo": "Create calendar event",
     "meeting_cancel": "Cancel meeting",
     "meeting_reschedule": "Reschedule meeting",
     "meeting_accept": "Accept invitation",
@@ -194,7 +199,11 @@ RUSSIAN = {
     "invalid_arguments": "Проверьте выбранное действие и обязательные поля.",
     "select_again": "Повторите поиск и выберите нужный вариант заново.",
     "invitation_conflict": "Приглашение совпадает по времени с другим событием.",
-    "assist_prompt": "Отвечайте на запросы к Secretary по-русски.",
+    "assist_prompt": (
+        "Отвечайте на запросы к Secretary по-русски. Если доступно несколько профилей Secretary "
+        "и пользователь не уточнил нужный, спросите, чей профиль или какой аккаунт использовать, "
+        "прежде чем читать данные или готовить изменения."
+    ),
     "invalid_app_password": "Контакты отклонили пароль приложения. Подключите Контакты заново.",
     "choose_calendar": "Выберите один подключённый аккаунт и доступный календарь.",
     "clarify_person": "Укажите одно полное имя или подтвердите точный адрес почты.",
@@ -205,6 +214,7 @@ RUSSIAN = {
     "meeting_conflict": "Время занято. Выберите другое окно.",
     "yandex_organizer": "Чтобы создавать приглашения, подключите Яндекс заново с правом «Изменение событий» и разрешите доступ к основному адресу почты (login:email).",
     "meeting_create": "Создать встречу и пригласить",
+    "meeting_create_solo": "Создать событие в календаре",
     "meeting_cancel": "Отменить встречу",
     "meeting_reschedule": "Перенести встречу",
     "meeting_accept": "Принять приглашение",
