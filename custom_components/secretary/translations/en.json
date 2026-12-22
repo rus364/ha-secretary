@@ -142,6 +142,10 @@
     },
     "error": {
       "select_operations": "Choose at least one operation or enable a local task list.",
+      "mail_requires_read": "To send mail, also select “Read mail”.",
+      "tasks_requires_read": "To change tasks, also select “Read tasks”.",
+      "calendar_requires_read": "To change events or check availability, also select “Read calendar events”.",
+      "contacts_requires_calendar": "To look up contacts or search the directory in Assist, select “List calendars” or “Read calendar events” and allow at least one calendar. If neither option appears, enable Calendars in the account settings first.",
       "add_credential": "Add a correctly named credential in another tab, then submit here.",
       "pending": "Authorization pending. Wait before checking again.",
       "temporary": "No refresh token was issued. Reconnect when this session expires.",
@@ -174,7 +178,8 @@
         "title": "Secretary language",
         "description": "Secretary currently says “{preview}”. Choose a language for messages, voice responses and menus. Forms keep your Home Assistant profile language.",
         "data": {
-          "language": "Secretary language"
+          "language": "Secretary language",
+          "back": "← Back without applying"
         },
         "data_description": {
           "language": "Follow Home Assistant uses the system language."
@@ -184,12 +189,16 @@
         "title": "Manage accounts",
         "description": "Select the account to change. Other accounts keep their settings.",
         "data": {
-          "account": "Account"
+          "account": "Account",
+          "back": "← Back"
+        },
+        "data_description": {
+          "account": "Leave blank to return to the main menu."
         }
       },
       "account_menu": {
         "title": "Account settings",
-        "description": "Managing {account}. Return to the main menu to save your changes.",
+        "description": "Managing {account}. Return to the main menu to save your changes.\n\n{note}",
         "menu_options": {
           "account": "Features and access",
           "discover": "Discover and select calendars",
@@ -204,7 +213,8 @@
         "data": {
           "owner_id": "Profile owner",
           "hint": "Profile hint",
-          "features": "Enabled features"
+          "features": "Enabled features",
+          "back": "← Back without applying"
         },
         "data_description": {
           "owner_id": "To review changes, the owner needs read access to the relevant feature and a paired private Telegram chat. Changing the owner clears this profile’s visible requests and decision history.",
@@ -282,7 +292,8 @@
         "title": "Discover and select calendars",
         "description": "Choose calendars for Secretary readers of {account}. Deselecting a calendar also removes its publication and clears it as a default.",
         "data": {
-          "calendars": "Allowed calendars"
+          "calendars": "Allowed calendars",
+          "back": "← Back without applying"
         },
         "data_description": {
           "calendars": "Leave empty to block all calendar access."
@@ -295,7 +306,8 @@
         "title": "Optional dashboard sharing (advanced)",
         "description": "Selected calendars from {account} expose events, including private titles, through Home Assistant entities independently of Secretary user grants. Other users, automations and history may see them. Clear all selections to stop publishing. Previous history may remain.",
         "data": {
-          "published": "Publish these calendars"
+          "published": "Publish these calendars",
+          "back": "← Back without applying"
         },
         "data_description": {
           "published": "Optional. Requires Read calendar events. Leave blank for Assist and Telegram only."
@@ -437,6 +449,7 @@
       "conflict": "Another client or webhook is using this bot. Stop it or create a dedicated bot for Secretary.",
       "bot_conflict": "Another client or webhook is using this bot. Stop it or create a dedicated bot for Secretary.",
       "unavailable": "Could not reach Telegram. Check connectivity and try again.",
+      "save_bot_first": "Choose Save & close to restart Telegram polling with the new token. Reopen Configure to pair by code, or enter the chat ID manually now.",
       "pairing_pending": "No matching private message yet. Check the code, tap Start in Telegram and submit again.",
       "invalid_chat_id": "Enter a positive chat ID using digits 0–9 only, without spaces or signs.",
       "duplicate_chat": "This chat belongs to another owner. Use a different private chat or disconnect that owner first.",

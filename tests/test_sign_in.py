@@ -152,6 +152,71 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(empty["errors"]["base"], "select_operations")
         self.assertNotIn("Work", self.service.options["accounts"])
 
+    async def test_permissions_keep_selections_until_prerequisite_is_added(self):
+        self.service.options = {}
+        for operation, error, prerequisite in (
+            ("contacts_read", "contacts_requires_calendar", "calendar_list"),
+            ("directory_read", "contacts_requires_calendar", "calendar_read"),
+            ("mail_send", "mail_requires_read", "mail_read"),
+            ("calendar_write", "calendar_requires_read", "calendar_read"),
+            ("free_busy", "calendar_requires_read", "calendar_read"),
+            ("tasks_write", "tasks_requires_read", "tasks_read"),
+        ):
+            with self.subTest(operation=operation):
+                flow = self.flow()
+                await flow.async_step_user()
+                await flow.async_step_profile({"account": "Work", "provider": "google"})
+                values = {"operations": [operation], "local_tasks": True}
+                form = await flow.async_step_permissions(values)
+                self.assertEqual(form["step_id"], "permissions")
+                self.assertEqual(form["errors"], {"base": error})
+                self.assertEqual(self.suggested(form, "operations"), [operation])
+                self.assertTrue(self.suggested(form, "local_tasks"))
+                selected = [operation, prerequisite]
+                app = await flow.async_step_permissions({**values, "operations": selected})
+                self.assertEqual(app["step_id"], "google")
+                self.assertEqual(flow._selected, selected)
+                self.assertEqual(self.service.options, {})
+
+    async def test_existing_profile_requires_enabled_and_allowed_calendar_for_contacts_only(self):
+        profile = self.service.options["accounts"]["blue"]
+        profile.update(features=["mail", "contacts", "calendars"], calendars=["team"])
+        flow = self.flow()
+        await flow.async_step_user()
+        await flow.async_step_connect({"account": "blue"})
+        contacts = {"operations": ["contacts_read"]}
+        self.assertEqual((await flow.async_step_permissions(contacts))["step_id"], "google")
+        entry = self.account()
+        for action in ("reauth", "reconfigure"):
+            for enabled, allowed in ((True, True), (True, False), (False, True)):
+                with self.subTest(action=action, enabled=enabled, allowed=allowed):
+                    profile["features"] = ["mail", "contacts"] + (["calendars"] if enabled else [])
+                    profile["calendars"] = ["team"] if allowed else []
+                    flow = self.flow()
+                    with patch.object(flow, f"_get_{action}_entry", return_value=entry):
+                        await getattr(flow, f"async_step_{action}")(entry.data)
+                    result = await flow.async_step_permissions(contacts)
+                    if enabled and allowed:
+                        self.assertEqual(result["step_id"], "google")
+                        self.assertEqual(flow._selected, ["contacts_read"])
+                    else:
+                        self.assertEqual(result["step_id"], "permissions")
+                        self.assertEqual(result["errors"], {"base": "contacts_requires_calendar"})
+                        self.assertEqual(self.suggested(result, "operations"), ["contacts_read"])
+
+    async def test_unsupported_operations_still_abort(self):
+        flow = self.flow()
+        await flow.async_step_user()
+        await flow.async_step_connect({"account": "blue"})
+        result = await flow.async_step_permissions({"operations": ["calendar_read"]})
+        self.assertEqual(result["reason"], "unsupported")
+        self.service.options = {}
+        flow = self.flow()
+        await flow.async_step_user()
+        await flow.async_step_profile({"account": "Work", "provider": "yandex"})
+        result = await flow.async_step_permissions({"operations": ["tasks_write"]})
+        self.assertEqual(result["reason"], "unsupported")
+
     async def test_provider_prefix_warning_and_generic_missing_app(self):
         self.service.options = {}
         self.credential.name = "unlabelled"
@@ -478,8 +543,10 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
     async def test_new_yandex_device_and_optional_contacts_password(self):
         app, device, info = self.yandex()
         self.service.options = {}
-        token = {**self.token, "scope": "login:info login:email"}
+        scopes = "calendar:calendars.read login:email login:info"
+        token = {**self.token, "scope": scopes}
         app._request = AsyncMock(side_effect=[device, token, info])
+        self.discover.return_value = [SimpleNamespace(id="team", name="Team", relation="reader")]
         flow = self.flow()
         flow.async_set_unique_id = AsyncMock()
         flow._abort_if_unique_id_configured = Mock()
@@ -487,9 +554,9 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         await flow.async_step_profile({
             "account": "Family", "provider": "yandex", "owner_id": self.user.id,
         })
-        form = await flow.async_step_permissions({"operations": ["contacts_read"]})
+        form = await flow.async_step_permissions({"operations": ["calendar_list", "contacts_read"]})
         self.assertEqual(form["step_id"], "yandex")
-        self.assertEqual(form["description_placeholders"]["scopes"], "login:email login:info")
+        self.assertEqual(form["description_placeholders"]["scopes"], scopes)
         await flow.async_step_yandex({"application": "test"})
         flow._challenge.next_poll = 0
         self.assertEqual((await flow.async_step_device({}))["step_id"], "contacts")
@@ -502,15 +569,23 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         ):
             review = await flow.async_step_contacts({"app_password": "a" * 16, "generated": True})
             verify.assert_awaited_once()
-        self.assertEqual(review["description_placeholders"]["granted"], "CardDAV")
-        access = await flow.async_step_confirm({})
-        self.assertEqual(set(access["data_schema"].schema), {"read_contacts"})
+        self.assertEqual(
+            review["description_placeholders"]["granted"], "calendar:calendars.read, CardDAV"
+        )
+        calendars = await flow.async_step_confirm({})
+        self.assertEqual(calendars["step_id"], "wizard_calendars")
+        self.discover.assert_awaited_once_with(self.hass, "yandex", self.token["access_token"])
+        access = await flow.async_step_wizard_calendars({"calendars": ["team"]})
+        self.assertEqual(set(access["data_schema"].schema), {
+            "read_calendars", "propose_calendars", "read_contacts",
+        })
         self.assertEqual(self.suggested(access, "read_contacts"), [self.user.id])
         saved = await flow.async_step_wizard_access({"read_contacts": [self.user.id]})
         self.assertIn("contacts_password", saved["data"])
         self.assertNotIn("contacts_password", str(self.service.options))
-        self.assertEqual(self.service.runtime_data.accounts["Family"].features, ("contacts",))
-        self.discover.assert_not_awaited()
+        profile = self.service.runtime_data.accounts["Family"]
+        self.assertEqual(profile.features, ("calendars", "contacts"))
+        self.assertEqual(profile.calendars, ("team",))
 
     async def test_local_tasks_only_require_yandex_identity(self):
         app, device, info = self.yandex()
@@ -582,7 +657,10 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
     async def test_device_omission_grants_only_requested_oauth_scopes(self):
         _, device, info = self.yandex()
         profile = self.service.options["accounts"]["blue"]
-        profile.update(features=["mail", "contacts"], feature_propose={"mail": [self.user.id]})
+        profile.update(
+            features=["mail", "contacts", "calendars"], calendars=["team"],
+            feature_propose={"mail": [self.user.id]},
+        )
         del self.token["scope"]
         session = Mock()
         replies = []

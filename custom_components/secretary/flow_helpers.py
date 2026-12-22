@@ -25,12 +25,39 @@ def provider_operations(provider: str) -> tuple[str, ...]:
     return tuple(key for key, op in OPERATIONS.items() if getattr(op, provider))
 
 
-def derive_features(
-    provider: str, operations: Iterable[str], *, local_tasks: bool = False
-) -> list[str]:
+def _supported_operations(provider: str, operations: Iterable[str]) -> set[str]:
     selected = set(operations)
     if not selected.issubset(provider_operations(provider)):
         raise Problem("unsupported")
+    return selected
+
+
+def validate_operations(
+    provider: str, operations: Iterable[str], *,
+    local_tasks: bool = False, has_calendars: bool = False,
+) -> None:
+    """Check prerequisites without expanding the user's requested permissions."""
+    selected = _supported_operations(provider, operations)
+    if not selected and not local_tasks:
+        raise Problem("select_operations")
+    if "mail_send" in selected and "mail_read" not in selected:
+        raise Problem("mail_requires_read")
+    if "tasks_write" in selected and "tasks_read" not in selected:
+        raise Problem("tasks_requires_read")
+    if {"calendar_write", "free_busy"} & selected and "calendar_read" not in selected:
+        raise Problem("calendar_requires_read")
+    if (
+        {"contacts_read", "directory_read"} & selected
+        and not has_calendars
+        and not ({"calendar_list", "calendar_read"} & selected)
+    ):
+        raise Problem("contacts_requires_calendar")
+
+
+def derive_features(
+    provider: str, operations: Iterable[str], *, local_tasks: bool = False
+) -> list[str]:
+    selected = _supported_operations(provider, operations)
     enabled = {OPERATIONS[key].feature for key in selected}
     if local_tasks:
         enabled.add("tasks")
@@ -109,6 +136,15 @@ def apply_telegram_bot(
     return updated
 
 
+def telegram_token_pending_save(initial: Mapping[str, Any], draft: Mapping[str, Any]) -> bool:
+    saved = TelegramBotConfig.from_options(initial.get("telegram_bot"))
+    current = TelegramBotConfig.from_options(draft.get("telegram_bot"))
+    return (
+        saved is not None and current is not None
+        and saved.bot_id == current.bot_id and saved.token != current.token
+    )
+
+
 def apply_telegram_owner(
     draft: Mapping[str, Any], owner_id: str, chat_id: int, label: str = ""
 ) -> dict[str, Any]:
@@ -147,7 +183,8 @@ def display_text(value: str) -> str:
 
 
 def format_telegram_summary(
-    settings: Settings, users: Mapping[str, str], ha_language: str
+    settings: Settings, users: Mapping[str, str], ha_language: str, *,
+    token_pending_save: bool = False,
 ) -> str:
     def label(key):
         return settings.message(key, ha_language)
@@ -162,7 +199,9 @@ def format_telegram_summary(
         for uid, chat in channels.items():
             recipient = f"{display_text(chat.label)} · " if chat.label else ""
             lines.append(f"- {display_text(users.get(uid, uid))} — {recipient}{chat.chat_id}")
-    if not channels or any(
+    if token_pending_save:
+        lines.append(label("setup_save_bot"))
+    elif not channels or any(
         account.owner_id and account.owner_id not in channels
         for account in settings.accounts.values()
     ):

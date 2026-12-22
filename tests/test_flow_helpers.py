@@ -16,7 +16,9 @@ from custom_components.secretary.flow_helpers import (
     parse_chat_id,
     provider_operations,
     remove_telegram_owner,
+    telegram_token_pending_save,
     validate_nickname,
+    validate_operations,
 )
 from custom_components.secretary.planner import Problem
 from custom_components.secretary.providers import OPERATIONS
@@ -56,6 +58,48 @@ class WizardTests(unittest.TestCase):
                              ("yandex", "directory_read"), ("google", "unknown")):
             with self.assertRaisesRegex(Problem, "unsupported"):
                 derive_features(provider, [op])
+
+    def test_operation_prerequisites_are_explicit_and_ordered(self):
+        selected = ["contacts_read", "free_busy", "calendar_write", "tasks_write", "mail_send"]
+        for error, prerequisite in (
+            ("mail_requires_read", "mail_read"),
+            ("tasks_requires_read", "tasks_read"),
+            ("calendar_requires_read", "calendar_read"),
+        ):
+            with self.subTest(error=error), self.assertRaisesRegex(Problem, error):
+                validate_operations("google", selected, local_tasks=True)
+            self.assertNotIn(prerequisite, selected)
+            selected.append(prerequisite)
+        validate_operations("google", iter(selected))
+        for operation in ("calendar_write", "free_busy"):
+            with self.subTest(operation=operation), self.assertRaisesRegex(
+                Problem, "calendar_requires_read"
+            ):
+                validate_operations("yandex", ["calendar_list", operation], has_calendars=True)
+
+    def test_contacts_need_calendar_operations_or_an_allowed_calendar(self):
+        for provider, operation in (
+            ("google", "contacts_read"), ("google", "directory_read"), ("yandex", "contacts_read"),
+        ):
+            with self.subTest(provider=provider, operation=operation):
+                with self.assertRaisesRegex(Problem, "contacts_requires_calendar"):
+                    validate_operations(provider, [operation], has_calendars=False)
+                validate_operations(provider, [operation], has_calendars=True)
+                for prerequisite in ("calendar_list", "calendar_read"):
+                    validate_operations(provider, [operation, prerequisite])
+
+    def test_operations_must_be_supported_even_with_local_tasks(self):
+        with self.assertRaisesRegex(Problem, "select_operations"):
+            validate_operations("google", [])
+        validate_operations("yandex", [], local_tasks=True)
+        for provider, selected in (
+            ("other", []), ("google", ["unknown"]), ("yandex", ["tasks_write"]),
+            ("yandex", ["directory_read", "mail_send"]),
+        ):
+            with self.subTest(provider=provider, selected=selected), self.assertRaisesRegex(
+                Problem, "unsupported"
+            ):
+                validate_operations(provider, selected, local_tasks=True)
 
     def test_suggest_only_the_owner_and_supported_actions(self):
         read, propose = default_owner_grants(iter(FEATURES), self.owner)
@@ -159,6 +203,25 @@ class TelegramDraftTests(unittest.TestCase):
             self.assertNotIn("telegram_channels", apply_telegram_bot(bad, replacement))
         self.assertEqual(apply_telegram_bot(self.paired, None), {"language": "follow"})
         self.assertEqual(self.paired, snapshot)
+
+    def test_only_a_new_token_for_the_saved_bot_requires_saving_before_pairing(self):
+        renamed = TelegramBotConfig(self.bot.token, self.bot.bot_id, "renamed_bot")
+        replaced = TelegramBotConfig(uuid4().hex, self.bot.bot_id, self.bot.username)
+        other = TelegramBotConfig(uuid4().hex, uuid4().int, "other_bot")
+        self.assertFalse(telegram_token_pending_save({}, self.draft))
+        for bot in (self.bot, renamed, other, None):
+            draft = apply_telegram_bot(self.paired, bot)
+            self.assertFalse(telegram_token_pending_save(self.paired, draft))
+        updated = apply_telegram_bot(self.paired, replaced)
+        self.assertTrue(telegram_token_pending_save(self.paired, updated))
+        settings = Settings.from_options(updated)
+        for language in ("en", "ru"):
+            reminder = settings.message("setup_save_bot", language)
+            self.assertNotIn(reminder, format_telegram_summary(settings, {}, language))
+            summary = format_telegram_summary(settings, {}, language, token_pending_save=True)
+            self.assertIn(reminder, summary)
+            self.assertIn("@" + self.bot.username, summary)
+            self.assertNotIn(replaced.token, summary)
 
     def test_owner_is_unique_and_unchanged_chat_keeps_nonce(self):
         self.assertNotIn("telegram_channels", self.draft)

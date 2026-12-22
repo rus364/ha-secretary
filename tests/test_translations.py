@@ -41,6 +41,24 @@ class TranslationTest(unittest.TestCase):
             for provider in PROVIDERS:
                 self.assertIn(provider + ":", config["error"]["missing_prefix_" + provider])
                 self.assertIn("{scopes}", config["step"][provider]["description"])
+            operations = forms["selector"]["operation"]["options"]
+            for error, required in (
+                ("mail_requires_read", "mail_read"),
+                ("tasks_requires_read", "tasks_read"),
+                ("calendar_requires_read", "calendar_read"),
+                ("contacts_requires_calendar", "calendar_list"),
+                ("contacts_requires_calendar", "calendar_read"),
+            ):
+                self.assertIn(operations[required], config["error"][error])
+            save = steps["init"]["menu_options"]["save_and_close"]
+            self.assertIn(save, forms["options"]["error"]["save_bot_first"])
+            self.assertEqual(
+                placeholders(steps["account_menu"]["description"]), ["account", "note"]
+            )
+            for step in (
+                "account", "select_calendars", "publish_calendars", "language", "manage_account",
+            ):
+                self.assertIn("←", steps[step]["data"]["back"])
             for step in ("status", "telegram_remove_owner", "telegram_remove_bot"):
                 notice = steps[step]["description"]
                 self.assertIn("telegram-approvals.md#recovery-and-retention", notice)
@@ -76,7 +94,7 @@ class TranslationTest(unittest.TestCase):
             *(f"propose_{op.feature}" for op in OPERATIONS.values() if op.write),
         }
         self.assertEqual(set(en["config"]["step"]["wizard_access"]["data"]), grants)
-        self.assertEqual(set(account["data"]), {"features", "owner_id", "hint"})
+        self.assertEqual(set(account["data"]), {"features", "owner_id", "hint", "back"})
         for feature in FEATURES:
             section = account["sections"][f"access_{feature}"]
             self.assertEqual(
@@ -101,6 +119,9 @@ class TranslationTest(unittest.TestCase):
 
     def test_follow_system_or_override_for_every_output(self):
         self.assertEqual(ENGLISH.keys(), RUSSIAN.keys())
+        for key in ("setup_save_calendars", "setup_save_bot"):
+            self.assertIn("Save & close", ENGLISH[key])
+            self.assertIn("Сохранить и закрыть", RUSSIAN[key])
         follow = Settings.from_options({})
         russian = Settings.from_options({"language": "ru"})
         english = Settings.from_options({"language": "en"})

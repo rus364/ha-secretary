@@ -28,6 +28,7 @@ from .flow_helpers import (
     format_telegram_summary,
     parse_chat_id,
     remove_telegram_owner,
+    telegram_token_pending_save,
 )
 from .forms import (
     active_users,
@@ -152,12 +153,14 @@ class SecretaryOptionsFlow(OptionsFlow):
         if abort := self._abort_if_changed():
             return abort
         if user_input is not None:
+            if user_input.get("back"):
+                return await self.async_step_init()
             self._draft["language"] = user_input["language"]
             return await self.async_step_init()
         settings = self._draft_settings
         return self.async_show_form(
             step_id="language",
-            data_schema=_language_schema(settings.language),
+            data_schema=_language_schema(settings.language).extend(_back_field()),
             description_placeholders={
                 "preview": settings.message("welcome", self.hass.config.language)
             },
@@ -167,31 +170,42 @@ class SecretaryOptionsFlow(OptionsFlow):
         if abort := self._abort_if_changed():
             return abort
         accounts = self._draft_settings.accounts
-        if len(accounts) == 1:
-            self._account = next(iter(accounts))
-        elif user_input is not None:
+        if user_input is not None:
+            if user_input.get("back") or not user_input.get("account"):
+                return await self.async_step_init()
             self._account = user_input["account"]
+        elif len(accounts) == 1:
+            self._account = next(iter(accounts))
         else:
             labels = {name: name for name in accounts}
             return self.async_show_form(
                 step_id="manage_account",
-                data_schema=vol.Schema({vol.Required("account"): choices(labels)}),
+                data_schema=vol.Schema({
+                    vol.Optional("account"): choices(labels),
+                    **_back_field(),
+                }),
             )
         return await self.async_step_account_menu()
 
     async def async_step_account_menu(self, user_input=None):
         if abort := self._abort_if_changed():
             return abort
-        account = self._draft_settings.accounts[self._account]
+        settings = self._draft_settings
+        account = settings.accounts[self._account]
         items = ["account"]
+        note = ""
         if "calendars" in account.features and self._account in self._connected():
-            items.append("discover")
+            saved = Settings.from_options(self._initial_options).accounts.get(self._account)
+            if saved is not None and "calendars" in saved.features:
+                items.append("discover")
+            else:
+                note = settings.message("setup_save_calendars", self.hass.config.language)
             if account.calendars:
                 items.append("publish")
         items.extend(["remove_account", "back"])
         return self.async_show_menu(
             step_id="account_menu", menu_options=items,
-            description_placeholders={"account": display_text(self._account)},
+            description_placeholders={"account": display_text(self._account), "note": note},
         )
 
     async def async_step_account(self, user_input=None):
@@ -208,6 +222,8 @@ class SecretaryOptionsFlow(OptionsFlow):
         }
         errors = {}
         if user_input is not None:
+            if user_input.get("back"):
+                return await self.async_step_account_menu()
             # A collapsed, omitted section must not reset targets or dashboard sharing.
             advanced = user_input.get("advanced", advanced)
             form = {**user_input, **advanced, **selected_grants(user_input, FEATURES)}
@@ -246,6 +262,7 @@ class SecretaryOptionsFlow(OptionsFlow):
             vol.Optional("advanced"): section(
                 self.add_suggested_values_to_schema(extras, advanced), {"collapsed": True}
             ),
+            **_back_field(),
         })
         values = {
             "owner_id": account.owner_id if account.owner_id in users else None,
@@ -309,6 +326,8 @@ class SecretaryOptionsFlow(OptionsFlow):
             return abort
         profile = self._draft_settings.accounts[self._account]
         if user_input is not None:
+            if user_input.get("back"):
+                return await self.async_step_account_menu()
             ids = list(dict.fromkeys(user_input.get(field, [])))
             if any(cid not in self._labels for cid in ids):
                 return self.async_abort(reason="options_changed")
@@ -319,7 +338,10 @@ class SecretaryOptionsFlow(OptionsFlow):
                 if profile.default_calendar not in ids:
                     updated["default_calendar"] = None
             return await self.async_step_account_menu()
-        schema = vol.Schema({vol.Optional(field): choices(self._labels, multiple=True)})
+        schema = vol.Schema({
+            vol.Optional(field): choices(self._labels, multiple=True),
+            **_back_field(),
+        })
         return self.async_show_form(
             step_id=step,
             data_schema=self.add_suggested_values_to_schema(
@@ -359,7 +381,12 @@ class SecretaryOptionsFlow(OptionsFlow):
         return self.async_show_menu(
             step_id="telegram_menu", menu_options=items,
             description_placeholders={
-                "summary": format_telegram_summary(settings, users, self.hass.config.language)
+                "summary": format_telegram_summary(
+                    settings, users, self.hass.config.language,
+                    token_pending_save=telegram_token_pending_save(
+                        self._initial_options, self._draft
+                    ),
+                )
             },
         )
 
@@ -408,6 +435,8 @@ class SecretaryOptionsFlow(OptionsFlow):
                 self._owner_id = user_input["owner_id"]
                 self._pair_code = None
                 if user_input["method"] == "pair":
+                    if telegram_token_pending_save(self._initial_options, self._draft):
+                        return self._owner_picker(users, {"base": "save_bot_first"})
                     return await self.async_step_telegram_pair()
                 return await self.async_step_telegram_manual()
         return self._owner_picker(users, errors)

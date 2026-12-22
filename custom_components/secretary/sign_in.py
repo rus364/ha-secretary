@@ -21,6 +21,7 @@ from .flow_helpers import (
     display_text,
     provider_operations,
     validate_nickname,
+    validate_operations,
 )
 from .forms import (
     active_users,
@@ -231,6 +232,7 @@ class SignIn:
     async def async_step_permissions(self, user_input=None):
         if not self._current():
             return self.async_abort(reason="options_changed")
+        has_calendars = False
         if self._creating:
             options = provider_operations(self._provider)
             self._local_tasks = bool(user_input and user_input.get("local_tasks"))
@@ -239,22 +241,35 @@ class SignIn:
             self._provider = profile.provider
             self._features = list(profile.features)
             self._local_tasks = profile.local_tasks
+            has_calendars = "calendars" in profile.features and bool(profile.calendars)
             options = available(profile)
             if not options and not self._local_tasks:
                 return self.async_abort(reason="no_profile")
-        if user_input is not None and (self._local_tasks or user_input.get("operations")):
-            self._selected = list(dict.fromkeys(user_input.get("operations", [])))
+        errors = {}
+        if user_input is not None:
+            selected = list(dict.fromkeys(user_input.get("operations", [])))
+            if not self._creating and not set(selected).issubset(options):
+                return self.async_abort(reason="unsupported")
             try:
+                validate_operations(
+                    self._provider, selected,
+                    local_tasks=self._local_tasks, has_calendars=has_calendars,
+                )
                 if self._creating:
                     self._features = derive_features(
-                        self._provider, self._selected, local_tasks=self._local_tasks
+                        self._provider, selected, local_tasks=self._local_tasks
                     )
-                elif not set(self._selected).issubset(options):
-                    raise Problem("unsupported")
-                self._scopes = scopes(self._provider, self._selected)
+                self._scopes = scopes(self._provider, selected)
             except Problem as err:
-                return self.async_abort(reason=str(err))
-            return await self._application()
+                if str(err) not in (
+                    "select_operations", "mail_requires_read", "tasks_requires_read",
+                    "calendar_requires_read", "contacts_requires_calendar",
+                ):
+                    return self.async_abort(reason=str(err))
+                errors["base"] = str(err)
+            else:
+                self._selected = selected
+                return await self._application()
         fields = {}
         if options:
             field = vol.Optional if self._creating or self._local_tasks else vol.Required
@@ -262,7 +277,9 @@ class SignIn:
         if self._creating:
             fields[vol.Optional("local_tasks")] = selector.BooleanSelector()
         schema = vol.Schema(fields)
-        if self._target and options:
+        if user_input is not None:
+            schema = self.add_suggested_values_to_schema(schema, user_input)
+        elif self._target and options:
             previous = self._previous.get("operations", [])
             schema = self.add_suggested_values_to_schema(
                 schema, {"operations": [op for op in options if op in previous]}
@@ -271,7 +288,7 @@ class SignIn:
             step_id="permissions",
             data_schema=schema,
             description_placeholders={"account": display_text(self._name)},
-            errors={"base": "select_operations"} if user_input is not None else {},
+            errors=errors,
         )
 
     async def async_step_google(self, user_input=None):
