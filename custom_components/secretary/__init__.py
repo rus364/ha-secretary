@@ -138,7 +138,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             return
         reloading = True
         try:
-            await hass.config_entries.async_reload(updated.entry_id)
+            from .telegram import async_reload
+
+            await async_reload(hass, updated, options)
         finally:
             # A failed unload can leave this listener on the loaded entry.
             reloading = False

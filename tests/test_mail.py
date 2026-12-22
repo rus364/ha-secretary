@@ -426,7 +426,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         google.statuses["messages/a4"] = 404
         self.assertEqual(await self.search(limit=2), [])
         self.assertEqual(await self.search(limit=3), [hit])
-        await self.t.emit(self.t.event("telegram_command", command="/secretary"))
+        await self.t.emit(self.t.message("/secretary"))
         for section, title in (("mail", hit.subject), ("drafts", "Private draft")):
             await self.t.emit(self.t.callback(PREFIX + section))
             self.assertIn(title, self.t.text)
@@ -451,7 +451,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         await self.grant_read()
         hit, = await self.search()
         google = self.google
-        await self.t.emit(self.t.event("telegram_command", command="/secretary"))
+        await self.t.emit(self.t.message("/secretary"))
         for bad in (
             received(Subject="x" * MAX_HEADERS), received(Subject="x" * 65536),
             received(Subject="bad\nBcc: injected"), received(Subject=None),
@@ -481,7 +481,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         hit, = await self.search()
         google = self.google
         first = {**received(Subject="First"), "id": "a3"}
-        await self.t.emit(self.t.event("telegram_command", command="/secretary"))
+        await self.t.emit(self.t.message("/secretary"))
         for bad in malformed_header_containers(received()):
             with self.subTest(payload=bad.get("payload", "missing")):
                 neighbor = {**bad, "id": "a4"}
@@ -631,7 +631,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         box.extra = {"43": box.row("43", r"\Deleted"), "44": ("OK", [None])}
         self.assertEqual(await self.search("red", limit=2), [])
         self.assertEqual(await self.search("red", limit=3), [hit])
-        await self.t.emit(self.t.event("telegram_command", command="/secretary"))
+        await self.t.emit(self.t.message("/secretary"))
         await self.t.emit(self.t.callback(PREFIX + "mail"))
         await self.t.tap("Next")
         self.assertEqual(self.t.text.count(hit.subject), 1)
@@ -663,7 +663,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         box.extra["44"] = box.row("44", headers=b"From: \xff\r\n\r\n")
         self.assertEqual(await self.search("red", limit=3), [hit])
         box.extra["42"] = box.row("42")
-        await self.t.emit(self.t.event("telegram_command", command="/secretary"))
+        await self.t.emit(self.t.message("/secretary"))
         await self.t.emit(self.t.callback(PREFIX + "drafts"))
         await self.t.tap("Next")
         self.assertEqual(box.selection, (b'"Drafts"', True))
@@ -716,7 +716,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
     async def test_telegram_browse_both_views_and_language_override(self):
         self.google.continuation = {"nextPageToken": "more"}
         await self.t.reload(language="ru")
-        await self.t.emit(self.t.event("telegram_command", command="/secretary"))
+        await self.t.emit(self.t.message("/secretary"))
         await self.t.emit(self.t.callback(PREFIX + "mail"))
         self.assertIn("Не прочитано", self.t.text)
         self.assertIn("January report", self.t.text)
@@ -864,7 +864,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
 
     async def load_old_mail(self, *pending, unresolved=None):
         await self.t.store.async_save({
-            "binding": {"blue": {**self.t.binding, "bot_id": int(self.t.bot.unique_id)}},
+            "binding": {"blue": self.t.binding},
             "pending": pending,
             "history": [], "unresolved": unresolved or {},
         })
@@ -893,7 +893,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         await t.open_request(row["id"])
         await t.tap("Изменить текст")
         code = re.search(r"<code>(sec-[^<]+)</code>", t.text)[1]
-        await t.emit(t.event("telegram_text", text=code + " " + proposal.content))
+        await t.emit(t.message(code + " " + proposal.content))
         self.assertEqual(len(t.text.encode("utf-16-le")) // 2, 4096)
         self.assertIn(proposal.content, t.text)
         self.assertIn("Подтвердить", t.buttons())
@@ -1087,7 +1087,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         t.check.assert_awaited_once_with(sent["id"], Proposal.load(sent["proposal"]))
         before = t.mid
         await t.emit(stale)
-        await t.emit(t.event("telegram_text", text=code + " replacement"))
+        await t.emit(t.message(code + " replacement"))
         self.assertEqual(t.mid, before)
         self.assertEqual(
             t.store.data["pending"],
@@ -1129,7 +1129,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         t.check.assert_awaited_once_with(sent["id"], Proposal.load(sent["proposal"]))
         before = t.mid
         await t.emit(stale)
-        await t.emit(t.event("telegram_text", text=code + " replacement"))
+        await t.emit(t.message(code + " replacement"))
         self.assertEqual(before, t.mid)
         t.refresh.assert_not_awaited()
         t.execute.assert_not_awaited()
@@ -1257,7 +1257,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
                 await t.tap("Edit content")
                 code = re.search(r"<code>(sec-[^<]+)</code>", t.text)[1]
                 self.google.calls.clear()
-                await t.emit(t.event("telegram_text", text=code + " " + content))
+                await t.emit(t.message(code + " " + content))
                 self.assertFalse(self.google.calls)
                 self.assertIn("Unavailable", t.text)
             await t.open_request(other)
@@ -1291,7 +1291,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         other = await self.prepare(body="Line 1\nLine 2 ")
         await t.tap("Edit content")
         code = re.search(r"<code>(sec-[^<]+)</code>", t.text)[1]
-        await t.emit(t.event("telegram_text", text=code + " Line 1\nLine 2"))
+        await t.emit(t.message(code + " Line 1\nLine 2"))
         self.assertIn("Unavailable", t.text)
         await t.open_request(other)
         await t.tap("Reject")
@@ -1395,7 +1395,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         await t.open_request(other)
         await t.tap("Edit content")
         code = re.search(r"<code>(sec-[^<]+)</code>", t.text)[1]
-        await t.emit(t.event("telegram_text", text=code + " First\r\nSecond"))
+        await t.emit(t.message(code + " First\r\nSecond"))
         self.assertIn(r"First\r\nSecond", t.text)
         t.execute.side_effect = t.write
         await t.tap("Approve")
@@ -1482,7 +1482,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(tasks, "register_builtin", side_effect=ValueError("broken adapter")):
             with self.assertRaisesRegex(ValueError, "broken adapter"):
                 await t.reload(accounts={"blue": profile})
-        self.assertIsNone(mail.get_reviews(self.hass))
+        self.assertIsNone(mail.get_reviews(self.hass, account="blue"))
         self.assertIsNone(self.primary.runtime_data.unregister_mail)
         self.assertIsNone(self.primary.runtime_data.tasks)
         await t.stop()
@@ -1707,7 +1707,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         other = await self.prepare(to=[BILLING.lower()], body="Separate message")
         await t.tap("Edit content")
         code = re.search(r"<code>(sec-[^<]+)</code>", t.text)[1]
-        await t.emit(t.event("telegram_text", text=code + " Line 1\nLine 2"))
+        await t.emit(t.message(code + " Line 1\nLine 2"))
         self.assertIn("Unavailable", t.text)
         saved = t.store.data["pending"][1]["proposal"]
         self.assertEqual(saved["content"], "Separate message")
@@ -1747,18 +1747,18 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
                 await t.tap("Edit content")
                 code = re.search(r"<code>(sec-[^<]+)</code>", t.text)[1]
                 self.google.calls.clear()
-                await t.emit(t.event("telegram_text", text=code + " " + invalid))
+                await t.emit(t.message(code + " " + invalid))
                 self.assertFalse(self.google.calls)
                 self.assertEqual(t.store.data, original)
                 self.assertNotIn("Approve", t.buttons())
-                await t.emit(t.event("telegram_text", text=code + " retry"))
+                await t.emit(t.message(code + " retry"))
                 self.assertEqual(t.store.data, original)
 
         await t.open_request(key)
         stale = t.callback(t.buttons()["Approve"])
         await t.tap("Edit content")
         code = re.search(r"<code>(sec-[^<]+)</code>", t.text)[1]
-        await t.emit(t.event("telegram_text", text=code + " First\r\nSecond "))
+        await t.emit(t.message(code + " First\r\nSecond "))
         self.assertIn(r'"First\nSecond "', t.text)
         self.assertIn("Approve", t.buttons())
         expected = original["pending"][1]["proposal"]
@@ -1779,7 +1779,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         before = Proposal.load(t.store.data["pending"][0]["proposal"])
         await t.tap("Edit content")
         code = re.search(r"<code>(sec-[^<]+)</code>", t.text)[1]
-        await t.emit(t.event("telegram_text", text=code + " First\r\nSecond"))
+        await t.emit(t.message(code + " First\r\nSecond"))
         self.assertIn(r'"First\nSecond"', t.text)
         self.assertEqual(
             Proposal.load(t.store.data["pending"][0]["proposal"]),
@@ -1805,7 +1805,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         await t.tap("Edit content")
         code = re.search(r"<code>(sec-[^<]+)</code>", t.text)[1]
         content = "Revised <b>body</b>\n\nSecond line\n"
-        await t.emit(t.event("telegram_text", text=code + " " + content))
+        await t.emit(t.message(code + " " + content))
         self.assertIn("&lt;b&gt;body&lt;/b&gt;", t.text)
         await self.restart()
         await t.emit(old)

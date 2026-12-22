@@ -28,9 +28,9 @@ from custom_components.secretary.settings import account_options
 from custom_components.secretary.telegram_ui import PREFIX, VIEW
 
 if __package__:
-    from .test_telegram import MemoryStore, bot_entry, private_chat, telegram_options, user
+    from .test_telegram import MemoryStore, callback, message, mock_channels, private_chat, telegram_options, user
 else:
-    from test_telegram import MemoryStore, bot_entry, private_chat, telegram_options, user
+    from test_telegram import MemoryStore, callback, message, mock_channels, private_chat, telegram_options, user
 
 ROOT = "https://tasks.googleapis.com/tasks/v1"
 LISTS = ROOT + "/users/@me/lists"
@@ -116,6 +116,19 @@ def entry(**fields):
     )
 
 
+def mock_provider_chat(test):
+    """Collect every review screen, simulating edits that require a fresh delivery."""
+    mock_channels(test, test.book)
+
+    async def send(hass, token, chat_id, text, rows):
+        test.sent.append({"chat_id": chat_id, "message": text, "inline_keyboard": rows})
+        return len(test.sent)
+
+    test.enterContext(patch.object(telegram.api, "async_send_message", side_effect=send))
+    test.enterContext(patch.object(telegram.api, "async_edit_message_text", return_value=None))
+    test.enterContext(patch.object(telegram.api, "async_answer_callback_query", return_value=True))
+
+
 class TaskTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.owner, self.writer = user(), user()
@@ -128,13 +141,11 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
         ))
         self.enterContext(patch.object(meetings, "receipt_store", return_value=MemoryStore()))
         self.book = MemoryStore()
-        self.enterContext(patch.object(telegram, "_store", return_value=self.book))
-        self.enterContext(patch.object(telegram, "_schedule_expiry", return_value=lambda: None))
+        mock_provider_chat(self)
         self.chat = private_chat()
-        self.bot = bot_entry(self.chat)
         self.service = entry(
             unique_id=DOMAIN, data={},
-            options={"accounts": {}, **telegram_options(self.bot, self.owner.id, self.chat)},
+            options={"accounts": {}, **telegram_options(self.owner.id, self.chat)},
         )
         self.entries = {self.service.entry_id: self.service}
         self.providers = {}
@@ -161,17 +172,12 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
                 async_get_users=AsyncMock(side_effect=lambda: list(self.users.values())),
             ),
             config_entries=NS(
-                async_entries=lambda domain: (
-                    [self.bot] if domain == "telegram_bot" else list(self.entries.values())
-                ),
-                async_get_entry=lambda key: self.bot if key == self.bot.entry_id
-                else self.entries.get(key),
+                async_entries=lambda domain: list(self.entries.values()),
+                async_get_entry=self.entries.get,
                 async_update_entry=lambda e, **kw: vars(e).update(kw),
                 async_forward_entry_setups=AsyncMock(),
                 async_unload_platforms=AsyncMock(return_value=True),
             ),
-            bus=NS(async_listen=lambda *args: lambda: None),
-            services=NS(async_call=self.send),
         )
         await self.start(self.service)
         for e in self.providers.values():
@@ -223,24 +229,12 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
             await self.start(provider)
         await self.start(self.service)
 
-    async def send(self, domain, name, data, **kwargs):
-        if name == "send_message":
-            self.sent.append(data)
-            return {"chats": [{"chat_id": data["chat_id"], "message_id": len(self.sent)}]}
-
     def tap(self, label):
         buttons = dict(row.split(":", 1) for row in self.sent[-1]["inline_keyboard"])
         return self.click(buttons[label], len(self.sent))
 
     async def click(self, value, mid=1):
-        chat = self.chat
-        await telegram.get_reviews(self.hass).receive(NS(
-            event_type="telegram_callback", context=NS(user_id=None, parent_id=None),
-            origin=NS(value="LOCAL"),
-            data={"bot": {"config_entry_id": self.bot.entry_id}, "data": value,
-                  "id": uuid4().hex, "chat_id": chat, "user_id": chat,
-                  "message": {"chat": {"type": "private", "id": chat}, "message_id": mid}},
-        ))
+        await self.hass.data[telegram._SERVICE].receive(callback(self.chat, value, mid))
 
     async def lists(self, name="one", source="google"):
         return await tasks.async_lists(self.hass, self.owner.id, name, source=source)
@@ -363,13 +357,9 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
         await self.click(VIEW + key)
         await self.tap("Edit content")
         code = self.sent[-1]["message"].split("<code>")[1].split("</code>")[0]
-        chat = self.chat
-        await telegram.get_reviews(self.hass).receive(NS(
-            event_type="telegram_text", context=NS(user_id=None, parent_id=None),
-            origin=NS(value="LOCAL"),
-            data={"bot": {"config_entry_id": self.bot.entry_id}, "chat_id": chat,
-                  "user_id": chat, "text": code + " Revised"},
-        ))
+        await self.hass.data[telegram._SERVICE].receive(
+            message(self.chat, code + " Revised")
+        )
         self.assertFalse(self.google.writes)
         for value in ("Revised", "2026-03-03", "2026-03-01"):
             self.assertIn(value, self.sent[-1]["message"])
@@ -869,11 +859,11 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
         adapter = self.providers["one"].runtime_data.tasks
         self.assertIs(adapter.options, self.service.options)
         self.assertIsNone(self.providers["one"].runtime_data.meetings)
-        reviews = telegram.get_reviews(self.hass)
+        reviews = telegram.get_reviews(self.hass, owner_id=self.owner.id)
         entries.async_unload_platforms.return_value = False
         self.assertFalse(await async_unload_entry(self.hass, self.service))
         entries.async_unload_platforms.assert_awaited_once_with(self.service, platforms)
-        self.assertIs(telegram.get_reviews(self.hass), reviews)
+        self.assertIs(telegram.get_reviews(self.hass, owner_id=self.owner.id), reviews)
         adapter.current()
 
         entries.async_unload_platforms.reset_mock()
@@ -895,7 +885,7 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
         entries = self.hass.config_entries
 
         async def disconnect(service, platforms):
-            self.assertIsNone(telegram.get_reviews(self.hass))
+            self.assertIsNone(telegram.get_reviews(self.hass, owner_id=self.owner.id))
             self.assertIsNone(self.providers["one"].runtime_data.tasks)
             set_binding(self.hass, service, "one")
 
@@ -923,7 +913,7 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
         entries.async_unload_platforms.assert_awaited_once_with(
             self.service, ["calendar", "todo"]
         )
-        self.assertIsNone(telegram.get_reviews(self.hass))
+        self.assertIsNone(telegram.get_reviews(self.hass, owner_id=self.owner.id))
         self.assertIsNone(self.providers["one"].runtime_data.tasks)
         entries.async_forward_entry_setups.side_effect = None
         await self.start(self.service)

@@ -1182,7 +1182,7 @@ class MailCalls(Calls):
             self.assertIn(private, self.t.text)
         await self.t.tap("Edit content")
         code = self.t.text.split("<code>")[1].split("</code>")[0]
-        await self.t.emit(self.t.event("telegram_text", text=code + " Owner revision"))
+        await self.t.emit(self.t.message(code + " Owner revision"))
         self.assertIn("Owner revision", self.t.text)
         await self.status(key, "pending")
         await self.t.tap("Reject")

@@ -17,7 +17,7 @@ from .meeting_api import zone
 from .planner import Problem, instant
 from .providers import OPERATIONS, available, digest
 from .settings import Settings
-from .telegram import get_reviews
+from .telegram import all_reviews, get_reviews
 
 _CHOICE_SECONDS = 900
 _MAX_CHOICES = 128
@@ -147,7 +147,6 @@ class _Call:
         self.settings = self.service.runtime_data
         self.aliases = _account_aliases(self.settings)
         self.preparing = tool == "prepare"
-        self.reviews = get_reviews(hass)
         self.args = args
         self.sources = []
         if "calendars" in args:
@@ -173,6 +172,7 @@ class _Call:
         if self.sources:
             self.primary = self.sources[0]
             self.account = self.primary.account
+            self.reviews = get_reviews(hass, account=self.account)
 
         action = args.get("action", "")
         kind = args.get("kind")
@@ -218,7 +218,7 @@ class _Call:
                 raise Problem("no_access")
         if self.preparing and (
             self.user not in self.primary.profile.proposers(self.feature)
-            or not self.reviews or get_reviews(self.hass) is not self.reviews
+            or not self.reviews or get_reviews(self.hass, account=self.account) is not self.reviews
             or not self.settings.telegram_for(self.settings.owner_for(self.account))
         ):
             raise Problem("no_access")
@@ -732,13 +732,16 @@ class _Call:
             return await self.availability(), None
         if tool == "prepare":
             return await self.prepare()
-        if not self.reviews:
-            raise Problem("no_access")
-        status, feature = await self.reviews.status(self.user, self.args["request"])
-        self.check()
-        if self.reviews is not get_reviews(self.hass):
-            raise Problem("no_access")
-        return {"status": status}, feature
+        # Status handles are opaque. Each owner book verifies the caller and grants.
+        for reviews in all_reviews(self.hass):
+            try:
+                status, feature = await reviews.status(self.user, self.args["request"])
+            except Problem:
+                continue
+            self.check()
+            if reviews in all_reviews(self.hass):
+                return {"status": status}, feature
+        raise Problem("no_access")
 
 
 def _response(settings, language, data, feature=None, *, error=False):

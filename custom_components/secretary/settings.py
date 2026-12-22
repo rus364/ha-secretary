@@ -271,6 +271,27 @@ class Settings:
         )
 
 
+def telegram_channel_options(
+    settings: Settings, owner_id: str, bot_id: int, chat_id: int, label: str = "",
+) -> dict[str, Any]:
+    """Build one confirmed channel row. A renamed recipient keeps the same queue."""
+    if not _identifier(owner_id) or not _positive(bot_id) or not _positive(chat_id):
+        raise Problem("invalid_arguments")
+    if any(
+        binding.chat_id == chat_id and owner != owner_id
+        for owner, binding in settings.telegram_channels.items()
+    ):
+        raise Problem("duplicate_chat")
+    current = settings.telegram_for(owner_id)
+    unchanged = (
+        current and current.chat_id == chat_id and settings.telegram_bot.bot_id == bot_id
+    )
+    return {
+        "owner_id": owner_id, "chat_id": chat_id, "label": label if _short_text(label) else "",
+        "nonce": current.nonce if unchanged else uuid4().hex,
+    }
+
+
 def account_options(
     previous: Mapping[str, Any], form: Mapping[str, Any], users: Mapping[str, str]
 ) -> dict[str, Any]:

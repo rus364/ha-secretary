@@ -242,7 +242,6 @@ class Provider:
 class MeetingsTest(unittest.IsolatedAsyncioTestCase):
     stop = harness.TaskTest.stop
     restart = harness.TaskTest.restart
-    send = harness.TaskTest.send
     tap = harness.TaskTest.tap
     click = harness.TaskTest.click
 
@@ -257,18 +256,16 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         self.sent = []
         self.book = harness.MemoryStore()
         self.receipts = {}
-        self.enterContext(patch.object(telegram, "_store", return_value=self.book))
-        self.enterContext(patch.object(telegram, "_schedule_expiry", return_value=lambda: None))
+        harness.mock_provider_chat(self)
         self.enterContext(patch.object(
             meetings, "receipt_store",
             side_effect=lambda hass, e: self.receipts.setdefault(e.entry_id, harness.MemoryStore()),
         ))
         self.chat = harness.private_chat()
-        self.bot = harness.bot_entry(self.chat)
         self.service = harness.entry(
             unique_id=DOMAIN, data={},
             options={
-                "accounts": {}, **harness.telegram_options(self.bot, self.owner.id, self.chat),
+                "accounts": {}, **harness.telegram_options(self.owner.id, self.chat),
             },
         )
         self.entries = {self.service.entry_id: self.service}
@@ -309,14 +306,10 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
                 async_get_users=AsyncMock(side_effect=lambda: list(self.users.values())),
             ),
             config_entries=NS(
-                async_entries=lambda domain: (
-                    [self.bot] if domain == "telegram_bot" else list(self.entries.values())
-                ),
-                async_get_entry=lambda key: self.bot if key == self.bot.entry_id
-                else self.entries.get(key),
+                async_entries=lambda domain: list(self.entries.values()),
+                async_get_entry=self.entries.get,
                 async_update_entry=lambda e, **kw: vars(e).update(kw),
             ),
-            bus=NS(async_listen=lambda *args: lambda: None), services=NS(async_call=self.send),
         )
         await self.start(self.service)
         for e in self.providers.values():
@@ -497,7 +490,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         for backend in (self.blue, self.green):
             backend.expected_guests.add(first)
             result = await self.prepare_addresses(backend, GUEST, first)
-            pending = telegram.get_reviews(self.hass)._book.pending[result.request_id]
+            pending = telegram.get_reviews(self.hass, owner_id=self.owner.id)._book.pending[result.request_id]
             self.assertEqual(pending.proposal.attendees, (first, GUEST))
             self.assertEqual(set(backend.busy_queries), {first, GUEST})
 
@@ -553,7 +546,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
                     start=START, minutes=60, time_zone="UTC",
                 )
         self.assertFalse(any("free-busy" in url for _, url in self.green.calls))
-        self.assertFalse(telegram.get_reviews(self.hass)._book.pending)
+        self.assertFalse(telegram.get_reviews(self.hass, owner_id=self.owner.id)._book.pending)
         self.assertFalse(self.sent)
         self.assertFalse(self.green.writes)
 
@@ -592,7 +585,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(adapter, "availability", change_after_requester_check):
             with self.assertRaisesRegex(Problem, "unavailable"):
                 await self.prepare(self.green)
-        self.assertFalse(telegram.get_reviews(self.hass)._book.pending)
+        self.assertFalse(telegram.get_reviews(self.hass, owner_id=self.owner.id)._book.pending)
         self.assertFalse(self.sent)
         self.assertFalse(self.green.writes)
 
@@ -721,7 +714,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
                 await self.restart()
                 await self.click(VIEW + result.request_id)
                 self.assertIn(fallback, self.sent[-1]["message"])
-                request = telegram.get_reviews(self.hass)._book.pending[result.request_id]
+                request = telegram.get_reviews(self.hass, owner_id=self.owner.id)._book.pending[result.request_id]
                 self.assertEqual(request.proposal, Proposal.load(saved))
                 renamed = replace(request.proposal, title=fallback)
                 self.assertFalse(request.proposal.same_write(renamed))
@@ -948,7 +941,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
                 backend.row["recurrence_id"] = backend.original = "2026-11-01T01:15:00-04:60"
             with self.assertRaises(Problem):
                 await self.select(backend)
-            reviews = telegram.get_reviews(self.hass)
+            reviews = telegram.get_reviews(self.hass, owner_id=self.owner.id)
             for change in ("zone", "occurrence"):
                 backend.cross_zone(recurring=True)
                 result = await self.prepare(backend, "cancel")
@@ -1259,7 +1252,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         self.assert_redacted()
         self.blue.primary = True
         await self.click(VIEW + result.request_id)
-        reviews = telegram.get_reviews(self.hass)
+        reviews = telegram.get_reviews(self.hass, owner_id=self.owner.id)
 
         def lose_primary_after_reserved_read():
             if reviews._dispatch and reviews._dispatch.key:
@@ -1421,7 +1414,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_reservation_guard_and_stale_callbacks(self):
         result = await self.prepare(self.blue)
-        reviews = telegram.get_reviews(self.hass)
+        reviews = telegram.get_reviews(self.hass, owner_id=self.owner.id)
         adapter = self.providers["blue"].runtime_data.meetings
         request = reviews._book.pending[result.request_id]
         with self.assertRaises(Problem):
@@ -1437,7 +1430,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_meeting_guard_rejects_refresh_reentry_and_foreign_dispatch(self):
         adapter = self.providers["blue"].runtime_data.meetings
-        reviews = telegram.get_reviews(self.hass)
+        reviews = telegram.get_reviews(self.hass, owner_id=self.owner.id)
         check = adapter._check
         attempts = []
 
@@ -1469,7 +1462,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         self.blue.existing()
         for user in (self.writer, self.owner):
             result = await self.prepare(self.blue, "cancel")
-            reviews = telegram.get_reviews(self.hass)
+            reviews = telegram.get_reviews(self.hass, owner_id=self.owner.id)
 
             def revoke_at_final_check():
                 if reviews._dispatch and reviews._dispatch.key:
@@ -1500,7 +1493,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_busy_after_reservation_requires_new_decision(self):
         result = await self.prepare(self.blue)
-        reviews = telegram.get_reviews(self.hass)
+        reviews = telegram.get_reviews(self.hass, owner_id=self.owner.id)
         approve = self.decision("Approve")
         respond = self.blue.respond
         checks = []
@@ -1529,7 +1522,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         self.blue.existing()
         for status in ("rejected", "expired"):
             result = await self.prepare(self.blue, "cancel")
-            reviews = telegram.get_reviews(self.hass)
+            reviews = telegram.get_reviews(self.hass, owner_id=self.owner.id)
 
             def change_revision():
                 if reviews._dispatch and reviews._dispatch.key:
@@ -1569,7 +1562,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
             self.custom_calendar(profiles["blue"], custom)
 
         await self.start(self.service)
-        reviews = telegram.get_reviews(self.hass)
+        reviews = telegram.get_reviews(self.hass, owner_id=self.owner.id)
         self.assertIs(reviews._channel.handler("green", "calendars").refresh, custom.refresh)
         self.assertIsNone(self.providers["green"].runtime_data.meetings)
         release()
@@ -1607,7 +1600,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
             AsyncMock(return_value=Outcome.APPLIED),
         )
         release = self.custom_calendar(profile, custom)
-        reviews = telegram.get_reviews(self.hass)
+        reviews = telegram.get_reviews(self.hass, owner_id=self.owner.id)
         with self.assertRaisesRegex(Problem, "unavailable"):
             await reviews.propose(self.writer.id, meeting)
         custom.refresh.assert_not_awaited()
@@ -1664,7 +1657,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         self.service.options["telegram_channels"][self.owner.id]["nonce"] = uuid4().hex
         await self.start(self.service)
         with self.assertRaisesRegex(Problem, "unavailable"):
-            await telegram.get_reviews(self.hass).propose(self.writer.id, generic)
+            await telegram.get_reviews(self.hass, owner_id=self.owner.id).propose(self.writer.id, generic)
         self.assertIn(result.request_id, self.book.data["unresolved"])
         custom.reconcile.assert_not_awaited()
         custom.refresh.assert_not_awaited()
@@ -1738,7 +1731,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
     async def test_registration_replaced_mid_execution(self):
         self.blue.existing()
         await self.prepare(self.blue, "cancel")
-        reviews = telegram.get_reviews(self.hass)
+        reviews = telegram.get_reviews(self.hass, owner_id=self.owner.id)
         e = self.providers["blue"]
 
         def swap():
@@ -1880,18 +1873,14 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.blue.writes)
 
     async def reply_edit(self, code):
-        chat = self.chat
-        await telegram.get_reviews(self.hass).receive(NS(
-            event_type="telegram_text", context=NS(user_id=None, parent_id=None),
-            origin=NS(value="LOCAL"),
-            data={"bot": {"config_entry_id": self.bot.entry_id}, "chat_id": chat,
-                  "user_id": chat, "text": code + " New office"},
-        ))
+        await self.hass.data[telegram._SERVICE].receive(
+            harness.message(self.chat, code + " New office")
+        )
 
     async def test_contact_edit_and_reopen_revalidate_identity(self):
         result = await self.prepare(self.blue, person=await self.resolve("Lee"))
         await self.tap("Edit content")
-        reviews = telegram.get_reviews(self.hass)
+        reviews = telegram.get_reviews(self.hass, owner_id=self.owner.id)
         code = reviews._cards[result.request_id].edit_code
         self.blue.searches.clear()
         await self.reply_edit(code)
@@ -1929,7 +1918,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         expires = self.book.data["pending"][0]["expires"]
 
         async def status():
-            return await telegram.get_reviews(self.hass).status(self.writer.id, key)
+            return await telegram.get_reviews(self.hass, owner_id=self.owner.id).status(self.writer.id, key)
 
         self.assertEqual(await status(), ("pending", "calendars"))
         for revoked, remaining in (("requester", self.owner), ("owner", self.writer)):
@@ -1955,7 +1944,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         key = status_key(result.request_id)
         self.service.options["accounts"]["blue"]["feature_read"]["contacts"] = []
         await self.restart()
-        reviews = telegram.get_reviews(self.hass)
+        reviews = telegram.get_reviews(self.hass, owner_id=self.owner.id)
         with self.assertRaisesRegex(Problem, "no_access"):
             await reviews.status(self.writer.id, key)
 
@@ -2006,7 +1995,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         approve = self.decision("Approve")
         edit = self.decision("Edit content")
         await self.click(*edit)
-        code = telegram.get_reviews(self.hass)._cards[result.request_id].edit_code
+        code = telegram.get_reviews(self.hass, owner_id=self.owner.id)._cards[result.request_id].edit_code
         await self.click(PREFIX + "pending")
         link = self.decision("1. Calendars")
         self.assertEqual(link[0], VIEW + result.request_id)
@@ -2249,7 +2238,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
     async def test_read_grant_lost_during_final_user_check_keeps_acknowledgement(self):
         entry = self.providers["blue"]
         result = await self.prepare(self.blue)
-        reviews = telegram.get_reviews(self.hass)
+        reviews = telegram.get_reviews(self.hass, owner_id=self.owner.id)
         token = entry.data["token"]
         scope = token["scope"]
 

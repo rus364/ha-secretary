@@ -197,7 +197,7 @@ async def async_prepare(
         minutes=minutes, time_zone=time_zone, title=title, location=location,
         proofs=tuple(sorted(proofs, key=lambda proof: address(proof[0]))),
     )
-    reviews = get_reviews(hass)
+    reviews = get_reviews(hass, account=via.account)
     if not reviews or not p.permitted(adapter.settings, user_id, adapter.owner):
         raise Problem("no_access")
     await accounts.async_check_proposal(
@@ -207,7 +207,7 @@ async def async_prepare(
     p = adapter.bind_organizer(p)
     async with _deadline():
         info, verified = await adapter.verify_selection(user_id, p)
-    if reviews is not get_reviews(hass):
+    if reviews is not get_reviews(hass, account=via.account):
         raise Problem("unavailable")
     registration = await reviews.check_meeting(user_id, p, adapter.handler)
     async with _deadline():
@@ -221,7 +221,7 @@ async def async_prepare(
             )
             return Preparation("meeting_conflict", alternatives=alternatives.slots[:3])
     adapter.current()
-    if reviews is not get_reviews(hass):
+    if reviews is not get_reviews(hass, account=via.account):
         raise Problem("unavailable")
     return Preparation("pending", await reviews.propose(user_id, p, expected=registration))
 
@@ -229,12 +229,12 @@ async def async_prepare(
 async def async_status(hass, user_id: str, via: CalendarRef, request_id: str) -> str:
     """Return a queue status only to the original authorized requester."""
     adapter = _adapter(hass, user_id, via)
-    reviews = get_reviews(hass)
+    reviews = get_reviews(hass, account=via.account)
     if not reviews or not isinstance(request_id, str) or len(request_id) != 32:
         raise Problem("no_access")
     status = await reviews.meeting_status(via.account, via.calendar, user_id, request_id)
     adapter.current()
-    if reviews is not get_reviews(hass):
+    if reviews is not get_reviews(hass, account=via.account):
         raise Problem("no_access")
     return status
 
@@ -468,7 +468,7 @@ class MeetingAdapter:
     async def refresh(self, p):
         try:
             async with asyncio.timeout(55):
-                reviews = get_reviews(self.hass)
+                reviews = get_reviews(self.hass, account=self.name)
                 if not reviews:
                     raise Problem("no_access")
                 _, guard = reviews.handler_guard(self.handler, p, None)
@@ -510,7 +510,7 @@ class MeetingAdapter:
             self._check_access(p, info, data, projection)
             self._check_organizer(p)
             calendars.check_cooldown(self.runtime)
-            if reviews is not get_reviews(self.hass) or not {self.owner, user} <= users:
+            if reviews is not get_reviews(self.hass, account=self.name) or not {self.owner, user} <= users:
                 raise Problem("no_access")
             yield data["token"]["access_token"], info.relation
 
@@ -627,7 +627,7 @@ class MeetingAdapter:
 
     async def execute(self, key, p):
         """Only the currently dispatching private approval can consume this write."""
-        reviews = get_reviews(self.hass)
+        reviews = get_reviews(self.hass, account=self.name)
         if not reviews or not isinstance(key, str) or not key:
             raise Problem("no_access")
         user, guard = reviews.handler_guard(self.handler, p, key)

@@ -215,8 +215,9 @@ class AccountTest(unittest.IsolatedAsyncioTestCase):
         self.entries.pop(self.service.entry_id)
         with patch("custom_components.secretary.telegram._store") as store:
             store.return_value = AsyncMock()
+            store.return_value.async_load.return_value = None
             await async_remove_entry(self.hass, self.service)
-            store.assert_called_once_with(self.hass, self.service.entry_id)
+            store.assert_called_with(self.hass, self.service.entry_id)
             store.return_value.async_remove.assert_awaited_once()
         self.assertEqual(list(self.entries), [self.second.entry_id])
 

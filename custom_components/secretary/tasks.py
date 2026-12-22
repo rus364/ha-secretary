@@ -197,7 +197,7 @@ class TaskAdapter:
     def reviews(self):
         """Private views and writes require this registration and its current owner."""
         self.current()
-        reviews = get_reviews(self.hass)
+        reviews = get_reviews(self.hass, account=self.name)
         if not reviews or not reviews.serving(
             self.name, "tasks", self.handler, owner=self.owner, builtin=True
         ):
@@ -399,7 +399,7 @@ class TaskAdapter:
             }
             guard()
             self._verified(verified, p.source, write=True)
-            if get_reviews(self.hass) is not reviews or not {self.owner, proposer} <= users:
+            if get_reviews(self.hass, account=self.name) is not reviews or not {self.owner, proposer} <= users:
                 raise Problem("no_access")
 
         await check()

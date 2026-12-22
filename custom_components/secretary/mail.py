@@ -140,7 +140,7 @@ class _Adapter:
         return draft_targets(p)
 
     def _dispatch(self, p, key=None):
-        reviews = get_reviews(self.hass)
+        reviews = get_reviews(self.hass, account=self.name)
         if reviews is None:
             raise Problem("unavailable")
         return reviews.handler_guard(self.handler, p, key)
