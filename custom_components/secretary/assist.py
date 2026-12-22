@@ -7,8 +7,8 @@ from contextvars import Context
 from dataclasses import dataclass, replace
 from datetime import datetime
 import json
-import re
 import time
+from unicodedata import category
 from uuid import uuid4
 
 from . import _providers, accounts, calendar_api, calendars, mail, meetings, people, tasks
@@ -22,12 +22,8 @@ from .telegram import all_reviews, get_reviews
 
 _CHOICE_SECONDS = 900
 _MAX_CHOICES = 128
-# Start at a token boundary and consume each address component without backtracking.
-_EMAIL_RE = re.compile(
-    r"(?<![^\s@<>()\[\],;:\"])"
-    r"[^\s@<>()\[\],;:\"]++@"
-    r"[\w-]++(?:\.[\w-]++)++"
-)
+_LOCAL_PUNCT = frozenset(".!#$%&'*+/=?^_`{|}~-")
+_DOMAIN_DOTS = frozenset(".\u3002\uff0e\uff61")
 _ERRORS = {
     "invalid_arguments", "select_again", "choose_calendar", "clarify_person",
     "clarify_address", "unknown_person", "invalid_email", "invalid_meeting",
@@ -49,10 +45,56 @@ def current_service(hass):
     return None
 
 
+def _is_local(ch: str) -> bool:
+    return category(ch)[0] in ("L", "M", "N") or ch in _LOCAL_PUNCT
+
+
+def _is_domain(ch: str) -> bool:
+    return category(ch)[0] in ("L", "M", "N") or ch == "-"
+
+
+def _redact_emails(text: str) -> str:
+    """Redact email-like addresses with dotted domains."""
+    parts: list[str] = []
+    pos = cursor = 0
+    length = len(text)
+    # Scans on either side cannot cross another "@", keeping total work linear.
+    while (at := text.find("@", cursor)) != -1:
+        cursor = at + 1
+        start = at
+        while start > pos and _is_local(text[start - 1]):
+            start -= 1
+        if start == at:
+            continue
+
+        end = cursor
+        while end < length and _is_domain(text[end]):
+            end += 1
+        if end == cursor:
+            continue
+
+        dots = 0
+        while (
+            end + 1 < length
+            and text[end] in _DOMAIN_DOTS
+            and _is_domain(text[end + 1])
+        ):
+            dots += 1
+            end += 2
+            while end < length and _is_domain(text[end]):
+                end += 1
+        if dots:
+            parts.extend((text[pos:start], "[redacted]"))
+            pos = cursor = end
+
+    parts.append(text[pos:])
+    return "".join(parts)
+
+
 def _preview(value: str) -> str:
     """Show only short printable metadata. Never infer recipients from it."""
     text = "".join(c if c.isprintable() else " " for c in value)
-    text = _EMAIL_RE.sub("[redacted]", text)
+    text = _redact_emails(text)
     return text if len(text) <= 160 else text[:159] + "…"
 
 

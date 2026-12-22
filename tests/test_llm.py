@@ -42,9 +42,19 @@ PREVIEW_CASES = (
     ("Review @ 14:00", "Review @ 14:00"),
     ("@team sync", "@team sync"),
     ("user@", "user@"),
+    ("user@localhost.", "user@localhost."),
+    ("alice@उदाहरण.भारत", "[redacted]"),
+    ("alice@bu\u0308ro.de", "[redacted]"),
+    ("alice@büro.de", "[redacted]"),
+    ("иван@пример.рф", "[redacted]"),
+    ("Contact：alice@example.invalid", "Contact：[redacted]"),
+    ("«alice@büro.de»", "«[redacted]»"),
+    ("mailto:alice@उदाहरण.भारत", "mailto:[redacted]"),
     ("mailto:alice@büro.de", "mailto:[redacted]"),
     ("<alice@büro.de>.", "<[redacted]>."),
     ("(иван@пример.рф)", "([redacted])"),
+    ("«zoe\u0308@büro。de．example｡invalid｡»", "«[redacted]｡»"),
+    ("alice@büro.de, bob@example.invalid", "[redacted], [redacted]"),
     ("Send to user+tag@sub.büro.de", "Send to [redacted]"),
     ("Send to o'neil@büro.de", "Send to [redacted]"),
     ("Email alice@example.invalid about Q2", "Email [redacted] about Q2"),
@@ -698,7 +708,7 @@ class Scheduling(Calls):
         })
         profile["local_tasks"] = True
         profile["hint"] = "Family calendar (иван@пример.рф)"
-        self.f.owner.name = "  Bob (alice@büro.de)  "
+        self.f.owner.name = "  Bob (alice@उदाहरण.भारत, alice@bu\u0308ro.de)  "
         entry = self.f.providers["blue"]
         entry.data["operations"].append("mail_read")
         entry.data["token"]["scope"] = " ".join(scopes("google", entry.data["operations"]))
@@ -708,7 +718,7 @@ class Scheduling(Calls):
         first, second = result["items"]
         self.assertEqual(first, {
             "account": "blue", "provider": "google", "features": ["calendars", "contacts"],
-            "hint": "Family calendar ([redacted])", "owner": "Bob ([redacted])",
+            "hint": "Family calendar ([redacted])", "owner": "Bob ([redacted], [redacted])",
         })
         self.assertNotIn("hint", second)
         self.assertNotIn(self.f.owner.id, json.dumps(result))
@@ -730,6 +740,7 @@ class Scheduling(Calls):
         profile = self.f.service.options["accounts"]["blue"]
         for fields in (
             {}, {"name": "  "}, {"name": "casey@example.invalid"}, {"name": "alice@büro.de"},
+            {"name": "alice@उदाहरण.भारत"}, {"name": "alice@bu\u0308ro.de"},
             {"name": self.f.owner.id}, {"name": "Inactive", "is_active": False},
             {"name": "System", "system_generated": True},
         ):
