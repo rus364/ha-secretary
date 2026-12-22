@@ -98,7 +98,7 @@ def _account_aliases(settings: Settings) -> dict[str, str]:
 
 def _calendar_operations(entry, profile, user, *, recovery=False):
     """Only offer positions usable for event reads or a permitted address book."""
-    if user not in profile.readers("calendars") or not profile.calendars:
+    if not profile.calendars or "calendars" not in profile.features:
         return ()
     return tuple(
         op for op in ("calendar_list", "calendar_read", "contacts_read", "directory_read")
@@ -147,14 +147,6 @@ class _Call:
         self.settings = self.service.runtime_data
         self.aliases = _account_aliases(self.settings)
         self.preparing = tool == "prepare"
-        action = args.get("action", "")
-        self.new_mail = action == "send"
-        if action in ("send", "reply") or args.get("kind") == "mail":
-            self.feature = "mail"
-        elif action.endswith("_task") or args.get("kind") in ("tasks", "lists"):
-            self.feature = "tasks"
-        else:
-            self.feature = "calendars"
         self.reviews = get_reviews(hass)
         self.args = args
         self.sources = []
@@ -181,6 +173,21 @@ class _Call:
         if self.sources:
             self.primary = self.sources[0]
             self.account = self.primary.account
+
+        action = args.get("action", "")
+        kind = args.get("kind")
+        self.new_mail = action == "send"
+        if action in ("send", "reply") or kind == "mail":
+            self.feature = "mail"
+        elif action.endswith("_task") or kind in ("tasks", "lists"):
+            self.feature = "tasks"
+        elif (
+            kind == "contact" and args["source"] in ("contacts", "directory")
+            or kind == "calendars" and self.user not in self.primary.profile.readers("calendars")
+        ):
+            self.feature = "contacts"
+        else:
+            self.feature = "calendars"
 
     def check(self, *, recovery=False, local_only=False):
         if (
@@ -302,13 +309,21 @@ class _Call:
             ):
                 raise Problem("no_access")
 
+    def require_position(self, source, calendar, feature):
+        if feature == "contacts":
+            if not source.profile.includes("calendars", calendar):
+                raise Problem("no_access")
+            self.require("contacts", source=source)
+        else:
+            self.require("calendars", calendar, source)
+
     def calendar(self, source=None):
         source = source or self.primary
         if source.via is None:
             source.via = self.selected("calendar", source.key, source)
         if source.via.account != source.account:
             raise Problem("select_again")
-        self.require("calendars", source.via.calendar, source)
+        self.require_position(source, source.via.calendar, self.feature)
         return source.via
 
     def read_calendars(self):
@@ -417,7 +432,7 @@ class _Call:
             and self.user in profile.readers("contacts")
         )
         for index, calendar in enumerate(allowed[offset:offset + limit], offset + 1):
-            self.require("calendars", calendar)
+            self.require_position(self.primary, calendar, OPERATIONS[operation].feature)
             via = calendars.CalendarRef(self.account, calendar)
             item = {"position": index}
             items.append(item)
@@ -460,8 +475,7 @@ class _Call:
         via = self.calendar()
         args = self.args
         source = args["source"]
-        if source != "email":
-            self.require("contacts")
+        if self.feature == "contacts":
             operation = "contacts_read" if source == "contacts" else "directory_read"
             self.primary.required.add(operation)
             self.check(recovery=True)

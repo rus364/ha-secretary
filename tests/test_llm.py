@@ -607,6 +607,50 @@ class Scheduling(Calls):
         self.assertEqual(denied["status"], "no_access")
         resolve.assert_not_awaited()
 
+    async def test_contacts_reader_gets_only_unlabeled_positions_and_address_books(self):
+        profile = self.f.service.options["accounts"]["blue"]
+        profile["feature_read"]["calendars"] = [self.f.owner.id]
+        data = self.f.providers["blue"].data
+        data["operations"].append("directory_read")
+        data["token"]["scope"] = " ".join(scopes("google", data["operations"]))
+        await self.f.restart()
+
+        profiles = await self.call("search", kind="profiles")
+        features = {row["account"]: row["features"] for row in profiles["items"]}
+        self.assertEqual(features["blue"], ["contacts"])
+        result = await self.call("search", kind="calendars", account="blue")
+        item, = result["items"]
+        self.assertEqual(item, {"position": 1, "contact_only": True, "calendar": item["calendar"]})
+        self.assertFalse(self.f.blue.calls)
+
+        target = {"account": "blue", "calendar": item["calendar"]}
+        for source, endpoint in (
+            ("contacts", "searchContacts"), ("directory", "searchDirectoryPeople"),
+        ):
+            person = await self.call("search", **target, kind="contact", source=source, query="Lee")
+            self.assertIn(endpoint, self.f.blue.searches[-1][0])
+            self.assertEqual(person["email"], schedule.GUEST)
+            self.assertIn("person", person)
+
+        calls = list(self.f.blue.calls)
+        for tool, args in (
+            ("search", dict(kind="agenda", start=START, end=END)),
+            ("availability", dict(start=START, end=END, minutes=60)),
+            ("search", dict(
+                kind="contact", source="email",
+                query=schedule.GUEST, confirmed_email=schedule.GUEST,
+            )),
+            ("prepare", dict(
+                action="create", notification="all", title="Review", location="Room A",
+                start=START, minutes=60, time_zone="UTC", people=[person["person"]],
+            )),
+        ):
+            with self.subTest(tool=tool, kind=args.get("kind")):
+                denied = await self.call(tool, **target, **args, error=True)
+                self.assertEqual(denied["status"], "no_access")
+        self.assertEqual(self.f.blue.calls, calls)
+        self.assertFalse(self.f.sent)
+
     async def test_calendar_discovery_recovers_after_identity_outage(self):
         # Blue can list calendars. Green can only discover configured positions.
         self.f.providers["green"].data["operations"] = ["calendar_read"]

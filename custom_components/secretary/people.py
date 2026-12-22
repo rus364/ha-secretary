@@ -99,13 +99,18 @@ async def _google(session, access, query, directory):
         return page
 
 
-def _profile(hass, user_id, via):
+def _profile(hass, user_id, via, *, feature="calendars"):
     if not isinstance(via, CalendarRef) or not via.account or not via.calendar:
         raise Problem("choose_calendar")
     service, entry = accounts.connection(hass, via.account)
-    if not service.runtime_data.can_read(
-        via.account, user_id, "calendars", calendar=via.calendar
-    ):
+    settings = service.runtime_data
+    calendar = via.calendar
+    if feature == "contacts":
+        profile = settings.accounts.get(via.account)
+        if not profile or not profile.includes("calendars", calendar):
+            raise Problem("no_access")
+        calendar = None
+    if not settings.can_read(via.account, user_id, feature, calendar=calendar):
         raise Problem("no_access")
     return service, entry
 
@@ -115,7 +120,8 @@ async def async_resolve(
     source: str = "contacts", confirmed_email: str | None = None,
 ) -> Person:
     """Resolve one exact name or alias, or a separately confirmed literal address."""
-    service, entry = _profile(hass, user_id, via)
+    feature = "contacts" if source in ("contacts", "directory") else "calendars"
+    service, entry = _profile(hass, user_id, via, feature=feature)
     runtime, options = entry.runtime_data, service.options
     binding = entry.data["binding"]
     if not isinstance(query, str) or not query.strip() or len(query) > 254:
@@ -126,7 +132,7 @@ async def async_resolve(
 
     async def current():
         await accounts.active_user(hass, user_id)
-        live, connected = _profile(hass, user_id, via)
+        live, connected = _profile(hass, user_id, via, feature=feature)
         if (
             live is not service or connected is not entry or entry.runtime_data is not runtime
             or service.options is not options or entry.data["binding"] != binding
@@ -186,10 +192,16 @@ async def async_resolve(
 async def verify(hass, user_id, via, binding, proof):
     """Repeat the same authorized lookup. Never promote a changed match."""
     email, source, query, _ = proof
+    # Address book lookups check Contacts. Scheduling also needs calendar access
+    # before the lookup and when releasing the verified selection.
+    if source != "email":
+        _profile(hass, user_id, via)
     selected = await async_resolve(
         hass, user_id, via, query, source=source,
         confirmed_email=email if source == "email" else None,
     )
+    if source != "email":
+        _profile(hass, user_id, via)
     if selected.binding != binding or selected.proof() != proof:
         raise Problem("clarify_person")
     return calendars.VerifiedPerson(user_id, via, email)

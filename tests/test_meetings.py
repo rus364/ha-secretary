@@ -395,6 +395,28 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.resolve("Lee", source="directory")).email, GUEST)
         self.assertIn("searchDirectoryPeople", self.blue.searches[-1][0])
 
+    async def test_contacts_reader_needs_an_allowed_position_and_cannot_schedule(self):
+        reads = self.service.options["accounts"]["blue"]["feature_read"]
+        reads["calendars"] = [self.owner.id]
+        await self.restart()
+        person = await self.resolve("Lee")
+        calls = list(self.blue.calls)
+        with self.assertRaisesRegex(Problem, "no_access"):
+            await people.async_resolve(
+                self.hass, self.writer.id, CalendarRef("blue", "other"), "Lee"
+            )
+        with self.assertRaisesRegex(Problem, "no_access"):
+            await self.resolve(GUEST, source="email", confirmed_email=GUEST)
+        with self.assertRaisesRegex(Problem, "no_access"):
+            await people.verify(
+                self.hass, self.writer.id, self.blue.ref, person.binding, person.proof()
+            )
+        with self.assertRaisesRegex(Problem, "no_access"):
+            await people.async_openings(
+                self.hass, self.writer.id, self.blue.ref, [person], START, END, 30
+            )
+        self.assertEqual(self.blue.calls, calls)
+
     async def test_confirmation_preserves_exact_local_part(self):
         for backend in (self.blue, self.green):
             for confirmation in (GUEST.lower(), GUEST.upper()):
@@ -1917,8 +1939,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(Problem, "no_access"):
                     await status()
                 with patch.object(review, "_now", return_value=expires):
-                    with self.assertRaisesRegex(Problem, "no_access"):
-                        await status()
+                    self.assertEqual(await status(), ("expired", "calendars"))
 
         reads["contacts"] = list(self.users)
         await self.restart()
@@ -1928,6 +1949,23 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         reads["contacts"] = []
         await self.restart()
         self.assertEqual(await status(), ("uncertain", "calendars"))
+
+    async def test_expired_contact_status_survives_cleanup_after_contacts_revocation(self):
+        result = await self.prepare(self.blue, person=await self.resolve("Lee"))
+        key = status_key(result.request_id)
+        self.service.options["accounts"]["blue"]["feature_read"]["contacts"] = []
+        await self.restart()
+        reviews = telegram.get_reviews(self.hass)
+        with self.assertRaisesRegex(Problem, "no_access"):
+            await reviews.status(self.writer.id, key)
+
+        expires = self.book.data["pending"][0]["expires"]
+        with patch.object(review, "_now", return_value=expires):
+            self.assertEqual(await reviews.status(self.writer.id, key), ("expired", "calendars"))
+            await reviews.expire()
+            self.assertFalse(self.book.data["pending"])
+            self.assertEqual(self.book.data["history"][0]["status"], "expired")
+            self.assertEqual(await reviews.status(self.writer.id, key), ("expired", "calendars"))
 
     async def test_uncertain_contact_needs_calendar_read_and_original_connection(self):
         result = await self.prepare(self.blue, person=await self.resolve("Lee"))
