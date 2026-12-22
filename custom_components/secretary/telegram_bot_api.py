@@ -54,9 +54,12 @@ async def _post(hass, token, method, payload, *, wait=0):
                 body = await read_json(response)
                 if isinstance(body, dict) and body.get("ok") is True and "result" in body:
                     return body["result"]
+    except Problem as err:
+        if str(err) == "partial":
+            error = "too_large"
     except Exception:
-        # Raise outside the exception handler. Even __context__ can contain the URL.
         pass
+    # Raise outside the exception handler. Even __context__ can contain the URL.
     raise Problem(error)
 
 
@@ -125,16 +128,17 @@ async def async_answer_callback_query(
 
 
 async def async_get_updates(
-    hass, token, *, offset=None, timeout=25, limit=_UPDATE_LIMIT,
+    hass, token, *, offset=None, timeout=25, limit=None,
 ) -> list[dict]:
     payload = {"timeout": timeout, "allowed_updates": ["message", "callback_query"]}
     if offset is not None:
         payload["offset"] = offset
-    if limit < _UPDATE_LIMIT:
+    if limit is not None:
         payload["limit"] = limit
     result = await _post(hass, token, "getUpdates", payload, wait=timeout)
+    maximum = _UPDATE_LIMIT if limit is None else min(limit, _UPDATE_LIMIT)
     if (
-        not isinstance(result, list) or len(result) > min(limit, _UPDATE_LIMIT)
+        not isinstance(result, list) or len(result) > maximum
         or not all(
             isinstance(row, dict) and type(row.get("update_id")) is int and row["update_id"] >= 0
             for row in result
@@ -224,6 +228,17 @@ class PairingManager:
         self.probe = asyncio.Lock()
         self.probe_offset: dict[int, int] = {}
         self.buffered: dict[int, list[dict]] = {}
+        self._next_size_warning = 0.0
+
+    def smaller_page(self, limit: int) -> int | None:
+        """Reduce the batch without skipping an update that cannot fit on its own."""
+        if limit > 1:
+            return max(1, limit // 2)
+        now = monotonic()
+        if now >= self._next_size_warning:
+            _LOGGER.warning("A single Secretary Telegram update exceeds the response size limit")
+            self._next_size_warning = now + 300
+        return None
 
     def current(self, owner: str, bot_id: int) -> _Pairing | None:
         pairing = self.pending.get(owner)
@@ -279,13 +294,29 @@ async def poll_pairing(hass, token: str, bot_id: int, owner_id: str) -> tuple[in
     """Page through a stopped bot's backlog, retaining updates for the poller."""
     manager = _manager(hass)
     async with manager.probe:
-        for _ in range(_PROBE_PAGES):
+        pages = 0
+        limit = _UPDATE_LIMIT
+        while pages < _PROBE_PAGES:
             pairing = manager.current(owner_id, bot_id)
             if not pairing or pairing.match or bot_id in manager.running:
                 break
-            updates = await async_get_updates(
-                hass, token, offset=manager.probe_offset.get(bot_id), timeout=0
-            )
+            try:
+                updates = await async_get_updates(
+                    hass, token, offset=manager.probe_offset.get(bot_id), timeout=0,
+                    limit=limit if limit < _UPDATE_LIMIT else None,
+                )
+            except Problem as err:
+                if str(err) != "too_large":
+                    raise
+                smaller = manager.smaller_page(limit)
+                if smaller is None:
+                    await asyncio.sleep(1)
+                    break
+                limit = smaller
+                continue
+            pages += 1
+            full = len(updates) == limit
+            limit = _UPDATE_LIMIT
             matched = False
             replay = []
             for row in updates:
@@ -293,7 +324,6 @@ async def poll_pairing(hass, token: str, bot_id: int, owner_id: str) -> tuple[in
                     matched = True
                 elif parse_update(row) is not None:
                     replay.append(row)
-            full = len(updates) == _UPDATE_LIMIT
             if not full and not matched:
                 # Leave a short unmatched page on Telegram for the next probe.
                 break
@@ -465,14 +495,21 @@ class BotPoller:
     async def _poll(self, manager: PairingManager) -> None:
         delay = 1
         next_warning = 0.0
+        limit = _UPDATE_LIMIT
         while True:
-            limit = await self._capacity()
+            limit = min(limit, await self._capacity())
             try:
                 updates = await async_get_updates(
-                    self.hass, self.bot.token, offset=self.offset, limit=limit
+                    self.hass, self.bot.token, offset=self.offset,
+                    limit=limit if limit < _UPDATE_LIMIT else None,
                 )
             except Problem as err:
-                if str(err) == "conflict":
+                if str(err) == "too_large":
+                    smaller = manager.smaller_page(limit)
+                    if smaller is not None:
+                        limit = smaller
+                        continue
+                elif str(err) == "conflict":
                     if monotonic() >= next_warning:
                         _LOGGER.warning("Another consumer is polling the Secretary Telegram bot")
                         next_warning = monotonic() + 300
@@ -481,6 +518,7 @@ class BotPoller:
                 delay = min(120, delay * 2)
                 continue
             delay = 1
+            limit = _UPDATE_LIMIT
             if not updates:
                 continue
             # The next poll acknowledges this batch. Queue it without yielding.

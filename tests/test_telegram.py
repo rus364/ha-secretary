@@ -206,6 +206,15 @@ class BotApiTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(Problem, "unavailable"):
             await api.async_get_updates(self.hass, token, offset=8, limit=1)
 
+    async def test_oversized_response_has_a_safe_error_without_a_chain(self):
+        token = self.bot.token
+        self.result = [{"update_id": 1, "text": token + "x" * (2 * 1024 * 1024)}]
+        with self.assertRaisesRegex(Problem, "^too_large$") as caught:
+            await api.async_get_updates(self.hass, token, limit=100)
+        self.assertEqual(self.requests[-1][1]["limit"], 100)
+        self.assertIsNone(caught.exception.__context__)
+        self.assertNotIn(token, repr(caught.exception))
+
     async def test_pairing_replacement_private_sender_bot_expiry_and_replay(self):
         bot, owner, chat = self.bot.bot_id, self.owner, self.chat
         first = api.start_pairing(self.hass, owner, bot)
@@ -337,6 +346,30 @@ class BotApiTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(manager.probe_offset[bot.bot_id], 252)
         self.assertEqual(manager.buffered[bot.bot_id], expected)
 
+    async def test_pairing_retries_oversized_page_then_resumes_default_limit(self):
+        bot = self.bot
+        code = api.start_pairing(self.hass, self.owner, bot.bot_id)
+        manager = api._manager(self.hass)
+        manager.probe_offset[bot.bot_id] = 51
+        backlog = [{"update_id": n, **message(self.chat, COMMAND)} for n in range(51, 76)]
+        pairing = {"update_id": 76, **message(self.chat, "/start " + code)}
+        oversized = b" " * (2 * 1024 * 1024 + 1)
+        self.result = backlog
+        full_page = self.encode()
+        self.result = [pairing]
+        pages = [oversized, oversized, full_page, self.encode()]
+        with patch.object(api, "_PROBE_PAGES", 2), patch.object(self, "encode", side_effect=pages):
+            self.assertEqual(
+                await api.poll_pairing(self.hass, bot.token, bot.bot_id, self.owner),
+                (self.chat, ""),
+            )
+        self.assertEqual(
+            [(p["offset"], p.get("limit"), p["timeout"]) for _, p, _, _ in self.requests],
+            [(51, None, 0), (51, 50, 0), (51, 25, 0), (76, None, 0)],
+        )
+        self.assertEqual(manager.buffered[bot.bot_id], backlog)
+        self.assertEqual(manager.probe_offset[bot.bot_id], 77)
+
     async def test_pairing_leaves_unmatched_short_page_on_telegram(self):
         bot = self.bot
         api.start_pairing(self.hass, self.owner, bot.bot_id)
@@ -442,6 +475,66 @@ class BotApiTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(bot.token, str(logs.output))
         self.assertNotIn(bot.bot_id, api._manager(self.hass).running)
 
+    async def test_poller_retries_oversized_page_at_same_offset_and_restores_capacity(self):
+        update = {"update_id": 41, **message(self.chat, COMMAND)}
+        handled, waiting = asyncio.Event(), asyncio.Event()
+        polls = []
+
+        async def poll(hass, token, *, offset, limit):
+            polls.append((offset, limit))
+            if len(polls) <= 2:
+                raise Problem("too_large")
+            if len(polls) == 3:
+                return [update]
+            if len(polls) == 4:
+                await handled.wait()
+                return []
+            waiting.set()
+            await asyncio.Event().wait()
+
+        dispatch = AsyncMock(side_effect=lambda _: handled.set())
+        poller = api.BotPoller(self.hass, self.bot, dispatch)
+        poller.offset = 41
+        with (
+            patch.object(api, "_watch_stop"),
+            patch.object(api, "async_get_updates", poll),
+            patch.object(api.asyncio, "sleep") as sleep,
+        ):
+            poller.start("Secretary")
+            try:
+                await asyncio.wait_for(waiting.wait(), 2)
+            finally:
+                await poller.async_stop()
+        sleep.assert_not_awaited()
+        dispatch.assert_awaited_once_with(update)
+        self.assertEqual(polls, [(41, None), (41, 50), (41, 25), (42, 99), (42, None)])
+
+    async def test_single_oversized_update_backs_off_without_acknowledging_or_spamming(self):
+        bot = self.bot
+        api.start_pairing(self.hass, self.owner, bot.bot_id)
+        manager = api._manager(self.hass)
+        manager.probe_offset[bot.bot_id] = 9
+        poller = api.BotPoller(self.hass, bot, AsyncMock())
+        poller.offset = 9
+        limits = [None, 50, 25, 12, 6, 3, 1]
+        expected = limits * 2 + [1]
+        failures = [Problem("too_large") for _ in expected]
+        delays = [None, None, asyncio.CancelledError]
+        with (
+            patch.object(api, "async_get_updates", side_effect=failures) as poll,
+            patch.object(api.asyncio, "sleep", side_effect=delays) as sleep,
+            self.assertLogs(api.__name__, level="WARNING") as logs,
+        ):
+            self.assertIsNone(await api.poll_pairing(self.hass, bot.token, bot.bot_id, self.owner))
+            with self.assertRaises(asyncio.CancelledError):
+                await poller._poll(manager)
+        self.assertEqual([c.kwargs["limit"] for c in poll.await_args_list], expected)
+        self.assertTrue(all(c.kwargs["offset"] == 9 for c in poll.await_args_list))
+        self.assertEqual([c.args[0] for c in sleep.await_args_list], [1, 1, 2])
+        self.assertEqual(len(logs.output), 1)
+        self.assertNotIn(bot.token, logs.output[0])
+        poller.dispatch.assert_not_awaited()
+
     async def test_cross_batch_chats_drain_active_and_replay_only_queued_updates(self):
         first = {"update_id": 1, **message(self.chat, COMMAND)}
         other = {"update_id": 2, **message(self.chat + 1, COMMAND)}
@@ -479,7 +572,7 @@ class BotApiTest(unittest.IsolatedAsyncioTestCase):
             poller.start("Secretary")
             try:
                 await asyncio.wait_for(asyncio.gather(fast.wait(), polling.wait()), 2)
-                self.assertEqual(offsets[:2], [(None, 100), (2, 99)])
+                self.assertEqual(offsets[:2], [(None, None), (2, 99)])
                 self.assertEqual(poller.offset, 4)
                 self.assertEqual(started, [first, other])
                 self.assertEqual(finished, [other])
@@ -539,7 +632,7 @@ class BotApiTest(unittest.IsolatedAsyncioTestCase):
             poller.start("Secretary")
             try:
                 await asyncio.wait_for(slow.wait(), 2)
-                self.assertEqual(polls, [(None, 2)])
+                self.assertEqual(polls, [(None, None)])
                 self.assertFalse(handled)
                 release.set()
                 await asyncio.wait_for(complete.wait(), 2)
@@ -1245,7 +1338,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.data["binding"], {})
         self.assertEqual(self.sent[self.mid]["chat_id"], self.other)
 
-        # A saved open retry of the second write must disappear with its receipt.
+        # Discard the open duplicate while keeping the former owner's private blocker.
         store = self.stores[digest(blue["owner_id"])]
         duplicate = (await store.async_load())["pending"][0]
         duplicate["id"] = uuid4().hex
@@ -1254,17 +1347,18 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         await self.reload()
         self.check.return_value = Outcome.APPLIED
         retry = replace(second_proposal, revision="new", conflicts=())
-        with self.assertRaisesRegex(Problem, "unavailable"):
-            await self.propose(retry)
-        self.check.assert_awaited_with(second, retry)
+        for _ in range(2):
+            self.check.reset_mock()
+            with self.assertRaisesRegex(Problem, "^unavailable$"):
+                await self.propose(retry)
+            self.check.assert_awaited_once_with(second, retry)
+            self.assertEqual(set(self.store.data["unresolved"]), {second})
+            self.assertEqual(set(self.store.data["meeting_callers"]), {second})
+            await self.reload()
+            other = telegram.get_reviews(self.hass, account="blue")
+            self.assertEqual(list(other._book.pending), [fresh])
+            self.assertFalse(other._book.history)
         self.refresh.assert_awaited_once_with(current)
-        self.assertFalse(self.store.data["unresolved"])
-        self.assertNotIn("meeting_callers", self.store.data)
-        await self.reload()
-        other = telegram.get_reviews(self.hass, account="blue")
-        self.assertEqual(list(other._book.pending), [fresh])
-        self.assertFalse(other._book.history)
-        self.assertFalse(self.reviews._book.unresolved)
         self.assertEqual(self.execute.await_count, 2)
 
     async def test_removed_owners_attempt_blocks_until_cleanup_is_durable(self):
@@ -1285,13 +1379,13 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(key, self.store.data["unresolved"])
         self.refresh.assert_not_awaited()
         self.store.drop = False
-        self.check.return_value = Outcome.APPLIED
-        with self.assertRaisesRegex(Problem, "unavailable"):
-            await self.propose()
+        await self.reload()
+        fresh = await self.propose()
+        self.assertNotEqual(fresh, key)
         self.assertIsNone(self.store.data)
         self.assertEqual(self.check.await_count, 2)
         self.execute.assert_awaited_once_with(key, self.proposal)
-        self.refresh.assert_not_awaited()
+        self.refresh.assert_awaited_once_with(self.proposal)
 
     async def test_returning_owner_cannot_revive_reviews_after_failed_cleanup(self):
         users = {self.owner.id: "First", self.proposer.id: "Second"}
@@ -2662,6 +2756,40 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.refresh.reset_mock()
         self.refresh.side_effect = lambda p: None
         return key, deletion
+
+    async def test_detached_private_receipt_blocks_another_requester_after_reload(self):
+        key, deletion = await self.uncertain_deletion(detached=False)
+        retry, = (await self.store.async_load())["pending"]
+        retry.update(id=uuid4().hex, proposer=self.owner.id, uncertain=False)
+        profile = {**self.profile, "feature_propose": {"calendars": [self.owner.id]}}
+        await self.reload(accounts={"blue": profile}, telegram_channels=self.selection(self.other))
+        self.store.data["pending"].append(retry)
+        self.check.return_value = Outcome.APPLIED
+        for _ in range(2):
+            await self.reload()
+            with self.assertRaisesRegex(Problem, "^unavailable$"):
+                await self.reviews.propose(self.owner.id, deletion)
+            self.assertIn(key, self.store.data["unresolved"])
+            self.assertIn(key, self.store.data["meeting_callers"])
+            self.assertFalse(self.store.data["pending"])
+        self.assertEqual(self.check.await_count, 2)
+        self.refresh.assert_not_awaited()
+        self.execute.assert_awaited_once_with(key, deletion)
+
+    async def test_detached_private_absence_allows_a_new_requester_to_submit(self):
+        key, deletion = await self.uncertain_deletion()
+        profile = {**self.profile, "feature_propose": {"calendars": [self.owner.id]}}
+        await self.reload(accounts={"blue": profile})
+        self.check.return_value = Outcome.NOT_APPLIED
+        self.refresh.side_effect = lambda p: p
+        fresh = await self.reviews.propose(self.owner.id, deletion)
+        self.assertNotEqual(fresh, key)
+        self.assertFalse(self.store.data["unresolved"])
+        self.assertNotIn("meeting_callers", self.store.data)
+        self.assertEqual(list(self.reviews._book.pending), [fresh])
+        self.check.assert_awaited_once_with(key, deletion)
+        self.refresh.assert_awaited_once_with(deletion)
+        self.execute.assert_awaited_once_with(key, deletion)
 
     async def test_detached_deletion_receipt_precedes_missing_target_refresh(self):
         key, deletion = await self.uncertain_deletion()

@@ -1834,19 +1834,24 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
             feature_read={"calendars": [owner]}, feature_propose={"calendars": [owner]},
         )
         await self.restart()
-        self.assertIn(key, self.book.data["unresolved"])
+        original = Proposal.load(self.book.data["unresolved"][key])
+        adapter = entry.runtime_data.meetings
+        read_access = accounts.async_read_access
         sent = len(self.sent)
-        with (
-            patch.object(accounts, "async_read_access", wraps=accounts.async_read_access) as read,
-            self.assertRaisesRegex(Problem, "^unavailable$"),
-        ):
-            # The default invitee uses a confirmed email, without the original Contacts proof.
-            await self.prepare(self.green)
-        read.assert_any_await(
-            self.hass, "green", "calendar_read", owner, calendar=self.green.ref.calendar
-        )
-        self.assertFalse(self.book.data["unresolved"])
-        self.assertFalse(self.book.data.get("meeting_callers"))
+        for _ in range(2):
+            with (
+                patch.object(accounts, "async_read_access", wraps=read_access) as read,
+                patch.object(adapter, "_confirmed", wraps=adapter._confirmed) as confirm,
+                self.assertRaisesRegex(Problem, "^unavailable$"),
+            ):
+                # The default invitee uses a confirmed email, without the original Contacts proof.
+                await self.prepare(self.green)
+            read.assert_any_await(
+                self.hass, "green", "calendar_read", owner, calendar=self.green.ref.calendar
+            )
+            confirm.assert_awaited_once_with(original, self.green.key)
+            self.assertIn(key, self.book.data["unresolved"])
+            self.assertIn(key, self.book.data["meeting_callers"])
         current = telegram.get_reviews(self.hass, owner_id=owner)._book
         self.assertFalse(current.pending)
         self.assertFalse(current.history)

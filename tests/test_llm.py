@@ -1249,14 +1249,15 @@ class MailCalls(Calls):
         })
         await self.status(key, "no_access")
         self.assertFalse(self.t.store.data["history"])
-        self.assertTrue(self.t.store.data["unresolved"])
+        attempt, = self.t.store.data["unresolved"]
         self.user = self.t.owner
-        result = await self.call("prepare", **fields, error=True)
-        self.assertEqual(result["status"], "unavailable")
-        self.assertEqual(len(self.f.google.posts), 1)
-        self.assertIsNone(self.t.store.data)
         new_store = self.t.stores[digest(self.t.proposer.id)]
-        self.assertFalse((new_store.data or {}).get("pending"))
+        for _ in range(2):
+            result = await self.call("prepare", **fields, error=True)
+            self.assertEqual(result["status"], "unavailable")
+            self.assertIn(attempt, self.t.store.data["unresolved"])
+            self.assertFalse((new_store.data or {}).get("pending"))
+            self.assertEqual(len(self.f.google.posts), 1)
 
     async def test_error_sanitization_invalid_combinations_and_language(self):
         await self.t.reload(language="ru")

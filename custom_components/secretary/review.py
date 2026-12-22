@@ -7,7 +7,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 import secrets
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Never
 
 from . import accounts
 from .approvals import (
@@ -409,6 +409,12 @@ class Reviews:
                 removed = True
         return removed
 
+    async def _block_private_retry(self, prior: Proposal) -> Never:
+        """Keep blocking duplicates when the requester cannot see the confirmed outcome."""
+        if self._discard_retries(prior):
+            await self._channel.save(self._book)
+        raise Problem("unavailable")
+
     def _receipt_snapshot(self, prior: Proposal, current: Proposal) -> Proposal:
         """Receipt digests can include verification details specific to a connection."""
         if prior.account == current.account and prior.matches(self._settings):
@@ -436,13 +442,10 @@ class Reviews:
                 or not await self._can_proceed(request, registration)
             ):
                 raise Problem("unavailable")
-            # Remove local retries durably before releasing the remote blocker.
-            if result is Outcome.APPLIED and self._discard_retries(prior):
-                await self._channel.save(self._book)
-                if not await self._can_proceed(request, registration):
-                    raise Problem("unavailable")
+            if result is Outcome.APPLIED:
+                await self._block_private_retry(prior)
             await self._channel.clear_elsewhere(owner_key, key, prior)
-            if result is Outcome.APPLIED or not await self._can_proceed(request, registration):
+            if not await self._can_proceed(request, registration):
                 raise Problem("unavailable")
 
     async def _check_previous(self, registration: Registration, request: Request) -> None:
@@ -495,12 +498,14 @@ class Reviews:
             ):
                 raise Problem("unavailable" if private else "uncertain")
             if result is Outcome.APPLIED:
+                if private:
+                    await self._block_private_retry(prior)
                 self._discard_retries(prior)
             await self._channel.save(self._book, resolved=key)
             if not await self._can_proceed(request, registration):
                 raise Problem("unavailable")
             if result is Outcome.APPLIED:
-                raise Problem("unavailable" if private else "applied")
+                raise Problem("applied")
         if ambiguous:
             raise Problem("uncertain")
         await self._check_other_owners(registration, request)
