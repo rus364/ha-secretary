@@ -33,7 +33,7 @@ class TranslationTest(unittest.TestCase):
         for forms in (en, ru):
             self.assertIn("login:email", forms["config"]["step"]["yandex"]["description"])
             self.assertIn("login:email", forms["options"]["step"]["status"]["description"])
-            for step in ("status", "chat", "clear_telegram"):
+            for step in ("status", "clear_telegram"):
                 notice = forms["options"]["step"][step]["description"]
                 self.assertIn("telegram-approvals.md#recovery-and-retention", notice)
                 self.assertIn("unresolved attempts" if forms is en else "неизвестным результатом", notice)
@@ -57,8 +57,9 @@ class TranslationTest(unittest.TestCase):
                 "default_task_list",
                 "local_tasks",
                 "task_reader",
-                "read_users",
-                "propose_users",
+                "owner_id",
+                "hint",
+                *(f"{action}_{feature}" for feature in FEATURES for action in ("read", "propose")),
             },
         )
 

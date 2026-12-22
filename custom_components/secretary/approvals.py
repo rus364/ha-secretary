@@ -359,6 +359,8 @@ class Proposal(ProfileScope):
         )
 
     def permitted(self, settings: Settings, proposer: str, owner: str) -> bool:
+        if settings.owner_for(self.account) != owner:
+            return False
         if self.meeting is not None:
             if not self.readable(settings, proposer):
                 return False
@@ -442,7 +444,7 @@ class Decision(ProfileScope):
 
 @dataclass
 class Book:
-    """One binding's queue. Button capabilities are deliberately process-local."""
+    """Service queue. Button capabilities are deliberately process-local."""
 
     pending: dict[str, Request] = field(default_factory=dict)
     history: list[Decision] = field(default_factory=list)
@@ -465,11 +467,11 @@ class Book:
         }
         return book
 
-    def prune(self, settings: Settings | None) -> bool:
-        """Detach uncertain attempts and forget reviews outside this binding."""
+    def prune(self, settings: Settings, retained: set[str]) -> bool:
+        """Keep visible records only for unchanged owner channels and connections."""
         changed = False
         for key, request in list(self.pending.items()):
-            if settings is not None and request.proposal.matches(settings):
+            if request.proposal.account in retained and request.proposal.matches(settings):
                 continue
             if request.uncertain:
                 self.unresolved[key] = request.proposal
@@ -478,7 +480,7 @@ class Book:
             del self.pending[key]
             changed = True
         history = [
-            d for d in self.history if settings is not None and d.matches(settings)
+            d for d in self.history if d.account in retained and d.matches(settings)
         ]
         if len(history) != len(self.history):
             self.history = history

@@ -11,7 +11,7 @@ from custom_components.secretary.planner import Problem
 from custom_components.secretary.settings import (
     Settings,
     account_options,
-    private_chats,
+    TelegramBotConfig,
 )
 
 
@@ -30,7 +30,8 @@ class LifecycleTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await async_setup_entry(hass, entry))
         self.assertEqual(entry.runtime_data.language, "follow")
         self.assertEqual(entry.runtime_data.accounts, {})
-        self.assertIsNone(entry.runtime_data.telegram)
+        self.assertIsNone(entry.runtime_data.telegram_bot)
+        self.assertEqual(entry.runtime_data.telegram_channels, {})
         self.assertTrue(await async_unload_entry(hass, entry))
 
         entry.options = {"language": "ru"}
@@ -55,8 +56,8 @@ class AccessTest(unittest.TestCase):
             "calendars": " team \n\nteam\nproject ",
             "default_calendar": "team",
             "default_task_list": "queue",
-            "read_users": [self.reader],
-            "propose_users": [self.proposer],
+            "feature_read": {key: [self.reader] for key in ("calendars", "mail", "tasks")},
+            "feature_propose": {key: [self.proposer] for key in ("calendars", "mail")},
         }
         self.saved = account_options({"provider": "google"}, self.form, self.users)
 
@@ -107,7 +108,7 @@ class AccessTest(unittest.TestCase):
             return Settings.from_options(options).accounts["blue"].published
 
         self.assertEqual(published(), ("team",))
-        self.assertEqual(published(read_users=[], propose_users=[]), ("team",))
+        self.assertEqual(published(feature_read={}, feature_propose={}), ("team",))
         for change in (
             {"identity": ""}, {"binding": True}, {"features": ["mail"]},
             {"calendars": ["project"]}, {"published": []},
@@ -126,10 +127,15 @@ class AccessTest(unittest.TestCase):
             [self.reader, {"user": self.reader}],
         ):
             with self.subTest(grant=grant):
-                data = {**self.saved, "read_users": grant, "propose_users": grant}
+                data = {
+                    **self.saved,
+                    "feature_read": {"mail": grant, "tasks": [self.reader]},
+                    "feature_propose": {"mail": grant},
+                }
                 settings = Settings.from_options({"accounts": {"blue": data}})
                 self.assertFalse(settings.can_read("blue", self.reader, "mail"))
                 self.assertFalse(settings.can_propose("blue", self.reader, "mail"))
+                self.assertTrue(settings.can_read("blue", self.reader, "tasks"))
 
     def test_clear_grants_and_targets_without_losing_adapter_settings(self):
         previous = {
@@ -139,10 +145,10 @@ class AccessTest(unittest.TestCase):
             "identity": "google:" + uuid4().hex,
         }
         updated = account_options(
-            previous, {"features": ["mail"], "read_users": []}, self.users
+            previous, {"features": ["mail"], "feature_read": {}}, self.users
         )
         self.assertEqual(updated["adapter"], previous["adapter"])
-        self.assertEqual(previous["read_users"], [self.reader])
+        self.assertEqual(previous["feature_read"]["mail"], [self.reader])
         settings = Settings.from_options({"accounts": {"blue": updated}})
         self.assertFalse(settings.can_read("blue", self.reader, "mail"))
         self.assertFalse(settings.can_propose("blue", self.proposer, "mail"))
@@ -171,40 +177,143 @@ class AccessTest(unittest.TestCase):
         )
         self.assertIsNone(settings.accounts["blue"].default_calendar)
 
+    def test_feature_grants_do_not_cross_enabled_features(self):
+        shared = self.reader
+        form = {
+            **self.form, "features": ["calendars", "tasks", "mail", "contacts", "other"],
+            "feature_read": {
+                "calendars": [shared, shared], "tasks": [shared], "other": [shared],
+            },
+            "feature_propose": {"tasks": [self.proposer]},
+            "owner_id": self.proposer, "hint": "  Shared schedule  ",
+            "task_reader": shared,
+        }
+        data = account_options(self.saved, form, self.users)
+        settings = Settings.from_options({"accounts": {"blue": data}})
+        profile = settings.accounts["blue"]
+        self.assertEqual(settings.owner_for("blue"), self.proposer)
+        self.assertIsNone(settings.owner_for("missing"))
+        self.assertEqual(profile.hint, "Shared schedule")
+        self.assertEqual(profile.task_reader, shared)
+        self.assertEqual(profile.readers(), (shared,))
+        self.assertEqual(profile.proposers(), (self.proposer,))
+        self.assertEqual(profile.readers("calendars"), (shared,))
+        self.assertEqual(profile.proposers("mail"), ())
+        self.assertNotIn("other", profile.feature_read)
+        self.assertTrue(settings.can_read("blue", shared, "calendars", calendar="team"))
+        self.assertTrue(settings.can_read("blue", shared, "tasks"))
+        self.assertTrue(settings.can_propose("blue", self.proposer, "tasks"))
+        for feature in ("mail", "contacts", "other"):
+            self.assertFalse(settings.can_read("blue", shared, feature))
+            self.assertFalse(settings.can_propose("blue", self.proposer, feature))
+        self.assertFalse(settings.can_propose("blue", self.proposer, "calendars", calendar="team"))
+        self.assertFalse(settings.can_read("blue", self.proposer, "tasks"))
+
+    def test_snapshots_detect_grant_changes_even_with_the_same_users(self):
+        def snapshot(feature):
+            data = {**self.saved, "feature_read": {feature: [self.reader]}}
+            return Settings.from_options({"accounts": {"blue": data}})
+
+        mail = snapshot("mail")
+        tasks = snapshot("tasks")
+        self.assertEqual(mail, snapshot("mail"))
+        self.assertEqual(mail.accounts["blue"].readers(), tasks.accounts["blue"].readers())
+        self.assertNotEqual(mail, tasks)
+        with self.assertRaises(TypeError):
+            mail.accounts["blue"].feature_read["tasks"] = (self.reader,)
+
+    def test_reader_requires_tasks_grant_on_save_and_load(self):
+        for features, grants in (
+            (["calendars", "tasks"], {"calendars": [self.reader]}),
+            (["calendars"], {"tasks": [self.reader]}),
+            (["tasks"], {"tasks": [self.reader, None]}),
+            (["tasks"], [self.reader]),
+        ):
+            with self.subTest(features=features, grants=grants):
+                form = {
+                    "features": features, "feature_read": grants,
+                    "task_reader": self.reader, "local_tasks": True,
+                }
+                saved = account_options(self.saved, form, self.users)
+                self.assertIsNone(saved["task_reader"])
+                raw = {**self.saved, **form}
+                settings = Settings.from_options({"accounts": {"blue": raw}})
+                self.assertIsNone(settings.accounts["blue"].task_reader)
+                self.assertFalse(settings.can_read("blue", self.reader, "tasks"))
+
+    def test_invalid_owners_and_hints(self):
+        for owner in ("", " padded ", None, True, []):
+            data = {**self.saved, "owner_id": owner}
+            self.assertIsNone(Settings.from_options({"accounts": {"a": data}}).owner_for("a"))
+        with self.assertRaisesRegex(Problem, "unknown_user"):
+            account_options(self.saved, {"owner_id": uuid4().hex}, self.users)
+        for hint in ("x" * 129, "bad\nline", True, None):
+            with self.assertRaisesRegex(Problem, "invalid_hint"):
+                account_options(self.saved, {"hint": hint}, self.users)
+            data = {**self.saved, "hint": hint}
+            settings = Settings.from_options({"accounts": {"a": data}})
+            self.assertEqual(settings.accounts["a"].hint, "")
+        self.assertEqual(account_options(self.saved, {"hint": "x" * 128}, {})["hint"], "x" * 128)
+
 
 class TelegramTest(unittest.TestCase):
-    def test_only_private_chats_and_complete_references(self):
-        sample = (uuid4().int >> 80) + 1
-        reference = uuid4().hex
-
-        def allowed(label, **data):
-            return SimpleNamespace(
-                subentry_type="allowed_chat_ids", title=label, data=data
-            )
-
-        chats = {
-            reference: allowed("Private", chat_id=sample),
-            uuid4().hex: allowed("Group", chat_id=-sample),
-            uuid4().hex: allowed("Missing"),
-            uuid4().hex: allowed("Invalid", chat_id=True),
-            uuid4().hex: allowed("String", chat_id=str(sample)),
-            uuid4().hex: SimpleNamespace(
-                subentry_type="other", title="Other", data={"chat_id": sample}
-            ),
+    def setUp(self):
+        self.bot = {"token": uuid4().hex, "bot_id": uuid4().int, "username": "test_bot"}
+        self.owner, self.other = uuid4().hex, uuid4().hex
+        self.channel = {
+            "owner_id": self.owner, "chat_id": (uuid4().int >> 80) + 1,
+            "nonce": uuid4().hex, "label": "Private",
         }
-        self.assertEqual(private_chats(chats), {reference: "Private"})
-        binding = {"bot_entry_id": uuid4().hex, "owner_id": uuid4().hex}
-        self.assertIsNone(Settings.from_options({"telegram": binding}).telegram)
-        binding["chat_subentry_id"] = reference
-        self.assertIsNone(Settings.from_options({"telegram": binding}).telegram)
-        binding["chat_id"] = sample
-        self.assertIsNone(Settings.from_options({"telegram": binding}).telegram)
-        binding["nonce"] = uuid4().hex
-        for value in (None, True, -sample, 0, str(sample)):
-            invalid = {**binding, "chat_id": value}
-            self.assertIsNone(Settings.from_options({"telegram": invalid}).telegram)
-        settings = Settings.from_options({"telegram": binding})
-        self.assertEqual(settings.telegram.chat_id, sample)
-        self.assertEqual(settings.telegram.nonce, binding["nonce"])
-        self.assertEqual(settings.telegram.chat_subentry_id, reference)
-        self.assertFalse(settings.can_read("blue", binding["owner_id"], "mail"))
+        self.options = {
+            "telegram_bot": self.bot,
+            "telegram_channels": {self.owner: self.channel},
+        }
+
+    def test_bot_identity_and_redaction(self):
+        settings = Settings.from_options(self.options)
+        self.assertEqual(settings.telegram_bot, TelegramBotConfig(**self.bot))
+        self.assertNotIn(self.bot["token"], repr(settings.telegram_bot))
+        self.assertNotIn(self.bot["token"], repr(settings))
+        for key, invalid in (
+            ("token", ("", " a", "b c", "a\t", None, False)),
+            ("bot_id", (True, 0, -1, "1", 1.0)),
+            ("username", ("", " bot", "test bot", "bot@", "@bot", None)),
+        ):
+            for value in invalid:
+                with self.subTest(field=key, value=value):
+                    bot = {**self.bot, key: value}
+                    invalid_settings = Settings.from_options({**self.options, "telegram_bot": bot})
+                    self.assertIsNone(invalid_settings.telegram_bot)
+                    self.assertIsNone(invalid_settings.telegram_for(self.owner))
+
+    def test_owner_channels_are_independent_and_need_a_bot(self):
+        channels = self.options["telegram_channels"]
+        channels[self.other] = {
+            "owner_id": self.other, "chat_id": self.channel["chat_id"] + 1, "nonce": uuid4().hex,
+        }
+        settings = Settings.from_options(json.loads(json.dumps(self.options)))
+        self.assertEqual(settings.telegram_for(self.owner).chat_id, self.channel["chat_id"])
+        self.assertEqual(settings.telegram_for(self.owner).label, "Private")
+        self.assertEqual(settings.telegram_for(self.other).nonce, channels[self.other]["nonce"])
+        self.assertEqual(settings.telegram_for(self.other).label, "")
+        self.assertIsNone(settings.telegram_for(None))
+        self.assertIsNone(settings.telegram_for(uuid4().hex))
+        unbound = Settings.from_options({"telegram_channels": channels})
+        self.assertIsNone(unbound.telegram_for(self.owner))
+        channels[self.other]["chat_id"] = self.channel["chat_id"]
+        self.assertEqual(Settings.from_options(self.options).telegram_channels, {})
+
+    def test_bad_bindings_fail_closed(self):
+        for key, invalid in (
+            ("owner_id", ("", " padded ", None, self.other)),
+            ("chat_id", (True, -1, 0, None, "1", 1.0)),
+            ("nonce", ("", " padded", False, None)),
+            ("label", (" padded ", "two\nlines", "x" * 129, None)),
+        ):
+            for value in invalid:
+                with self.subTest(field=key, value=value):
+                    channels = {self.owner: {**self.channel, key: value}}
+                    settings = Settings.from_options({
+                        **self.options, "telegram_channels": channels,
+                    })
+                    self.assertIsNone(settings.telegram_for(self.owner))

@@ -2,13 +2,11 @@
 
 from collections.abc import Mapping
 from typing import Any
-from uuid import uuid4
 
 import voluptuous as vol
 
 from homeassistant.config_entries import (
     ConfigEntry,
-    ConfigEntryState,
     ConfigFlow,
     ConfigFlowResult,
     OptionsFlow,
@@ -22,14 +20,7 @@ from .calendars import _discover
 from .forms import choices, translated
 from .messages import LANGUAGES
 from .planner import DOMAIN, Problem
-from .settings import (
-    FEATURES,
-    PROVIDERS,
-    Settings,
-    account_options,
-    private_chat_id,
-    private_chats,
-)
+from .settings import FEATURES, PROVIDERS, Settings, account_options
 from .sign_in import AccountStatusFlow, SignIn
 
 
@@ -75,9 +66,6 @@ class SecretaryOptionsFlow(OptionsFlow):
     _initial_options: Mapping[str, Any]
     _account: str
     _provider: str
-    _owner: str
-    _bot: str
-    _chat_ids: dict[str, int | None]
 
     def _abort_if_changed(self) -> ConfigFlowResult | None:
         """Check after any user lookup and before using the dialog's selections."""
@@ -107,8 +95,7 @@ class SecretaryOptionsFlow(OptionsFlow):
         items = ["language", "add_account"]
         if self._settings.accounts:
             items.extend(["edit_account", "discover", "publish", "remove_account"])
-        items.append("telegram")
-        if self.config_entry.options.get("telegram") is not None:
+        if self._settings.telegram_channels:
             items.append("clear_telegram")
         return self.async_show_menu(step_id="init", menu_options=items)
 
@@ -264,8 +251,14 @@ class SecretaryOptionsFlow(OptionsFlow):
         previous = accounts.get(self._account, {"provider": self._provider})
         errors = {}
         if user_input is not None:
+            form = dict(user_input)
+            for action in ("read", "propose"):
+                form[f"feature_{action}"] = {
+                    feature: user_input[f"{action}_{feature}"] for feature in FEATURES
+                    if f"{action}_{feature}" in user_input
+                }
             try:
-                accounts[self._account] = account_options(previous, user_input, users)
+                accounts[self._account] = account_options(previous, form, users)
             except Problem as err:
                 errors["base"] = str(err)
             else:
@@ -282,8 +275,12 @@ class SecretaryOptionsFlow(OptionsFlow):
                 vol.Optional("default_task_list"): selector.TextSelector(),
                 vol.Optional("local_tasks"): selector.BooleanSelector(),
                 vol.Optional("task_reader"): choices(users),
-                vol.Optional("read_users"): choices(users, multiple=True),
-                vol.Optional("propose_users"): choices(users, multiple=True),
+                vol.Optional("owner_id"): choices(users),
+                vol.Optional("hint"): selector.TextSelector(),
+                **{
+                    vol.Optional(f"{action}_{feature}"): choices(users, multiple=True)
+                    for feature in FEATURES for action in ("read", "propose")
+                },
             }
         )
         values = {}
@@ -295,8 +292,13 @@ class SecretaryOptionsFlow(OptionsFlow):
                 "calendars": "\n".join(account.calendars),
                 "default_calendar": account.default_calendar or "",
                 "default_task_list": account.default_task_list or "",
-                "read_users": [uid for uid in account.read_users if uid in users],
-                "propose_users": [uid for uid in account.propose_users if uid in users],
+                "owner_id": account.owner_id if account.owner_id in users else None,
+                "hint": account.hint,
+                **{
+                    f"{action}_{feature}": [uid for uid in group(feature) if uid in users]
+                    for feature in FEATURES
+                    for action, group in (("read", account.readers), ("propose", account.proposers))
+                },
             }
         # Suggested values let the user clear a field without restoring a default.
         return self.async_show_form(
@@ -308,91 +310,23 @@ class SecretaryOptionsFlow(OptionsFlow):
             errors=errors,
         )
 
-    def _bots(self) -> dict[str, tuple[ConfigEntry, dict[str, str]]]:
-        bots = {}
-        for entry in self.hass.config_entries.async_entries("telegram_bot"):
-            if entry.state is ConfigEntryState.LOADED:
-                chats = private_chats(entry.subentries)
-                if chats:
-                    bots[entry.entry_id] = (entry, chats)
-        return bots
-
-    async def async_step_telegram(self, user_input=None) -> ConfigFlowResult:
-        if user_input is not None:
-            self._owner = user_input["owner_id"]
-            self._bot = user_input["bot_entry_id"]
-            return await self.async_step_chat()
-
-        users = await self._users()
-        if abort := self._abort_if_changed():
-            return abort
-        bots = self._bots()
-        if not bots or not users:
-            return self.async_abort(reason="telegram_unavailable")
-        schema = vol.Schema(
-            {
-                vol.Required("owner_id"): choices(users),
-                vol.Required("bot_entry_id"): choices(
-                    {key: entry.title for key, (entry, _) in bots.items()}
-                ),
-            }
-        )
-        binding = self._settings.telegram
-        if binding and binding.owner_id in users and binding.bot_entry_id in bots:
-            schema = self.add_suggested_values_to_schema(
-                schema,
-                {"owner_id": binding.owner_id, "bot_entry_id": binding.bot_entry_id},
-            )
-        return self.async_show_form(step_id="telegram", data_schema=schema)
-
-    async def async_step_chat(self, user_input=None) -> ConfigFlowResult:
-        users = await self._users()
-        if abort := self._abort_if_changed():
-            return abort
-        bot = self._bots().get(self._bot)
-        if self._owner not in users or bot is None:
-            return self.async_abort(reason="telegram_unavailable")
-        entry, chats = bot
-        ids = {key: private_chat_id(entry.subentries[key]) for key in chats}
-        if user_input is not None:
-            chat = user_input["chat_subentry_id"]
-            chat_id = ids.get(chat)
-            if chat_id is None or chat_id != self._chat_ids.get(chat):
-                return self.async_abort(reason="chat_changed")
-            return self._save(
-                telegram={
-                    "owner_id": self._owner,
-                    "bot_entry_id": self._bot,
-                    "chat_subentry_id": chat,
-                    "chat_id": chat_id,
-                    "nonce": uuid4().hex,
-                }
-            )
-
-        self._chat_ids = ids
-        labels = {key: f"{title} ({ids[key]})" for key, title in chats.items()}
-        schema = vol.Schema({vol.Required("chat_subentry_id"): choices(labels)})
-        binding = self._settings.telegram
-        if (
-            binding
-            and binding.owner_id == self._owner
-            and binding.bot_entry_id == self._bot
-            and ids.get(binding.chat_subentry_id) == binding.chat_id
-        ):
-            schema = self.add_suggested_values_to_schema(
-                schema, {"chat_subentry_id": binding.chat_subentry_id}
-            )
-        return self.async_show_form(
-            step_id="chat",
-            data_schema=schema,
-            description_placeholders={"owner": users[self._owner], "bot": entry.title},
-        )
-
     async def async_step_clear_telegram(self, user_input=None) -> ConfigFlowResult:
+        users = await self._users()
         if abort := self._abort_if_changed():
             return abort
+        channels = self._settings.telegram_channels
         if user_input is not None:
-            return self._save(telegram=None)
+            owner = user_input["owner_id"]
+            if owner not in channels:
+                return self.async_abort(reason="options_changed")
+            remaining = dict(self.config_entry.options["telegram_channels"])
+            del remaining[owner]
+            return self._save(telegram_channels=remaining)
+        labels = {
+            owner: users.get(owner, binding.label or owner)
+            for owner, binding in channels.items()
+        }
         return self.async_show_form(
-            step_id="clear_telegram", data_schema=vol.Schema({})
+            step_id="clear_telegram",
+            data_schema=vol.Schema({vol.Required("owner_id"): choices(labels)}),
         )

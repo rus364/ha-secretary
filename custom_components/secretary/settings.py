@@ -2,15 +2,14 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass, field
+from types import MappingProxyType
+from typing import Any
 
 from .messages import LANGUAGES, message
 from .planner import Problem
-
-if TYPE_CHECKING:
-    from homeassistant.config_entries import ConfigSubentry
 
 PROVIDERS = ("google", "yandex")
 FEATURES = ("calendars", "contacts", "mail", "tasks")
@@ -27,6 +26,29 @@ def _identifiers(value: object) -> tuple[str, ...]:
     return tuple(dict.fromkeys(value))
 
 
+def _features(value: object) -> tuple[str, ...]:
+    return tuple(feature for feature in _identifiers(value) if feature in FEATURES)
+
+
+def _grants(value: object, features: tuple[str, ...]) -> dict[str, tuple[str, ...]]:
+    if not isinstance(value, Mapping):
+        return {}
+    return {key: _identifiers(value[key]) for key in features if key in value}
+
+
+def _users(grants: Mapping[str, tuple[str, ...]], feature: str | None) -> tuple[str, ...]:
+    if feature is not None:
+        return grants.get(feature, ())
+    return tuple(dict.fromkeys(uid for group in grants.values() for uid in group))
+
+
+def _short_text(value: object) -> bool:
+    return (
+        isinstance(value, str) and len(value) <= 128
+        and value.isprintable() and value == value.strip()
+    )
+
+
 @dataclass(frozen=True)
 class Account:
     """A local profile. No credentials or provider authorization live here."""
@@ -36,13 +58,21 @@ class Account:
     calendars: tuple[str, ...]
     default_calendar: str | None
     default_task_list: str | None
-    read_users: tuple[str, ...]
-    propose_users: tuple[str, ...]
+    feature_read: Mapping[str, tuple[str, ...]] = field(hash=False)
+    feature_propose: Mapping[str, tuple[str, ...]] = field(hash=False)
+    owner_id: str | None = None
+    hint: str = ""
     binding: str = ""
     identity: str = ""
     published: tuple[str, ...] = ()
     local_tasks: bool = False
     task_reader: str | None = None
+
+    def readers(self, feature: str | None = None) -> tuple[str, ...]:
+        return _users(self.feature_read, feature)
+
+    def proposers(self, feature: str | None = None) -> tuple[str, ...]:
+        return _users(self.feature_propose, feature)
 
     @property
     def connection(self) -> tuple[str, str, str] | None:
@@ -67,11 +97,10 @@ class Account:
         if not _identifier(identity):
             identity = ""
         reader = data.get("task_reader")
-        readers = _identifiers(data.get("read_users"))
-        features = tuple(
-            feature for feature in _identifiers(data.get("features"))
-            if feature in FEATURES
-        )
+        owner = data.get("owner_id")
+        hint = data.get("hint", "")
+        features = _features(data.get("features"))
+        readers = _grants(data.get("feature_read"), features)
         published = ()
         if binding and identity and "calendars" in features:
             published = tuple(
@@ -85,10 +114,12 @@ class Account:
             calendars=calendars,
             default_calendar=calendar if calendar in calendars else None,
             default_task_list=tasks if _identifier(tasks) else None,
-            read_users=readers,
+            owner_id=owner if _identifier(owner) else None,
+            hint=hint if _short_text(hint) else "",
+            feature_read=MappingProxyType(readers),
+            feature_propose=MappingProxyType(_grants(data.get("feature_propose"), features)),
             local_tasks="tasks" in features and data.get("local_tasks") is True,
-            task_reader=reader if "tasks" in features and reader in readers else None,
-            propose_users=_identifiers(data.get("propose_users")),
+            task_reader=reader if reader in readers.get("tasks", ()) else None,
             published=published,
         )
 
@@ -101,45 +132,70 @@ class Account:
         return calendar is None
 
 
-def private_chat_id(chat: ConfigSubentry) -> int | None:
-    """Use the same allowlist check at selection and at delivery."""
-    if getattr(chat, "subentry_type", None) == "allowed_chat_ids":
-        value = chat.data.get("chat_id")
-        if type(value) is int and value > 0:
-            return value
-    return None
+def _positive(value: object) -> bool:
+    return type(value) is int and value > 0
 
 
-def private_chats(subentries: Mapping[str, ConfigSubentry]) -> dict[str, str]:
-    """Offer only private chats configured on this bot."""
-    return {
-        key: chat.title
-        for key, chat in subentries.items()
-        if private_chat_id(chat) is not None
-    }
+@dataclass(frozen=True)
+class TelegramBotConfig:
+    """Secretary's bot credential and verified public identity."""
+
+    token: str = field(repr=False)
+    bot_id: int
+    username: str
+
+    @classmethod
+    def from_options(cls, data: object) -> TelegramBotConfig | None:
+        if not isinstance(data, Mapping):
+            return None
+        token = data.get("token")
+        username = data.get("username")
+        if (
+            not _identifier(token) or not token.isprintable()
+            or any(char.isspace() for char in token)
+            or not _positive(data.get("bot_id"))
+            or not _identifier(username) or not username.isascii()
+            or not all(char.isalnum() or char == "_" for char in username)
+        ):
+            return None
+        return cls(token, data["bot_id"], username)
 
 
 @dataclass(frozen=True)
 class TelegramBinding:
-    """The private destination explicitly selected in this options flow."""
+    """One owner's private destination and fresh pairing nonce."""
 
     owner_id: str
-    bot_entry_id: str
-    chat_subentry_id: str
-    nonce: str
     chat_id: int
+    nonce: str
+    label: str = ""
 
     @classmethod
     def from_options(cls, data: object) -> TelegramBinding | None:
-        keys = ("owner_id", "bot_entry_id", "chat_subentry_id", "nonce")
-        if not isinstance(data, Mapping) or not all(
-            _identifier(data.get(key)) for key in keys
+        if (
+            not isinstance(data, Mapping)
+            or not _identifier(data.get("owner_id"))
+            or not _positive(data.get("chat_id"))
+            or not _identifier(data.get("nonce"))
+            or not _short_text(data.get("label", ""))
         ):
             return None
-        chat_id = data.get("chat_id")
-        if type(chat_id) is not int or chat_id <= 0:
-            return None
-        return cls(*(data[key] for key in keys), chat_id=chat_id)
+        return cls(data["owner_id"], data["chat_id"], data["nonce"], data.get("label", ""))
+
+
+def _channels(value: object) -> dict[str, TelegramBinding]:
+    if not isinstance(value, Mapping):
+        return {}
+    # Never choose a winner for a disputed destination, even if one row is invalid.
+    counts = Counter(
+        row["chat_id"] for row in value.values()
+        if isinstance(row, Mapping) and _positive(row.get("chat_id"))
+    )
+    return {
+        owner: binding for owner, row in value.items()
+        if (binding := TelegramBinding.from_options(row)) is not None
+        and owner == binding.owner_id and counts[binding.chat_id] == 1
+    }
 
 
 @dataclass(frozen=True)
@@ -148,7 +204,8 @@ class Settings:
 
     language: str
     accounts: dict[str, Account]
-    telegram: TelegramBinding | None
+    telegram_bot: TelegramBotConfig | None
+    telegram_channels: dict[str, TelegramBinding]
 
     @classmethod
     def from_options(cls, options: Mapping[str, Any]) -> Settings:
@@ -165,8 +222,18 @@ class Settings:
                 and isinstance(data, Mapping)
                 and data.get("provider") in PROVIDERS
             },
-            telegram=TelegramBinding.from_options(options.get("telegram")),
+            telegram_bot=TelegramBotConfig.from_options(options.get("telegram_bot")),
+            telegram_channels=_channels(options.get("telegram_channels")),
         )
+
+    def telegram_for(self, owner_id: str | None) -> TelegramBinding | None:
+        if self.telegram_bot is None or owner_id is None:
+            return None
+        return self.telegram_channels.get(owner_id)
+
+    def owner_for(self, account: str) -> str | None:
+        profile = self.accounts.get(account)
+        return profile.owner_id if profile else None
 
     def message(self, key: str, ha_language: str) -> str:
         """Render a Secretary response using the current HA language as context."""
@@ -178,8 +245,8 @@ class Settings:
         profile = self.accounts.get(account)
         return (
             profile is not None
-            and user_id in profile.read_users
             and profile.includes(feature, calendar)
+            and user_id in profile.readers(feature)
         )
 
     def can_propose(
@@ -189,8 +256,8 @@ class Settings:
         profile = self.accounts.get(account)
         return (
             profile is not None
-            and user_id in profile.propose_users
             and profile.includes(feature, calendar)
+            and user_id in profile.proposers(feature)
         )
 
 
@@ -204,9 +271,21 @@ def account_options(
     if default and default not in calendars:
         raise Problem("invalid_calendar")
 
+    owner = form.get("owner_id")
+    if owner is not None and (not _identifier(owner) or owner not in users):
+        raise Problem("unknown_user")
+    hint = form.get("hint", "")
+    if isinstance(hint, str):
+        hint = hint.strip()
+    if not _short_text(hint):
+        raise Problem("invalid_hint")
+
+    features = _features(form.get("features"))
     updated = {
         **previous,
-        "features": list(_identifiers(form.get("features"))),
+        "owner_id": owner,
+        "hint": hint,
+        "features": list(features),
         "calendars": calendars,
         "default_calendar": default or None,
         "default_task_list": form.get("default_task_list", "").strip() or None,
@@ -216,15 +295,15 @@ def account_options(
             cid for cid in _identifiers(previous["published"])
             if cid in calendars and "calendars" in updated["features"]
         ]
-    for grant in ("read_users", "propose_users"):
-        selected = _identifiers(form.get(grant))
-        if any(user_id not in users for user_id in selected):
+    for grant in ("feature_read", "feature_propose"):
+        selected = _grants(form.get(grant), features)
+        if any(user_id not in users for user_id in _users(selected, None)):
             raise Problem("unknown_user")
-        updated[grant] = list(selected)
+        updated[grant] = {key: list(group) for key, group in selected.items()}
     tasks = "tasks" in updated["features"]
     updated["local_tasks"] = tasks and form.get("local_tasks") is True
     reader = form.get("task_reader")
     updated["task_reader"] = (
-        reader if tasks and reader in updated["read_users"] else None
+        reader if reader in updated["feature_read"].get("tasks", ()) else None
     )
     return updated

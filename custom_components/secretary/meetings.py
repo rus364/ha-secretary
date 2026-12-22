@@ -284,9 +284,10 @@ class MeetingAdapter:
 
     @property
     def owner(self):
-        if not self.settings.telegram:
+        binding = self.settings.telegram_for(self.settings.owner_for(self.name))
+        if binding is None:
             raise Problem("no_access")
-        return self.settings.telegram.owner_id
+        return binding.owner_id
 
     async def calendar(self, user, via, *, create):
         """None requests readback only. All mutation paths specify create or edit."""

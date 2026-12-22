@@ -13,7 +13,6 @@ from custom_components.secretary.settings import Settings
 
 HAS_HA = find_spec("homeassistant") is not None
 if HAS_HA:
-    from homeassistant.config_entries import ConfigEntryState
     from homeassistant.data_entry_flow import FlowResultType
 
     from custom_components.secretary.config_flow import (
@@ -28,12 +27,15 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         self.user = SimpleNamespace(
             id=uuid4().hex, name="Reader", is_active=True, system_generated=False
         )
-        self.grants = {"features": ["mail"], "read_users": [self.user.id]}
+        self.grants = {"features": ["mail"], "read_mail": [self.user.id]}
         self.entry = SimpleNamespace(
             entry_id=uuid4().hex,
             options={
                 "language": "en",
-                "accounts": {"blue": {"provider": "google", **self.grants}},
+                "accounts": {"blue": {
+                    "provider": "google", "features": ["mail"],
+                    "feature_read": {"mail": [self.user.id]},
+                }},
             },
         )
         self.hass = SimpleNamespace(
@@ -131,13 +133,13 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
             identity=provider.unique_id, binding=provider.data["binding"],
         )
         self.assert_stale(await stale.async_step_account(self.grants))
-        self.assertFalse(self.entry.options["accounts"]["blue"]["read_users"])
+        self.assertFalse(self.entry.options["accounts"]["blue"]["feature_read"])
         grants = {
             **self.grants,
             "features": ["mail", "calendars"],
             "calendars": "team\nproject",
             "default_calendar": "team",
-            "propose_users": [proposer.id],
+            "propose_mail": [proposer.id], "owner_id": self.user.id, "hint": "Work",
         }
         editor = await self.edit_profile()
         self.save(await editor.async_step_account(grants))
@@ -148,6 +150,7 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         expanded = {
             **grants, "features": ["mail", "calendars", "tasks"],
             "local_tasks": True, "task_reader": self.user.id, "default_task_list": "queue",
+            "read_tasks": [self.user.id],
         }
         self.save(await editor.async_step_account(expanded))
         self.assertEqual(self.entry.options["accounts"]["blue"]["published"], ["team"])
@@ -162,8 +165,11 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             profile.connection, ("google", provider.data["binding"], provider.unique_id)
         )
-        self.assertEqual(profile.read_users, (self.user.id,))
-        self.assertEqual(profile.propose_users, (proposer.id,))
+        self.assertEqual(profile.readers("mail"), (self.user.id,))
+        self.assertEqual(profile.proposers("mail"), (proposer.id,))
+        self.assertFalse(profile.readers("calendars"))
+        self.assertEqual(profile.owner_id, self.user.id)
+        self.assertEqual(profile.hint, "Work")
         self.assertEqual(profile.calendars, ("team", "project"))
         self.assertEqual(profile.default_calendar, "team")
         self.assertEqual(profile.published, ("project",))
@@ -231,7 +237,7 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assert_stale(await second.async_step_account(self.grants))
         profile = self.entry.options["accounts"]["blue"]
         self.assertEqual(profile["provider"], "google")
-        self.assertEqual(profile["read_users"], [])
+        self.assertEqual(profile["feature_read"], {})
 
     async def test_revocation_during_user_lookup_invalidates_submission(self):
         editor = await self.edit_profile()
@@ -239,7 +245,7 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         revoked = await revoker.async_step_account({"features": ["mail"]})
         self.save_during_user_lookup(revoked)
         self.assert_stale(await editor.async_step_account(self.grants))
-        self.assertEqual(self.entry.options["accounts"]["blue"]["read_users"], [])
+        self.assertEqual(self.entry.options["accounts"]["blue"]["feature_read"], {})
 
     async def test_language_change_invalidates_open_menu_and_language_form(self):
         menu = await self.open_dialog()
@@ -260,64 +266,25 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(unchanged["type"], FlowResultType.CREATE_ENTRY)
         self.assertEqual(unchanged["data"], self.entry.options)
 
-    async def test_chat_change_and_disconnect_invalidate_each_other(self):
-        first, second = uuid4().hex, uuid4().hex
-        bot = SimpleNamespace(
-            entry_id=uuid4().hex,
-            title="Bot",
-            state=ConfigEntryState.LOADED,
-            subentries={
-                key: SimpleNamespace(
-                    subentry_type="allowed_chat_ids",
-                    title=label,
-                    data={"chat_id": (uuid4().int >> 80) + 1},
-                )
-                for key, label in ((first, "First"), (second, "Second"))
-            },
-        )
-        self.hass.config_entries = SimpleNamespace(async_entries=lambda domain: [bot])
-        owner = {"owner_id": self.user.id, "bot_entry_id": bot.entry_id}
-
-        async def choose_chat():
-            flow = await self.open_dialog()
-            await flow.async_step_telegram()
-            form = await flow.async_step_telegram(owner)
-            self.assertEqual(form["step_id"], "chat")
-            return flow
-
-        profile = {
-            **self.grants, "provider": "google", "features": ["mail", "calendars"],
-            "binding": uuid4().hex, "identity": "google:" + uuid4().hex,
-            "calendars": ["team"], "published": ["team"],
-            "propose_users": [self.user.id],
+    async def test_disconnecting_one_owner_preserves_other_channels_and_profiles(self):
+        second = uuid4().hex
+        channels = {
+            owner: {"owner_id": owner, "chat_id": (uuid4().int >> 80) + 1, "nonce": uuid4().hex}
+            for owner in (self.user.id, second)
         }
-        self.entry.options["accounts"]["blue"] = dict(profile)
-        initial = await choose_chat()
-        pick = {"chat_subentry_id": first}
-        self.save(await initial.async_step_chat(pick))
-        binding = self.entry.options["telegram"]
-        self.assertEqual(binding["chat_id"], bot.subentries[first].data["chat_id"])
-        again = await choose_chat()
-        self.save(await again.async_step_chat(pick))
-        self.assertTrue(binding["nonce"])
-        self.assertNotEqual(binding["nonce"], self.entry.options["telegram"]["nonce"])
-
-        changed = await choose_chat()
-        bot.subentries[first].data["chat_id"] = (uuid4().int >> 80) + 1
-        result = await changed.async_step_chat(pick)
-        self.assertEqual(result["type"], FlowResultType.ABORT)
-        self.assertEqual(result["reason"], "chat_changed")
-        disconnect = await self.open_dialog()
-        await disconnect.async_step_clear_telegram()
-        change = await choose_chat()
-        self.save(await change.async_step_chat({"chat_subentry_id": second}))
-        self.assert_stale(await disconnect.async_step_clear_telegram({}))
-        self.assertEqual(self.entry.options["telegram"]["chat_subentry_id"], second)
-
-        stale = await choose_chat()
+        self.entry.options.update(
+            telegram_channels=channels,
+            telegram_bot={"bot_id": uuid4().int, "token": uuid4().hex, "username": "test_bot"},
+        )
+        accounts = self.entry.options["accounts"]
+        stale = await self.open_dialog()
+        await stale.async_step_clear_telegram()
         clear = await self.open_dialog()
         await clear.async_step_clear_telegram()
-        self.save_during_user_lookup(await clear.async_step_clear_telegram({}))
-        self.assert_stale(await stale.async_step_chat({"chat_subentry_id": first}))
-        self.assertIsNone(self.entry.options["telegram"])
-        self.assertEqual(self.entry.options["accounts"]["blue"], profile)
+        self.save_during_user_lookup(
+            await clear.async_step_clear_telegram({"owner_id": self.user.id})
+        )
+        self.assert_stale(await stale.async_step_clear_telegram({"owner_id": second}))
+        self.assertEqual(self.entry.options["telegram_channels"], {second: channels[second]})
+        self.assertEqual(self.entry.options["accounts"], accounts)
+        self.assertIsNotNone(Settings.from_options(self.entry.options).telegram_for(second))

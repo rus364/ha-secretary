@@ -121,7 +121,7 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
         self.service.options["accounts"][ref.account] = {
             "provider": provider, "binding": binding, "identity": uid,
             "features": ["calendars"], "calendars": [ref.calendar],
-            "read_users": [self.user.id],
+            "feature_read": {"calendars": [self.user.id]},
         }
         runtime = accounts.Connection()
         runtime._verify = AsyncMock(return_value=None)
@@ -708,6 +708,7 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
     async def test_task_identity_failure_revokes_titles_until_google_confirms_role(self):
         profile = self.service.options["accounts"]["blue"]
         profile.update(features=["calendars", "tasks"], published=[BLUE.calendar])
+        profile["feature_read"]["tasks"] = [self.user.id]
         self.reload()
         entry = self.entries["blue"]
         entry.data["operations"].append("tasks_read")
@@ -1157,7 +1158,7 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_revoke_mid_read_disable_and_reconnect(self):
         def revoke():
-            self.service.options["accounts"]["blue"]["read_users"] = []
+            self.service.options["accounts"]["blue"]["feature_read"] = {}
             self.reload()
             return {"items": [yevent()]}
 
@@ -1435,7 +1436,7 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
         denied = await calendars._read(self.hass, None, [BLUE], START, END, managed=True)
         self.assertEqual(denied.status, "denied")
         profile = self.service.options["accounts"]["blue"]
-        profile.update(published=[BLUE.calendar], read_users=[])
+        profile.update(published=[BLUE.calendar], feature_read={})
         self.reload()
         self.responses.append({"accessRole": "reader", "items": [event()]})
         result = await calendars._read(self.hass, None, [BLUE], START, END, managed=True)

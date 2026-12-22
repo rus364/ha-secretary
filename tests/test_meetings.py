@@ -264,15 +264,12 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
             side_effect=lambda hass, e: self.receipts.setdefault(e.entry_id, harness.MemoryStore()),
         ))
         self.chat = harness.private_chat()
-        self.bot = harness.entry(domain="telegram_bot", subentries={"chat": self.chat})
-        self.bot.state.value = "loaded"
+        self.bot = harness.bot_entry()
         self.service = harness.entry(
             unique_id=DOMAIN, data={},
-            options={"accounts": {}, "telegram": {
-                "owner_id": self.owner.id, "nonce": uuid4().hex,
-                "bot_entry_id": self.bot.entry_id, "chat_subentry_id": "chat",
-                "chat_id": self.chat.data["chat_id"],
-            }},
+            options={
+                "accounts": {}, **harness.telegram_options(self.bot, self.owner.id, self.chat),
+            },
         )
         self.entries = {self.service.entry_id: self.service}
         self.providers = {}
@@ -285,7 +282,9 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
             self.service.options["accounts"][ref.account] = {
                 "binding": binding, "provider": provider, "identity": uid,
                 "features": ["calendars", "contacts"], "calendars": [ref.calendar],
-                "read_users": list(self.users), "propose_users": [self.writer.id],
+                "owner_id": self.owner.id,
+                "feature_read": {"calendars": list(self.users), "contacts": list(self.users)},
+                "feature_propose": {"calendars": [self.writer.id]},
             }
             ops = ["calendar_list", "calendar_read", "free_busy", "calendar_write"]
             if backend.google:
@@ -310,7 +309,9 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
                 async_get_users=AsyncMock(side_effect=lambda: list(self.users.values())),
             ),
             config_entries=NS(
-                async_entries=lambda domain: list(self.entries.values()),
+                async_entries=lambda domain: (
+                    [self.bot] if domain == "telegram_bot" else list(self.entries.values())
+                ),
                 async_get_entry=lambda key: self.bot if key == self.bot.entry_id
                 else self.entries.get(key),
                 async_update_entry=lambda e, **kw: vars(e).update(kw),
@@ -1605,7 +1606,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(value, str(self.sent[first:]))
         for detached in (False, True):
             if detached:
-                self.service.options["telegram"]["nonce"] = uuid4().hex
+                self.service.options["telegram_channels"][self.owner.id]["nonce"] = uuid4().hex
                 await self.restart()
             with self.assertRaisesRegex(Problem, "unavailable"):
                 await self.prepare(self.blue)
@@ -1638,7 +1639,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         await self.stop(self.service)
         # A detached pre-marker meeting must also stay with its original adapter.
         self.assertTrue(self.book.data["pending"][0]["proposal"].pop("builtin"))
-        self.service.options["telegram"]["nonce"] = uuid4().hex
+        self.service.options["telegram_channels"][self.owner.id]["nonce"] = uuid4().hex
         await self.start(self.service)
         with self.assertRaisesRegex(Problem, "unavailable"):
             await telegram.get_reviews(self.hass).propose(self.writer.id, generic)
@@ -1857,7 +1858,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.blue.writes)
 
     async def reply_edit(self, code):
-        chat = self.chat.data["chat_id"]
+        chat = self.chat
         await telegram.get_reviews(self.hass).receive(NS(
             event_type="telegram_text", context=NS(user_id=None, parent_id=None),
             origin=NS(value="LOCAL"),
@@ -2377,7 +2378,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         result = await self.prepare(self.blue)
         self.blue.failure = "lost"
         await self.tap("Approve")
-        self.service.options["telegram"]["nonce"] = uuid4().hex
+        self.service.options["telegram_channels"][self.owner.id]["nonce"] = uuid4().hex
         await self.restart()
         self.assertIn(result.request_id, self.book.data["unresolved"])
         count = len(self.sent)
@@ -2421,7 +2422,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         old = await self.prepare(self.blue, person=person)
         self.blue.failure = "lost"
         await self.tap("Approve")
-        self.service.options["telegram"]["nonce"] = uuid4().hex
+        self.service.options["telegram_channels"][self.owner.id]["nonce"] = uuid4().hex
         await self.restart()
         self.blue.contacts = [dict(CONTACT, resourceName="people/another")]
         with self.assertRaisesRegex(Problem, "clarify_person"):
@@ -2444,12 +2445,13 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         result = await self.prepare(self.blue)
         self.blue.failure = "lost"
         await self.tap("Approve")
-        self.service.options["accounts"]["blue"]["propose_users"].append(self.owner.id)
+        grants = self.service.options["accounts"]["blue"]["feature_propose"]
+        grants["calendars"].append(self.owner.id)
         self.writer = self.owner
         await self.restart()
         for detached in (False, True):
             if detached:
-                self.service.options["telegram"]["nonce"] = uuid4().hex
+                self.service.options["telegram_channels"][self.owner.id]["nonce"] = uuid4().hex
                 await self.restart()
             with self.assertRaisesRegex(Problem, "unavailable"):
                 await self.prepare(self.blue)

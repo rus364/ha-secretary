@@ -49,14 +49,18 @@ def bound(service, entry) -> bool:
     )
 
 
-def set_binding(hass, service, name: str, **binding: str) -> None:
+def set_binding(
+    hass, service, name: str, *, binding: str | None = None, identity: str | None = None
+) -> None:
     """Synchronous with grant invalidation. Replace the mapping for stale dialogs."""
     accounts = dict(service.options["accounts"])
     profile = dict(accounts[name])
     for key in ("binding", "identity", "published"):
         profile.pop(key, None)
+    if binding and identity:
+        profile.update(binding=binding, identity=identity)
     accounts[name] = {
-        **profile, "read_users": [], "propose_users": [], "task_reader": None, **binding
+        **profile, "feature_read": {}, "feature_propose": {}, "task_reader": None
     }
     options = {**service.options, "accounts": accounts}
     previous = getattr(service, "runtime_data", None)

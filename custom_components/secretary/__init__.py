@@ -52,10 +52,10 @@ def _bind_adapters(hass: HomeAssistant, service: ConfigEntry, entry: ConfigEntry
         from .mail import setup as setup_mail
 
         runtime.unregister_mail = setup_mail(hass, entry, profile)
-    if "tasks" in profile.features and profile.read_users:
+    if profile.readers("tasks"):
         setup_tasks(hass, service, entry, profile)
     if (
-        "calendars" in profile.features and profile.read_users
+        profile.readers("calendars")
         and profile.calendars and "calendar_read" in operations
     ):
         runtime.meetings = meetings.MeetingAdapter(hass, service, entry)
@@ -98,7 +98,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 for platform in platforms:
                     hass.data[_PLATFORM_KEYS[platform]] = entry.entry_id
                 await hass.config_entries.async_forward_entry_setups(entry, platforms)
-            if entry.options is options and "telegram" in options:
+            if entry.options is options and (
+                "telegram_channels" in options or "telegram_bot" in options
+            ):
                 from .telegram import async_start
 
                 await async_start(hass, entry)

@@ -4,7 +4,7 @@
     "step": {
       "user": {
         "title": "Set up Secretary",
-        "description": "Choose the language for Secretary messages, voice responses and menus. Follow Home Assistant uses the system language. This does not change the interface language. After setup, use Configure on the Secretary service to add a profile, then Add entry to sign in. Return to Configure to select calendars, grant access or choose a private Telegram approval chat.",
+        "description": "Choose the language for Secretary messages, voice responses and menus. Follow Home Assistant uses the system language. This does not change the interface language. After setup, use Configure on the Secretary service to add a profile, then Add entry to sign in. Return to Configure to select calendars, grant access or assign a profile owner.",
         "data": {
           "language": "Secretary language"
         }
@@ -93,7 +93,6 @@
           "add_account": "Add account profile",
           "edit_account": "Edit features and access",
           "remove_account": "Remove account profile",
-          "telegram": "Choose Telegram approval chat",
           "clear_telegram": "Disconnect approval chat",
           "discover": "Discover and select calendars",
           "publish": "Publish calendars to Home Assistant"
@@ -123,25 +122,33 @@
       },
       "account": {
         "title": "Features and access",
-        "description": "Choose features and access for {account}. All features and access start disabled. Clear a selection to revoke it. Requests to make changes still require separate approval.",
+        "description": "Choose features and access for {account}. All features and access start disabled. Clear a selection to revoke it. Requests to make changes still require separate approval. Proposal access alone grants no read or execution rights.",
         "data": {
           "features": "Enabled features",
           "calendars": "Allowed calendar IDs",
           "default_calendar": "Default calendar ID",
           "default_task_list": "Default task list ID",
-          "read_users": "Users who can read",
-          "propose_users": "Users who can propose changes",
           "local_tasks": "HA local list without sync",
-          "task_reader": "Share lists in HA using this reader"
+          "task_reader": "Share lists in HA using this reader",
+          "owner_id": "Profile owner",
+          "hint": "Profile hint",
+          "read_calendars": "Read calendars",
+          "propose_calendars": "Propose calendar changes",
+          "read_contacts": "Read contacts",
+          "propose_contacts": "Propose contact changes",
+          "read_mail": "Read mail",
+          "propose_mail": "Propose sending mail",
+          "read_tasks": "Read tasks",
+          "propose_tasks": "Propose task changes"
         },
         "data_description": {
           "calendars": "Enter one provider calendar ID per line or use Discover and select calendars after sign-in. An empty list blocks user reads. Publishing calendars to Home Assistant is a separate choice.",
           "default_calendar": "Use an ID from the allowed list or leave blank to choose later.",
           "default_task_list": "A hint only. Choose the source and list ID explicitly for every operation.",
-          "read_users": "Allows reading data for enabled features only.",
-          "propose_users": "Allows proposing changes only. This grants neither read access nor permission to execute changes.",
           "local_tasks": "Enable Tasks. Yandex personal tasks are unavailable. This list stays in HA and never syncs with Yandex or Google.",
-          "task_reader": "Optional. Choose a user with read access to share all task lists and notes for this profile through HA entities. Viewers need no Secretary grant. Leave blank to keep sharing off."
+          "task_reader": "Optional. Choose a user with task read access to share all task lists and notes for this profile through HA entities. Viewers need no Secretary grant. Leave blank to keep sharing off.",
+          "owner_id": "To review changes, the owner needs read access to the relevant feature and a paired private Telegram chat. Changing the owner clears this profile’s visible requests and decision history.",
+          "hint": "Up to 128 printable characters. Leave out secrets."
         }
       },
       "remove_account": {
@@ -151,24 +158,12 @@
           "account": "Account to remove"
         }
       },
-      "telegram": {
-        "title": "Choose an approval owner and bot",
-        "description": "Select the person responsible for approvals and an existing Telegram bot with an allowed private chat. Saving sends no message. The owner needs read access to review requests. Meeting requesters also need read access to the selected calendar and any contacts used.",
-        "data": {
-          "owner_id": "Home Assistant user responsible for approvals",
-          "bot_entry_id": "Telegram bot"
-        }
-      },
-      "chat": {
-        "title": "Choose a private chat",
-        "description": "Select the private chat for {owner} with {bot}. Verify the chat ID and recipient before saving. Secretary cannot verify who controls this chat. Every save clears the visible queue and recent decisions, even for the same chat. If the destination changes in Telegram bot settings, select it again here.\n\nSecretary privately keeps full details of unresolved attempts to check results and prevent duplicates. Deleting the Secretary service also erases those records. [Recovery and retention](https://github.com/rus364/ha-secretary/blob/main/docs/telegram-approvals.md#recovery-and-retention)",
-        "data": {
-          "chat_subentry_id": "Allowed private chat"
-        }
-      },
       "clear_telegram": {
         "title": "Disconnect approval chat",
-        "description": "Submit to clear the approval owner, bot and chat in Secretary. This clears the visible queue and recent decisions. The Telegram bot configuration stays in Home Assistant.\n\nSecretary privately keeps full details of unresolved attempts to check results and prevent duplicates. Deleting the Secretary service also erases those records. [Recovery and retention](https://github.com/rus364/ha-secretary/blob/main/docs/telegram-approvals.md#recovery-and-retention)"
+        "description": "Select the owner whose private Telegram chat you want to disconnect. This clears that owner’s visible queue and recent decisions. Other owners keep their chats.\n\nSecretary privately keeps full details of unresolved attempts to check results and prevent duplicates. Deleting the Secretary service also erases those records. [Recovery and retention](https://github.com/rus364/ha-secretary/blob/main/docs/telegram-approvals.md#recovery-and-retention)",
+        "data": {
+          "owner_id": "Profile owner"
+        }
       },
       "status": {
         "title": "Account permissions",
@@ -207,12 +202,11 @@
       "invalid_name": "Enter an account nickname with 1–128 printable characters.",
       "duplicate_account": "This name is in use. Choose another name or edit the existing profile.",
       "invalid_calendar": "Add the default calendar ID to the allowed list or clear the default.",
-      "unknown_user": "A selected user is no longer available. Clear that selection or reopen Configure."
+      "unknown_user": "A selected user is no longer available. Clear that selection or reopen Configure.",
+      "invalid_hint": "Use up to 128 printable characters for the profile hint."
     },
     "abort": {
       "options_changed": "Secretary settings changed. Your changes were not saved. Reopen Configure, review the current settings and try again.",
-      "chat_changed": "The private destination changed. Reopen Configure and verify the chat ID before saving.",
-      "telegram_unavailable": "Check that the owner is active and the Telegram bot is loaded with an allowed private chat. Add the chat in Telegram bot settings, then reopen Configure. You can leave Telegram disconnected.",
       "app_missing": "Application Credentials are missing or changed. Check the provider prefix and reconnect.",
       "expired": "This session or code expired. Start sign-in again.",
       "reauth_required": "Access expired or was revoked. Check the app and reconnect.",

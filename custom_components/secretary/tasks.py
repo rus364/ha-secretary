@@ -209,9 +209,10 @@ class TaskAdapter:
 
     @property
     def owner(self):
-        if not self.settings.telegram:
+        binding = self.settings.telegram_for(self.settings.owner_for(self.name))
+        if binding is None:
             raise Problem("no_access")
-        return self.settings.telegram.owner_id
+        return binding.owner_id
 
     async def can_propose(self, user, source):
         self.current()

@@ -232,7 +232,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         await self.t.start()
 
     async def grant_read(self):
-        self.t.profile["read_users"] = [self.t.owner.id, self.t.proposer.id]
+        self.t.profile["feature_read"]["mail"] = [self.t.owner.id, self.t.proposer.id]
         await self.t.reload()
 
     async def prepare(self, name="blue", **changes):
@@ -864,7 +864,8 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
 
     async def load_old_mail(self, *pending, unresolved=None):
         await self.t.store.async_save({
-            "binding": self.t.binding, "pending": pending,
+            "binding": {"blue": {**self.t.binding, "bot_id": int(self.t.bot.unique_id)}},
+            "pending": pending,
             "history": [], "unresolved": unresolved or {},
         })
         await self.t.reload()
@@ -937,7 +938,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(t.text, notice)
         t.check.assert_awaited_once_with(key, Proposal.load(row["proposal"]))
         check = t.callback(t.buttons()["Проверить результат"])
-        await t.reload(accounts={"blue": {**t.profile, "read_users": []}})
+        await t.reload(accounts={"blue": {**t.profile, "feature_read": {}}})
         before = t.mid
         await t.emit(check)
         await t.emit(t.callback(VIEW + key))
@@ -1246,7 +1247,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.google.calls)
         for detached in (False, True):
             if detached:
-                await t.reload(telegram=t.selection(t.first))
+                await t.reload(telegram_channels=t.selection(t.other))
                 t.chat = t.other
             with self.assertRaisesRegex(Problem, "uncertain"):
                 await self.prepare()
@@ -1295,7 +1296,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         await t.open_request(other)
         await t.tap("Reject")
 
-        await t.reload(telegram=t.selection(t.first))
+        await t.reload(telegram_channels=t.selection(t.other))
         t.chat = t.other
         self.assertEqual(Proposal.load(t.store.data["unresolved"][key]), custom)
         with self.assertRaisesRegex(Problem, "uncertain"):
@@ -1682,7 +1683,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         await self.restart()
         for detached in (False, True):
             if detached:
-                await t.reload(telegram=t.selection(t.first))
+                await t.reload(telegram_channels=t.selection(t.other))
                 t.chat = t.other
             self.google.calls.clear()
             with self.assertRaisesRegex(Problem, "uncertain"):

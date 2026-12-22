@@ -41,9 +41,10 @@ class Gate:
             raise Problem("detached")
         if reader is None:
             self.reviews = get_reviews(hass)
-            if self.reviews is None or settings.telegram is None:
+            binding = settings.telegram_for(settings.owner_for(name))
+            if self.reviews is None or binding is None:
                 raise Problem("unavailable")
-            reader = settings.telegram.owner_id
+            reader = binding.owner_id
         self.reader = reader
 
     @property
@@ -76,7 +77,7 @@ class Gate:
             or not self.reviews.serving(
                 self.name, "mail", self.handler, owner=self.reader, builtin=True
             )
-            or not settings.telegram or settings.telegram.owner_id != self.reader
+            or settings.telegram_for(self.reader) is None
         ):
             raise Problem("unavailable")
         if self.proposer is not None and (

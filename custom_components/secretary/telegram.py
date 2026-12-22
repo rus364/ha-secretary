@@ -1,10 +1,9 @@
-"""Home Assistant boundary for the selected Telegram bot and private chat."""
+"""Home Assistant transport for Secretary's configured bot and private channels."""
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping
-from dataclasses import asdict
 from datetime import timedelta
 import logging
 from typing import TYPE_CHECKING
@@ -13,7 +12,7 @@ from . import accounts, task_data
 from .approvals import BUILTIN_ACTIONS, SECTIONS, Book, Handler, Proposal, Registration
 from .planner import DOMAIN
 from .review import Reviews
-from .settings import Account, Settings, private_chat_id
+from .settings import Account, Settings, _positive
 from .telegram_ui import COMMAND, PREFIX, Menu, Screen
 
 if TYPE_CHECKING:
@@ -110,47 +109,47 @@ def _schedule_expiry(hass: HomeAssistant, reviews: Reviews) -> Callable[[], None
     return async_track_time_interval(hass, tick, timedelta(minutes=1))
 
 
-def _positive(value: object) -> bool:
-    return type(value) is int and value > 0
-
-
 class Telegram:
-    """Require the selected destination even when HA reuses a subentry ID."""
+    """Route each authenticated owner through their own private binding."""
 
     def __init__(self, hass: HomeAssistant, entry: ConfigEntry[Settings]) -> None:
         self.hass = hass
         self.entry = entry
         self.options = entry.options
         self.settings = entry.runtime_data
-        self.binding = self.settings.telegram
-        assert self.binding is not None
-        self.chat_id = self.binding.chat_id
-        self.identity = asdict(self.binding)
+        bot = self.settings.telegram_bot
+        assert bot is not None
         self.closed = False
-        self.revoked = False
+        self.owners = {
+            binding.chat_id: owner for owner, binding in self.settings.telegram_channels.items()
+        }
+        # Only routing identity belongs in the review store, never the bot credential.
+        self.identity = {
+            account: {
+                "bot_id": bot.bot_id, "owner_id": binding.owner_id,
+                "chat_id": binding.chat_id, "nonce": binding.nonce,
+            }
+            for account, profile in self.settings.accounts.items()
+            if (binding := self.settings.telegram_for(profile.owner_id)) is not None
+        }
 
-    def selected(self, *, loaded: bool = False) -> bool:
-        """Revoke a changed destination independently of approval Store cleanup."""
+    def _transport(self) -> str | None:
+        """Require an exact bot identity on the interim HA service transport."""
         entries = self.hass.config_entries
         if (
-            self.revoked
-            or self.entry.options is not self.options
+            self.closed or self.entry.options is not self.options
             or entries.async_get_entry(self.entry.entry_id) is not self.entry
         ):
-            return False
-        bot = entries.async_get_entry(self.binding.bot_entry_id)
-        if bot is not None and bot.domain == BOT:
-            chat = bot.subentries.get(self.binding.chat_subentry_id)
-            if chat and private_chat_id(chat) == self.chat_id:
-                return not loaded or bot.state.value == "loaded"
-        self.revoked = True
-        entries.async_update_entry(
-            self.entry, options={**self.options, "telegram": None}
-        )
-        return False
+            return None
+        matches = [
+            entry.entry_id for entry in entries.async_entries(BOT)
+            if entry.unique_id == str(self.settings.telegram_bot.bot_id)
+            and entry.state.value == "loaded"
+        ]
+        return matches[0] if len(matches) == 1 else None
 
     def live(self) -> bool:
-        return not self.closed and self.selected(loaded=True)
+        return self._transport() is not None
 
     @property
     def menu(self) -> Menu:
@@ -179,24 +178,26 @@ class Telegram:
         except Exception:
             return False
 
-    async def users(self) -> set[str]:
+    async def users(self, owner: str) -> set[str]:
         users = {
             u.id for u in await self.hass.auth.async_get_users()
             if u.is_active and not u.system_generated
         }
-        return users if self.binding.owner_id in users and self.live() else set()
+        return users if owner in users and self.live() else set()
 
-    async def send(self, screen: Screen) -> int | None:
+    async def send(self, owner: str, screen: Screen) -> int | None:
         """Bind buttons only to a single positively acknowledged delivery."""
-        if not screen.fits() or not self.live():
+        binding = self.settings.telegram_for(owner)
+        transport = self._transport()
+        if binding is None or not screen.fits() or transport is None:
             return None
         try:
             response = await self.hass.services.async_call(
                 BOT,
                 "send_message",
                 {
-                    "config_entry_id": self.binding.bot_entry_id,
-                    "chat_id": self.chat_id,
+                    "config_entry_id": transport,
+                    "chat_id": binding.chat_id,
                     "message": screen.text,
                     "parse_mode": "html",
                     "disable_web_page_preview": True,
@@ -209,41 +210,42 @@ class Telegram:
             _LOGGER.warning("Secretary Telegram delivery failed")
             return None
         chats = response.get("chats") if isinstance(response, Mapping) else None
-        if isinstance(chats, list) and len(chats) == 1 and self.live():
+        if isinstance(chats, list) and len(chats) == 1 and transport == self._transport():
             sent = chats[0]
             if (
                 isinstance(sent, Mapping)
                 and _positive(sent.get("chat_id"))
-                and sent["chat_id"] == self.chat_id
+                and sent["chat_id"] == binding.chat_id
                 and _positive(sent.get("message_id"))
             ):
                 return sent["message_id"]
         _LOGGER.warning("Secretary could not verify Telegram delivery")
         return None
 
-    def incoming(self, event: Event) -> tuple[str, int | None] | None:
+    def incoming(self, event: Event) -> tuple[str, str, int | None] | None:
         """Only direct local bot events can reach navigation or decisions."""
         data = event.data
         bot = data.get("bot")
+        transport = self._transport()
         if (
             event.origin.value != "LOCAL"
             or event.context.user_id is not None
             or event.context.parent_id is not None
             or not isinstance(bot, Mapping)
-            or bot.get("config_entry_id") != self.binding.bot_entry_id
+            or transport is None or bot.get("config_entry_id") != transport
             or not _positive(data.get("chat_id"))
             or not _positive(data.get("user_id"))
-            or data["chat_id"] != self.chat_id
-            or data["user_id"] != self.chat_id
-            or not self.live()
+            or data["chat_id"] not in self.owners
+            or data["user_id"] != data["chat_id"]
         ):
             return None
+        owner = self.owners[data["chat_id"]]
         if event.event_type == "telegram_command":
-            return (COMMAND, None) if data.get("command") == COMMAND else None
+            return (owner, COMMAND, None) if data.get("command") == COMMAND else None
         if event.event_type == "telegram_text":
             value = data.get("text")
             if isinstance(value, str) and value.startswith("sec-"):
-                return value, None
+                return owner, value, None
             return None
         if event.event_type != "telegram_callback":
             return None
@@ -263,19 +265,22 @@ class Telegram:
             not isinstance(chat, Mapping)
             or chat.get("type") != "private"
             or not _positive(chat.get("id"))
-            or chat["id"] != self.chat_id
+            or chat["id"] != data["chat_id"]
         ):
             return None
-        return value, message["message_id"]
+        return owner, value, message["message_id"]
 
     async def answer(self, callback_id: str) -> None:
         """Dismiss the client's progress indicator without sending chat content."""
+        transport = self._transport()
+        if transport is None:
+            return
         try:
             await self.hass.services.async_call(
                 BOT,
                 "answer_callback_query",
                 {
-                    "config_entry_id": self.binding.bot_entry_id,
+                    "config_entry_id": transport,
                     "callback_query_id": callback_id,
                     "message": self.menu.label("secretary"),
                 },
@@ -293,47 +298,36 @@ class Telegram:
             self.closed = True
             raise
 
-    async def discard(self, book: Book) -> None:
-        book.prune(None)
-        if not await _persist(self.hass, self.entry.entry_id, None, book):
-            _LOGGER.warning("Secretary could not clear the revoked approval store")
-
 
 async def async_start(hass: HomeAssistant, entry: ConfigEntry[Settings]) -> None:
-    """Invalidate previous decisions before accepting events for a new binding."""
+    """Revoke only changed channels, keeping unresolved attempts for reconciliation."""
     options = entry.options
     data = await _store(hass, entry.entry_id).async_load()
     if options is not entry.options:
         return
-    channel = Telegram(hass, entry) if entry.runtime_data.telegram else None
-    if channel and not channel.selected():
-        channel = None
+    settings = entry.runtime_data
+    channel = None
+    if settings.telegram_bot and settings.telegram_channels:
+        channel = Telegram(hass, entry)
     book = Book.load(data) if data else Book()
     if data:
-        same = channel is not None and data.get("binding") == channel.identity
-        changed = book.prune(entry.runtime_data if same else None)
-        if changed or (not same and data.get("binding") is not None):
-            binding = data["binding"] if same else None
-            if not await _persist(hass, entry.entry_id, binding, book):
+        previous = data.get("binding")
+        identity = channel.identity if channel else None
+        retained = {
+            account for account, target in (identity or {}).items()
+            if isinstance(previous, Mapping) and previous.get(account) == target
+        }
+        if book.prune(settings, retained) or previous != identity:
+            if not await _persist(hass, entry.entry_id, identity, book):
                 _LOGGER.warning("Secretary could not verify approval store cleanup")
                 return
-    if channel is None:
+    if channel is None or entry.options is not options:
         return
     reviews = Reviews(channel, book)
     await reviews.expire()
-    if not channel.selected():
-        if channel.revoked:
-            await reviews.invalidate()
+    if entry.options is not options:
         return
     hass.data[_SERVICE] = reviews
-
-    async def bot_updated(_hass: HomeAssistant, _bot: ConfigEntry) -> None:
-        if not channel.selected() and channel.revoked:
-            await reviews.invalidate()
-
-    bot = hass.config_entries.async_get_entry(channel.binding.bot_entry_id)
-    if bot is not None:
-        entry.async_on_unload(bot.add_update_listener(bot_updated))
     entry.async_on_unload(_schedule_expiry(hass, reviews))
     for name in ("telegram_command", "telegram_callback", "telegram_text"):
         entry.async_on_unload(hass.bus.async_listen(name, reviews.receive))

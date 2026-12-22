@@ -96,13 +96,13 @@ def _account_aliases(settings: Settings) -> dict[str, str]:
     return {alias: name for alias, name in aliases.items() if name is not None}
 
 
-def _calendar_operations(entry, profile, *, recovery=False):
+def _calendar_operations(entry, profile, user, *, recovery=False):
     """Only offer positions usable for event reads or a permitted address book."""
-    if "calendars" not in profile.features or not profile.calendars:
+    if user not in profile.readers("calendars") or not profile.calendars:
         return ()
     return tuple(
         op for op in ("calendar_list", "calendar_read", "contacts_read", "directory_read")
-        if OPERATIONS[op].feature in profile.features
+        if user in profile.readers(OPERATIONS[op].feature)
         and accounts.operation_available(entry, op, recovery=recovery, retry_carddav=recovery)
     )
 
@@ -147,7 +147,14 @@ class _Call:
         self.settings = self.service.runtime_data
         self.aliases = _account_aliases(self.settings)
         self.preparing = tool == "prepare"
-        self.new_mail = self.preparing and args["action"] == "send"
+        action = args.get("action", "")
+        self.new_mail = action == "send"
+        if action in ("send", "reply") or args.get("kind") == "mail":
+            self.feature = "mail"
+        elif action.endswith("_task") or args.get("kind") in ("tasks", "lists"):
+            self.feature = "tasks"
+        else:
+            self.feature = "calendars"
         self.reviews = get_reviews(hass)
         self.args = args
         self.sources = []
@@ -188,7 +195,7 @@ class _Call:
                 or source.entry.runtime_data is not source.runtime
                 or self.settings.accounts.get(source.account) != source.profile
                 or source.runtime.status in accounts.RENEW or source.runtime._invalid
-                or (not self.new_mail and self.user not in source.profile.read_users)
+                or (not self.new_mail and self.user not in source.profile.readers(self.feature))
             ):
                 raise Problem("no_access")
             if local_only:
@@ -203,9 +210,9 @@ class _Call:
             ):
                 raise Problem("no_access")
         if self.preparing and (
-            self.user not in self.primary.profile.propose_users
+            self.user not in self.primary.profile.proposers(self.feature)
             or not self.reviews or get_reviews(self.hass) is not self.reviews
-            or not self.settings.telegram
+            or not self.settings.telegram_for(self.settings.owner_for(self.account))
         ):
             raise Problem("no_access")
 
@@ -216,7 +223,7 @@ class _Call:
         if self.preparing:
             users = await self.hass.auth.async_get_users()
             active = {u.id for u in users if u.is_active and not u.system_generated}
-            if self.user not in active or self.settings.telegram.owner_id not in active:
+            if self.user not in active or self.settings.owner_for(self.account) not in active:
                 raise Problem("no_access")
         else:
             await accounts.active_user(self.hass, self.user)
@@ -287,7 +294,7 @@ class _Call:
         ):
             raise Problem("no_access")
         if self.preparing:
-            owner = self.settings.telegram.owner_id
+            owner = self.settings.owner_for(self.account)
             if (
                 not self.settings.can_propose(self.account, self.user, feature, calendar=calendar)
                 or not self.settings.can_read(self.account, owner, feature, calendar=calendar)
@@ -343,7 +350,7 @@ class _Call:
         result = []
         for alias, name in self.aliases.items():
             profile = self.settings.accounts[name]
-            if self.user not in profile.read_users or not profile.connection:
+            if self.user not in profile.readers() or not profile.connection:
                 continue
             try:
                 _, entry = accounts.connection(self.hass, name)
@@ -352,16 +359,19 @@ class _Call:
             features = {
                 OPERATIONS[op].feature for op in available(profile)
                 if not OPERATIONS[op].write
+                and self.user in profile.readers(OPERATIONS[op].feature)
                 and OPERATIONS[op].feature not in ("calendars", "contacts")
                 and accounts.operation_available(entry, op, recovery=True)
             }
             features.update(
                 OPERATIONS[op].feature
-                for op in _calendar_operations(entry, profile, recovery=True)
+                for op in _calendar_operations(entry, profile, self.user, recovery=True)
             )
             runtime = entry.runtime_data
-            if profile.local_tasks and not runtime._invalid and runtime.status in (
-                "unchecked", "ready", "partial", "unavailable", "invalid_response",
+            if profile.local_tasks and self.user in profile.readers("tasks") and (
+                not runtime._invalid and runtime.status in (
+                    "unchecked", "ready", "partial", "unavailable", "invalid_response",
+                )
             ):
                 features.add("tasks")
             if not features:
@@ -398,13 +408,13 @@ class _Call:
         items = []
         entry, profile = self.primary.entry, self.primary.profile
         allowed = profile.calendars
-        operations = _calendar_operations(entry, profile, recovery=True)
+        operations = _calendar_operations(entry, profile, self.user, recovery=True)
         if not operations:
             raise Problem("no_access")
         operation = operations[0]
         can_retry_carddav = (
             operation == "calendar_list" and profile.provider == "yandex"
-            and "contacts" in profile.features
+            and self.user in profile.readers("contacts")
         )
         for index, calendar in enumerate(allowed[offset:offset + limit], offset + 1):
             self.require("calendars", calendar)
@@ -428,7 +438,7 @@ class _Call:
                         calendar=calendar if operation == "calendar_read" else None,
                     ), operation,
                 )
-            current = _calendar_operations(entry, profile)
+            current = _calendar_operations(entry, profile, self.user)
             if "calendar_read" not in current or (
                 info and profile.provider == "google"
                 and info.relation not in calendar_api.GOOGLE_EVENT_ROLES
@@ -681,13 +691,12 @@ class _Call:
         return {"status": "pending", "request": status_key(key)}
 
     async def prepare(self):
-        action = self.args["action"]
-        if action in ("send", "reply"):
-            feature, prepare = "mail", self.prepare_mail
-        elif action.endswith("_task"):
-            feature, prepare = "tasks", self.prepare_task
-        else:
-            feature, prepare = "calendars", self.prepare_meeting
+        feature = self.feature
+        prepare = {
+            "mail": self.prepare_mail,
+            "tasks": self.prepare_task,
+            "calendars": self.prepare_meeting,
+        }[feature]
         try:
             result = await prepare()
         except Problem as err:
@@ -696,7 +705,7 @@ class _Call:
                 raise
             result = {"status": str(err)}
         if not self.reviews.serving(
-            self.account, feature, owner=self.settings.telegram.owner_id, builtin=True
+            self.account, feature, owner=self.settings.owner_for(self.account), builtin=True
         ):
             raise Problem("no_access")
         return result, feature

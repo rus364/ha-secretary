@@ -14,8 +14,11 @@ from custom_components.secretary import (
 from custom_components.secretary.accounts import (
     Connection,
     ReadAccess,
+    async_check_proposal,
+    async_read_access,
     bound,
     set_binding,
+    summary,
 )
 from custom_components.secretary.diagnostics import async_get_config_entry_diagnostics
 from custom_components.secretary.planner import DOMAIN, Problem
@@ -65,8 +68,10 @@ class AccountTest(unittest.IsolatedAsyncioTestCase):
             "provider": "google",
             "identity": uid,
             "binding": binding,
-            "read_users": [self.user],
-            "propose_users": [self.user],
+            "owner_id": self.user,
+            "hint": "Shared calendar",
+            "feature_read": {"mail": [self.user]},
+            "feature_propose": {"mail": [self.user]},
             "features": ["mail"],
         }
         data = {
@@ -116,7 +121,7 @@ class AccountTest(unittest.IsolatedAsyncioTestCase):
         await async_remove_entry(self.hass, self.first)
         self.meeting_store.async_remove.assert_awaited_once()
         self.assertIsNot(self.service.options, old)
-        self.assertTrue(old["accounts"][first]["read_users"])
+        self.assertTrue(old["accounts"][first]["feature_read"])
         current = self.service.runtime_data
         self.assertEqual(current.language, "ru")
         for grant in (current.can_read, current.can_propose):
@@ -127,6 +132,10 @@ class AccountTest(unittest.IsolatedAsyncioTestCase):
         profile = self.service.options["accounts"][first]
         self.assertNotIn("identity", profile)
         self.assertNotIn("binding", profile)
+        self.assertEqual(profile["owner_id"], self.user)
+        self.assertEqual(profile["hint"], "Shared calendar")
+        self.assertEqual(profile["feature_read"], {})
+        self.assertEqual(profile["feature_propose"], {})
 
     async def test_removal_preserves_settings_installed_by_eager_reload(self):
         forwarded = None
@@ -147,15 +156,59 @@ class AccountTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_profile_reuse_cannot_inherit_or_lose_grants_to_old_entry(self):
         name = self.first.data["profile"]
+        self.service.options["accounts"][name].update(
+            features=["mail", "calendars", "tasks"], calendars=["team"], published=["team"],
+            feature_read={"tasks": [self.user], "mail": [self.user]}, task_reader=self.user,
+        )
         new_id = uuid4().hex
         set_binding(self.hass, self.service, name, identity=new_id, binding=uuid4().hex)
         replacement = self.service.options
         self.assertFalse(bound(self.service, self.first))
-        self.assertEqual(replacement["accounts"][name]["read_users"], [])
-        self.assertEqual(replacement["accounts"][name]["propose_users"], [])
+        profile = replacement["accounts"][name]
+        self.assertEqual(profile["feature_read"], {})
+        self.assertEqual(profile["feature_propose"], {})
+        self.assertNotIn("published", profile)
+        self.assertIsNone(profile["task_reader"])
+        self.assertEqual(profile["owner_id"], self.user)
+        self.assertEqual(profile["hint"], "Shared calendar")
+        self.assertEqual(profile["calendars"], ["team"])
         await async_remove_entry(self.hass, self.first)
         self.assertIs(self.service.options, replacement)
         self.assertEqual(replacement["accounts"][name]["identity"], new_id)
+
+    async def test_account_operations_require_their_own_feature_grant(self):
+        entry = self.first
+        name = entry.data["profile"]
+        self.service.options["accounts"][name].update(
+            features=["calendars", "tasks", "mail", "contacts"], calendars=["team"],
+            feature_read={"calendars": [self.user], "tasks": [self.user]},
+            feature_propose={"tasks": [self.user]},
+        )
+        entry.runtime_data._verify = AsyncMock(return_value=None)
+        self.hass.auth = SimpleNamespace(async_get_user=AsyncMock(
+            return_value=SimpleNamespace(is_active=True, system_generated=False)
+        ))
+        for operation in ("mail_read", "contacts_read", "directory_read"):
+            with self.assertRaisesRegex(Problem, "no_access"):
+                await async_read_access(self.hass, name, operation, self.user)
+        with self.assertRaisesRegex(Problem, "no_access"):
+            await async_check_proposal(self.hass, name, "mail_send", self.user)
+        entry.runtime_data._verify.assert_not_awaited()
+        self.service.options["accounts"][name]["feature_read"]["mail"] = [self.user]
+        access = await async_read_access(self.hass, name, "mail_read", self.user)
+        self.assertEqual(access.credential, entry.data["token"]["access_token"])
+
+    async def test_bot_credentials_never_enter_service_diagnostics(self):
+        secret = uuid4().hex
+        self.service.options["telegram_bot"] = {
+            "token": secret, "bot_id": uuid4().int, "username": "test_bot",
+        }
+        self.service.runtime_data = Settings.from_options(self.service.options)
+        self.assertIsNotNone(self.service.runtime_data.telegram_bot)
+        report = await async_get_config_entry_diagnostics(self.hass, self.service)
+        self.assertEqual(summary(self.service), {"profiles": 2})
+        self.assertEqual(report, summary(self.service))
+        self.assertNotIn(secret, repr(self.service.runtime_data) + json.dumps(report))
 
     async def test_service_removal_cascades_only_to_its_entries(self):
         self.second.data["service_id"] = uuid4().hex

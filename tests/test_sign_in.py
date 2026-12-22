@@ -35,7 +35,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
             unique_id=DOMAIN, entry_id=uuid4().hex,
             state=ConfigEntryState.LOADED,
             options={"accounts": {"blue": {
-                "provider": "google", "features": ["mail"], "read_users": [self.user.id]
+                "provider": "google", "features": ["mail"], "feature_read": {"mail": [self.user.id]}
             }}},
             data={},
         )
@@ -127,7 +127,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("token", self.service.data)
         profile = self.service.options["accounts"]["blue"]
         self.assertEqual(profile["identity"], self.uid)
-        self.assertEqual(profile["read_users"], [])
+        self.assertEqual(profile["feature_read"], {})
         self.assertEqual(saved["data"]["binding"], profile["binding"])
 
     async def test_google_omitted_scope_grants_no_operations(self):
@@ -192,7 +192,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entry.data["token"]["access_token"], fresh)
         self.assertEqual(entry.data["token"]["refresh_token"], self.token["refresh_token"])
         self.assertNotIn("token", self.service.data)
-        self.service.options["accounts"]["blue"]["read_users"] = []
+        self.service.options["accounts"]["blue"]["feature_read"] = {}
         for op in ("mail_read", "mail_send"):
             with self.assertRaisesRegex(Problem, "no_access"):
                 await async_read_access(self.hass, "blue", op, self.user.id)
@@ -205,7 +205,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         self.app.verify = AsyncMock(return_value=(self.uid, None))
         with self.assertRaisesRegex(Problem, "no_access"):
             await async_check_proposal(self.hass, "blue", "mail_send", self.user.id)
-        self.service.options["accounts"]["blue"]["propose_users"] = [self.user.id]
+        self.service.options["accounts"]["blue"]["feature_propose"] = {"mail": [self.user.id]}
         self.assertIsNone(
             await async_check_proposal(self.hass, "blue", "mail_send", self.user.id)
         )
@@ -307,7 +307,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
     async def test_device_omission_grants_only_requested_oauth_scopes(self):
         _, device, info = self.yandex()
         profile = self.service.options["accounts"]["blue"]
-        profile.update(features=["mail", "contacts"], propose_users=[self.user.id])
+        profile.update(features=["mail", "contacts"], feature_propose={"mail": [self.user.id]})
         del self.token["scope"]
         session = Mock()
         replies = []
@@ -354,8 +354,8 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved["data"]["token"]["scope"], requested)
         self.assertNotIn("contacts_password", saved["data"])
         profile = self.service.options["accounts"]["blue"]
-        self.assertEqual(profile["read_users"], [])
-        self.assertEqual(profile["propose_users"], [])
+        self.assertEqual(profile["feature_read"], {})
+        self.assertEqual(profile["feature_propose"], {})
 
     async def test_device_flow_and_same_identity_renewal(self):
         app, device, info = self.yandex()

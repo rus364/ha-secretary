@@ -450,6 +450,7 @@ class Scheduling(Calls):
             self.assertEqual(recovered["status"], "ok")
 
         original = assist.calendars.async_agenda
+        readers = self.f.service.options["accounts"]["blue"]["feature_read"]["calendars"]
 
         async def change_after_read(*args, **kwargs):
             result = await original(*args, **kwargs)
@@ -459,7 +460,7 @@ class Scheduling(Calls):
             if revoke == "local":
                 entry.data["operations"].remove("calendar_read")
             elif revoke == "reader":
-                self.f.service.options["accounts"]["blue"]["read_users"].remove(self.user.id)
+                readers.remove(self.user.id)
             elif revoke == "renew":
                 runtime.status = "expired"
             elif revoke == "invalid":
@@ -478,7 +479,7 @@ class Scheduling(Calls):
             if revoke == "local":
                 entry.data["operations"].append("calendar_read")
             if revoke == "reader":
-                self.f.service.options["accounts"]["blue"]["read_users"].append(self.user.id)
+                readers.append(self.user.id)
             runtime._invalid = False
             await runtime.check(self.hass, entry)
 
@@ -582,7 +583,7 @@ class Scheduling(Calls):
                 target[field] = remaining
 
         for target, field, remaining in (
-            (profile, "read_users", [self.f.owner.id]),
+            (profile["feature_read"], "calendars", [self.f.owner.id]),
             (entry.data, "operations", ["calendar_read"]),
         ):
             with self.subTest(field=field), patch.dict(target):
@@ -590,6 +591,21 @@ class Scheduling(Calls):
                     denied = await self.call("search", kind="calendars", account="blue", error=True)
                 self.assertEqual(denied["status"], "no_access")
                 self.assertNotIn("items", denied)
+
+    async def test_calendar_reader_cannot_discover_or_search_contacts(self):
+        profile = self.f.service.options["accounts"]["blue"]
+        profile["feature_read"]["contacts"] = [self.f.owner.id]
+        await self.f.restart()
+        result = await self.call("search", kind="profiles")
+        features = {row["account"]: row["features"] for row in result["items"]}
+        self.assertEqual(features["blue"], ["calendars"])
+        calendar = await self.calendar()
+        with patch.object(assist.people, "async_resolve") as resolve:
+            denied = await self.call(
+                "search", **calendar, kind="contact", source="contacts", query="Lee", error=True,
+            )
+        self.assertEqual(denied["status"], "no_access")
+        resolve.assert_not_awaited()
 
     async def test_calendar_discovery_recovers_after_identity_outage(self):
         # Blue can list calendars. Green can only discover configured positions.
@@ -915,7 +931,8 @@ class Scheduling(Calls):
         self.assertEqual(len(self.f.blue.calls), 1)
 
     async def test_legacy_meeting_history_and_changed_channel(self):
-        self.f.service.options["accounts"]["blue"]["propose_users"].append(self.f.owner.id)
+        grants = self.f.service.options["accounts"]["blue"]["feature_propose"]
+        grants["calendars"].append(self.f.owner.id)
         await self.f.restart()
         key = (await self.call("prepare", **await self.invitation()))["request"]
         raw = self.f.book.data["pending"][0]["id"]
@@ -937,7 +954,7 @@ class Scheduling(Calls):
         ), "rejected")
         with self.assertRaises(Problem):
             await schedule.meetings.async_status(self.hass, self.f.owner.id, self.f.blue.ref, raw)
-        self.f.service.options["telegram"]["nonce"] = uuid4().hex
+        self.f.service.options["telegram_channels"][self.f.owner.id]["nonce"] = uuid4().hex
         await self.f.restart()
         await self.status(key, "no_access")
 
@@ -970,8 +987,8 @@ class TaskCalls(Calls):
         self.f = await self.setup_fixture(todo.TaskTest)
         self.user = self.f.writer
         for p in self.f.service.options["accounts"].values():
-            p["read_users"].append(self.user.id)
-            p["propose_users"].append(self.f.owner.id)
+            p["feature_read"]["tasks"].append(self.user.id)
+            p["feature_propose"]["tasks"].append(self.f.owner.id)
         await self.f.restart()
 
     async def select(self):
@@ -1034,7 +1051,7 @@ class TaskCalls(Calls):
                 await self.status(result["request"], "pending")
                 queued, = self.f.book.data["pending"]
                 self.assertEqual(len(self.f.sent), sent + 1)
-                self.assertEqual(self.f.sent[-1]["chat_id"], self.f.chat.data["chat_id"])
+                self.assertEqual(self.f.sent[-1]["chat_id"], self.f.chat)
                 proposal = queued["proposal"]
                 expected = {**initial, **changes}
                 self.assertEqual(proposal["content"], expected["notes"])
@@ -1131,7 +1148,7 @@ class MailCalls(Calls):
         self.assertFalse(self.f.google.posts)
 
     async def test_proposal_only_mail_and_revoked_grants(self):
-        self.t.profile["read_users"] = [self.t.owner.id]
+        self.t.profile["feature_read"]["mail"] = [self.t.owner.id]
         await self.t.reload()
         await self.call("search", kind="mail", account="blue", error=True)
         result = await self.call(
@@ -1144,13 +1161,13 @@ class MailCalls(Calls):
         await self.status(key, "rejected")
         await self.t.emit(self.t.callback(PREFIX + "recent"))
         self.assertIn("Send email", self.t.text)
-        self.t.profile["propose_users"] = []
+        self.t.profile["feature_propose"]["mail"] = []
         await self.t.reload()
         await self.status(key, "no_access")
         self.assertFalse(self.f.google.posts)
 
     async def test_rebinding_hides_outcome_even_for_exact_retry(self):
-        self.t.profile["propose_users"].append(self.t.owner.id)
+        self.t.profile["feature_propose"]["mail"].append(self.t.owner.id)
         await self.t.reload()
         fields = {
             "account": "blue", "action": "send", "to": [inbox.BILLING],
@@ -1161,8 +1178,12 @@ class MailCalls(Calls):
         await self.t.tap("Approve")
         await self.status(key, "uncertain")
         await self.status(key, "no_access", user=self.t.owner.id)
-        await self.t.reload(telegram={**self.t.binding, "nonce": uuid4().hex,
-                                     "owner_id": self.t.proposer.id})
+        self.t.profile["owner_id"] = self.t.proposer.id
+        await self.t.reload(telegram_channels={
+            self.t.proposer.id: {
+                **self.t.binding, "nonce": uuid4().hex, "owner_id": self.t.proposer.id,
+            }
+        })
         await self.status(key, "no_access")
         self.assertFalse(self.t.store.data["history"])
         self.assertTrue(self.t.store.data["unresolved"])

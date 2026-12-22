@@ -1,9 +1,6 @@
 {
   "domain": "secretary",
   "name": "Secretary",
-  "after_dependencies": [
-    "telegram_bot"
-  ],
   "codeowners": [
     "@rus364"
   ],
