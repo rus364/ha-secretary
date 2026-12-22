@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 import json
 import time
-from unicodedata import category
+from unicodedata import category, mirrored
 from uuid import uuid4
 
 from . import _providers, accounts, calendar_api, calendars, mail, meetings, people, tasks
@@ -22,6 +22,7 @@ from .telegram import all_reviews, get_reviews
 
 _CHOICE_SECONDS = 900
 _MAX_CHOICES = 128
+_DOMAIN_DOTS = frozenset(".\u3002\uff0e\uff61")
 _LOCAL_PUNCT = frozenset(".!#$%&'*+/=?^_`{|}~-")
 _ERRORS = {
     "invalid_arguments", "select_again", "choose_calendar", "clarify_person",
@@ -45,10 +46,10 @@ def current_service(hass):
 
 
 def _is_local(ch: str) -> bool:
-    # ASCII angle brackets are Unicode symbols but delimit addresses in prose.
-    return ch not in "<>" and (
-        category(ch)[0] in ("L", "M", "N", "S") or ch in _LOCAL_PUNCT
-    )
+    if ch in _LOCAL_PUNCT:
+        return True
+    # Mirrored symbols such as angle brackets delimit addresses in prose.
+    return not mirrored(ch) and category(ch)[0] in ("L", "M", "N", "S")
 
 
 def _is_domain(ch: str) -> bool:
@@ -56,7 +57,7 @@ def _is_domain(ch: str) -> bool:
 
 
 def _redact_emails(text: str) -> str:
-    """Redact email-like addresses with ASCII dots between domain labels."""
+    """Redact email-like addresses that use a consistent domain separator."""
     parts: list[str] = []
     pos = cursor = 0
     length = len(text)
@@ -75,17 +76,17 @@ def _redact_emails(text: str) -> str:
         if end == cursor:
             continue
 
-        dots = 0
+        sep = ""
         while (
             end + 1 < length
-            and text[end] == "."
+            and (text[end] == sep if sep else text[end] in _DOMAIN_DOTS)
             and _is_domain(text[end + 1])
         ):
-            dots += 1
+            sep = text[end]
             end += 2
             while end < length and _is_domain(text[end]):
                 end += 1
-        if dots:
+        if sep:
             parts.extend((text[pos:start], "[redacted]"))
             pos = cursor = end
 
