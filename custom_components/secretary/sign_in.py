@@ -71,8 +71,8 @@ def _result(data, granted):
         "granted": _labels(provider, granted),
         "missing": _labels(provider, set(requested) - set(granted)),
     }
-    if provider == "yandex" and "calendar_write" in requested:
-        # Existing events can still be managed without the creation scope.
+    if provider == "yandex" and {"calendar_write", "free_busy"}.issubset(requested):
+        # Report the additional identity scope for invitations.
         key = "granted" if EMAIL in data["token"]["scope"].split() else "missing"
         report[key] = EMAIL if report[key] == "—" else f"{report[key]}, {EMAIL}"
     return report

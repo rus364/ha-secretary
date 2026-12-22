@@ -80,7 +80,10 @@ def scopes(provider: str, selected: list[str]) -> list[str]:
         scope = getattr(op, provider)
         if not scope:
             raise Problem("unsupported")
-        if provider == "yandex" and (name == "calendar_write" or op.feature in ("mail", "contacts")):
+        if provider == "yandex" and (
+            (name == "calendar_write" and "free_busy" in selected)
+            or op.feature in ("mail", "contacts")
+        ):
             required.add(EMAIL)
         if scope != CARD:
             required.add(scope)

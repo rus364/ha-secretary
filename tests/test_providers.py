@@ -154,6 +154,10 @@ class OAuthTest(unittest.TestCase):
             scopes("yandex", selected[:-1]),
             ["login:info", "calendar:calendars.read", "calendar:events.read", "calendar:free_busy.read"],
         )
+        self.assertCountEqual(
+            scopes("yandex", ["calendar_list", "calendar_read", "calendar_write"]),
+            ["login:info", "calendar:calendars.read", "calendar:events.read", "calendar:events.write"],
+        )
         self.assertEqual(scopes("yandex", []), ["login:info"])
         self.assertCountEqual(scopes("google", ["calendar_write"]), [GOOGLE + "calendar.events", "openid"])
         profile = Account.from_options({"provider": "yandex", "features": ["tasks", "mail"]})

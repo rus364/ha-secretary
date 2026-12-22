@@ -82,17 +82,38 @@ def _is_clock_time(text: str, start: int, end: int) -> bool:
     )
 
 
+def _is_escaped(text: str, index: int) -> bool:
+    start = index
+    while start > 0 and text[start - 1] == "\\":
+        start -= 1
+    return (index - start) % 2 != 0
+
+
+def _local_start(text: str, pos: int, at: int) -> int:
+    closing = at - 1
+    if closing >= pos and text[closing] == '"' and not _is_escaped(text, closing):
+        opening = text.rfind('"', pos, closing)
+        while opening >= pos and _is_escaped(text, opening):
+            opening = text.rfind('"', pos, opening)
+        if opening >= pos and (opening == pos or not _is_local(text[opening - 1])):
+            return opening
+
+    start = at
+    while start > pos and _is_local(text[start - 1]):
+        start -= 1
+    return start
+
+
 def _redact_emails(text: str) -> str:
     """Redact email-like addresses with dotted domains."""
-    parts: list[str] = []
-    pos = cursor = 0
+    matches: list[tuple[int, int]] = []
+    cursor = 0
     length = len(text)
-    # Scans on either side cannot cross another "@", keeping total work linear.
     while (at := text.find("@", cursor)) != -1:
         cursor = at + 1
-        start = at
-        while start > pos and _is_local(text[start - 1]):
-            start -= 1
+        start = _local_start(text, 0, at)
+        if matches and text[start] != '"':
+            start = max(start, matches[-1][1])
         if start == at:
             continue
 
@@ -104,7 +125,8 @@ def _redact_emails(text: str) -> str:
 
         # A matching closer distinguishes an enclosed address from prose.
         enclosed = False
-        if start > pos and (close := _DELIMITERS.get(text[start - 1])):
+        close = _DELIMITERS.get(text[start - 1]) if start else None
+        if close:
             probe = end
             while probe < length and (
                 _is_domain(text[probe])
@@ -135,7 +157,9 @@ def _redact_emails(text: str) -> str:
                 label_end += 1
             label = text[label_start:label_end]
             if not is_dot and not (
-                enclosed or (text[prev_start:end].isascii() and label.isascii())
+                enclosed
+                or (text[prev_start:end].isascii() and label.isascii())
+                or (close is None and dots == 0 and text[start:at].isascii())
             ):
                 break
             # An IPv4 address's last octet can look like an hour before a port.
@@ -149,9 +173,17 @@ def _redact_emails(text: str) -> str:
             prev_start, end = label_start, label_end
             all_numeric = all_numeric and label.isascii() and label.isdigit()
         if dots:
-            parts.extend((text[pos:start], "[redacted]"))
-            pos = cursor = end
+            # The confirmed quoted address can contain earlier matches.
+            while matches and start < matches[-1][1]:
+                start = min(start, matches.pop()[0])
+            matches.append((start, end))
+            cursor = end
 
+    parts: list[str] = []
+    pos = 0
+    for start, end in matches:
+        parts.extend((text[pos:start], "[redacted]"))
+        pos = end
     parts.append(text[pos:])
     return "".join(parts)
 

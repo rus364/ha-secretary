@@ -37,6 +37,9 @@ START = schedule.START.isoformat()
 END = schedule.END.isoformat()
 PREVIEW_CASES = (
     ("Standup @ Office", "Standup @ Office"),
+    ('"Standup @ Office"', '"Standup @ Office"'),
+    ('Say "hi" @ 14:00', 'Say "hi" @ 14:00'),
+    ('She said "meet me"@home', 'She said "meet me"@home'),
     ("Встреча @ Офис", "Встреча @ Офис"),
     ("Lunch @ cafe @ 13:00", "Lunch @ cafe @ 13:00"),
     ("Review @ 14:00", "Review @ 14:00"),
@@ -81,6 +84,14 @@ PREVIEW_CASES = (
     ("a{b}@example.invalid", "[redacted]"),
     ("Email alice@example.invalid about Q2", "Email [redacted] about Q2"),
     ("Contact: Bob <bob.smith+1@sub.domain.org>.", "Contact: Bob <[redacted]>."),
+    ('"casey.home"@example.org', "[redacted]"),
+    ('Contact: "casey.home"@example.org', "Contact: [redacted]"),
+    ('Contact <"casey.home"@example.org>', "Contact <[redacted]>"),
+    (r'Email "a \"b\" c"@example.org', "Email [redacted]"),
+    (r'Email "a\\"@example.org', "Email [redacted]"),
+    ('"person@dept.example internal"@example.org', "[redacted]"),
+    ("alice@例え。テスト", "[redacted]"),
+    ("alice@例え。テスト。次は資料確認", "[redacted]。次は資料確認"),
     ("Contact <alice@例え。テスト>", "Contact <[redacted]>"),
     ("Contact ＜alice@例え。テスト＞", "Contact ＜[redacted]＞"),
     ("Contact (alice@例え。テスト)", "Contact ([redacted])"),
@@ -767,6 +778,7 @@ class Scheduling(Calls):
         profile = self.f.service.options["accounts"]["blue"]
         for fields in (
             {}, {"name": "  "}, {"name": "casey@example.invalid"},
+            {"name": '"casey.home"@example.org'}, {"name": "alice@例え。テスト"},
             {"name": "alice@büro.de"}, {"name": "alice@büro．de"},
             {"name": "alice@example。invalid"}, {"name": "alice@example｡invalid"},
             {"name": "math≤@example.invalid"}, {"name": "alice@inbox．mail.household.example"},

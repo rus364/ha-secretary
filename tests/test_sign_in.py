@@ -698,6 +698,55 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved["data"]["operations"], [])
         self.assertEqual(saved["data"]["token"]["scope"], "login:info")
 
+    async def test_new_yandex_solo_calendar_setup_uses_no_email_scope(self):
+        app, device, info = self.yandex()
+        self.service.options = {}
+        del info["default_email"]
+        token = {**self.token}
+        del token["scope"]
+        app._request = AsyncMock(side_effect=[device, token, info])
+        self.discover.return_value = [SimpleNamespace(id="team", name="Team", relation="owner")]
+
+        flow = self.flow()
+        flow.async_set_unique_id = AsyncMock()
+        flow._abort_if_unique_id_configured = Mock()
+        await flow.async_step_user()
+        await flow.async_step_profile({
+            "account": "Family", "provider": "yandex", "owner_id": self.user.id,
+        })
+        operations = ["calendar_list", "calendar_read", "calendar_write"]
+        form = await flow.async_step_permissions({"operations": operations})
+        self.assertEqual(form["step_id"], "yandex")
+        expected = "calendar:calendars.read calendar:events.read calendar:events.write login:info"
+        self.assertEqual(form["description_placeholders"]["scopes"], expected)
+
+        device_form = await flow.async_step_yandex({"application": "test"})
+        self.assertEqual(device_form["step_id"], "device")
+        self.assertEqual(app._request.await_args.kwargs["data"]["scope"], expected)
+        flow._challenge.next_poll = 0
+        review = await flow.async_step_device({})
+        self.assertEqual(review["step_id"], "confirm")
+        self.assertEqual(review["description_placeholders"], {
+            "granted": "calendar:calendars.read, calendar:events.read, calendar:events.write",
+            "missing": "—",
+        })
+
+        calendars = await flow.async_step_confirm({})
+        self.assertEqual(calendars["step_id"], "wizard_calendars")
+        self.discover.assert_awaited_once_with(self.hass, "yandex", token["access_token"])
+        access = await flow.async_step_wizard_calendars({"calendars": ["team"]})
+        self.assertEqual(access["step_id"], "wizard_access")
+        self.assertEqual(set(access["data_schema"].schema), {"read_calendars", "propose_calendars"})
+        saved = await flow.async_step_wizard_access({
+            "read_calendars": [self.user.id], "propose_calendars": [self.user.id],
+        })
+        self.assertEqual(saved["type"], FlowResultType.CREATE_ENTRY)
+        self.assertEqual(saved["data"]["operations"], operations)
+        self.assertEqual(saved["data"]["token"]["scope"], expected)
+        profile = self.service.runtime_data.accounts["Family"]
+        self.assertEqual(profile.calendars, ("team",))
+        self.assertEqual(profile.features, ("calendars",))
+
     async def test_yandex_calendar_only_renewal_requests_default_address_explicitly(self):
         app, device, info = self.yandex()
         self.service.options["accounts"]["blue"].update(features=["calendars"])

@@ -490,9 +490,8 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
     def calendar_only(self, backend):
         entry = self.providers[backend.ref.account]
         operations = ["calendar_list", "calendar_read", "calendar_write"]
-        scope = scopes(entry.data["provider"], operations)
         entry.data["operations"] = operations
-        entry.data["token"]["scope"] = " ".join(value for value in scope if value != "login:email")
+        entry.data["token"]["scope"] = " ".join(scopes(entry.data["provider"], operations))
         entry.runtime_data._verify.return_value = None
 
     async def prepare_solo(self, backend, **changes):
@@ -507,6 +506,8 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
             with self.subTest(provider=backend.ref.account):
                 self.calendar_only(backend)
                 if not backend.google:
+                    entry = self.providers[backend.ref.account]
+                    self.assertNotIn("login:email", entry.data["token"]["scope"].split())
                     with self.assertRaisesRegex(Problem, "yandex_organizer"):
                         await self.prepare(backend)
                 self.hass.config.language = lang
