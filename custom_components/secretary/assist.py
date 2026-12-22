@@ -60,11 +60,21 @@ def _is_domain(ch: str) -> bool:
 
 
 def _is_clock_time(text: str, start: int, end: int) -> bool:
+    hour_text = text[start:end]
+    if (
+        not 1 <= len(hour_text) <= 2
+        or end + 2 >= len(text)
+        or text[end] not in _TIME_COLONS
+    ):
+        return False
+    minute_text = text[end + 1 : end + 3]
+    # Decimal digits, including full-width digits, can be parsed by int().
     return (
-        text[start:end].isdigit()
-        and end + 1 < len(text)
-        and text[end] in _TIME_COLONS
-        and text[end + 1].isdigit()
+        hour_text.isdecimal()
+        and 0 <= int(hour_text) <= 23
+        and minute_text.isdecimal()
+        and 0 <= int(minute_text) <= 59
+        and (end + 3 == len(text) or not text[end + 3].isdigit())
     )
 
 
@@ -90,6 +100,9 @@ def _redact_emails(text: str) -> str:
 
         dots = 0
         used_dot = False
+        prev_start = cursor
+        label = text[cursor:end]
+        all_numeric = label.isascii() and label.isdigit()
         while end + 1 < length:
             sep = text[end]
             if sep in _DOMAIN_DOTS:
@@ -104,12 +117,19 @@ def _redact_emails(text: str) -> str:
             label_end = label_start + 1
             while label_end < length and _is_domain(text[label_end]):
                 label_end += 1
-            # Never treat a clock time such as 14:00 or １４：００ as a domain label.
-            if _is_clock_time(text, label_start, label_end):
+            label = text[label_start:label_end]
+            if not is_dot and not (text[prev_start:end].isascii() and label.isascii()):
+                break
+            # An IPv4 address's last octet can look like an hour before a port.
+            all_numeric_domain = all_numeric and dots >= 2
+            if not (sep == "." and all_numeric_domain) and _is_clock_time(
+                text, label_start, label_end
+            ):
                 break
             dots += 1
             used_dot = used_dot or is_dot
-            end = label_end
+            prev_start, end = label_start, label_end
+            all_numeric = all_numeric and label.isascii() and label.isdigit()
         if dots:
             parts.extend((text[pos:start], "[redacted]"))
             pos = cursor = end

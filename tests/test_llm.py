@@ -43,6 +43,8 @@ PREVIEW_CASES = (
     ("@team sync", "@team sync"),
     ("user@", "user@"),
     ("user@localhost.", "user@localhost."),
+    ("朝会@会議室。資料確認", "朝会@会議室。資料確認"),
+    ("朝会@会議室。Zoom", "朝会@会議室。Zoom"),
     ("朝会@会議室。14:00開始", "朝会@会議室。14:00開始"),
     ("alice@उदाहरण.भारत", "[redacted]"),
     ("alice@bu\u0308ro.de", "[redacted]"),
@@ -53,7 +55,10 @@ PREVIEW_CASES = (
     ("alice@inbox．mail.household.example", "[redacted]"),
     ("alice@example。invalid", "[redacted]"),
     ("alice@example｡invalid", "[redacted]"),
+    ("返信先：alice@example。invalid。次は資料確認", "返信先：[redacted]。次は資料確認"),
     ("alice@127.0.0.1", "[redacted]"),
+    ("Relay contact alice@192.0.2.123:587", "Relay contact [redacted]:587"),
+    ("Relay contact alice@192.0.2.10:25", "Relay contact [redacted]:25"),
     ("иван@пример.рф", "[redacted]"),
     ("📧@example.invalid", "[redacted]"),
     ("math≤@example.invalid", "[redacted]"),
@@ -1539,6 +1544,22 @@ class Contracts(unittest.TestCase):
         for raw, expected in (*PREVIEW_CASES, ("Line\n2\x00@ cafe", "Line 2 @ cafe")):
             with self.subTest(raw=raw):
                 self.assertEqual(assist._preview(raw), expected)
+
+    def test_clock_time_requires_valid_hours_and_exactly_two_minute_digits(self):
+        for hour, tail, expected in (
+            ("0", ":00", True),
+            ("23", ":59開始", True),
+            ("１４", "：００開始", True),
+            ("24", ":00", False),
+            ("14", ":60", False),
+            ("14", ":0", False),
+            ("14", ":000", False),
+            ("014", ":00", False),
+            ("²", ":00", False),
+            ("14", ":²⁰", False),
+        ):
+            with self.subTest(hour=hour, tail=tail):
+                self.assertEqual(assist._is_clock_time(hour + tail, 0, len(hour)), expected)
 
     def test_localized_assist_prompts_require_profile_disambiguation(self):
         for messages, multiple, ask in (
