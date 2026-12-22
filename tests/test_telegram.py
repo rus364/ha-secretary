@@ -1390,6 +1390,42 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(api._manager(self.hass).buffered)
         self.assertEqual(poller._pending, 0)
 
+    async def check_reload_during_shutdown(self, **changes):
+        await self.assert_menu()
+        poller = self.hass.data[telegram._SERVICE].poller
+        command = self.message(COMMAND)
+        async with asyncio.timeout(2), asyncio.TaskGroup() as tasks:
+            async with self.blocked_agenda(command):
+                poll = poller._poll_task
+                shutdown = tasks.create_task(api._watch_stop.call_args.args[1](None))
+                await asyncio.gather(poll, return_exceptions=True)
+                self.assertTrue(poller.stopping)
+                self.assertEqual(poller._pending, 2)
+                dispatch = self.enterContext(
+                    patch.object(poller, "dispatch", wraps=poller.dispatch)
+                )
+                self.update_entry(self.entry, options={**self.entry.options, **changes})
+                reloading = tasks.create_task(self.flush_updates())
+                await self.reload_started.wait()
+                self.assertFalse(shutdown.done())
+                self.assertFalse(reloading.done())
+                self.assertTrue(poller._ready.is_set())
+
+        # Drain the command without delivering through the superseded options.
+        dispatch.assert_awaited_once_with({"update_id": 2, **command})
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(poller._pending, 0)
+        self.assertFalse(api._manager(self.hass).buffered)
+        self.assertIsNot(self.hass.data[telegram._SERVICE].poller, poller)
+
+    async def test_channel_reload_does_not_pause_shutdown_drain(self):
+        await self.check_reload_during_shutdown(
+            telegram_channels={self.owner.id: {**self.channel, "label": "New"}},
+        )
+
+    async def test_full_reload_does_not_pause_shutdown_drain(self):
+        await self.check_reload_during_shutdown(language="ru")
+
     async def test_channel_reload_holds_updates_for_the_new_snapshot(self):
         paired, _ = await self.pair_owners()
         poller = self.hass.data[telegram._SERVICE].poller
@@ -3165,6 +3201,70 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.answered[-1]["show_alert"])
         self.assertIn("Check result", self.buttons())
         self.assertEqual(list(self.reviews._book.pending), [uncertain])
+
+    async def test_expired_approval_bypasses_busy_chat_and_failing_store(self):
+        clock = self.enterContext(patch.object(review, "_now", return_value=100))
+        key = await self.propose()
+        approve, mid = self.buttons()["Approve"], self.mid
+        await self.assert_menu()
+        poller = self.hass.data[telegram._SERVICE].poller
+        async with self.blocked_agenda() as deliver:
+            clock.return_value = self.reviews._book.pending[key].expires + 1
+            self.store.drop = True
+            tap = self.callback(approve, mid)
+            before = len(self.calls)
+            await deliver(tap)
+            await asyncio.wait_for(poller.async_finish_stale_checks(), 2)
+            self.assertEqual(self.calls[before:], [("answerCallbackQuery", {
+                "callback_query_id": tap["callback_query"]["id"],
+                "text": "Menu expired — send /secretary", "show_alert": True,
+            })])
+            self.hass.config.language = "ru"
+            await asyncio.wait_for(self.assert_stale_alert(
+                self.callback(approve, mid), text="Меню устарело — отправьте /secretary",
+            ), 2)
+            self.assertTrue(self.reviews._lock.locked())
+        await asyncio.wait_for(asyncio.gather(*poller._workers), 2)
+        self.assertIn(key, self.reviews._book.pending)
+        self.assertFalse(self.reviews._channel.closed)
+        self.execute.assert_not_awaited()
+
+    async def test_approval_and_view_expire_while_waiting_for_review_lock(self):
+        clock = self.enterContext(patch.object(review, "_now", return_value=100))
+        key = await self.propose()
+        approve = self.callback(self.buttons()["Approve"])
+        await self.open_pending()
+        taps = (approve, self.callback(self.actions()[VIEW + key]))
+        self.store.drop = True
+        before = len(self.calls)
+        async with self.reviews._lock:
+            waiting = [asyncio.create_task(self.emit(tap)) for tap in taps]
+            await asyncio.sleep(0)  # Both callbacks reach the lock with live tokens.
+            self.assertTrue(all(not task.done() for task in waiting))
+            clock.return_value = self.reviews._book.pending[key].expires
+        await asyncio.wait_for(asyncio.gather(*waiting), 2)
+        self.assertCountEqual(self.calls[before:], [
+            ("answerCallbackQuery", {
+                "callback_query_id": tap["callback_query"]["id"],
+                "text": "Menu expired — send /secretary", "show_alert": True,
+            })
+            for tap in taps
+        ])
+        self.assertIn(key, self.reviews._book.pending)
+        self.execute.assert_not_awaited()
+
+    async def test_uncertain_card_can_check_result_past_expiry(self):
+        key = await self.propose()
+        self.execute.side_effect = TimeoutError
+        await self.tap("Approve")
+        check = self.callback(self.buttons()["Check result"])
+        expires = self.reviews._book.pending[key].expires
+        with patch.object(review, "_now", return_value=expires + 1):
+            self.assertFalse(self.reviews.is_known_stale(api.parse_update(check)))
+            await self.emit(check)
+        self.assertFalse(self.answered[-1]["show_alert"])
+        self.check.assert_awaited_once_with(key, self.proposal)
+        self.execute.assert_awaited_once()
 
     async def test_card_and_page_buttons_wait_for_delivery_before_stale_checks(self):
         await self.reload(accounts={"blue": {**self.profile, "calendars": ["team", "other"]}})

@@ -419,6 +419,8 @@ class BotPoller:
 
     def pause(self) -> bool:
         """Hold deliveries and report whether all work can resume in place."""
+        if self.stopping:
+            return False
         self._ready.clear()
         return not self._restart_required
 

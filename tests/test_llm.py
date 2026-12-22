@@ -1010,9 +1010,9 @@ class Scheduling(Calls):
         with patch.object(review, "_now", return_value=self.f.book.data["pending"][0]["expires"]):
             await self.status(key, "expired")
             await self.f.tap("Approve")
-        self.assertFalse(self.f.blue.writes)
-        await self.f.restart()
-        await self.status(key, "expired")
+            self.assertFalse(self.f.blue.writes)
+            await self.f.restart()
+            await self.status(key, "expired")
 
     async def test_unknown_result_retained_until_private_readback(self):
         key = (await self.call("prepare", **await self.invitation()))["request"]

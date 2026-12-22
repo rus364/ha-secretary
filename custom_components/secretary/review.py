@@ -741,6 +741,10 @@ class Reviews:
         feature = SECTIONS.get(value[len(PREFIX):])
         return not feature or not any(self._targets(feature))
 
+    def _stale_request(self, key: str) -> bool:
+        request = self._book.pending.get(key)
+        return request is None or (not request.uncertain and request.expires <= _now())
+
     def is_known_stale(self, incoming: Incoming) -> bool:
         """Only bypass the queue when this token cannot belong to a live screen."""
         if incoming.callback_id is None or incoming.chat_id != self._channel.chat_id:
@@ -753,16 +757,15 @@ class Reviews:
         if logical is None:
             return True
         if logical.startswith(DECIDE):
-            return not any(
-                card.message_id == incoming.message_id and logical in card.buttons
-                for card in self._cards.values()
-            )
+            for key, card in self._cards.items():
+                if card.message_id == incoming.message_id and logical in card.buttons:
+                    return self._stale_request(key)
+            return True
         if logical.startswith(PAGE):
             page = self._page
             return not page or page.message_id != incoming.message_id or logical not in page.buttons
         if logical.startswith(VIEW):
-            request = self._book.pending.get(logical[len(VIEW):])
-            return request is None or (not request.uncertain and request.expires <= _now())
+            return self._stale_request(logical[len(VIEW):])
         return self._stale_section(logical)
 
     async def answer_stale(self, incoming: Incoming) -> bool:
@@ -792,7 +795,7 @@ class Reviews:
                 return True
             if incoming.callback_id is not None:
                 logical = self._screens.get(incoming.message_id, {}).get(incoming.value)
-                if logical is None:
+                if logical is None or self.is_known_stale(incoming):
                     return await self.answer_stale(incoming)
                 incoming = replace(incoming, value=logical)
             await self._expire()
