@@ -450,6 +450,8 @@ class Book:
     history: list[Decision] = field(default_factory=list)
     unresolved: dict[str, Proposal] = field(default_factory=dict)
     meeting_callers: dict[str, str] = field(default_factory=dict)
+    # Confirmed private writes block duplicates without occupying queue slots.
+    blocked: dict[str, Proposal] = field(default_factory=dict)
 
     @classmethod
     def load(cls, data: dict[str, Any]) -> Book:
@@ -460,6 +462,9 @@ class Book:
         book.history = [Decision(**d) for d in data["history"][:MAX_HISTORY]]
         book.unresolved = {
             key: Proposal.load(p) for key, p in data.get("unresolved", {}).items()
+        }
+        book.blocked = {
+            key: Proposal.load(p) for key, p in data.get("blocked", {}).items()
         }
         book.meeting_callers = {
             key: value for key, value in data.get("meeting_callers", {}).items()
@@ -492,6 +497,10 @@ class Book:
             "pending": [asdict(r) for r in self.pending.values()],
             "history": [asdict(d) for d in self.history],
             "unresolved": {key: asdict(p) for key, p in self.unresolved.items()},
+            **(
+                {"blocked": {key: asdict(p) for key, p in self.blocked.items()}}
+                if self.blocked else {}
+            ),
             **({"meeting_callers": dict(self.meeting_callers)} if self.meeting_callers else {}),
         }
 

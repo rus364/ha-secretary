@@ -26,6 +26,7 @@ from custom_components.secretary.approvals import (
     LIFETIME,
     MAIL_SEND,
     MAX_HISTORY,
+    MAX_PENDING,
     SECTIONS,
     Handler,
     Meeting,
@@ -1463,15 +1464,25 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         index.data = {"owners": [broken, None, "invalid", partial]}
         for key in (digest(self.owner.id), unreadable, partial, broken):
             self.stores.setdefault(key, MemoryStore()).data = {"pending": []}
-        failed = self.stores[broken].async_remove = AsyncMock(side_effect=OSError(broken))
-        with self.assertLogs(telegram.__name__, level="WARNING") as logs:
+        with (
+            patch.object(
+                self.stores[broken], "async_remove", side_effect=OSError(broken),
+            ) as failed,
+            self.assertLogs(telegram.__name__, level="WARNING") as logs,
+        ):
             await async_remove_entry(self.hass, self.entry)
         failed.assert_awaited_once()
         self.assertNotIn(broken, str(logs.output))
         self.assertEqual(
             set(self.stores), {"owners", digest(self.owner.id), unreadable, partial, broken},
         )
-        self.assertEqual([key for key, store in self.stores.items() if store.data], [broken])
+        self.assertEqual(index.data, {"owners": [broken]})
+        self.assertEqual(
+            {key for key, store in self.stores.items() if store.data is not None},
+            {"owners", broken},
+        )
+        await async_remove_entry(self.hass, self.entry)
+        self.assertTrue(all(store.data is None for store in self.stores.values()))
 
     async def test_reassigning_a_profile_revokes_reviews_even_if_both_chats_stay_paired(self):
         other = user()
@@ -1558,19 +1569,82 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         await self.reload()
         self.check.return_value = Outcome.APPLIED
         retry = replace(second_proposal, revision="new", conflicts=())
-        for _ in range(2):
-            self.check.reset_mock()
-            with self.assertRaisesRegex(Problem, "^unavailable$"):
-                await self.propose(retry)
-            self.check.assert_awaited_once_with(second, retry)
-            self.assertEqual(set(self.store.data["unresolved"]), {second})
-            self.assertEqual(set(self.store.data["meeting_callers"]), {second})
-            await self.reload()
-            other = telegram.get_reviews(self.hass, account="blue")
-            self.assertEqual(list(other._book.pending), [fresh])
-            self.assertFalse(other._book.history)
+        self.store.drop = True
+        with self.assertRaisesRegex(Problem, "^unavailable$"):
+            await self.propose(retry)
+        self.assertEqual(self.reviews._book.unresolved, {second: second_proposal})
+        self.assertFalse(self.reviews._book.blocked)
+        self.assertIn(second, self.store.data["meeting_callers"])
+        self.assertNotIn("blocked", self.store.data)
+
+        self.store.drop = False
+        self.check.reset_mock()
+        with self.assertRaisesRegex(Problem, "^unavailable$"):
+            await self.propose(retry)
+        self.assertFalse(self.store.data["unresolved"])
+        self.assertNotIn("meeting_callers", self.store.data)
+        self.assertEqual(Proposal.load(self.store.data["blocked"][second]), second_proposal)
+        await self.reload()
+        other = telegram.get_reviews(self.hass, account="blue")
+        self.assertEqual(list(other._book.pending), [fresh])
+        self.assertFalse(other._book.history)
+        with self.assertRaisesRegex(Problem, "^unavailable$"):
+            await self.propose(retry)
+        self.check.assert_awaited_once_with(second, retry)
         self.refresh.assert_awaited_once_with(current)
         self.assertEqual(self.execute.await_count, 2)
+
+    async def test_private_confirmations_release_capacity_and_survive_detachment(self):
+        paired, _ = await self.pair_owners()
+        accounts = self.entry.options["accounts"]
+        other = accounts["green"]["owner_id"]
+        self.execute.side_effect = TimeoutError
+        attempts = {}
+        for i in range(MAX_PENDING):
+            proposal = replace(self.proposal, title=f"Attempt {i}")
+            key = await self.propose(proposal)
+            await self.tap("Approve")
+            attempts[key] = proposal
+
+        # A different requester confirms all but one after a chat change.
+        blue = {**accounts["blue"], "feature_propose": {"calendars": [self.owner.id]}}
+        await self.reload(accounts={"blue": blue}, telegram_channels=self.selection(private_chat()))
+        self.assertEqual(self.reviews._book.unresolved, attempts)
+        self.check.return_value = Outcome.APPLIED
+        proposals = list(attempts.values())
+        for proposal in proposals[:-1]:
+            with self.assertRaisesRegex(Problem, "^unavailable$"):
+                await self.reviews.propose(self.owner.id, proposal)
+        self.assertEqual(len(self.reviews._book.unresolved), 1)
+        self.assertEqual(len(self.reviews._book.blocked), MAX_PENDING - 1)
+
+        # The new owner confirms the last attempt while the old book has no chat.
+        reassigned = {**accounts["blue"], "owner_id": other, "owner_nonce": uuid4().hex}
+        await self.reload(accounts={"blue": reassigned}, telegram_channels={other: paired[other]})
+        with self.assertRaisesRegex(Problem, "^unavailable$"):
+            await self.propose(proposals[-1])
+        self.assertEqual(self.check.await_count, MAX_PENDING)
+        await self.reload()
+        self.assertIsNone(self.store.data["binding"])
+        self.assertFalse(self.store.data["unresolved"])
+        self.assertNotIn("meeting_callers", self.store.data)
+        self.assertEqual(set(self.store.data["blocked"]), set(attempts))
+        with self.assertRaisesRegex(Problem, "^unavailable$"):
+            await self.propose(proposals[-1])
+
+        await self.reload(accounts=accounts, telegram_channels=paired)
+        self.assertEqual(self.reviews._book.blocked, attempts)
+        for proposal in proposals:
+            with self.assertRaisesRegex(Problem, "^unavailable$"):
+                await self.propose(proposal)
+        self.assertEqual(self.check.await_count, MAX_PENDING)
+        self.assertFalse(self.reviews._book.history)
+        for i in range(MAX_PENDING):
+            await self.propose(replace(self.proposal, title=f"Unrelated {i}"))
+        self.assertEqual(len(self.reviews._book.pending), MAX_PENDING)
+        with self.assertRaisesRegex(Problem, "^unavailable$"):
+            await self.propose(replace(self.proposal, title="Over capacity"))
+        self.assertEqual(self.execute.await_count, MAX_PENDING)
 
     async def test_removed_owners_attempt_blocks_until_cleanup_is_durable(self):
         paired, _ = await self.pair_owners()
@@ -2116,11 +2190,21 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Подтвердить", self.buttons())
 
     async def test_stale_alert_bypasses_busy_chat_and_review_lock(self):
+        await self.reload(accounts={"blue": {**self.profile, "calendars": ["team", "other"]}})
+        key = await self.propose()
+        approve = self.callback(self.buttons()["Approve"])
+        await self.open_request(key)
+        current = self.callback(self.buttons()["Approve"])
+
+        await self.assert_menu()
+        await self.tap("Invitations")
+        next_page = self.callback(self.buttons()["Next"])
         await self.assert_menu()
         old = self.buttons()["Pending requests"]
         await self.tap("Pending requests")
         await self.tap("Secretary")
         stale = self.callback(old)
+        sent = len(self.sent)
         alerted = asyncio.Event()
 
         async def post(hass, token, method, data):
@@ -2133,20 +2217,47 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(api, "_post", post):
             async with self.blocked_agenda() as deliver:
                 before = len(self.calls)
-                await deliver(self.message(COMMAND), self.callback(old, user_id=self.other), stale)
-                await asyncio.wait_for(alerted.wait(), 2)
-                self.assertEqual(self.calls[before:], [("answerCallbackQuery", {
-                    "callback_query_id": stale["callback_query"]["id"],
-                    "text": "Menu expired — send /secretary", "show_alert": True,
-                })])
+                await deliver(self.message(COMMAND), self.callback(old, user_id=self.other))
+                for update in (stale, approve, next_page):
+                    incoming = api.parse_update(update)
+                    self.assertNotIn(incoming.value, self.reviews._screens[incoming.message_id])
+                    alerted.clear()
+                    await deliver(update)
+                    await asyncio.wait_for(alerted.wait(), 2)
+                    self.assertEqual(self.calls[before:], [("answerCallbackQuery", {
+                        "callback_query_id": incoming.callback_id,
+                        "text": "Menu expired — send /secretary", "show_alert": True,
+                    })])
+                    before = len(self.calls)
+                self.assertFalse(self.reviews.is_known_stale(api.parse_update(current)))
                 await asyncio.wait_for(self.assert_stale_alert(self.callback(old)), 2)
-                self.assertEqual(len(self.sent), 1)
+                self.assertEqual(len(self.sent), sent)
             await asyncio.wait_for(asyncio.gather(*poller._workers), 2)
         self.assertEqual(
             [method for method, _ in self.calls[-2:]], ["editMessageText", "sendMessage"],
         )
-        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(len(self.sent), sent + 1)
         self.assertEqual(poller._pending, 0)
+        self.execute.assert_not_awaited()
+
+    async def test_card_and_page_buttons_wait_for_delivery_before_stale_checks(self):
+        await self.reload(accounts={"blue": {**self.profile, "calendars": ["team", "other"]}})
+        stale = {}
+
+        async def post(hass, token, method, data):
+            result = await self.post(hass, token, method, data)
+            if method in ("sendMessage", "editMessageText"):
+                for label in ("Approve", "Next"):
+                    if value := self.buttons().get(label):
+                        tap = api.parse_update(self.callback(value))
+                        stale[label] = self.reviews.is_known_stale(tap)
+            return result
+
+        with patch.object(api, "_post", post):
+            await self.propose()
+            await self.assert_menu()
+            await self.tap("Agenda")
+        self.assertEqual(stale, {"Approve": False, "Next": False})
 
     async def test_tap_before_send_returns_waits_for_the_new_screen(self):
         published, finish = asyncio.Event(), asyncio.Event()
@@ -3035,16 +3146,22 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         retry.update(id=uuid4().hex, proposer=self.owner.id, uncertain=False)
         profile = {**self.profile, "feature_propose": {"calendars": [self.owner.id]}}
         await self.reload(accounts={"blue": profile}, telegram_channels=self.selection(self.other))
-        self.store.data["pending"].append(retry)
+        self.chat = self.other
         self.check.return_value = Outcome.APPLIED
         for _ in range(2):
+            # A saved retry cannot execute before or after private confirmation.
+            self.store.data["pending"].append(retry)
             await self.reload()
+            await self.open_request(retry["id"])
+            await self.tap("Approve")
+            self.assertIn("Unavailable", self.text)
             with self.assertRaisesRegex(Problem, "^unavailable$"):
                 await self.reviews.propose(self.owner.id, deletion)
-            self.assertIn(key, self.store.data["unresolved"])
-            self.assertIn(key, self.store.data["meeting_callers"])
+            self.assertFalse(self.store.data["unresolved"])
+            self.assertNotIn("meeting_callers", self.store.data)
+            self.assertEqual(Proposal.load(self.store.data["blocked"][key]), deletion)
             self.assertFalse(self.store.data["pending"])
-        self.assertEqual(self.check.await_count, 2)
+        self.check.assert_awaited_once_with(key, deletion)
         self.refresh.assert_not_awaited()
         self.execute.assert_awaited_once_with(key, deletion)
 

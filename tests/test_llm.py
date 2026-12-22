@@ -1255,7 +1255,8 @@ class MailCalls(Calls):
         for _ in range(2):
             result = await self.call("prepare", **fields, error=True)
             self.assertEqual(result["status"], "unavailable")
-            self.assertIn(attempt, self.t.store.data["unresolved"])
+            self.assertNotIn(attempt, self.t.store.data["unresolved"])
+            self.assertIn(attempt, self.t.store.data["blocked"])
             self.assertFalse((new_store.data or {}).get("pending"))
             self.assertEqual(len(self.f.google.posts), 1)
 

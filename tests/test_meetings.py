@@ -1838,7 +1838,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         adapter = entry.runtime_data.meetings
         read_access = accounts.async_read_access
         sent = len(self.sent)
-        for _ in range(2):
+        for attempt in range(2):
             with (
                 patch.object(accounts, "async_read_access", wraps=read_access) as read,
                 patch.object(adapter, "_confirmed", wraps=adapter._confirmed) as confirm,
@@ -1846,12 +1846,16 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
             ):
                 # The default invitee uses a confirmed email, without the original Contacts proof.
                 await self.prepare(self.green)
-            read.assert_any_await(
-                self.hass, "green", "calendar_read", owner, calendar=self.green.ref.calendar
-            )
-            confirm.assert_awaited_once_with(original, self.green.key)
-            self.assertIn(key, self.book.data["unresolved"])
-            self.assertIn(key, self.book.data["meeting_callers"])
+            if attempt == 0:
+                read.assert_any_await(
+                    self.hass, "green", "calendar_read", owner, calendar=self.green.ref.calendar
+                )
+                confirm.assert_awaited_once_with(original, self.green.key)
+            else:
+                confirm.assert_not_awaited()
+            self.assertNotIn(key, self.book.data["unresolved"])
+            self.assertIn(key, self.book.data["blocked"])
+            self.assertNotIn("meeting_callers", self.book.data)
         current = telegram.get_reviews(self.hass, owner_id=owner)._book
         self.assertFalse(current.pending)
         self.assertFalse(current.history)

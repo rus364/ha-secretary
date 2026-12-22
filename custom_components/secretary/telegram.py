@@ -128,7 +128,7 @@ async def _owners(hass: HomeAssistant, entry_id: str) -> set[str]:
 
 async def _persist(
     hass: HomeAssistant, entry_id: str, key: str, binding: dict | None, book: Book,
-    *, resolved: str | None = None,
+    *, resolved: str | None = None, block: bool = False,
 ) -> bool:
     """Check a fresh Store before exposing a resolved attempt to other queues."""
     snapshot = book
@@ -136,10 +136,13 @@ async def _persist(
         snapshot = replace(
             book, unresolved=book.unresolved.copy(), meeting_callers=book.meeting_callers.copy()
         )
-        del snapshot.unresolved[resolved]
+        prior = snapshot.unresolved.pop(resolved)
         snapshot.meeting_callers.pop(resolved, None)
+        if block:
+            snapshot.blocked = book.blocked.copy()
+            snapshot.blocked[resolved] = prior
     store = _store(hass, entry_id, key)
-    if binding is None and not snapshot.unresolved:
+    if binding is None and not snapshot.unresolved and not snapshot.blocked:
         await store.async_remove()
         verified = await _store(hass, entry_id, key).async_load() is None
     else:
@@ -153,6 +156,8 @@ async def _persist(
     if verified and resolved is not None:
         book.unresolved = snapshot.unresolved
         book.meeting_callers = snapshot.meeting_callers
+        if block:
+            book.blocked = snapshot.blocked
     return verified
 
 
@@ -245,6 +250,8 @@ class Telegram:
             if owner_key == self.key:
                 continue
             book = stored.book
+            if any(prior.blocks_retry(proposal) for prior in book.blocked.values()):
+                return None
             if any(
                 r.uncertain and r.proposal.blocks_retry(proposal) for r in book.pending.values()
             ):
@@ -262,8 +269,10 @@ class Telegram:
         matches = self.other_attempts(proposal)
         return matches is None or bool(matches)
 
-    async def clear_elsewhere(self, owner_key: str, key: str, prior: Proposal) -> None:
-        """Keep the blocker visible until its own Store confirms removal."""
+    async def clear_elsewhere(
+        self, owner_key: str, key: str, prior: Proposal, *, block: bool = False,
+    ) -> None:
+        """Keep the attempt unresolved until its own Store confirms the transition."""
         if not self.selected(self.owner):
             raise Problem("unavailable")
         stored = self.hass.data[_SERVICE].books[owner_key]
@@ -280,7 +289,8 @@ class Telegram:
             binding = channel.identity if channel else None
             try:
                 verified = await _persist(
-                    self.hass, self.entry.entry_id, owner_key, binding, book, resolved=key
+                    self.hass, self.entry.entry_id, owner_key, binding, book,
+                    resolved=key, block=block,
                 )
             except Exception:
                 raise Problem("unavailable") from None
@@ -343,11 +353,14 @@ class Telegram:
                 self.menu.label("telegram_stale" if stale else "secretary"), show_alert=stale,
             )
 
-    async def save(self, book: Book, *, resolved: str | None = None) -> None:
+    async def save(
+        self, book: Book, *, resolved: str | None = None, block: bool = False,
+    ) -> None:
         """Read back each transition before offering buttons or executing."""
         try:
             if not await _persist(
-                self.hass, self.entry.entry_id, self.key, self.identity, book, resolved=resolved
+                self.hass, self.entry.entry_id, self.key, self.identity, book,
+                resolved=resolved, block=block,
             ):
                 raise RuntimeError("Approval state was not persisted")
         except BaseException:
@@ -542,9 +555,21 @@ async def async_remove(
         _LOGGER.warning("Secretary could not read the approval index. Recovering store keys")
         keys = await _recover_owners(hass, entry_id, entry, data)
 
-    for key in [*sorted(keys), None]:
+    failed: list[str] = []
+    for key in sorted(keys):
         try:
-            store = index if key is None else _store(hass, entry_id, key)
-            await store.async_remove()
+            await _store(hass, entry_id, key).async_remove()
         except Exception:
+            failed.append(key)
             _LOGGER.warning("Secretary could not remove an approval store")
+
+    if failed:
+        try:
+            await index.async_save({"owners": failed})
+        except Exception:
+            _LOGGER.warning("Secretary could not update the approval index")
+        return
+    try:
+        await index.async_remove()
+    except Exception:
+        _LOGGER.warning("Secretary could not remove the approval index")

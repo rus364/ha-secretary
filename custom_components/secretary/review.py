@@ -208,6 +208,21 @@ class Reviews:
             self._cards.clear()
             self._page = None
 
+    def _retire_buttons(self, screen: Card | Page) -> None:
+        # Navigation on the same message can remain valid.
+        mapping = self._screens.get(screen.message_id, {})
+        for token in screen.buttons:
+            mapping.pop(token, None)
+
+    def _retire_card(self, key: str) -> None:
+        if card := self._cards.pop(key, None):
+            self._retire_buttons(card)
+
+    def _retire_page(self) -> None:
+        if self._page is not None:
+            self._retire_buttons(self._page)
+            self._page = None
+
     async def expire(self) -> None:
         async with self._lock:
             if not self._channel.closed:
@@ -220,7 +235,7 @@ class Reviews:
             if not r.uncertain and r.expires <= now
         ]
         for request in expired:
-            self._cards.pop(request.id, None)
+            self._retire_card(request.id)
             self._book.finish(request, "expired", now)
         if expired:
             await self._channel.save(self._book)
@@ -404,7 +419,7 @@ class Reviews:
             match = other.proposal.retry_match(proposal, uncertain=False)
             if match is not False:
                 # Require fresh review even for an ambiguous draft we keep.
-                self._cards.pop(key, None)
+                self._retire_card(key)
             if match is True:
                 del self._book.pending[key]
                 removed = True
@@ -443,15 +458,20 @@ class Reviews:
                 or not await self._can_proceed(request, registration)
             ):
                 raise Problem("unavailable")
+            await self._channel.clear_elsewhere(
+                owner_key, key, prior, block=result is Outcome.APPLIED,
+            )
             if result is Outcome.APPLIED:
                 await self._block_private_retry(prior)
-            await self._channel.clear_elsewhere(owner_key, key, prior)
             if not await self._can_proceed(request, registration):
                 raise Problem("unavailable")
 
     async def _check_previous(self, registration: Registration, request: Request) -> None:
         """A binding change cannot turn an ambiguous attempt into a safe retry."""
         p = request.proposal
+        for prior in self._book.blocked.values():
+            if prior.blocks_retry(p):
+                await self._block_private_retry(prior)
         for other in self._book.pending.values():
             if not other.proposal.blocks_retry(p, uncertain=other.uncertain):
                 continue
@@ -499,9 +519,10 @@ class Reviews:
             ):
                 raise Problem("unavailable" if private else "uncertain")
             if result is Outcome.APPLIED:
-                if private:
-                    await self._block_private_retry(prior)
                 self._discard_retries(prior)
+                if private:
+                    await self._channel.save(self._book, resolved=key, block=True)
+                    raise Problem("unavailable")
             await self._channel.save(self._book, resolved=key)
             if not await self._can_proceed(request, registration):
                 raise Problem("unavailable")
@@ -578,10 +599,10 @@ class Reviews:
         if target is not None:
             # Invalidate even on fallback. The original keyboard might still be visible.
             if self._page and self._page.message_id == target:
-                self._page = None
+                self._retire_page()
             for key, card in list(self._cards.items()):
                 if card.message_id == target:
-                    del self._cards[key]
+                    self._retire_card(key)
         # Revisiting the same menu or request must never revive an old button.
         rows = []
         mapping = {}
@@ -609,7 +630,7 @@ class Reviews:
     async def _show(
         self, request: Request, notice: str = "", *, refreshed: Refreshed | None = None
     ) -> None:
-        self._cards.pop(request.id, None)
+        self._retire_card(request.id)
         if not self._visible(request, await self._channel.users(self._owner)):
             return
         p = request.proposal
@@ -677,7 +698,7 @@ class Reviews:
         self, section: str, index: int = 0, *,
         previous: Page | None = None, expected: Registration | None = None,
     ) -> None:
-        self._page = None
+        self._retire_page()
         feature = SECTIONS[section]
         targets = list(self._targets(feature))
         if not 0 <= index < len(targets) or not await self._channel.users(self._owner):
@@ -713,12 +734,23 @@ class Reviews:
 
     def is_known_stale(self, incoming: Incoming) -> bool:
         """Only bypass the queue when this token cannot belong to a live screen."""
-        return (
-            incoming.callback_id is not None and incoming.chat_id == self._channel.chat_id
-            and self._channel.selected(self._owner)
-            and incoming.value not in self._screens.get(incoming.message_id, {})
-            and incoming.value not in self._inflight
-        )
+        if (
+            incoming.callback_id is None or incoming.chat_id != self._channel.chat_id
+            or not self._channel.selected(self._owner) or incoming.value in self._inflight
+        ):
+            return False
+        logical = self._screens.get(incoming.message_id, {}).get(incoming.value)
+        if logical is None:
+            return True
+        if logical.startswith(DECIDE):
+            return not any(
+                card.message_id == incoming.message_id and logical in card.buttons
+                for card in self._cards.values()
+            )
+        if logical.startswith(PAGE):
+            page = self._page
+            return not page or page.message_id != incoming.message_id or logical not in page.buttons
+        return False
 
     async def answer_stale(self, incoming: Incoming) -> None:
         if (
@@ -788,7 +820,7 @@ class Reviews:
                 return
 
         if value == COMMAND:
-            self._page = None
+            self._retire_page()
             sections = [
                 key for key, feature in SECTIONS.items()
                 if any(self._targets(feature))
@@ -834,7 +866,7 @@ class Reviews:
                 continue
             request = self._book.pending[key]
             p = request.proposal
-            del self._cards[key]
+            self._retire_card(key)
             recovery = verb in ("reject", "defer", "check")
             if (
                 not self._visible(request, users, recovery=recovery)
@@ -917,6 +949,8 @@ class Reviews:
 
     def _duplicate(self, request: Request, current: Proposal) -> bool:
         return self._channel.blocked_elsewhere(current) or any(
+            p.blocks_retry(current) for p in self._book.blocked.values()
+        ) or any(
             p.blocks_retry(current) for p in self._book.unresolved.values()
         ) or any(
             r is not request and r.proposal.blocks_retry(current, uncertain=r.uncertain)
