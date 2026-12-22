@@ -6,7 +6,7 @@ import asyncio
 from contextvars import Context
 from dataclasses import dataclass, replace
 from datetime import datetime
-from ipaddress import IPv4Address, IPv6Address
+from ipaddress import IPv6Address
 import json
 import time
 from unicodedata import category
@@ -106,14 +106,17 @@ def _local_start(text: str, pos: int, at: int) -> int:
 
 
 def _is_address_literal(inner: str) -> bool:
-    try:
-        if inner[:5].lower() == "ipv6:":
+    if inner[:5].lower() == "ipv6:":
+        try:
             IPv6Address(inner[5:])
-        else:
-            IPv4Address(inner)
-    except ValueError:
-        return False
-    return True
+        except ValueError:
+            return False
+        return True
+    parts = inner.split(".")
+    return len(parts) == 4 and all(
+        1 <= len(part) <= 3 and part.isascii() and part.isdigit() and int(part) <= 255
+        for part in parts
+    )
 
 
 def _redact_emails(text: str) -> str:
