@@ -241,10 +241,37 @@ class AccessTest(unittest.TestCase):
                 self.assertIsNone(settings.accounts["blue"].task_reader)
                 self.assertFalse(settings.can_read("blue", self.reader, "tasks"))
 
+    def test_owner_nonce_tracks_each_assignment_across_edits(self):
+        form = {**self.form, "owner_id": self.reader}
+        first = account_options(self.saved, form, self.users)
+        self.assertRegex(first["owner_nonce"], r"^[0-9a-f]{32}$")
+        edited = account_options(first, {**form, "hint": "Work"}, self.users)
+        self.assertEqual(edited["owner_nonce"], first["owner_nonce"])
+
+        second = account_options(edited, {**form, "owner_id": self.proposer}, self.users)
+        restored = account_options(second, form, self.users)
+        self.assertEqual(len({p["owner_nonce"] for p in (first, second, restored)}), 3)
+        settings = Settings.from_options({"accounts": {"blue": restored}})
+        self.assertEqual(settings.accounts["blue"].owner_nonce, restored["owner_nonce"])
+        cleared = account_options(restored, self.form, self.users)
+        self.assertEqual(cleared["owner_nonce"], "")
+
+    def test_invalid_assignment_nonce_is_ignored_and_replaced_on_save(self):
+        form = {**self.form, "owner_id": self.reader}
+        for nonce in ("", None, True, " padded "):
+            with self.subTest(nonce=nonce):
+                previous = {**self.saved, "owner_id": self.reader, "owner_nonce": nonce}
+                settings = Settings.from_options({"accounts": {"blue": previous}})
+                self.assertEqual(settings.accounts["blue"].owner_nonce, "")
+                saved = account_options(previous, form, self.users)
+                self.assertRegex(saved["owner_nonce"], r"^[0-9a-f]{32}$")
+
     def test_invalid_owners_and_hints(self):
         for owner in ("", " padded ", None, True, []):
-            data = {**self.saved, "owner_id": owner}
-            self.assertIsNone(Settings.from_options({"accounts": {"a": data}}).owner_for("a"))
+            data = {**self.saved, "owner_id": owner, "owner_nonce": uuid4().hex}
+            settings = Settings.from_options({"accounts": {"a": data}})
+            self.assertIsNone(settings.owner_for("a"))
+            self.assertEqual(settings.accounts["a"].owner_nonce, "")
         with self.assertRaisesRegex(Problem, "unknown_user"):
             account_options(self.saved, {"owner_id": uuid4().hex}, self.users)
         for hint in ("x" * 129, "bad\nline", True, None):

@@ -30,7 +30,7 @@ from custom_components.secretary.approvals import (
 )
 from custom_components.secretary.planner import DOMAIN, Problem
 from custom_components.secretary.providers import scopes
-from custom_components.secretary.settings import Account
+from custom_components.secretary.settings import Account, account_options
 from custom_components.secretary.telegram_ui import COMMAND, DECIDE, PAGE, PREFIX, VIEW
 
 
@@ -111,7 +111,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.chat, self.other = private_chat(), private_chat()
         self.bot = bot_entry(self.chat, self.other)
         options = telegram_options(self.bot, self.owner.id, self.chat)
-        self.binding = options["telegram_channels"][self.owner.id]
+        self.channel = options["telegram_channels"][self.owner.id]
         features = ["calendars", "mail", "tasks"]
         self.profile = {
             "provider": "google",
@@ -120,8 +120,13 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             "features": features,
             "calendars": ["team"],
             "owner_id": self.owner.id,
+            "owner_nonce": uuid4().hex,
             "feature_read": {key: [self.owner.id] for key in features},
             "feature_propose": {key: [self.proposer.id] for key in features},
+        }
+        self.binding = {
+            **self.channel, "bot_id": int(self.bot.unique_id),
+            "owner_nonce": self.profile["owner_nonce"],
         }
         self.entry = NS(
             domain=DOMAIN,
@@ -348,9 +353,9 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         readers = {**self.profile["feature_read"], "calendars": [self.owner.id, other.id]}
         blue = {**self.profile, "feature_read": readers}
         connection = {"binding": uuid4().hex, "identity": "google:" + uuid4().hex}
-        green = {**blue, **connection, "owner_id": other.id}
+        green = {**blue, **connection, "owner_id": other.id, "owner_nonce": uuid4().hex}
         self.register(green, self.handler, "green")
-        paired = {self.owner.id: self.binding, **channels(other.id, self.other)}
+        paired = {self.owner.id: self.channel, **channels(other.id, self.other)}
         await self.reload(accounts={"blue": blue, "green": green}, telegram_channels=paired)
         return paired, connection
 
@@ -489,6 +494,50 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.reviews)
         self.assertIsNone(self.store.data)
 
+    async def test_recreated_bot_cannot_deliver_or_approve_until_reload(self):
+        key = await self.propose()
+        approve = self.buttons()["Approve"]
+        mid = self.mid
+        calls = len(self.calls)
+        original = self.entries.pop(self.bot.entry_id)
+        self.bot = bot_entry(self.chat, self.other)
+        self.bot.unique_id = original.unique_id
+        self.entries[self.bot.entry_id] = self.bot
+
+        await self.emit(self.event("telegram_command", command=COMMAND))
+        await self.emit(self.callback(approve, mid))
+        with self.assertRaisesRegex(Problem, "no_access"):
+            await self.propose()
+        self.assertEqual(len(self.calls), calls)
+        self.assertFalse(self.bot.listeners)
+        self.execute.assert_not_awaited()
+
+        await self.reload()
+        self.assertFalse(original.listeners)
+        self.assertEqual(len(self.bot.listeners), 1)
+        await self.open_request(key)
+        self.assertEqual(self.sent[self.mid]["config_entry_id"], self.bot.entry_id)
+        await self.tap("Approve")
+        self.execute.assert_awaited_once_with(key, self.proposal)
+
+    async def test_bot_missing_during_startup_cleanup_stays_disabled(self):
+        await self.propose()
+        save = self.store.async_save
+
+        async def remove_bot(data):
+            await save(data)
+            self.entries.pop(self.bot.entry_id)
+
+        with patch.object(self.store, "async_save", side_effect=remove_bot):
+            await self.reload(telegram_channels=self.selection(self.chat))
+        self.assertFalse(self.bot.listeners)
+        self.entries[self.bot.entry_id] = self.bot
+        before = self.mid
+        await self.emit(self.event("telegram_command", command=COMMAND))
+        self.assertEqual(self.mid, before)
+        await self.reload()
+        await self.assert_menu()
+
     async def test_bot_listener_revokes_disallowed_chat_even_while_unloaded(self):
         paired, _ = await self.pair_owners()
         await self.propose()
@@ -517,7 +566,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         profile = {
             **self.profile, "feature_read": {"calendars": [self.owner.id, other.id]},
         }
-        paired = {self.owner.id: self.binding, **channels(other.id, self.other)}
+        paired = {self.owner.id: self.channel, **channels(other.id, self.other)}
         await self.reload(accounts={"blue": profile}, telegram_channels=paired)
         self.execute.side_effect = TimeoutError
         uncertain = await self.propose()
@@ -533,6 +582,52 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         for key in (pending, uncertain):
             await self.emit(self.callback(VIEW + key))
         self.assertEqual(self.mid, before)
+        self.execute.assert_awaited_once()
+
+    async def test_returning_owner_cannot_revive_reviews_after_failed_cleanup(self):
+        users = {self.owner.id: "First", self.proposer.id: "Second"}
+        paired = {self.owner.id: self.channel, **channels(self.proposer.id, self.other)}
+
+        async def assign(owner):
+            previous = self.entry.options["accounts"]["blue"]
+            form = {
+                "owner_id": owner, "features": ["calendars"], "calendars": "team",
+                "feature_read": {"calendars": list(users)},
+                "feature_propose": {"calendars": [self.proposer.id]},
+            }
+            profile = account_options(previous, form, users)
+            await self.reload(accounts={"blue": profile}, telegram_channels=paired)
+
+        await assign(self.owner.id)
+        await self.propose(replace(self.proposal, title="Past decision"))
+        await self.tap("Reject")
+        self.execute.side_effect = TimeoutError
+        uncertain = await self.propose()
+        await self.tap("Approve")
+        pending = await self.propose(replace(self.proposal, title="Another meeting"))
+        self.assertEqual(self.store.data["binding"]["blue"], self.binding)
+
+        self.store.drop = True
+        await assign(self.proposer.id)
+        self.assertIsNone(self.reviews)
+        self.assertEqual(len(self.store.data["pending"]), 2)
+        self.assertTrue(self.store.data["history"])
+
+        self.store.drop = False
+        await assign(self.owner.id)
+        self.assertNotEqual(
+            self.store.data["binding"]["blue"]["owner_nonce"], self.binding["owner_nonce"]
+        )
+        self.assertFalse(self.store.data["pending"])
+        self.assertFalse(self.store.data["history"])
+        self.assertEqual(set(self.store.data["unresolved"]), {uncertain})
+        before = self.mid
+        for key in (pending, uncertain):
+            await self.emit(self.callback(VIEW + key))
+        self.assertEqual(self.mid, before)
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await self.propose()
+        self.check.assert_awaited_once_with(uncertain, self.proposal)
         self.execute.assert_awaited_once()
 
     async def test_unassigned_or_unpaired_owner_cannot_borrow_another_channel(self):
@@ -1254,7 +1349,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.store.drop = True
         self.entry.options = {
             **self.entry.options,
-            "telegram_channels": {self.owner.id: {**self.binding, "chat_id": self.other}},
+            "telegram_channels": {self.owner.id: {**self.channel, "chat_id": self.other}},
         }
         await self.start()
         self.assertIsNone(self.reviews)
@@ -1274,7 +1369,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
     async def test_incomplete_channel_never_infers_the_recipient(self):
         await self.propose()
         for missing in ("chat_id", "nonce"):
-            incomplete = dict(self.binding)
+            incomplete = dict(self.channel)
             del incomplete[missing]
             await self.reload(telegram_channels={self.owner.id: incomplete})
             self.assertIsNone(self.reviews)

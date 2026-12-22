@@ -131,6 +131,8 @@ class Telegram:
         bot = self.settings.telegram_bot
         assert bot is not None
         self.closed = False
+        transport = self._matching_bot()
+        self._transport_id = transport.entry_id if transport else None
         self.owners = {
             binding.chat_id: owner for owner, binding in self.settings.telegram_channels.items()
         }
@@ -138,27 +140,35 @@ class Telegram:
         self.identity = {
             account: {
                 "bot_id": bot.bot_id, "owner_id": binding.owner_id,
+                "owner_nonce": profile.owner_nonce,
                 "chat_id": binding.chat_id, "nonce": binding.nonce,
             }
             for account, profile in self.settings.accounts.items()
             if (binding := self.settings.telegram_for(profile.owner_id)) is not None
         }
 
+    def _matching_bot(self) -> ConfigEntry | None:
+        matches = [
+            entry for entry in self.hass.config_entries.async_entries(BOT)
+            if entry.domain == BOT and entry.unique_id == str(self.settings.telegram_bot.bot_id)
+        ]
+        return matches[0] if len(matches) == 1 else None
+
     def bot_entry(self, *, loaded: bool = False) -> ConfigEntry | None:
-        """An unloaded bot can still revoke a destination."""
+        """Only the pinned entry can deliver or revoke, even if the bot is recreated."""
         entries = self.hass.config_entries
         if (
-            self.closed or self.entry.options is not self.options
+            self.closed or self._transport_id is None or self.entry.options is not self.options
             or entries.async_get_entry(self.entry.entry_id) is not self.entry
         ):
             return None
-        matches = [
-            entry for entry in entries.async_entries(BOT)
-            if entry.unique_id == str(self.settings.telegram_bot.bot_id)
-        ]
-        if len(matches) != 1 or (loaded and matches[0].state.value != "loaded"):
+        bot = self._matching_bot()
+        if (
+            bot is None or bot.entry_id != self._transport_id
+            or (loaded and bot.state.value != "loaded")
+        ):
             return None
-        return matches[0]
+        return bot
 
     def selected(self, owner: str | None, *, loaded: bool = False) -> str | None:
         """Return the interim transport ID only for the owner's allowed private chat."""
@@ -383,6 +393,9 @@ async def async_start(hass: HomeAssistant, entry: ConfigEntry[Settings]) -> None
                 channel.revoke_disallowed(updated)
 
         entry.async_on_unload(bot.add_update_listener(bot_updated))
+    else:
+        # Keep expiry running, but never use an entry we could not watch at startup.
+        channel._transport_id = None
     hass.data[_SERVICE] = reviews
     entry.async_on_unload(_schedule_expiry(hass, reviews))
     for name in ("telegram_command", "telegram_callback", "telegram_text"):

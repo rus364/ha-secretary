@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
+from uuid import uuid4
 
 from .messages import LANGUAGES, message
 from .planner import Problem
@@ -61,6 +62,7 @@ class Account:
     feature_read: Mapping[str, tuple[str, ...]] = field(hash=False)
     feature_propose: Mapping[str, tuple[str, ...]] = field(hash=False)
     owner_id: str | None = None
+    owner_nonce: str = ""
     hint: str = ""
     binding: str = ""
     identity: str = ""
@@ -98,6 +100,9 @@ class Account:
             identity = ""
         reader = data.get("task_reader")
         owner = data.get("owner_id")
+        if not _identifier(owner):
+            owner = None
+        owner_nonce = data.get("owner_nonce")
         hint = data.get("hint", "")
         features = _features(data.get("features"))
         readers = _grants(data.get("feature_read"), features)
@@ -114,7 +119,8 @@ class Account:
             calendars=calendars,
             default_calendar=calendar if calendar in calendars else None,
             default_task_list=tasks if _identifier(tasks) else None,
-            owner_id=owner if _identifier(owner) else None,
+            owner_id=owner,
+            owner_nonce=owner_nonce if owner is not None and _identifier(owner_nonce) else "",
             hint=hint if _short_text(hint) else "",
             feature_read=MappingProxyType(readers),
             feature_propose=MappingProxyType(_grants(data.get("feature_propose"), features)),
@@ -274,6 +280,13 @@ def account_options(
     owner = form.get("owner_id")
     if owner is not None and (not _identifier(owner) or owner not in users):
         raise Problem("unknown_user")
+    # Returning to an earlier owner must not restore reviews after failed cleanup.
+    owner_nonce = previous.get("owner_nonce")
+    if owner is None:
+        owner_nonce = ""
+    elif owner != previous.get("owner_id") or not _identifier(owner_nonce):
+        owner_nonce = uuid4().hex
+
     hint = form.get("hint", "")
     if isinstance(hint, str):
         hint = hint.strip()
@@ -284,6 +297,7 @@ def account_options(
     updated = {
         **previous,
         "owner_id": owner,
+        "owner_nonce": owner_nonce,
         "hint": hint,
         "features": list(features),
         "calendars": calendars,
