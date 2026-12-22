@@ -15,6 +15,7 @@ from .settings import Settings
 
 COMMAND = "/secretary"
 PREFIX = COMMAND + "_"
+NAV = PREFIX + "nav_"
 VIEW = PREFIX + "view_"
 DECIDE = PREFIX + "do_"
 PAGE = PREFIX + "page_"

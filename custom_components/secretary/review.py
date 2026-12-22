@@ -27,7 +27,7 @@ from .mail_model import MAIL_SEND, body
 from .planner import Problem
 from .providers import digest
 from .settings import Settings
-from .telegram_ui import COMMAND, DECIDE, PAGE, PREFIX, VIEW, Screen
+from .telegram_ui import COMMAND, DECIDE, NAV, PAGE, PREFIX, VIEW, Screen
 
 if TYPE_CHECKING:
     from .telegram import Telegram
@@ -104,7 +104,7 @@ class Reviews:
         self._settings = channel.settings
         self._owner = channel.owner
         self._book = book
-        self._screens: dict[int, frozenset[str]] = {}
+        self._screens: dict[int, dict[str, str]] = {}
         self._cards: dict[str, Card] = {}
         self._page: Page | None = None
         self._reply_to: int | None = None
@@ -576,15 +576,24 @@ class Reviews:
             for key, card in list(self._cards.items()):
                 if card.message_id == target:
                     del self._cards[key]
-        message_id = await self._channel.send(screen, target)
-        if message_id is not None:
+        # Revisiting the same menu or request must never revive an old button.
+        rows = []
+        mapping = {}
+        for row in screen.rows:
+            label, action = row.rsplit(":", 1)
+            token = action if action.startswith((DECIDE, PAGE)) else NAV + secrets.token_urlsafe(12)
+            mapping[token] = action
+            rows.append(f"{label}:{token}")
+
+        sent = await self._channel.send(Screen(screen.text, rows), target)
+        if sent is not None:
             # Retire the original keyboard on fallback and renew an edited screen's place.
             if target is not None:
                 self._screens.pop(target, None)
-            self._screens[message_id] = frozenset(row.rsplit(":", 1)[1] for row in screen.rows)
+            self._screens[sent] = mapping
             if len(self._screens) > 128:
                 del self._screens[next(iter(self._screens))]
-        return message_id
+        return sent
 
     async def _show(
         self, request: Request, notice: str = "", *, refreshed: Refreshed | None = None
@@ -699,13 +708,13 @@ class Reviews:
                 or not self._channel.selected(self._owner)
             ):
                 return
-            if (
-                incoming.callback_id is not None
-                and incoming.value not in self._screens.get(incoming.message_id, ())
-            ):
-                if await self._channel.users(self._owner):
-                    await self._channel.answer(incoming.callback_id, stale=True)
-                return
+            if incoming.callback_id is not None:
+                logical = self._screens.get(incoming.message_id, {}).get(incoming.value)
+                if logical is None:
+                    if await self._channel.users(self._owner):
+                        await self._channel.answer(incoming.callback_id, stale=True)
+                    return
+                incoming = replace(incoming, value=logical)
             await self._expire()
             users = await self._channel.users(self._owner)
             if not users:

@@ -39,7 +39,7 @@ from custom_components.secretary.mail_model import (
 )
 from custom_components.secretary.planner import DOMAIN, Problem
 from custom_components.secretary.providers import GOOGLE, token_data
-from custom_components.secretary.telegram_ui import PREFIX, VIEW
+from custom_components.secretary.telegram_ui import VIEW
 
 if __package__:
     from . import test_telegram as harness
@@ -632,7 +632,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.search("red", limit=2), [])
         self.assertEqual(await self.search("red", limit=3), [hit])
         await self.t.emit(self.t.message("/secretary"))
-        await self.t.emit(self.t.callback(PREFIX + "mail"))
+        await self.t.tap("Mail")
         await self.t.tap("Next")
         self.assertEqual(self.t.text.count(hit.subject), 1)
         for missing in (box.row("42", r"\Deleted"), ("OK", [None])):
@@ -664,7 +664,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.search("red", limit=3), [hit])
         box.extra["42"] = box.row("42")
         await self.t.emit(self.t.message("/secretary"))
-        await self.t.emit(self.t.callback(PREFIX + "drafts"))
+        await self.t.tap("Drafts")
         await self.t.tap("Next")
         self.assertEqual(box.selection, (b'"Drafts"', True))
         self.assertEqual(self.t.text.count(hit.subject), 1)
@@ -942,7 +942,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         await t.reload(accounts={"blue": {**t.profile, "feature_read": {}}})
         await t.assert_stale_alert(check)
         await t.open_pending()
-        self.assertNotIn(VIEW + key, t.buttons().values())
+        self.assertNotIn(VIEW + key, t.actions())
         await t.assert_stale_alert(t.callback(VIEW + key))
         self.assertEqual(t.check.await_count, 1)
         self.assertTrue(t.store.data["pending"][0]["uncertain"])
@@ -1589,7 +1589,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(list(store.data["receipts"]), [task_id])
         await t.reload(language="ru")
         await t.emit(t.message("/secretary"))
-        await t.emit(t.callback(PREFIX + "recent"))
+        await t.tap("Недавние решения")
         self.assertIn("Отправить письмо", t.text)
         self.assertIn("Создать задачу", t.text)
         self.assertNotIn(BLIND, t.text)

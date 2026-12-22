@@ -333,8 +333,8 @@ class Telegram:
 
 async def async_reload(hass: HomeAssistant, entry: ConfigEntry[Settings], previous: Mapping) -> None:
     """Keep the update offset and running poll across a channel-only options reload."""
-    runtime = hass.data.get(_SERVICE)
-    if runtime is None or any(
+    old_runtime = hass.data.get(_SERVICE)
+    if old_runtime is None or old_runtime.poller is None or any(
         previous.get(key) != entry.options.get(key)
         for key in previous.keys() | entry.options.keys() if key != "telegram_channels"
     ):
@@ -343,7 +343,7 @@ async def async_reload(hass: HomeAssistant, entry: ConfigEntry[Settings], previo
 
     # Core still needs to drain the old snapshot and rebind the adapters. Hold
     # updates until the new registry is ready, including during Store cleanup.
-    poller = runtime.poller
+    poller = old_runtime.poller
     hass.data[_RELOADING] = poller
     poller.pause()
     try:
@@ -351,9 +351,13 @@ async def async_reload(hass: HomeAssistant, entry: ConfigEntry[Settings], previo
     finally:
         hass.data.pop(_RELOADING, None)
         current = hass.data.get(_SERVICE)
-        if current and current.poller is poller:
+        if current is not None and current is not old_runtime and current.poller is poller:
             poller.resume(current.receive)
         else:
+            if current is old_runtime:
+                # A failed platform unload leaves the options listener active.
+                # Its next reload must start a new poller to replay queued updates.
+                old_runtime.poller = None
             await poller.async_stop()
 
 
@@ -437,7 +441,7 @@ async def async_stop(hass: HomeAssistant) -> None:
     # Revoke selection before draining. An active handler can still save a
     # proven non-submission to its original Store, but cannot start a write.
     if runtime := hass.data.pop(_SERVICE, None):
-        if runtime.poller is not hass.data.get(_RELOADING):
+        if runtime.poller is not None and runtime.poller is not hass.data.get(_RELOADING):
             await runtime.poller.async_stop()
         for reviews in runtime.reviews.values():
             await reviews.close()

@@ -28,9 +28,15 @@ from custom_components.secretary.settings import account_options
 from custom_components.secretary.telegram_ui import COMMAND, PREFIX, VIEW
 
 if __package__:
-    from .test_telegram import MemoryStore, callback, message, mock_channels, private_chat, telegram_options, user
+    from .test_telegram import (
+        MemoryStore, callback, message, mock_channels, private_chat, rendered_actions,
+        telegram_options, user,
+    )
 else:
-    from test_telegram import MemoryStore, callback, message, mock_channels, private_chat, telegram_options, user
+    from test_telegram import (
+        MemoryStore, callback, message, mock_channels, private_chat, rendered_actions,
+        telegram_options, user,
+    )
 
 ROOT = "https://tasks.googleapis.com/tasks/v1"
 LISTS = ROOT + "/users/@me/lists"
@@ -146,7 +152,10 @@ class ProviderChat:
         )
 
     def buttons(self):
-        return dict(row.split(":", 1) for row in self.sent[-1]["inline_keyboard"])
+        return dict(row.rsplit(":", 1) for row in self.sent[-1]["inline_keyboard"])
+
+    def actions(self):
+        return rendered_actions(self.hass, self.chat, self.sent[-1]["message_id"], self.buttons())
 
     def decision(self, label):
         return self.buttons()[label], self.sent[-1]["message_id"]
@@ -165,6 +174,10 @@ class ProviderChat:
         await self.click(value, mid)
         self.answer_callback.assert_awaited_once()
         self.assertTrue(self.answer_callback.await_args.kwargs["show_alert"])
+        self.assertEqual(
+            self.answer_callback.await_args.args[-1],
+            self.service.runtime_data.message("telegram_stale", self.hass.config.language),
+        )
         self.assertEqual(len(self.sent), before)
 
     async def open_menu(self):
@@ -175,15 +188,13 @@ class ProviderChat:
     async def open_pending(self):
         await self.open_menu()
         mid = self.sent[-1]["message_id"]
-        self.assertIn(PREFIX + "pending", self.buttons().values())
-        await self.click(PREFIX + "pending")
-        self.assertIn(COMMAND, self.buttons().values())
+        await self.click(self.actions()[PREFIX + "pending"])
+        self.assertIn(COMMAND, self.actions())
         self.assertEqual(self.sent[-1]["message_id"], mid)
 
     async def pending_link(self, key):
         await self.open_pending()
-        self.assertIn(VIEW + key, self.buttons().values())
-        return VIEW + key, self.sent[-1]["message_id"]
+        return self.actions()[VIEW + key], self.sent[-1]["message_id"]
 
     async def open_request(self, key):
         link = await self.pending_link(key)
@@ -360,9 +371,8 @@ class TaskTest(ProviderChat, unittest.IsolatedAsyncioTestCase):
         await self.tap("Tasks")
         self.assertIn("Open", self.sent[-1]["message"])
         self.assertNotIn("Pending only", self.sent[-1]["message"])
-        key = self.book.data["pending"][0]["id"]
         await self.tap("Pending requests")
-        await self.click(VIEW + key)
+        await self.tap("1. Tasks")
         await self.tap("Reject")
         hit, = await self.search(target)
         await self.propose(
@@ -478,7 +488,7 @@ class TaskTest(ProviderChat, unittest.IsolatedAsyncioTestCase):
             _, target = await self.lists()
             key = await self.propose(target, action="create", title="No proof")
             await self.tap("Approve")
-            await self.click(VIEW + key)
+            await self.open_request(key)
             await self.tap("Check result")
             call.assert_awaited_once()
         self.assertTrue(self.book.data["pending"][0]["uncertain"])
@@ -637,7 +647,7 @@ class TaskTest(ProviderChat, unittest.IsolatedAsyncioTestCase):
         await self.start(self.service)
         self.assertIn(key, self.book.data["unresolved"])
         await self.open_pending()
-        self.assertNotIn(VIEW + key, self.buttons().values())
+        self.assertNotIn(VIEW + key, self.actions())
         await self.assert_stale_alert(VIEW + key)
         with self.assertRaisesRegex(Problem, "uncertain"):
             await self.propose(
