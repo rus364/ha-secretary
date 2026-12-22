@@ -19,6 +19,7 @@ from custom_components.secretary.flow_helpers import (
     provider_operations,
     remove_telegram_owner,
     telegram_token_pending_save,
+    validate_new_publications,
     validate_nickname,
     validate_operations,
 )
@@ -59,6 +60,33 @@ class GrantedOperationsTests(unittest.TestCase):
         data["operations"] = ["free_busy"]
         data["token"]["scope"] = "login:info calendar:free_busy.read"
         self.assertEqual(granted_operations(data), {"free_busy"})
+
+    def test_only_new_publications_require_current_calendar_read(self):
+        initial = {"accounts": {"blue": {
+            "provider": "google", "binding": uuid4().hex, "identity": "google:" + uuid4().hex,
+            "features": ["calendars"], "calendars": ["team", "other"], "published": ["team"],
+        }}}
+        draft = deepcopy(initial)
+        profile = draft["accounts"]["blue"]
+        profile["published"].append("other")
+        listing = f"openid {GOOGLE}calendar.calendarlist.readonly"
+        data = {
+            "provider": "google",
+            "operations": ["calendar_list", "calendar_read"],
+            "token": {"scope": f"{listing} {GOOGLE}calendar.events.readonly"},
+        }
+        validate_new_publications(initial, draft, {"blue": data})
+
+        data["token"]["scope"] = listing
+        for connected in ({"blue": data}, {}):
+            with self.subTest(connected=bool(connected)):
+                with self.assertRaisesRegex(Problem, "^options_changed$"):
+                    validate_new_publications(initial, draft, connected)
+
+        for retained in (["team"], []):
+            with self.subTest(retained=retained):
+                profile["published"] = retained
+                validate_new_publications(initial, draft, {"blue": data})
 
     def test_missing_or_malformed_entry_grants_nothing(self):
         data = {"provider": "google", "operations": ["calendar_read"]}

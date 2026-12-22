@@ -30,6 +30,7 @@ from .flow_helpers import (
     parse_chat_id,
     remove_telegram_owner,
     telegram_token_pending_save,
+    validate_new_publications,
 )
 from .forms import (
     active_users,
@@ -141,6 +142,14 @@ class SecretaryOptionsFlow(OptionsFlow):
             return abort
         if not self._dirty:
             return self.async_abort(reason="closed")
+        try:
+            validate_new_publications(
+                self._initial_options,
+                self._draft,
+                {name: entry.data for name, entry in self._connected().items()},
+            )
+        except Problem as err:
+            return self.async_abort(reason=str(err))
         return self.async_create_entry(title="", data=self._draft)
 
     async def async_step_close(self, user_input=None):
@@ -341,6 +350,11 @@ class SecretaryOptionsFlow(OptionsFlow):
             ids = list(dict.fromkeys(user_input.get(field, [])))
             if any(cid not in self._labels for cid in ids):
                 return self.async_abort(reason="options_changed")
+            if field == "published" and set(ids) - set(profile.published):
+                entry = self._connected().get(self._account)
+                granted = granted_operations(entry.data if entry is not None else None)
+                if "calendar_read" not in granted:
+                    return self.async_abort(reason="options_changed")
             updated = self._draft["accounts"][self._account]
             updated[field] = ids
             if field == "calendars":

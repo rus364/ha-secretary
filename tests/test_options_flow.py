@@ -83,7 +83,9 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
 
     def set_operations(self, provider, operations):
         requested = scopes(provider.data["provider"], operations)
-        provider.data.update(operations=operations, token={"scope": " ".join(requested)})
+        provider.data = {
+            **provider.data, "operations": operations, "token": {"scope": " ".join(requested)},
+        }
 
     def connect(self, operations=None):
         name = self.entry.options["accounts"]["blue"]["provider"]
@@ -280,6 +282,64 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("publish", menu["menu_options"])
         self.assertNotIn("discover", menu["menu_options"])
         self.assertEqual((await flow.async_step_publish())["step_id"], "account_menu")
+
+    async def publication_dialog(self):
+        flow = await self.open_dialog()
+        await flow.async_step_manage_account()
+        form = await flow.async_step_publish()
+        self.assertEqual(form["step_id"], "publish_calendars")
+        return flow, form["data_schema"]
+
+    async def test_save_rechecks_calendar_read_for_staged_publication(self):
+        provider = self.connect(["calendar_list", "calendar_read"])
+        self.entry.options["accounts"]["blue"].update(
+            features=["calendars"], calendars=["team"],
+        )
+        original = deepcopy(self.entry.options)
+        flow, schema = await self.publication_dialog()
+        await flow.async_step_publish_calendars(schema({"published": ["team"]}))
+        self.assertEqual(flow._draft_settings.accounts["blue"].published, ("team",))
+        await flow.async_step_back()
+
+        self.set_operations(provider, ["calendar_list"])
+        self.assertTrue(bound(self.entry, provider))
+        self.assertIs(self.entry.options, flow._initial_options)
+        self.assert_stale(await flow.async_step_save_and_close())
+        self.assertEqual(self.entry.options, original)
+
+    async def test_open_publication_form_rechecks_additions_but_allows_removal(self):
+        provider = self.connect(["calendar_list", "calendar_read"])
+        self.entry.options["accounts"]["blue"].update(
+            features=["calendars"], calendars=["team", "other"], published=["team"],
+        )
+        adding, add_schema = await self.publication_dialog()
+        clearing, clear_schema = await self.publication_dialog()
+        self.set_operations(provider, ["calendar_list"])
+
+        values = add_schema({"published": ["team", "other"]})
+        self.assert_stale(await adding.async_step_publish_calendars(values))
+        self.assertEqual(adding._draft, self.entry.options)
+
+        menu = await clearing.async_step_publish_calendars(clear_schema({"published": []}))
+        self.assertEqual(menu["step_id"], "account_menu")
+        await clearing.async_step_back()
+        self.save(await clearing.async_step_save_and_close())
+        self.assertEqual(self.entry.options["accounts"]["blue"]["published"], [])
+
+    async def test_existing_publication_can_survive_unrelated_save_after_reconfigure(self):
+        provider = self.connect(["calendar_list", "calendar_read"])
+        self.entry.options["accounts"]["blue"].update(
+            features=["calendars"], calendars=["team"], published=["team"],
+        )
+        flow, schema = await self.publication_dialog()
+        self.set_operations(provider, ["calendar_list"])
+        menu = await flow.async_step_publish_calendars(schema({"published": ["team"]}))
+        self.assertEqual(menu["step_id"], "account_menu")
+        await flow.async_step_back()
+        await flow.async_step_language({"language": "ru"})
+        self.save(await flow.async_step_save_and_close())
+        self.assertEqual(self.entry.options["language"], "ru")
+        self.assertEqual(self.entry.options["accounts"]["blue"]["published"], ["team"])
 
     async def test_lost_calendar_read_allows_only_removing_publications(self):
         provider = self.connect(["calendar_list", "calendar_read"])

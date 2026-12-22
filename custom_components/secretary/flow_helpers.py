@@ -38,6 +38,22 @@ def granted_operations(entry_data: Mapping[str, Any] | None) -> set[str]:
     return set()
 
 
+def validate_new_publications(
+    initial: Mapping[str, Any],
+    draft: Mapping[str, Any],
+    connected_data: Mapping[str, Mapping[str, Any]],
+) -> None:
+    """Require current calendar_read consent for newly added dashboard publications."""
+    before = Settings.from_options(initial).accounts
+    after = Settings.from_options(draft).accounts
+    for name, profile in after.items():
+        previous = set(before[name].published) if name in before else set()
+        if not (set(profile.published) - previous):
+            continue
+        if "calendar_read" not in granted_operations(connected_data.get(name)):
+            raise Problem("options_changed")
+
+
 def _supported_operations(provider: str, operations: Iterable[str]) -> set[str]:
     selected = set(operations)
     if not selected.issubset(provider_operations(provider)):
