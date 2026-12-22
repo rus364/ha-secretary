@@ -239,11 +239,9 @@ class Provider:
         yield NS(status=status, content=NS(iter_chunked=chunks))
 
 
-class MeetingsTest(unittest.IsolatedAsyncioTestCase):
+class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
     stop = harness.TaskTest.stop
     restart = harness.TaskTest.restart
-    tap = harness.TaskTest.tap
-    click = harness.TaskTest.click
 
     async def start(self, entry):
         await harness.TaskTest.start(self, entry)
@@ -253,10 +251,9 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.owner, self.writer = harness.user(), harness.user()
         self.users = {u.id: u for u in (self.owner, self.writer)}
-        self.sent = []
         self.book = harness.MemoryStore()
         self.receipts = {}
-        harness.mock_provider_chat(self)
+        self.mock_provider_chat()
         self.enterContext(patch.object(
             meetings, "receipt_store",
             side_effect=lambda hass, e: self.receipts.setdefault(e.entry_id, harness.MemoryStore()),
@@ -617,7 +614,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         self.book.data["pending"][0]["proposal"]["revision"] = "new"
         await self.restart()
         entry.runtime_data._verify.return_value = GUEST
-        await self.click(VIEW + result.request_id)
+        await self.open_request(result.request_id)
         self.assert_redacted()
         self.assertFalse(self.green.writes)
 
@@ -642,7 +639,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         await self.restart()
         entry.runtime_data._verify.return_value = None
         self.green.read_error = None
-        await self.click(VIEW + result.request_id)
+        await self.open_request(result.request_id)
         self.green.row["organizer"] = "wrong@example.invalid"
         await self.tap("Check result")
         self.assertTrue(self.book.data["pending"][0]["uncertain"])
@@ -669,7 +666,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         await self.restart()
         entry.runtime_data._verify.return_value = None
         self.green.read_error = None
-        await self.click(VIEW + result.request_id)
+        await self.open_request(result.request_id)
         await self.tap("Check result")
         self.assertEqual(self.book.data["history"][0]["status"], "applied")
         self.assertEqual(len(self.green.writes), 1)
@@ -712,7 +709,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(fallback, self.sent[-1]["message"])
                 self.assertEqual(len(backend.writes), count)
                 await self.restart()
-                await self.click(VIEW + result.request_id)
+                await self.open_request(result.request_id)
                 self.assertIn(fallback, self.sent[-1]["message"])
                 request = telegram.get_reviews(self.hass, owner_id=self.owner.id)._book.pending[result.request_id]
                 self.assertEqual(request.proposal, Proposal.load(saved))
@@ -794,7 +791,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
             ):
                 self.service.options["language"] = language
                 await self.restart()
-                await self.click(VIEW + result.request_id)
+                await self.open_request(result.request_id)
                 lines = self.sent[-1]["message"].splitlines()
                 for label, value in zip(labels, (
                     "09:00:00-05:00 [America/New_York]",
@@ -827,7 +824,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
             result = await move()
             self.assertEqual(result.status, "pending")  # Overlaps only this occurrence.
             await self.restart()
-            await self.click(VIEW + result.request_id)
+            await self.open_request(result.request_id)
             for value in (
                 "09:00:00-05:00 [America/New_York]", "09:00:00-06:00 [America/Chicago]",
                 "15:30:00+01:00", "16:15:00+01:00", "Europe/Paris", backend.original,
@@ -910,7 +907,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(backend.writes), 1)
             self.assertFalse({"start", "end"}.intersection(backend.writes[0][3]))
             await self.restart()
-            await self.click(VIEW + result.request_id)
+            await self.open_request(result.request_id)
             backend.row["end"][zone] = "America/Winnipeg"  # Same instant, different zone.
             await self.tap("Check result")
             self.assertTrue(self.book.data["pending"][0]["uncertain"])
@@ -981,7 +978,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         receipt = self.receipts[entry.entry_id].data[result.request_id]
         self.assertEqual(receipt[0], digest(json.dumps(saved, sort_keys=True)))
         await self.restart()
-        await self.click(VIEW + result.request_id)
+        await self.open_request(result.request_id)
         await self.tap("Check result")
         self.assertEqual(self.book.data["history"][0]["status"], "applied")
         self.assertEqual(len(self.green.writes), 1)
@@ -1008,7 +1005,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         await self.restart()
         status_args = self.hass, self.writer.id, self.green.ref, result.request_id
         self.assertEqual(await meetings.async_status(*status_args), "uncertain")
-        await self.click(VIEW + result.request_id)
+        await self.open_request(result.request_id)
         await self.tap("Check result")
         await self.restart()
         self.assertEqual(await meetings.async_status(*status_args), "applied")
@@ -1071,7 +1068,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
                     await self.tap("Reject")
                     result = await self.prepare(backend, action)
                     await self.restart()
-                    await self.click(VIEW + result.request_id)
+                    await self.open_request(result.request_id)
                     self.assertIn("changed@example.invalid", self.sent[-1]["message"])
                     approve = self.decision("Approve")
                     await self.click(*approve)
@@ -1244,7 +1241,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         self.blue.role = "writer"
         await self.tap("Approve")
         await self.restart()
-        await self.click(VIEW + result.request_id)
+        await self.open_request(result.request_id)
         self.assert_redacted()
         self.blue.role = "owner"
         self.blue.primary = False
@@ -1330,7 +1327,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         await self.tap("Decide later")
         self.blue.role = "writerWithoutPrivateAccess"
         await self.restart()
-        await self.click(VIEW + result.request_id)
+        await self.open_request(result.request_id)
         self.assert_redacted()
         await self.tap("Reject")
         self.assertEqual(self.book.data["history"][0]["status"], "rejected")
@@ -1487,10 +1484,6 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         self.decision("Reject")
         self.decision("Decide later")
 
-    def decision(self, label):
-        buttons = dict(row.split(":", 1) for row in self.sent[-1]["inline_keyboard"])
-        return buttons[label], len(self.sent)
-
     async def test_busy_after_reservation_requires_new_decision(self):
         result = await self.prepare(self.blue)
         reviews = telegram.get_reviews(self.hass, owner_id=self.owner.id)
@@ -1511,8 +1504,8 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.blue.writes)
         self.blue.busy = False
         await self.restart()
-        await self.click(VIEW + result.request_id)
-        await self.click(*approve)
+        await self.open_request(result.request_id)
+        await self.assert_stale_alert(*approve)
         self.assertFalse(self.blue.writes)
         await self.tap("Approve")
         self.assertEqual(self.blue.notifications, [GUEST])
@@ -1572,8 +1565,8 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         proposal = reviews._book.pending[result.request_id].proposal
         with self.assertRaisesRegex(Problem, "unavailable"):
             await reviews.propose(self.writer.id, replace(proposal, meeting=None, builtin=False))
-        await self.click(*stale)
-        await self.click(VIEW + result.request_id)
+        await self.assert_stale_alert(*stale)
+        await self.open_request(result.request_id)
         stale = self.decision("Approve")
         replaced = entry.runtime_data.meetings.unregister
         _bind_adapters(self.hass, self.service, entry)
@@ -1695,8 +1688,8 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
             await self.stop(self.service)
             await self.start(self.service)
             self.assertIsNot(entry.runtime_data.meetings, adapter)
-            await self.click(*approval)
-            await self.click(VIEW + result.request_id)
+            await self.assert_stale_alert(*approval)
+            await self.open_request(result.request_id)
             entry.runtime_data._verify.reset_mock()
             await self.tap(self.service.runtime_data.message("check", "en"))
             entry.runtime_data._verify.assert_awaited()
@@ -1765,7 +1758,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         self.blue.calls.clear()
         for unresolved in (True, False):
             await self.restart()
-            await self.click(PREFIX + "pending")
+            await self.open_pending()
             self.assertEqual(self.decision("1. Check result")[0], VIEW + result.request_id)
             await self.tap("1. Check result")
             self.assertIn("only reads the calendar", self.sent[-1]["message"])
@@ -1840,8 +1833,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
             self.service.options["language"] = "ru"
             await self.restart()
             first = len(self.sent)
-            await self.click(PREFIX + "pending")
-            await self.click(VIEW + result.request_id)
+            await self.open_request(result.request_id)
             await self.tap("Проверить результат")
             self.assertIn("Проверка результата", self.sent[-1]["message"])
             self.assertTrue(self.book.data["pending"][0]["uncertain"])
@@ -1864,7 +1856,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         await self.restart()
         self.blue.search_error = (403, {})
         self.blue.searches.clear()
-        await self.click(VIEW + result.request_id)
+        await self.open_request(result.request_id)
         self.assert_redacted()
         (url, params), = self.blue.searches
         self.assertTrue(url.endswith(":searchDirectoryPeople"))
@@ -1905,7 +1897,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Workspace directory", self.sent[-1]["message"])
         data["token"]["scope"] = " ".join(scopes("google", data["operations"][:-1]))
         await self.restart()
-        await self.click(VIEW + result.request_id)
+        await self.open_request(result.request_id)
         self.assertIn("Unavailable", self.sent[-1]["message"])
         for detail in ("Lee", GUEST, "Approve"):
             self.assertNotIn(detail, json.dumps(self.sent[-1]))
@@ -1932,7 +1924,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
 
         reads["contacts"] = list(self.users)
         await self.restart()
-        await self.click(VIEW + result.request_id)
+        await self.open_request(result.request_id)
         self.blue.failure = "lost"
         await self.tap("Approve")
         reads["contacts"] = []
@@ -1964,8 +1956,9 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         data = self.providers["blue"].data
         data["token"]["scope"] = " ".join(scopes("google", ["calendar_list"]))
         await self.restart()
-        await self.click(PREFIX + "pending")
-        await self.click(VIEW + result.request_id)
+        await self.open_pending()
+        self.assertNotIn(VIEW + result.request_id, self.buttons().values())
+        await self.assert_stale_alert(VIEW + result.request_id)
         with self.assertRaisesRegex(Problem, "no_access"):
             await meetings.async_status(self.hass, self.writer.id, self.blue.ref, result.request_id)
         profiles = self.service.options["accounts"]
@@ -1975,8 +1968,9 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         data["token"]["scope"] = " ".join(scopes("google", data["operations"]))
         self.blue.ref = CalendarRef("renamed", HOST)
         await self.restart()
-        await self.click(PREFIX + "pending")
-        await self.click(VIEW + result.request_id)
+        await self.open_pending()
+        self.assertNotIn(VIEW + result.request_id, self.buttons().values())
+        await self.assert_stale_alert(VIEW + result.request_id)
         self.assertIn(result.request_id, self.book.data["unresolved"])
         for detail in ("Lee", GUEST, "Check result", result.request_id):
             self.assertNotIn(detail, json.dumps(self.sent[first:]))
@@ -2037,6 +2031,9 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("sec-", str(self.sent[-1]))
         await self.stop(self.service)
         await self.start(self.service)
+        await self.assert_stale_alert(*link)
+        await self.open_pending()
+        link = self.decision("1. Calendars")
         await self.click(*link)
         self.assert_redacted()
         runtime._verify.side_effect = None
@@ -2081,7 +2078,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         await self.restart()
         verify = entry.runtime_data._verify
         verify.side_effect = TimeoutError
-        await self.click(VIEW + result.request_id)
+        await self.open_request(result.request_id)
         self.assert_redacted()
         verify.reset_mock()
         await self.tap("Reject")
@@ -2320,7 +2317,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         self.read_only(self.green)
         await self.restart()
         entry.runtime_data._verify.return_value = None
-        await self.click(VIEW + result.request_id)
+        await self.open_request(result.request_id)
         await self.tap("Check result")
         self.assertEqual(self.book.data["history"][0]["status"], "applied")
         self.assertEqual(len(self.green.writes), 1)
@@ -2332,7 +2329,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         await self.tap("Approve")
         self.assertTrue(self.book.data["pending"][0]["uncertain"])
         await self.restart()
-        await self.click(VIEW + result.request_id)
+        await self.open_request(result.request_id)
         await self.tap("Check result")
         self.assertEqual(self.book.data["history"][0]["status"], "applied")
         self.assertEqual(len(self.blue.writes), 1)
@@ -2345,8 +2342,8 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
             await self.click(*old)
         self.assertTrue(self.book.data["pending"][0]["uncertain"])
         await self.restart()
-        await self.click(*old)
-        await self.click(VIEW + result.request_id)
+        await self.assert_stale_alert(*old)
+        await self.open_request(result.request_id)
         await self.tap("Check result")
         self.assertEqual(self.book.data["history"][0]["status"], "applied")
         self.assertEqual(len(self.blue.writes), 1)
@@ -2404,8 +2401,8 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         self.blue.failure = None
         revised = await self.prepare(self.blue, "reschedule")
         self.assertEqual(revised.request_id, result.request_id)
-        await self.click(*old)
-        await self.click(*check)
+        await self.assert_stale_alert(*old)
+        await self.assert_stale_alert(*check)
         self.assertEqual(self.blue.notifications, [GUEST])
         await self.tap("Approve")
         self.assertEqual([w[0] for w in self.blue.writes], ["POST", "PATCH", "PATCH"])
@@ -2532,7 +2529,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         self.read_only(self.blue)
         self.writer.is_active = False
         await self.restart()
-        await self.click(VIEW + result.request_id)
+        await self.open_request(result.request_id)
         for role, visibility, omitted in (
             ("freeBusyReader", "public", False),
             ("reader", "private", False),

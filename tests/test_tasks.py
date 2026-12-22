@@ -25,7 +25,7 @@ from custom_components.secretary.approvals import Outcome, Proposal
 from custom_components.secretary.planner import DOMAIN, Problem
 from custom_components.secretary.providers import GOOGLE
 from custom_components.secretary.settings import account_options
-from custom_components.secretary.telegram_ui import PREFIX, VIEW
+from custom_components.secretary.telegram_ui import COMMAND, PREFIX, VIEW
 
 if __package__:
     from .test_telegram import MemoryStore, callback, message, mock_channels, private_chat, telegram_options, user
@@ -116,24 +116,79 @@ def entry(**fields):
     )
 
 
-def mock_provider_chat(test):
-    """Collect every review screen, simulating edits that require a fresh delivery."""
-    mock_channels(test, test.book)
+class ProviderChat:
+    """Keep a history of rendered screens, including edits to the same message."""
 
-    async def send(hass, token, chat_id, text, rows):
-        test.sent.append({"chat_id": chat_id, "message": text, "inline_keyboard": rows})
-        return len(test.sent)
+    def mock_provider_chat(self):
+        mock_channels(self, self.book)
+        self.sent = []
+        destinations = {}
 
-    test.enterContext(patch.object(telegram.api, "async_send_message", side_effect=send))
-    test.enterContext(patch.object(telegram.api, "async_edit_message_text", return_value=None))
-    test.enterContext(patch.object(telegram.api, "async_answer_callback_query", return_value=True))
+        def render(chat_id, mid, text, rows):
+            self.sent.append({
+                "chat_id": chat_id, "message_id": mid, "message": text, "inline_keyboard": rows,
+            })
+            return mid
+
+        async def send(hass, token, chat_id, text, rows):
+            mid = len(destinations) + 1
+            destinations[mid] = chat_id
+            return render(chat_id, mid, text, rows)
+
+        async def edit(hass, token, chat_id, message_id, text, rows):
+            self.assertEqual(destinations[message_id], chat_id)
+            return render(chat_id, message_id, text, rows)
+
+        self.enterContext(patch.object(telegram.api, "async_send_message", side_effect=send))
+        self.enterContext(patch.object(telegram.api, "async_edit_message_text", side_effect=edit))
+        self.answer_callback = self.enterContext(
+            patch.object(telegram.api, "async_answer_callback_query", return_value=True)
+        )
+
+    def buttons(self):
+        return dict(row.split(":", 1) for row in self.sent[-1]["inline_keyboard"])
+
+    def decision(self, label):
+        return self.buttons()[label], self.sent[-1]["message_id"]
+
+    def tap(self, label):
+        return self.click(*self.decision(label))
+
+    async def click(self, value, mid=None):
+        if mid is None:
+            mid = self.sent[-1]["message_id"]
+        await self.hass.data[telegram._SERVICE].receive(callback(self.chat, value, mid))
+
+    async def assert_stale_alert(self, value, mid=None):
+        before = len(self.sent)
+        self.answer_callback.reset_mock()
+        await self.click(value, mid)
+        self.answer_callback.assert_awaited_once()
+        self.assertTrue(self.answer_callback.await_args.kwargs["show_alert"])
+        self.assertEqual(len(self.sent), before)
+
+    async def open_menu(self):
+        before = len(self.sent)
+        await self.hass.data[telegram._SERVICE].receive(message(self.chat, COMMAND))
+        self.assertEqual(len(self.sent), before + 1)
+
+    async def open_pending(self):
+        await self.open_menu()
+        mid = self.sent[-1]["message_id"]
+        await self.click(PREFIX + "pending")
+        self.assertIn(COMMAND, self.buttons().values())
+        self.assertEqual(self.sent[-1]["message_id"], mid)
+
+    async def open_request(self, key):
+        await self.open_pending()
+        self.assertIn(VIEW + key, self.buttons().values())
+        await self.click(VIEW + key)
 
 
-class TaskTest(unittest.IsolatedAsyncioTestCase):
+class TaskTest(ProviderChat, unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.owner, self.writer = user(), user()
         self.users = {u.id: u for u in (self.owner, self.writer)}
-        self.sent = []
         self.stores = {}
         self.enterContext(patch.object(
             task_data, "store",
@@ -141,7 +196,7 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
         ))
         self.enterContext(patch.object(meetings, "receipt_store", return_value=MemoryStore()))
         self.book = MemoryStore()
-        mock_provider_chat(self)
+        self.mock_provider_chat()
         self.chat = private_chat()
         self.service = entry(
             unique_id=DOMAIN, data={},
@@ -229,13 +284,6 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
             await self.start(provider)
         await self.start(self.service)
 
-    def tap(self, label):
-        buttons = dict(row.split(":", 1) for row in self.sent[-1]["inline_keyboard"])
-        return self.click(buttons[label], len(self.sent))
-
-    async def click(self, value, mid=1):
-        await self.hass.data[telegram._SERVICE].receive(callback(self.chat, value, mid))
-
     async def lists(self, name="one", source="google"):
         return await tasks.async_lists(self.hass, self.owner.id, name, source=source)
 
@@ -303,10 +351,12 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
     async def test_reject_edit_clear_dates_complete_and_replay(self):
         _, target = await self.lists()
         await self.propose(target, action="create", title="Pending only")
-        await self.click(PREFIX + "tasks")
+        await self.open_menu()
+        await self.tap("Tasks")
         self.assertIn("Open", self.sent[-1]["message"])
         self.assertNotIn("Pending only", self.sent[-1]["message"])
         key = self.book.data["pending"][0]["id"]
+        await self.tap("Pending requests")
         await self.click(VIEW + key)
         await self.tap("Reject")
         hit, = await self.search(target)
@@ -354,7 +404,7 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
         key = await self.propose(target, action="create", title="New", notes="Original",
                                  deadline="2026-03-03", scheduled="2026-03-01")
         await self.restart()
-        await self.click(VIEW + key)
+        await self.open_request(key)
         await self.tap("Edit content")
         code = self.sent[-1]["message"].split("<code>")[1].split("</code>")[0]
         await self.hass.data[telegram._SERVICE].receive(
@@ -443,7 +493,7 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
         })
 
         await self.restart()
-        await self.click(VIEW + key)
+        await self.open_request(key)
         await self.tap("Check result")
         self.assertFalse(self.book.data["pending"])
         self.assertEqual(self.book.data["history"][0]["status"], "applied")
@@ -469,7 +519,7 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
                 {"receipts": {key: ["google", target.list_id, "other"]}},
             ):
                 store.data = {**original, **changes}
-                await self.click(VIEW + key)
+                await self.open_request(key)
                 self.assertNotIn("Details", self.sent[-1]["message"])
                 self.assertNotIn("Private", self.sent[-1]["message"])
                 await self.tap("Check result")
@@ -478,7 +528,7 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
         store.data = original
         await self.restart()
         provider.data["operations"] = ["tasks_write"]
-        await self.click(VIEW + key)
+        await self.open_request(key)
         await self.tap("Check result")
         self.assertTrue(self.book.data["pending"][0]["uncertain"])
         provider.data["operations"] = ["tasks_read"]
@@ -581,9 +631,9 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
         await self.start(replacement)
         await self.start(self.service)
         self.assertIn(key, self.book.data["unresolved"])
-        sent = len(self.sent)
-        await self.click(VIEW + key)
-        self.assertEqual(len(self.sent), sent)
+        await self.open_pending()
+        self.assertNotIn(VIEW + key, self.buttons().values())
+        await self.assert_stale_alert(VIEW + key)
         with self.assertRaisesRegex(Problem, "uncertain"):
             await self.propose(
                 replace(target, binding=replacement.data["binding"]),
@@ -598,7 +648,7 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
         key = await self.propose(target, action="create", title="Lost")
         await self.tap("Approve")
         await self.restart()
-        await self.click(VIEW + key)
+        await self.open_request(key)
         await self.tap("Check result")
         with self.assertRaisesRegex(Problem, "uncertain"):
             await self.propose(target, action="create", title="Lost")
@@ -634,7 +684,7 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
             await e.runtime_data.tasks.execute(key, proposal)
         self.assertEqual(await self.search(target), [])
         await self.restart()
-        await self.click(VIEW + key)
+        await self.open_request(key)
         await self.tap("Approve")
         await self.restart()
         self.assertEqual(
@@ -730,7 +780,7 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
         store.drop = False
         self.assertIsNone(store.data)
         await self.restart()
-        await self.click(VIEW + key)
+        await self.open_request(key)
         await self.tap("Check result")
         self.assertTrue(self.book.data["pending"][0]["uncertain"])
         with self.assertRaisesRegex(Problem, "uncertain"):
@@ -756,7 +806,7 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
         await self.tap("Approve")
         store.drop = False
         await self.restart()
-        await self.click(VIEW + key)
+        await self.open_request(key)
         await self.tap("Check result")
         self.assertTrue(self.book.data["pending"][0]["uncertain"])
         with self.assertRaisesRegex(Problem, "uncertain"):
@@ -833,7 +883,8 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.providers["one"].runtime_data.tasks)
         self.assertEqual(self.service.runtime_data.language, "ru")
         self.assertTrue(await self.lists("two"))
-        await self.click(PREFIX + "tasks")
+        await self.open_menu()
+        await self.tap("Задачи")
         self.assertIn("Задачи", self.sent[-1]["message"])
         await self.stop(self.service)
         entries.async_forward_entry_setups.assert_awaited_once_with(self.service, ["todo"])
@@ -897,7 +948,7 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(profile.published or profile.task_reader or profile.connection)
         self.assertIsNone(self.providers["one"].runtime_data.tasks)
         self.assertEqual([r["id"] for r in self.book.data["pending"]], [key])
-        await self.click(VIEW + key)
+        await self.open_request(key)
         await self.tap("Approve")
         self.assertFalse(self.google.writes)
         self.assertEqual(len(self.other_google.writes), 1)

@@ -98,21 +98,30 @@ class _Dispatch:
 
 
 class Reviews:
-    def __init__(self, channel: Telegram, book: Book) -> None:
+    def __init__(self, channel: Telegram, book: Book, lock: asyncio.Lock) -> None:
         self._channel = channel
         self._settings = channel.settings
         self._owner = channel.owner
         self._book = book
+        self._screens: dict[int, None] = {}
         self._cards: dict[str, Card] = {}
         self._page: Page | None = None
         self._reply_to: int | None = None
-        self._lock = asyncio.Lock()
+        self._lock = lock
         self._dispatch: _Dispatch | None = None
 
     async def meeting_status(self, account, calendar, proposer, key):
         """Keep the trusted meeting API scoped to its original calendar."""
         status, _ = await self.status(proposer, key, meeting=(account, calendar))
         return status
+
+    def owns_status_key(self, proposer: str, key: str) -> bool:
+        """Skip unrelated queues. The locked status lookup still verifies access."""
+        proof = decision_key(proposer, key)
+        return any(
+            r.proposer == proposer and status_key(r.id) == key
+            for r in self._book.pending.values()
+        ) or any(d.caller_key == proof for d in self._book.history)
 
     async def status(self, proposer: str, key: str, *, meeting=None) -> tuple[str, str]:
         """Read a single request, never detached attempts or another caller's history."""
@@ -193,6 +202,7 @@ class Reviews:
     async def close(self) -> None:
         self._channel.closed = True
         async with self._lock:
+            self._screens.clear()
             self._cards.clear()
             self._page = None
 
@@ -383,8 +393,9 @@ class Reviews:
             result = Outcome.UNKNOWN
         return result, users
 
-    def _discard_retries(self, proposal: Proposal) -> None:
+    def _discard_retries(self, proposal: Proposal) -> bool:
         """Older stores can contain an open retry of a now confirmed write."""
+        removed = False
         for key, other in list(self._book.pending.items()):
             if other.uncertain:
                 continue
@@ -394,12 +405,40 @@ class Reviews:
                 self._cards.pop(key, None)
             if match is True:
                 del self._book.pending[key]
+                removed = True
+        return removed
+
+    async def _check_other_owners(self, registration: Registration, request: Request) -> None:
+        """Use only the current submission for lookup and keep every outcome private."""
+        proposal = request.proposal
+        matches = self._channel.other_attempts(proposal)
+        if matches is None:
+            raise Problem("unavailable")
+        for owner_key, key, prior in matches:
+            if (
+                not prior.binding or not prior.dispatchable()
+                or prior.builtin != registration.builtin or not prior.same_write(proposal)
+            ):
+                raise Problem("unavailable")
+            result, users = await self._lookup(registration, key, proposal)
+            if (
+                not self._allowed(request, users)
+                or (result is not Outcome.APPLIED and result is not Outcome.NOT_APPLIED)
+                or not await self._can_proceed(request, registration)
+            ):
+                raise Problem("unavailable")
+            # Remove local retries durably before releasing the remote blocker.
+            if result is Outcome.APPLIED and self._discard_retries(prior):
+                await self._channel.save(self._book)
+                if not await self._can_proceed(request, registration):
+                    raise Problem("unavailable")
+            await self._channel.clear_elsewhere(owner_key, key, prior)
+            if result is Outcome.APPLIED or not await self._can_proceed(request, registration):
+                raise Problem("unavailable")
 
     async def _check_previous(self, registration: Registration, request: Request) -> None:
         """A binding change cannot turn an ambiguous attempt into a safe retry."""
         p = request.proposal
-        if self._channel.blocked_elsewhere(p):
-            raise Problem("unavailable")
         for other in self._book.pending.values():
             if not other.proposal.blocks_retry(p, uncertain=other.uncertain):
                 continue
@@ -452,17 +491,16 @@ class Reviews:
                 unknown_owner or result is not Outcome.NOT_APPLIED
             ):
                 raise Problem("unavailable" if private else "uncertain")
-            del self._book.unresolved[key]
-            self._book.meeting_callers.pop(key, None)
             if result is Outcome.APPLIED:
                 self._discard_retries(prior)
-            await self._channel.save(self._book)
+            await self._channel.save(self._book, resolved=key)
             if not await self._can_proceed(request, registration):
                 raise Problem("unavailable")
             if result is Outcome.APPLIED:
                 raise Problem("unavailable" if private else "applied")
         if ambiguous:
             raise Problem("uncertain")
+        await self._check_other_owners(registration, request)
 
     async def _intake(self, proposer, proposal, expected=None):
         if self._channel.closed:
@@ -535,7 +573,14 @@ class Reviews:
             for key, card in list(self._cards.items()):
                 if card.message_id == target:
                     del self._cards[key]
-        return await self._channel.send(screen, target)
+        message_id = await self._channel.send(screen, target)
+        if message_id is not None:
+            # An edit renews the message's place among this session's screens.
+            self._screens.pop(message_id, None)
+            self._screens[message_id] = None
+            if len(self._screens) > 128:
+                del self._screens[next(iter(self._screens))]
+        return message_id
 
     async def _show(
         self, request: Request, notice: str = "", *, refreshed: Refreshed | None = None
@@ -649,6 +694,10 @@ class Reviews:
                 incoming.chat_id != self._channel.chat_id
                 or not self._channel.selected(self._owner)
             ):
+                return
+            if incoming.callback_id is not None and incoming.message_id not in self._screens:
+                if await self._channel.users(self._owner):
+                    await self._channel.answer(incoming.callback_id, stale=True)
                 return
             await self._expire()
             users = await self._channel.users(self._owner)

@@ -1,5 +1,6 @@
 """Assist calls through synthetic provider transports and the real private queue."""
 
+import asyncio
 from dataclasses import replace
 from datetime import timedelta
 from importlib.util import find_spec
@@ -10,12 +11,12 @@ import unittest
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
-from custom_components.secretary import accounts, assist, assist_args, review
+from custom_components.secretary import accounts, assist, assist_args, review, telegram
 from custom_components.secretary.approvals import Book, MAX_HISTORY
 from custom_components.secretary.messages import ENGLISH, RUSSIAN
 from custom_components.secretary.planner import DOMAIN, Problem
 from custom_components.secretary.providers import digest, scopes
-from custom_components.secretary.telegram_ui import PREFIX, VIEW
+from custom_components.secretary.telegram_ui import PREFIX
 
 if __package__:
     from . import test_mail as inbox, test_meetings as schedule, test_tasks as todo
@@ -1020,7 +1021,9 @@ class Scheduling(Calls):
         await self.f.tap("Approve")
         await self.f.restart()
         await self.status(key, "uncertain")
-        await self.f.click(VIEW + self.f.book.data["pending"][0]["id"])
+        await self.f.open_menu()
+        await self.f.tap("Pending requests")
+        await self.f.tap("1. Check result")
         await self.f.tap("Check result")
         await self.status(key, "applied")
         self.assertEqual(len(self.f.blue.writes), 1)
@@ -1191,6 +1194,22 @@ class MailCalls(Calls):
         self.assertNotIn("Owner revision", json.dumps(self.t.store.data))
         self.assertFalse(self.f.google.posts)
 
+    async def test_status_skips_another_owners_busy_queue(self):
+        await self.t.pair_owners()
+        busy = telegram.get_reviews(self.hass, account="green")
+        result = await self.call(
+            "prepare", account="blue", action="send", to=[inbox.BILLING],
+            subject="Private", body="Pending review",
+        )
+        key = result["request"]
+        # Put the busy owner first regardless of how the owner digests sort.
+        with patch.object(assist, "all_reviews", return_value=(busy, self.t.reviews)):
+            async with busy._lock, asyncio.timeout(2):
+                await self.status(key, "pending")
+                await self.t.tap("Reject")
+                await self.status(key, "rejected")
+                await self.status(key, "no_access", user=self.t.owner.id)
+
     async def test_proposal_only_mail_and_revoked_grants(self):
         self.t.profile["feature_read"]["mail"] = [self.t.owner.id]
         await self.t.reload()
@@ -1235,7 +1254,9 @@ class MailCalls(Calls):
         result = await self.call("prepare", **fields, error=True)
         self.assertEqual(result["status"], "unavailable")
         self.assertEqual(len(self.f.google.posts), 1)
-        self.assertFalse(self.t.store.data["pending"])
+        self.assertIsNone(self.t.store.data)
+        new_store = self.t.stores[digest(self.t.proposer.id)]
+        self.assertFalse((new_store.data or {}).get("pending"))
 
     async def test_error_sanitization_invalid_combinations_and_language(self):
         await self.t.reload(language="ru")

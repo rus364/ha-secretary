@@ -733,9 +733,12 @@ class _Call:
         if tool == "prepare":
             return await self.prepare()
         # Status handles are opaque. Each owner book verifies the caller and grants.
+        key = self.args["request"]
         for reviews in all_reviews(self.hass):
+            if not reviews.owns_status_key(self.user, key):
+                continue
             try:
-                status, feature = await reviews.status(self.user, self.args["request"])
+                status, feature = await reviews.status(self.user, key)
             except Problem:
                 continue
             self.check()

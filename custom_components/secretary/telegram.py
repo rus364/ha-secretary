@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 import logging
 import re
@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 
 from . import accounts, task_data, telegram_bot_api as api
 from .approvals import BUILTIN_ACTIONS, SECTIONS, Book, Handler, Proposal, Registration
-from .planner import DOMAIN
+from .planner import DOMAIN, Problem
 from .providers import digest
 from .review import Reviews
 from .settings import Account, Settings, TelegramBinding, _positive
@@ -116,20 +116,33 @@ async def _owners(hass: HomeAssistant, entry_id: str) -> set[str]:
 
 
 async def _persist(
-    hass: HomeAssistant, entry_id: str, key: str, binding: dict | None, book: Book
+    hass: HomeAssistant, entry_id: str, key: str, binding: dict | None, book: Book,
+    *, resolved: str | None = None,
 ) -> bool:
-    """Check a fresh Store, including when invalidating a previous selection."""
+    """Check a fresh Store before exposing a resolved attempt to other queues."""
+    snapshot = book
+    if resolved is not None:
+        snapshot = replace(
+            book, unresolved=book.unresolved.copy(), meeting_callers=book.meeting_callers.copy()
+        )
+        del snapshot.unresolved[resolved]
+        snapshot.meeting_callers.pop(resolved, None)
     store = _store(hass, entry_id, key)
-    if binding is None and not book.unresolved:
+    if binding is None and not snapshot.unresolved:
         await store.async_remove()
-        return await _store(hass, entry_id, key).async_load() is None
-    await store.async_save({"binding": binding, **book.dump()})
-    saved = await _store(hass, entry_id, key).async_load()
-    return (
-        saved is not None
-        and saved.get("binding") == binding
-        and Book.load(saved) == book
-    )
+        verified = await _store(hass, entry_id, key).async_load() is None
+    else:
+        await store.async_save({"binding": binding, **snapshot.dump()})
+        saved = await _store(hass, entry_id, key).async_load()
+        verified = (
+            saved is not None
+            and saved.get("binding") == binding
+            and Book.load(saved) == snapshot
+        )
+    if verified and resolved is not None:
+        book.unresolved = snapshot.unresolved
+        book.meeting_callers = snapshot.meeting_callers
+    return verified
 
 
 def _schedule_expiry(hass: HomeAssistant, reviews: Reviews) -> Callable[[], None]:
@@ -170,11 +183,20 @@ def _incoming(update: dict) -> Incoming | None:
     return None
 
 
+@dataclass
+class _OwnerBook:
+    """Serialize Store changes even when the former owner has no active chat."""
+
+    book: Book
+    channel: Telegram | None
+    lock: asyncio.Lock | None = None  # Unverified books can only block retries.
+
+
 class _Runtime:
     def __init__(self, settings: Settings, poller: api.BotPoller | None) -> None:
         self.settings = settings
         self.reviews: dict[str, Reviews] = {}
-        self.books: dict[str, Book] = {}
+        self.books: dict[str, _OwnerBook] = {}
         self.owners = {b.chat_id: owner for owner, b in settings.telegram_channels.items()}
         self.poller = poller
 
@@ -217,19 +239,57 @@ class Telegram:
             and self.hass.config_entries.async_get_entry(self.entry.entry_id) is self.entry
         )
 
-    def blocked_elsewhere(self, proposal: Proposal) -> bool:
-        """A change of owner cannot authorize another attempt at an uncertain write."""
+    def other_attempts(self, proposal: Proposal) -> list[tuple[str, str, Proposal]] | None:
+        """Return detached matches, or None if the submission must stay blocked."""
         runtime = self.hass.data.get(_SERVICE)
         if runtime is None:
-            return True
-        for key, book in runtime.books.items():
-            if key == self.key:
+            return None
+        matches = []
+        for owner_key, stored in runtime.books.items():
+            if owner_key == self.key:
                 continue
-            if any(p.blocks_retry(proposal) for p in book.unresolved.values()) or any(
+            book = stored.book
+            if any(
                 r.uncertain and r.proposal.blocks_retry(proposal) for r in book.pending.values()
             ):
-                return True
-        return False
+                return None
+            for key, prior in book.unresolved.items():
+                if not prior.blocks_retry(proposal):
+                    continue
+                if stored.lock is None or (stored.channel and stored.channel.closed):
+                    return None
+                matches.append((owner_key, key, prior))
+        return matches
+
+    def blocked_elsewhere(self, proposal: Proposal) -> bool:
+        """Only a fresh submission may reconcile a former owner's attempt."""
+        matches = self.other_attempts(proposal)
+        return matches is None or bool(matches)
+
+    async def clear_elsewhere(self, owner_key: str, key: str, prior: Proposal) -> None:
+        """Keep the blocker visible until its own Store confirms removal."""
+        if not self.selected(self.owner):
+            raise Problem("unavailable")
+        stored = self.hass.data[_SERVICE].books[owner_key]
+        # The submitting queue is already locked. Never wait on a busy peer.
+        if stored.lock is None or stored.lock.locked():
+            raise Problem("unavailable")
+        async with stored.lock:
+            book, channel = stored.book, stored.channel
+            if (
+                book.unresolved.get(key) is not prior
+                or (channel and channel.closed) or not self.selected(self.owner)
+            ):
+                raise Problem("unavailable")
+            binding = channel.identity if channel else None
+            try:
+                verified = await _persist(
+                    self.hass, self.entry.entry_id, owner_key, binding, book, resolved=key
+                )
+            except Exception:
+                raise Problem("unavailable") from None
+            if not verified:
+                raise Problem("unavailable")
 
     @property
     def menu(self) -> Menu:
@@ -287,10 +347,12 @@ class Telegram:
                 self.menu.label("telegram_stale" if stale else "secretary"), show_alert=stale,
             )
 
-    async def save(self, book: Book) -> None:
+    async def save(self, book: Book, *, resolved: str | None = None) -> None:
         """Read back each transition before offering buttons or executing."""
         try:
-            if not await _persist(self.hass, self.entry.entry_id, self.key, self.identity, book):
+            if not await _persist(
+                self.hass, self.entry.entry_id, self.key, self.identity, book, resolved=resolved
+            ):
                 raise RuntimeError("Approval state was not persisted")
         except BaseException:
             self.closed = True
@@ -360,7 +422,7 @@ async def async_start(hass: HomeAssistant, entry: ConfigEntry[Settings]) -> None
             return
         channel = Telegram(hass, entry, bindings[key]) if key in bindings else None
         book = Book.load(data) if data else Book()
-        runtime.books[key] = book
+        stored = runtime.books[key] = _OwnerBook(book, channel)
         if data:
             previous = data.get("binding")
             identity = channel.identity if channel else None
@@ -372,9 +434,15 @@ async def async_start(hass: HomeAssistant, entry: ConfigEntry[Settings]) -> None
                 if not await _persist(hass, entry.entry_id, key, identity, book):
                     _LOGGER.warning("Secretary could not verify approval store cleanup")
                     continue
+        stored.lock = asyncio.Lock()
         if channel:
-            reviews = Reviews(channel, book)
-            await reviews.expire()
+            reviews = Reviews(channel, book, stored.lock)
+            try:
+                await reviews.expire()
+            except Exception:
+                _LOGGER.warning("Secretary could not expire requests for one approval channel")
+                await reviews.close()
+                continue
             runtime.reviews[channel.owner] = reviews
 
     if entry.options is not options or not settings.telegram_bot:

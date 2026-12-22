@@ -939,10 +939,10 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         t.check.assert_awaited_once_with(key, Proposal.load(row["proposal"]))
         check = t.callback(t.buttons()["Проверить результат"])
         await t.reload(accounts={"blue": {**t.profile, "feature_read": {}}})
-        before = t.mid
-        await t.emit(check)
-        await t.emit(t.callback(VIEW + key))
-        self.assertEqual(t.mid, before)
+        await t.assert_stale_alert(check)
+        await t.open_pending()
+        self.assertNotIn(VIEW + key, t.buttons().values())
+        await t.assert_stale_alert(t.callback(VIEW + key))
         self.assertEqual(t.check.await_count, 1)
         self.assertTrue(t.store.data["pending"][0]["uncertain"])
 
@@ -1587,6 +1587,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.google.posts), 1)
         self.assertEqual(list(store.data["receipts"]), [task_id])
         await t.reload(language="ru")
+        await t.emit(t.message("/secretary"))
         await t.emit(t.callback(PREFIX + "recent"))
         self.assertIn("Отправить письмо", t.text)
         self.assertIn("Создать задачу", t.text)
