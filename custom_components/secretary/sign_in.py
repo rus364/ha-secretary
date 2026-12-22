@@ -19,6 +19,7 @@ from .flow_helpers import (
     default_owner_grants,
     derive_features,
     display_text,
+    parse_manual_calendars,
     provider_operations,
     validate_nickname,
     validate_operations,
@@ -44,7 +45,7 @@ from .providers import (
     scopes,
     validate_session,
 )
-from .settings import PROVIDERS, Settings, _short_text
+from .settings import FEATURES, PROVIDERS, Settings, _short_text
 from .yandex import verify_contacts
 
 APIS = {
@@ -232,7 +233,6 @@ class SignIn:
     async def async_step_permissions(self, user_input=None):
         if not self._current():
             return self.async_abort(reason="options_changed")
-        has_calendars = False
         if self._creating:
             options = provider_operations(self._provider)
             self._local_tasks = bool(user_input and user_input.get("local_tasks"))
@@ -241,7 +241,6 @@ class SignIn:
             self._provider = profile.provider
             self._features = list(profile.features)
             self._local_tasks = profile.local_tasks
-            has_calendars = "calendars" in profile.features and bool(profile.calendars)
             options = available(profile)
             if not options and not self._local_tasks:
                 return self.async_abort(reason="no_profile")
@@ -251,10 +250,7 @@ class SignIn:
             if not self._creating and not set(selected).issubset(options):
                 return self.async_abort(reason="unsupported")
             try:
-                validate_operations(
-                    self._provider, selected,
-                    local_tasks=self._local_tasks, has_calendars=has_calendars,
-                )
+                validate_operations(self._provider, selected, local_tasks=self._local_tasks)
                 if self._creating:
                     self._features = derive_features(
                         self._provider, selected, local_tasks=self._local_tasks
@@ -263,7 +259,7 @@ class SignIn:
             except Problem as err:
                 if str(err) not in (
                     "select_operations", "mail_requires_read", "tasks_requires_read",
-                    "calendar_requires_read", "contacts_requires_calendar",
+                    "calendar_requires_read",
                 ):
                     return self.async_abort(reason=str(err))
                 errors["base"] = str(err)
@@ -481,11 +477,14 @@ class SignIn:
         if not self._current():
             return self.async_abort(reason="options_changed")
         self._abort_if_unique_id_configured()
+        self._grant_features = list(self._features)
         self._calendar_note = ""
-        if (
-            "calendars" in self._features
-            and "calendar_list" in permissions(self._data, self._email)
-        ):
+        self._calendar_labels = {}
+        if "calendars" not in self._features:
+            if "contacts" not in self._features:
+                return await self.async_step_wizard_access()
+            self._calendar_note = self._message("setup_contacts_calendar")
+        elif "calendar_list" in permissions(self._data, self._email):
             try:
                 found = await _discover_token(
                     self.hass, self._provider, self._data["token"]["access_token"]
@@ -496,31 +495,51 @@ class SignIn:
             if not self._current():
                 return self.async_abort(reason="options_changed")
             self._calendar_labels = calendar_labels(found)
-            if self._calendar_labels:
-                return await self.async_step_wizard_calendars()
-            self._calendar_note = self._message("setup_calendars")
-        elif "calendars" in self._features and not self._calendars:
+            if not self._calendar_labels:
+                self._calendar_note = self._message("setup_calendars")
+        elif not self._calendars:
             self._calendar_note = self._message("setup_allow")
-        return await self.async_step_wizard_access()
+        return await self.async_step_wizard_calendars()
 
     async def async_step_wizard_calendars(self, user_input=None):
         if not self._current():
             return self.async_abort(reason="options_changed")
         errors = {}
         if user_input is not None:
-            selected = user_input.get("calendars", [])
-            if all(cid in self._calendar_labels for cid in selected):
-                self._calendars = list(dict.fromkeys(selected))
+            if self._calendar_labels:
+                selected = user_input.get("calendars", [])
+                if any(cid not in self._calendar_labels for cid in selected):
+                    errors["calendars"] = "invalid_calendar"
+                else:
+                    self._calendars = list(dict.fromkeys(selected))
+            else:
+                self._calendars = parse_manual_calendars(user_input.get("calendars", ""))
+                if self._calendars and "calendars" not in self._features:
+                    # Assist uses a local calendar ID for contact lookup without calendar grants.
+                    self._features = [
+                        key for key in FEATURES if key == "calendars" or key in self._features
+                    ]
+            if not errors:
+                if self._calendars:
+                    self._calendar_note = ""
+                elif not self._calendar_note:
+                    self._calendar_note = self._message("setup_allow")
                 return await self.async_step_wizard_access()
-            errors["calendars"] = "invalid_calendar"
-        schema = vol.Schema({
-            vol.Optional("calendars"): choices(self._calendar_labels, multiple=True)
-        })
+
+        if self._calendar_labels:
+            field = choices(self._calendar_labels, multiple=True)
+            suggested = [cid for cid in self._calendars if cid in self._calendar_labels]
+        else:
+            field = selector.TextSelector(selector.TextSelectorConfig(multiline=True))
+            suggested = "\n".join(self._calendars)
         return self.async_show_form(
             step_id="wizard_calendars",
             data_schema=self.add_suggested_values_to_schema(
-                schema, {"calendars": [c for c in self._calendars if c in self._calendar_labels]}
+                vol.Schema({vol.Optional("calendars"): field}), {"calendars": suggested}
             ),
+            description_placeholders={
+                "account": display_text(self._name), "note": self._calendar_note,
+            },
             errors=errors,
         )
 
@@ -549,7 +568,7 @@ class SignIn:
                     identity=self._uid, binding=self._data["binding"],
                     features=self._features, local_tasks=self._local_tasks,
                     calendars=self._calendars, owner_id=self._owner_id, hint=self._hint,
-                    users=users, **selected_grants(user_input, self._features),
+                    users=users, **selected_grants(user_input, self._grant_features),
                     existing_profile=(
                         None if self._creating else self._options["accounts"][self._name]
                     ),
@@ -565,11 +584,11 @@ class SignIn:
                     title=f"{self._name} ({self._provider})", data=self._data
                 )
 
-        read, propose = default_owner_grants(self._features, self._owner_id)
+        read, propose = default_owner_grants(self._grant_features, self._owner_id)
         return self.async_show_form(
             step_id="wizard_access",
             data_schema=self.add_suggested_values_to_schema(
-                vol.Schema(grant_fields(users, self._features)),
+                vol.Schema(grant_fields(users, self._grant_features)),
                 grant_values(users, read, propose) if user_input is None else user_input,
             ),
             description_placeholders={

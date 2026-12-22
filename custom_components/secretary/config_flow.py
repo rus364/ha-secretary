@@ -105,9 +105,9 @@ class SecretaryOptionsFlow(OptionsFlow):
     def _dirty(self) -> bool:
         return self._draft != self._initial_options
 
-    def _connected(self) -> set[str]:
+    def _connected(self) -> dict[str, ConfigEntry]:
         return {
-            entry.data["profile"]
+            entry.data["profile"]: entry
             for entry in self.hass.config_entries.async_entries(DOMAIN)
             if bound(self.config_entry, entry)
         }
@@ -194,9 +194,13 @@ class SecretaryOptionsFlow(OptionsFlow):
         account = settings.accounts[self._account]
         items = ["account"]
         note = ""
-        if "calendars" in account.features and self._account in self._connected():
+        entry = self._connected().get(self._account)
+        if "calendars" in account.features and entry is not None:
             saved = Settings.from_options(self._initial_options).accounts.get(self._account)
-            if saved is not None and "calendars" in saved.features:
+            operations = entry.data.get("operations", ())
+            if "calendar_list" not in operations:
+                note = settings.message("setup_reconfigure_calendars", self.hass.config.language)
+            elif saved is not None and "calendars" in saved.features:
                 items.append("discover")
             else:
                 note = settings.message("setup_save_calendars", self.hass.config.language)

@@ -33,8 +33,7 @@ def _supported_operations(provider: str, operations: Iterable[str]) -> set[str]:
 
 
 def validate_operations(
-    provider: str, operations: Iterable[str], *,
-    local_tasks: bool = False, has_calendars: bool = False,
+    provider: str, operations: Iterable[str], *, local_tasks: bool = False
 ) -> None:
     """Check prerequisites without expanding the user's requested permissions."""
     selected = _supported_operations(provider, operations)
@@ -44,14 +43,16 @@ def validate_operations(
         raise Problem("mail_requires_read")
     if "tasks_write" in selected and "tasks_read" not in selected:
         raise Problem("tasks_requires_read")
-    if {"calendar_write", "free_busy"} & selected and "calendar_read" not in selected:
+    if "calendar_write" in selected and not {"calendar_read", "calendar_list"}.issubset(selected):
         raise Problem("calendar_requires_read")
-    if (
-        {"contacts_read", "directory_read"} & selected
-        and not has_calendars
-        and not ({"calendar_list", "calendar_read"} & selected)
-    ):
-        raise Problem("contacts_requires_calendar")
+
+
+def parse_manual_calendars(raw: object) -> list[str]:
+    """Keep the first occurrence of each nonempty calendar ID in input order."""
+    if not isinstance(raw, str):
+        return []
+    lines = (line.strip() for line in raw.splitlines())
+    return list(dict.fromkeys(line for line in lines if line))
 
 
 def derive_features(

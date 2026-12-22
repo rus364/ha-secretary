@@ -87,12 +87,12 @@
       },
       "wizard_calendars": {
         "title": "Choose allowed calendars",
-        "description": "Only selected calendars will be available to Secretary users with calendar access. You can change this list later under Configure.",
+        "description": "Set the allowed calendars for {account}. You can leave this list empty.\n\n{note}",
         "data": {
           "calendars": "Allowed calendars"
         },
         "data_description": {
-          "calendars": "An empty selection blocks calendar access. Dashboard sharing stays off."
+          "calendars": "When entering IDs manually, use one per line. An empty list blocks calendar access. Dashboard sharing stays off."
         }
       },
       "wizard_access": {
@@ -144,8 +144,7 @@
       "select_operations": "Choose at least one operation or enable a local task list.",
       "mail_requires_read": "To send mail, also select “Read mail”.",
       "tasks_requires_read": "To change tasks, also select “Read tasks”.",
-      "calendar_requires_read": "To change events or check availability, also select “Read calendar events”.",
-      "contacts_requires_calendar": "To look up contacts or search the directory in Assist, select “List calendars” or “Read calendar events” and allow at least one calendar. If neither option appears, enable Calendars in the account settings first.",
+      "calendar_requires_read": "“Change calendar events” requires both “List calendars” and “Read calendar events”.",
       "add_credential": "Add a correctly named credential in another tab, then submit here.",
       "pending": "Authorization pending. Wait before checking again.",
       "temporary": "No refresh token was issued. Reconnect when this session expires.",
@@ -275,7 +274,7 @@
               "task_reader": "Share lists in HA using this reader"
             },
             "data_description": {
-              "calendars": "Enter one provider calendar ID per line or use Discover and select calendars after sign-in. An empty list blocks user reads. Publishing calendars to Home Assistant is a separate choice.",
+              "calendars": "Enter one ID per line or use Discover and select calendars if available. For contact lookup alone in Assist, enable Calendars and enter contacts as a local ID. An empty list blocks calendar access. Publishing to Home Assistant is a separate choice.",
               "default_calendar": "Use an ID from the allowed list or leave blank to choose later.",
               "default_task_list": "A hint only. Choose the source and list ID explicitly for every operation.",
               "local_tasks": "Enable Tasks. Yandex personal tasks are unavailable. This list stays in HA and never syncs with Yandex or Google.",

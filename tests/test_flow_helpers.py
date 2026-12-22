@@ -14,6 +14,7 @@ from custom_components.secretary.flow_helpers import (
     format_status_summary,
     format_telegram_summary,
     parse_chat_id,
+    parse_manual_calendars,
     provider_operations,
     remove_telegram_owner,
     telegram_token_pending_save,
@@ -65,28 +66,45 @@ class WizardTests(unittest.TestCase):
             ("mail_requires_read", "mail_read"),
             ("tasks_requires_read", "tasks_read"),
             ("calendar_requires_read", "calendar_read"),
+            ("calendar_requires_read", "calendar_list"),
         ):
-            with self.subTest(error=error), self.assertRaisesRegex(Problem, error):
+            with self.subTest(prerequisite=prerequisite), self.assertRaisesRegex(Problem, error):
                 validate_operations("google", selected, local_tasks=True)
             self.assertNotIn(prerequisite, selected)
             selected.append(prerequisite)
         validate_operations("google", iter(selected))
-        for operation in ("calendar_write", "free_busy"):
-            with self.subTest(operation=operation), self.assertRaisesRegex(
-                Problem, "calendar_requires_read"
-            ):
-                validate_operations("yandex", ["calendar_list", operation], has_calendars=True)
 
-    def test_contacts_need_calendar_operations_or_an_allowed_calendar(self):
-        for provider, operation in (
-            ("google", "contacts_read"), ("google", "directory_read"), ("yandex", "contacts_read"),
+    def test_writes_require_their_read_operations(self):
+        for operation, error in (
+            ("mail_send", "mail_requires_read"), ("tasks_write", "tasks_requires_read"),
         ):
-            with self.subTest(provider=provider, operation=operation):
-                with self.assertRaisesRegex(Problem, "contacts_requires_calendar"):
-                    validate_operations(provider, [operation], has_calendars=False)
-                validate_operations(provider, [operation], has_calendars=True)
-                for prerequisite in ("calendar_list", "calendar_read"):
-                    validate_operations(provider, [operation, prerequisite])
+            with self.subTest(operation=operation), self.assertRaisesRegex(Problem, error):
+                validate_operations("google", [operation])
+        for provider in ("google", "yandex"):
+            for selected in (
+                ["calendar_write"],
+                ["calendar_write", "calendar_read"],
+                ["calendar_write", "calendar_list"],
+            ):
+                with self.subTest(provider=provider, selected=selected):
+                    with self.assertRaisesRegex(Problem, "calendar_requires_read"):
+                        validate_operations(provider, selected)
+            validate_operations(provider, ["calendar_write", "calendar_read", "calendar_list"])
+
+    def test_availability_and_contacts_need_no_other_operations(self):
+        for provider in ("google", "yandex"):
+            for operation in ("free_busy", "contacts_read"):
+                with self.subTest(provider=provider, operation=operation):
+                    validate_operations(provider, [operation])
+        validate_operations("google", ["directory_read"])
+
+    def test_manual_calendar_ids_keep_first_occurrence_and_ignore_blank_lines(self):
+        self.assertEqual(
+            parse_manual_calendars(" team \r\n\n work list\t\nteam\n\t\nWork List "),
+            ["team", "work list", "Work List"],
+        )
+        for raw in ("", "\t\r\n ", None, ["team"]):
+            self.assertEqual(parse_manual_calendars(raw), [])
 
     def test_operations_must_be_supported_even_with_local_tasks(self):
         with self.assertRaisesRegex(Problem, "select_operations"):

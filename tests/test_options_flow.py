@@ -88,6 +88,7 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
                 "provider": "google",
                 "binding": uuid4().hex,
                 "profile": "blue",
+                "operations": ["mail_read", "calendar_list", "calendar_read"],
             },
         )
         self.entries.append(provider)
@@ -217,6 +218,33 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         self.save(await flow.async_step_save_and_close())
         self.assertEqual(set(self.entry.options["accounts"]), {"blue"})
         self.assert_stale(await stale.async_step_manage_account({"account": "second"}))
+
+    async def test_discovery_note_distinguishes_missing_operation_from_unsaved_feature(self):
+        provider = self.connect()
+        provider.data["operations"] = ["mail_read"]
+        flow = await self.edit_profile()
+        menu = await flow.async_step_account({**self.grants, "features": ["mail", "calendars"]})
+        settings = Settings.from_options(self.entry.options)
+        reconfigure = settings.message("setup_reconfigure_calendars", "en")
+        save = settings.message("setup_save_calendars", "en")
+        self.assertNotIn("discover", menu["menu_options"])
+        self.assertEqual(menu["description_placeholders"]["note"], reconfigure)
+        self.assertNotEqual(reconfigure, save)
+
+        provider.data["operations"].append("calendar_list")
+        menu = await flow.async_step_account_menu()
+        self.assertNotIn("discover", menu["menu_options"])
+        self.assertEqual(menu["description_placeholders"]["note"], save)
+
+        self.save(await flow.async_step_save_and_close())
+        reopened = await self.open_dialog()
+        menu = await reopened.async_step_manage_account()
+        self.assertIn("discover", menu["menu_options"])
+        self.assertEqual(menu["description_placeholders"]["note"], "")
+        provider.data["operations"] = ["mail_read"]
+        menu = await reopened.async_step_account_menu()
+        self.assertNotIn("discover", menu["menu_options"])
+        self.assertEqual(menu["description_placeholders"]["note"], reconfigure)
 
     async def test_connected_editor_advanced_settings_grants_and_publication(self):
         stale = await self.edit_profile()

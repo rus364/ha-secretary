@@ -45,11 +45,21 @@ class TranslationTest(unittest.TestCase):
             for error, required in (
                 ("mail_requires_read", "mail_read"),
                 ("tasks_requires_read", "tasks_read"),
+                ("calendar_requires_read", "calendar_write"),
+                ("calendar_requires_read", "calendar_list"),
                 ("calendar_requires_read", "calendar_read"),
-                ("contacts_requires_calendar", "calendar_list"),
-                ("contacts_requires_calendar", "calendar_read"),
             ):
                 self.assertIn(operations[required], config["error"][error])
+            self.assertNotIn("contacts_requires_calendar", config["error"])
+            self.assertNotIn(operations["free_busy"], config["error"]["calendar_requires_read"])
+            for step in ("wizard_calendars", "wizard_access"):
+                self.assertEqual(
+                    placeholders(config["step"][step]["description"]), ["account", "note"]
+                )
+            messages = ENGLISH if forms is en else RUSSIAN
+            self.assertIn(operations["calendar_list"], messages["setup_reconfigure_calendars"])
+            self.assertIn("`contacts`", messages["setup_contacts_calendar"])
+            self.assertIn("OAuth", messages["setup_contacts_calendar"])
             save = steps["init"]["menu_options"]["save_and_close"]
             self.assertIn(save, forms["options"]["error"]["save_bot_first"])
             self.assertEqual(

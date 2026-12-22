@@ -103,8 +103,12 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         self.entries[entry.entry_id] = entry
         return entry
 
-    async def finish(self, flow):
+    async def finish(self, flow, *, manual_ids=None):
         form = await flow.async_step_confirm({})
+        if manual_ids is not None:
+            self.assertEqual(form["step_id"], "wizard_calendars")
+            self.assertEqual(self.suggested(form, "calendars"), manual_ids)
+            form = await flow.async_step_wizard_calendars({"calendars": manual_ids})
         self.assertEqual(form["step_id"], "wizard_access")
         return await flow.async_step_wizard_access({})
 
@@ -154,33 +158,31 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_permissions_keep_selections_until_prerequisite_is_added(self):
         self.service.options = {}
-        for operation, error, prerequisite in (
-            ("contacts_read", "contacts_requires_calendar", "calendar_list"),
-            ("directory_read", "contacts_requires_calendar", "calendar_read"),
-            ("mail_send", "mail_requires_read", "mail_read"),
-            ("calendar_write", "calendar_requires_read", "calendar_read"),
-            ("free_busy", "calendar_requires_read", "calendar_read"),
-            ("tasks_write", "tasks_requires_read", "tasks_read"),
+        for operations, error, prerequisite in (
+            (["mail_send"], "mail_requires_read", "mail_read"),
+            (["calendar_write", "calendar_read"], "calendar_requires_read", "calendar_list"),
+            (["calendar_write", "calendar_list"], "calendar_requires_read", "calendar_read"),
+            (["tasks_write"], "tasks_requires_read", "tasks_read"),
         ):
-            with self.subTest(operation=operation):
+            with self.subTest(operations=operations):
                 flow = self.flow()
                 await flow.async_step_user()
                 await flow.async_step_profile({"account": "Work", "provider": "google"})
-                values = {"operations": [operation], "local_tasks": True}
+                values = {"operations": operations, "local_tasks": True}
                 form = await flow.async_step_permissions(values)
                 self.assertEqual(form["step_id"], "permissions")
                 self.assertEqual(form["errors"], {"base": error})
-                self.assertEqual(self.suggested(form, "operations"), [operation])
+                self.assertEqual(self.suggested(form, "operations"), operations)
                 self.assertTrue(self.suggested(form, "local_tasks"))
-                selected = [operation, prerequisite]
+                selected = [*operations, prerequisite]
                 app = await flow.async_step_permissions({**values, "operations": selected})
                 self.assertEqual(app["step_id"], "google")
                 self.assertEqual(flow._selected, selected)
                 self.assertEqual(self.service.options, {})
 
-    async def test_existing_profile_requires_enabled_and_allowed_calendar_for_contacts_only(self):
+    async def test_contacts_only_renewal_does_not_require_calendar_access(self):
         profile = self.service.options["accounts"]["blue"]
-        profile.update(features=["mail", "contacts", "calendars"], calendars=["team"])
+        profile.update(features=["mail", "contacts"])
         flow = self.flow()
         await flow.async_step_user()
         await flow.async_step_connect({"account": "blue"})
@@ -188,7 +190,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await flow.async_step_permissions(contacts))["step_id"], "google")
         entry = self.account()
         for action in ("reauth", "reconfigure"):
-            for enabled, allowed in ((True, True), (True, False), (False, True)):
+            for enabled, allowed in ((True, True), (True, False), (False, True), (False, False)):
                 with self.subTest(action=action, enabled=enabled, allowed=allowed):
                     profile["features"] = ["mail", "contacts"] + (["calendars"] if enabled else [])
                     profile["calendars"] = ["team"] if allowed else []
@@ -196,13 +198,9 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
                     with patch.object(flow, f"_get_{action}_entry", return_value=entry):
                         await getattr(flow, f"async_step_{action}")(entry.data)
                     result = await flow.async_step_permissions(contacts)
-                    if enabled and allowed:
-                        self.assertEqual(result["step_id"], "google")
-                        self.assertEqual(flow._selected, ["contacts_read"])
-                    else:
-                        self.assertEqual(result["step_id"], "permissions")
-                        self.assertEqual(result["errors"], {"base": "contacts_requires_calendar"})
-                        self.assertEqual(self.suggested(result, "operations"), ["contacts_read"])
+                    self.assertEqual(result["step_id"], "google")
+                    self.assertEqual(flow._selected, ["contacts_read"])
+                    self.assertEqual(flow._scopes, [GOOGLE + "contacts.readonly", "openid"])
 
     async def test_unsupported_operations_still_abort(self):
         flow = self.flow()
@@ -243,7 +241,9 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(form["errors"])
             self.assertNotIn(self.credential.client_secret, str(form))
 
-    async def new_google(self):
+    async def new_google(
+        self, *, operations=("mail_read", "calendar_list", "contacts_read"), local_tasks=True
+    ):
         self.service.options = {"language": "en"}
         self.kiosk = SimpleNamespace(
             id=uuid4().hex, name="Kiosk", is_active=True, system_generated=False
@@ -261,8 +261,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(form["step_id"], "permissions")
         self.assertIn("local_tasks", form["data_schema"].schema)
         consent = await flow.async_step_permissions({
-            "operations": ["mail_read", "calendar_list", "contacts_read"],
-            "local_tasks": True,
+            "operations": list(operations), "local_tasks": local_tasks,
         })
         self.assertEqual(consent["step_id"], "google")
         self.assertIn("calendar-json.googleapis.com", consent["description_placeholders"]["apis"])
@@ -290,6 +289,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         calendars = await flow.async_step_confirm({})
         self.discover.assert_awaited_once_with(self.hass, "google", self.token["access_token"])
         self.assertEqual(calendars["step_id"], "wizard_calendars")
+        self.assertEqual(calendars["description_placeholders"], {"account": "`Work`", "note": ""})
         self.assertEqual(set(flow._calendar_labels), {"team"})
         bad = await flow.async_step_wizard_calendars({"calendars": ["other"]})
         self.assertEqual(bad["errors"]["calendars"], "invalid_calendar")
@@ -322,16 +322,43 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(self.kiosk.id, account.readers("mail"))
         self.assertEqual(account.proposers("tasks"), (self.user.id,))
 
+    async def test_free_busy_alone_accepts_manual_ids_without_event_read_access(self):
+        flow = await self.new_google(operations=["free_busy"], local_tasks=False)
+        self.assertCountEqual(flow._scopes, ["openid", GOOGLE + "calendar.events.freebusy"])
+        form = await flow.async_step_confirm({})
+        self.assertEqual(form["step_id"], "wizard_calendars")
+        self.discover.assert_not_awaited()
+        self.assertEqual(form["description_placeholders"], {
+            "account": "`Work`", "note": self.service.runtime_data.message("setup_allow", "en"),
+        })
+        values = form["data_schema"]({"calendars": " team\n\nproject\nteam "})
+        access = await flow.async_step_wizard_calendars(values)
+        self.assertEqual(access["step_id"], "wizard_access")
+        self.assertEqual(access["description_placeholders"]["note"], "")
+        self.assertEqual(self.suggested(access, "read_calendars"), [self.user.id])
+        saved = await flow.async_step_wizard_access({"read_calendars": [self.user.id]})
+        self.assertEqual(saved["data"]["operations"], ["free_busy"])
+        profile = self.service.runtime_data.accounts["Work"]
+        self.assertEqual(profile.features, ("calendars",))
+        self.assertEqual(profile.calendars, ("team", "project"))
+
     async def test_calendar_failures_are_nonblocking_and_stale_drafts_abort(self):
         for failure in (None, Problem("rate_limited"), RuntimeError(self.token["access_token"])):
             flow = await self.new_google()
             self.discover.side_effect = failure
             form = await flow.async_step_confirm({})
-            self.assertEqual(form["step_id"], "wizard_access")
-            self.assertTrue(form["description_placeholders"]["note"])
+            self.assertEqual(form["step_id"], "wizard_calendars")
+            note = self.service.runtime_data.message("setup_calendars", "en")
+            self.assertEqual(form["description_placeholders"], {"account": "`Work`", "note": note})
             self.assertNotIn(self.token["access_token"], str(form))
+            values = {} if failure is None else {"calendars": "team"}
+            access = await flow.async_step_wizard_calendars(form["data_schema"](values))
+            self.assertEqual(access["step_id"], "wizard_access")
+            self.assertEqual(access["description_placeholders"]["note"], "" if values else note)
             saved = await flow.async_step_wizard_access({})
             self.assertEqual(saved["type"], FlowResultType.CREATE_ENTRY)
+            profile = self.service.runtime_data.accounts["Work"]
+            self.assertEqual(profile.calendars, ("team",) if values else ())
 
         flow = await self.new_google()
 
@@ -346,6 +373,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
     async def test_final_access_rechecks_users_credentials_and_service_snapshot(self):
         flow = await self.new_google()
         await flow.async_step_confirm({})
+        await flow.async_step_wizard_calendars({})
         self.apps.clear()
         self.assertEqual((await flow.async_step_wizard_access({}))["reason"], "app_missing")
         self.assertNotIn("accounts", self.service.options)
@@ -353,6 +381,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
 
         flow = await self.new_google()
         await flow.async_step_confirm({})
+        await flow.async_step_wizard_calendars({})
         self.hass.auth.async_get_users.return_value = [self.user]
         form = await flow.async_step_wizard_access({"read_tasks": [self.kiosk.id]})
         self.assertEqual(form["errors"]["base"], "unknown_user")
@@ -371,8 +400,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         first = await self.new_google()
         second = self.flow()
         await second.async_step_user()
-        await first.async_step_confirm({})
-        await first.async_step_wizard_access({})
+        await self.finish(first, manual_ids="")
         other = await second.async_step_profile({"account": "Work", "provider": "yandex"})
         self.assertEqual(other["reason"], "options_changed")
         self.assertEqual(self.service.options["accounts"]["Work"]["provider"], "google")
@@ -540,13 +568,11 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         }
         return app, device, info
 
-    async def test_new_yandex_device_and_optional_contacts_password(self):
+    async def new_yandex_contacts(self, operations, scopes):
         app, device, info = self.yandex()
         self.service.options = {}
-        scopes = "calendar:calendars.read login:email login:info"
         token = {**self.token, "scope": scopes}
         app._request = AsyncMock(side_effect=[device, token, info])
-        self.discover.return_value = [SimpleNamespace(id="team", name="Team", relation="reader")]
         flow = self.flow()
         flow.async_set_unique_id = AsyncMock()
         flow._abort_if_unique_id_configured = Mock()
@@ -554,21 +580,33 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         await flow.async_step_profile({
             "account": "Family", "provider": "yandex", "owner_id": self.user.id,
         })
-        form = await flow.async_step_permissions({"operations": ["calendar_list", "contacts_read"]})
+        form = await flow.async_step_permissions({"operations": operations})
         self.assertEqual(form["step_id"], "yandex")
         self.assertEqual(form["description_placeholders"]["scopes"], scopes)
         await flow.async_step_yandex({"application": "test"})
         flow._challenge.next_poll = 0
         self.assertEqual((await flow.async_step_device({}))["step_id"], "contacts")
-        for invalid in ({"app_password": "a" * 16}, {"app_password": "a" * 15, "generated": True}):
-            form = await flow.async_step_contacts(invalid)
-            self.assertEqual(form["errors"]["base"], "invalid_app_password")
+        return flow
+
+    async def verify_yandex_contacts(self, flow):
         with (
             patch("custom_components.secretary.sign_in.async_get_clientsession"),
             patch("custom_components.secretary.sign_in.verify_contacts") as verify,
         ):
             review = await flow.async_step_contacts({"app_password": "a" * 16, "generated": True})
             verify.assert_awaited_once()
+        self.assertEqual(review["step_id"], "confirm")
+        return review
+
+    async def test_new_yandex_device_and_optional_contacts_password(self):
+        flow = await self.new_yandex_contacts(
+            ["calendar_list", "contacts_read"], "calendar:calendars.read login:email login:info"
+        )
+        self.discover.return_value = [SimpleNamespace(id="team", name="Team", relation="reader")]
+        for invalid in ({"app_password": "a" * 16}, {"app_password": "a" * 15, "generated": True}):
+            form = await flow.async_step_contacts(invalid)
+            self.assertEqual(form["errors"]["base"], "invalid_app_password")
+        review = await self.verify_yandex_contacts(flow)
         self.assertEqual(
             review["description_placeholders"]["granted"], "calendar:calendars.read, CardDAV"
         )
@@ -586,6 +624,56 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         profile = self.service.runtime_data.accounts["Family"]
         self.assertEqual(profile.features, ("calendars", "contacts"))
         self.assertEqual(profile.calendars, ("team",))
+
+    async def test_yandex_contacts_only_uses_local_id_without_calendar_scopes_or_grants(self):
+        scopes = "login:email login:info"
+        flow = await self.new_yandex_contacts(["contacts_read"], scopes)
+        review = await self.verify_yandex_contacts(flow)
+        self.assertEqual(review["description_placeholders"], {"granted": "CardDAV", "missing": "—"})
+        form = await flow.async_step_confirm({})
+        self.assertEqual(form["step_id"], "wizard_calendars")
+        self.discover.assert_not_awaited()
+        self.assertEqual(form["description_placeholders"], {
+            "account": "`Family`",
+            "note": self.service.runtime_data.message("setup_contacts_calendar", "en"),
+        })
+        self.assertEqual(self.suggested(form, "calendars"), "")
+        values = form["data_schema"]({"calendars": "contacts"})
+        access = await flow.async_step_wizard_calendars(values)
+        self.assertEqual(access["step_id"], "wizard_access")
+        self.assertEqual(access["description_placeholders"]["note"], "")
+        self.assertEqual(set(access["data_schema"].schema), {"read_contacts"})
+        self.assertEqual(self.suggested(access, "read_contacts"), [self.user.id])
+        self.assertEqual(self.service.options, {})
+        # Unexpected fields must not turn a local ID into calendar access.
+        saved = await flow.async_step_wizard_access({
+            "read_contacts": [self.user.id], "read_calendars": [self.user.id],
+            "propose_calendars": [self.user.id],
+        })
+        self.assertEqual(saved["type"], FlowResultType.CREATE_ENTRY)
+        self.assertEqual(saved["data"]["operations"], ["contacts_read"])
+        self.assertEqual(saved["data"]["token"]["scope"], scopes)
+        self.assertIn("contacts_password", saved["data"])
+        profile = self.service.options["accounts"]["Family"]
+        self.assertEqual(profile["features"], ["calendars", "contacts"])
+        self.assertEqual(profile["calendars"], ["contacts"])
+        self.assertEqual(profile["feature_read"], {"contacts": [self.user.id]})
+        self.assertEqual(profile["feature_propose"], {})
+
+    async def test_skipping_local_id_keeps_contacts_hint_and_calendars_disabled(self):
+        flow = await self.new_yandex_contacts(["contacts_read"], "login:email login:info")
+        await self.verify_yandex_contacts(flow)
+        form = await flow.async_step_confirm({})
+        access = await flow.async_step_wizard_calendars(form["data_schema"]({}))
+        self.assertEqual(access["step_id"], "wizard_access")
+        self.assertEqual(
+            access["description_placeholders"]["note"],
+            self.service.runtime_data.message("setup_contacts_calendar", "en"),
+        )
+        await flow.async_step_wizard_access({"read_contacts": [self.user.id]})
+        profile = self.service.runtime_data.accounts["Family"]
+        self.assertEqual(profile.features, ("contacts",))
+        self.assertEqual(profile.calendars, ())
 
     async def test_local_tasks_only_require_yandex_identity(self):
         app, device, info = self.yandex()
@@ -629,7 +717,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         review = await flow.async_step_device({})
         self.assertEqual(review["step_id"], "confirm")
         self.assertEqual(review["description_placeholders"]["missing"], "login:email")
-        saved = await self.finish(flow)
+        saved = await self.finish(flow, manual_ids="")
         self.assertNotIn(info["default_email"], str(saved))
         entry = SimpleNamespace(
             entry_id=uuid4().hex, unique_id="yandex:" + digest(info["id"]),
@@ -703,7 +791,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
             review["description_placeholders"],
             {"granted": "mail:imap_ro", "missing": "CardDAV"},
         )
-        saved = await self.finish(flow)
+        saved = await self.finish(flow, manual_ids="team")
         self.assertEqual(saved["data"]["token"]["scope"], requested)
         self.assertNotIn("contacts_password", saved["data"])
         profile = self.service.options["accounts"]["blue"]
