@@ -1,0 +1,207 @@
+"""Account setup and options transformations independent of Home Assistant."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping
+from typing import Any
+
+from .approvals import BUILTIN_ACTIONS
+from .assist_args import account_alias, valid_account
+from .planner import Problem
+from .providers import OPERATIONS
+from .settings import (
+    FEATURES,
+    PROVIDERS,
+    Settings,
+    TelegramBotConfig,
+    account_options,
+    telegram_channel_options,
+)
+
+
+def provider_operations(provider: str) -> tuple[str, ...]:
+    if provider not in PROVIDERS:
+        raise Problem("unsupported")
+    return tuple(key for key, op in OPERATIONS.items() if getattr(op, provider))
+
+
+def derive_features(
+    provider: str, operations: Iterable[str], *, local_tasks: bool = False
+) -> list[str]:
+    selected = set(operations)
+    if not selected.issubset(provider_operations(provider)):
+        raise Problem("unsupported")
+    enabled = {OPERATIONS[key].feature for key in selected}
+    if local_tasks:
+        enabled.add("tasks")
+    return [key for key in FEATURES if key in enabled]
+
+
+def default_owner_grants(
+    features: Iterable[str], owner_id: str | None
+) -> tuple[dict[str, list[str]], dict[str, list[str]]]:
+    if not isinstance(owner_id, str) or not owner_id:
+        return {}, {}
+    read = {key: [owner_id] for key in features if key in FEATURES}
+    return read, {key: [owner_id] for key in read if key in BUILTIN_ACTIONS}
+
+
+def validate_nickname(options: Mapping[str, Any], name: str) -> None:
+    if not valid_account(name):
+        raise Problem("invalid_name")
+    if any(
+        account_alias(other) == name
+        for other in options.get("accounts", {}) if isinstance(other, str)
+    ):
+        raise Problem("duplicate_account")
+
+
+def apply_wizard_account(
+    options: Mapping[str, Any], name: str, provider: str, *,
+    identity: str, binding: str, features: list[str], local_tasks: bool,
+    calendars: list[str], owner_id: str | None, hint: str,
+    feature_read: Mapping[str, list[str]], feature_propose: Mapping[str, list[str]],
+    users: Mapping[str, str], existing_profile: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Commit only newly confirmed grants, never a previous dashboard publication."""
+    if provider not in PROVIDERS:
+        raise Problem("unsupported")
+    if existing_profile is None:
+        validate_nickname(options, name)
+    elif not valid_account(name):
+        raise Problem("invalid_name")
+    previous = dict(existing_profile or {})
+    previous.pop("published", None)
+    default = previous.get("default_calendar")
+    form = {
+        "features": features,
+        "local_tasks": local_tasks,
+        "calendars": "\n".join(calendars),
+        "default_calendar": default if default in calendars else "",
+        "default_task_list": previous.get("default_task_list") or "",
+        "owner_id": owner_id,
+        "hint": hint,
+        "feature_read": feature_read,
+        "feature_propose": {
+            key: group for key, group in feature_propose.items() if key in BUILTIN_ACTIONS
+        },
+    }
+    profile = account_options(previous, form, users)
+    if profile["calendars"] != list(dict.fromkeys(calendars)):
+        raise Problem("invalid_calendar")
+    profile.update(provider=provider, binding=binding, identity=identity)
+    return {**options, "accounts": {**options.get("accounts", {}), name: profile}}
+
+
+def apply_telegram_bot(
+    draft: Mapping[str, Any], bot: TelegramBotConfig | None
+) -> dict[str, Any]:
+    updated = dict(draft)
+    previous = TelegramBotConfig.from_options(draft.get("telegram_bot"))
+    if bot is None or previous is None or previous.bot_id != bot.bot_id:
+        updated.pop("telegram_channels", None)
+    if bot is None:
+        updated.pop("telegram_bot", None)
+    else:
+        updated["telegram_bot"] = {
+            "token": bot.token, "bot_id": bot.bot_id, "username": bot.username
+        }
+    return updated
+
+
+def apply_telegram_owner(
+    draft: Mapping[str, Any], owner_id: str, chat_id: int, label: str = ""
+) -> dict[str, Any]:
+    settings = Settings.from_options(draft)
+    bot = settings.telegram_bot
+    if bot is None:
+        raise Problem("no_bot")
+    row = telegram_channel_options(settings, owner_id, bot.bot_id, chat_id, label)
+    channels = {**draft.get("telegram_channels", {}), owner_id: row}
+    return {**draft, "telegram_channels": channels}
+
+
+def remove_telegram_owner(draft: Mapping[str, Any], owner_id: str) -> dict[str, Any]:
+    channels = dict(draft.get("telegram_channels", {}))
+    if owner_id not in channels:
+        raise Problem("options_changed")
+    del channels[owner_id]
+    return {**draft, "telegram_channels": channels}
+
+
+def parse_chat_id(raw: object) -> int:
+    """Accept only a positive private chat ID, with no signs or whitespace."""
+    if isinstance(raw, str) and raw.isascii() and raw.isdigit():
+        try:
+            raw = int(raw)
+        except ValueError:
+            raise Problem("invalid_chat_id") from None
+    if type(raw) is not int or raw <= 0:
+        raise Problem("invalid_chat_id")
+    return raw
+
+
+def display_text(value: str) -> str:
+    """Keep names and hints inert in Markdown, including Telegram display names."""
+    return "`" + " ".join(value.replace("`", "’").splitlines()) + "`"
+
+
+def format_telegram_summary(
+    settings: Settings, users: Mapping[str, str], ha_language: str
+) -> str:
+    def label(key):
+        return settings.message(key, ha_language)
+
+    bot = settings.telegram_bot
+    if not bot:
+        return f"**{label('setup_bot')}** — {label('setup_no_bot')}"
+    lines = [f"**{label('setup_bot')}** — @{bot.username}"]
+    channels = settings.telegram_channels
+    if channels:
+        lines.append(f"**{label('setup_owners')}**")
+        for uid, chat in channels.items():
+            recipient = f"{display_text(chat.label)} · " if chat.label else ""
+            lines.append(f"- {display_text(users.get(uid, uid))} — {recipient}{chat.chat_id}")
+    if not channels or any(
+        account.owner_id and account.owner_id not in channels
+        for account in settings.accounts.values()
+    ):
+        lines.append(label("setup_pair"))
+    return "\n\n".join(lines)
+
+
+def format_status_summary(
+    settings: Settings, users: Mapping[str, str], ha_language: str, *,
+    dirty: bool = False, connected: Mapping[str, bool] | None = None,
+) -> str:
+    def label(key):
+        return settings.message(key, ha_language)
+
+    lines = [f"**{label('setup_unsaved')}**"] if dirty else []
+    lines.append(f"**{label('setup_language')}** — {label('setup_' + settings.language)}")
+    if settings.accounts:
+        lines.append(f"**{label('accounts')}**")
+    incomplete = not settings.accounts
+    for name, profile in settings.accounts.items():
+        parts = [display_text(name), profile.provider.capitalize()]
+        active = connected.get(name) if connected is not None else bool(profile.connection)
+        if active is not None:
+            parts.append(label("setup_connected" if active else "setup_disconnected"))
+            incomplete |= not active
+        if owner := profile.owner_id:
+            parts.append(f"{label('setup_owner')} — {display_text(users.get(owner, owner))}")
+        if profile.hint:
+            parts.append(display_text(profile.hint))
+        parts.append(", ".join(label(feature) for feature in profile.features) or "—")
+        lines.append("- " + " · ".join(parts))
+    if incomplete:
+        lines.append(label("setup_connect"))
+    if any(not profile.owner_id for profile in settings.accounts.values()):
+        lines.append(label("setup_assign"))
+    if any(
+        "calendars" in profile.features and not profile.calendars
+        for profile in settings.accounts.values()
+    ):
+        lines.append(label("setup_allow"))
+    lines.append(format_telegram_summary(settings, users, ha_language))
+    return "\n\n".join(lines)

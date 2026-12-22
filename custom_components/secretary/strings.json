@@ -4,37 +4,66 @@
     "step": {
       "user": {
         "title": "Set up Secretary",
-        "description": "Choose the language for Secretary messages, voice responses and menus. Follow Home Assistant uses the system language. This does not change the interface language. After setup, use Configure on the Secretary service to add a profile, then Add entry to sign in. Return to Configure to select calendars, grant access or assign a profile owner.",
+        "description": "Choose the language for Secretary messages, voice responses and menus. Forms use your Home Assistant profile language.\n\nAfter setup, choose **Add entry** to connect an account. Open **Configure** on the Secretary service for the Telegram bot, approval owners, access settings and built-in setup guides.",
         "data": {
           "language": "Secretary language"
+        },
+        "data_description": {
+          "language": "Follow Home Assistant uses the system language."
         }
       },
       "connect": {
         "title": "Connect an account",
-        "description": "Choose a local profile. Signing in clears any access assigned before the first connection. Grant access again in Secretary → Configure after verifying the account.",
+        "description": "Create an account or reconnect a saved profile. After signing in, review its calendars and choose who can use each feature.",
         "data": {
           "account": "Profile"
         }
       },
-      "permissions": {
-        "title": "Choose provider permissions",
-        "description": "Select only what {account} needs. Select read and write separately. Meeting changes, outgoing mail and task changes each need private Telegram approval. Invitations do not require mail permissions. To enable more features use Secretary → Configure. For an enabled HA local list you may leave operations empty to verify identity only.",
+      "profile": {
+        "title": "Account details",
+        "description": "Give this account a name you can use with Assist. You’ll choose operations next and sign in on the provider’s site.",
         "data": {
-          "operations": "Operations"
+          "account": "Account name",
+          "provider": "Provider",
+          "hint": "Profile hint",
+          "owner_id": "Profile owner"
+        },
+        "data_description": {
+          "account": "Use a unique nickname of up to 128 characters, such as Personal.",
+          "hint": "Optional context for Assist, such as Alex — Personal. Use up to 128 printable characters and omit secrets.",
+          "owner_id": "An active Home Assistant user who will approve changes in a private Telegram chat. Leave blank for read-only use."
+        }
+      },
+      "permissions": {
+        "title": "Features and operations",
+        "description": "Choose what {account} needs. For a new account, these operations enable the corresponding features. Select reading and making changes separately. Each change needs private Telegram approval. Meeting invitations need no mail permission.",
+        "data": {
+          "operations": "Operations",
+          "local_tasks": "HA local list without sync"
+        },
+        "data_description": {
+          "operations": "Select List calendars for discovery and Read calendar events for your agenda. With a local task list you can leave operations empty.",
+          "local_tasks": "Keep a task list in Home Assistant. It won’t sync with Google or Yandex."
         }
       },
       "google": {
         "title": "Google web sign-in",
-        "description": "Enable the APIs for the selected operations ({apis}). Configure the [audience](https://console.cloud.google.com/auth/audience) and create or reuse a [Web application](https://console.cloud.google.com/auth/clients). With My Home Assistant register https://my.home-assistant.io/redirect/oauth exactly. Otherwise use the frontend base URL followed by /auth/external/callback.\n\n[Add Application Credentials](/config/application_credentials) for Secretary with a name like google:home. Submit to refresh the list or sign in. Check the selected Google account before consenting.\n\nRequested scopes — {scopes}",
+        "description": "1. In [Google Cloud](https://console.cloud.google.com/), create or select a project. Enable the APIs you need — {apis}. Configure the consent screen and [audience](https://console.cloud.google.com/auth/audience). In Testing, add your account as a test user.\n2. Create a [Web application OAuth client](https://console.cloud.google.com/auth/clients). With My Home Assistant, set the exact redirect URI to `https://my.home-assistant.io/redirect/oauth`. Otherwise append `/auth/external/callback` to the HA frontend URL.\n3. In another tab, [add Application Credentials](/config/application_credentials) for Secretary. Enter the client ID and secret and name the credential `google:home`. Return here and submit to refresh the list or sign in.\n\nRequested scopes — {scopes}",
         "data": {
           "application": "Google application"
+        },
+        "data_description": {
+          "application": "Only credentials with the exact lowercase prefix google: appear here."
         }
       },
       "yandex": {
         "title": "Yandex device sign-in",
-        "description": "Create or reuse a [Yandex ID app](https://oauth.yandex.ru/) supporting [device codes](https://yandex.ru/dev/id/doc/ru/codes/screen-code-oauth). Enable only the scopes below. No callback is used. For Calendar check [access requirements](https://yandex.ru/dev/yandex-360/calendar/ru/access).\n\nChange calendar events requests login:email to verify the organizer’s default address when creating invitations. This scope gives no inbox access. Contacts are optional.\n\n[Add Application Credentials](/config/application_credentials) for Secretary with a name like yandex:home. Submit to refresh the list or request a code.\n\nRequested scopes — {scopes}",
+        "description": "1. Create a [Yandex OAuth app](https://oauth.yandex.ru/) for [device codes](https://yandex.ru/dev/id/doc/ru/codes/screen-code-oauth). No redirect URI is needed. Enable the permissions below. Check [Yandex 360 Calendar eligibility](https://yandex.ru/dev/yandex-360/calendar/ru/access).\n2. Mail, Contacts and event changes request `login:email` for the default address, including the organizer’s address for invitations. It gives no inbox access. Enable [IMAP](https://mail.yandex.ru/#setup/client) for mail reading.\n3. In another tab, [add Application Credentials](/config/application_credentials) for Secretary. Enter the app ID and secret and name the credential `yandex:home`. Return and submit to refresh the list or request a code.\n\nRequested scopes — {scopes}",
         "data": {
           "application": "Yandex application"
+        },
+        "data_description": {
+          "application": "Only credentials with the exact lowercase prefix yandex: appear here."
         }
       },
       "device": {
@@ -47,11 +76,46 @@
         "data": {
           "app_password": "Contacts app password",
           "generated": "I generated a separate app password for Contacts"
+        },
+        "data_description": {
+          "app_password": "Use the 16 lowercase Latin letters generated for Contacts. Spaces are optional."
         }
       },
       "confirm": {
         "title": "Review consent",
-        "description": "Granted — {granted}\n\nMissing — {missing}\n\nSubmit to save these permissions only. Cancel to keep the existing setup. Use Reconfigure to request missing access later."
+        "description": "Granted — {granted}\n\nMissing — {missing}\n\nContinue with the granted permissions. New connections still need an access review. Renewals keep existing access settings. Choose Reconfigure later to request missing permissions."
+      },
+      "wizard_calendars": {
+        "title": "Choose allowed calendars",
+        "description": "Only selected calendars will be available to Secretary users with calendar access. You can change this list later under Configure.",
+        "data": {
+          "calendars": "Allowed calendars"
+        },
+        "data_description": {
+          "calendars": "An empty selection blocks calendar access. Dashboard sharing stays off."
+        }
+      },
+      "wizard_access": {
+        "title": "Access and permissions",
+        "description": "{note}\n\nChoose who can use {account}. The owner is suggested for each enabled feature. Clear any access you don’t want. For a shared device, select its HA user only for the features everyone can see.\n\nSubmit to connect. For changes, pair the owner’s private chat in Secretary → Configure → Telegram.",
+        "data": {
+          "read_calendars": "Read calendars",
+          "propose_calendars": "Propose calendar changes",
+          "read_contacts": "Read contacts",
+          "read_mail": "Read mail",
+          "propose_mail": "Propose sending mail",
+          "read_tasks": "Read tasks",
+          "propose_tasks": "Propose task changes"
+        },
+        "data_description": {
+          "read_calendars": "Only these users can read this feature through Secretary.",
+          "propose_calendars": "Allows requests for owner approval. Reading needs a separate grant.",
+          "read_contacts": "Only these users can read this feature through Secretary.",
+          "read_mail": "Only these users can read this feature through Secretary.",
+          "propose_mail": "Allows requests for owner approval. Reading needs a separate grant.",
+          "read_tasks": "Only these users can read this feature through Secretary.",
+          "propose_tasks": "Allows requests for owner approval. Reading needs a separate grant."
+        }
       }
     },
     "abort": {
@@ -70,139 +134,313 @@
       "pending": "Authorization pending. Wait before checking again.",
       "slow_down": "Authorization pending. Wait before checking again.",
       "options_changed": "Secretary settings changed. Your changes were not saved. Reopen Configure, review the current settings and try again.",
-      "no_profile": "Open Secretary → Configure and add a profile with supported features. For an existing connection use Reconfigure on the account.",
+      "no_profile": "Enable supported features or local tasks for this profile in Secretary → Configure, then try again.",
       "unsupported": "Select supported features for this provider.",
       "mismatch": "Wrong account, provider or callback. Start again with the correct account.",
-      "reauth_successful": "Account reconnected."
+      "reauth_successful": "Account reconnected.",
+      "unknown_user": "The owner is no longer active. Check the profile owner and restart setup."
     },
     "error": {
-      "select_operations": "Select at least one operation.",
+      "select_operations": "Choose at least one operation or enable a local task list.",
       "add_credential": "Add a correctly named credential in another tab, then submit here.",
       "pending": "Authorization pending. Wait before checking again.",
       "temporary": "No refresh token was issued. Reconnect when this session expires.",
       "contact_server": "Could not verify Contacts access. Try again later or leave blank to skip.",
-      "invalid_app_password": "Check the generated Contacts password or leave blank to skip."
+      "invalid_app_password": "Check the generated Contacts password or leave blank to skip.",
+      "missing_prefix_google": "Secretary found credentials without a valid provider prefix. Register the matching app with a name starting with google: (for example google:home), then submit again. Never relabel another provider’s app.",
+      "missing_prefix_yandex": "Secretary found credentials without a valid provider prefix. Register the matching app with a name starting with yandex: (for example yandex:home), then submit again. Never relabel another provider’s app.",
+      "invalid_name": "Enter an account nickname with 1–128 printable characters.",
+      "duplicate_account": "This name is in use. Choose another name or edit the existing profile.",
+      "invalid_hint": "Use up to 128 printable characters for the profile hint.",
+      "unknown_user": "A selected user is no longer available. Clear that selection or reopen Configure.",
+      "invalid_calendar": "Choose calendars from the discovered list."
     }
   },
   "options": {
     "step": {
       "init": {
         "title": "Secretary settings",
+        "description": "{summary}",
         "menu_options": {
+          "manage_account": "Manage accounts",
+          "telegram_menu": "Telegram bot and approval owners",
           "language": "Secretary language",
-          "add_account": "Add account profile",
-          "edit_account": "Edit features and access",
-          "remove_account": "Remove account profile",
-          "clear_telegram": "Disconnect approval chat",
-          "discover": "Discover and select calendars",
-          "publish": "Publish calendars to Home Assistant"
+          "guides_menu": "Setup guides",
+          "save_and_close": "Save & close",
+          "close": "Done"
         }
       },
       "language": {
         "title": "Secretary language",
-        "description": "With the saved language, Secretary says “{preview}”\n\nChoose a language for messages, voice responses and menus. Follow Home Assistant uses the system language. The interface keeps your profile language.",
+        "description": "Secretary currently says “{preview}”. Choose a language for messages, voice responses and menus. Forms keep your Home Assistant profile language.",
         "data": {
           "language": "Secretary language"
+        },
+        "data_description": {
+          "language": "Follow Home Assistant uses the system language."
         }
       },
-      "add_account": {
-        "title": "Add account profile",
-        "description": "Choose a unique nickname and provider. Never enter a password here. Enable features, then use Add entry to sign in.",
-        "data": {
-          "account": "Account name",
-          "provider": "Provider"
-        }
-      },
-      "edit_account": {
-        "title": "Edit features and access",
+      "manage_account": {
+        "title": "Manage accounts",
         "description": "Select the account to change. Other accounts keep their settings.",
         "data": {
           "account": "Account"
         }
       },
+      "account_menu": {
+        "title": "Account settings",
+        "description": "Managing {account}. Return to the main menu to save your changes.",
+        "menu_options": {
+          "account": "Features and access",
+          "discover": "Discover and select calendars",
+          "publish": "Optional dashboard sharing (advanced)",
+          "remove_account": "Remove account profile",
+          "back": "← Back"
+        }
+      },
       "account": {
         "title": "Features and access",
-        "description": "Choose features and access for {account}. All features and access start disabled. Clear a selection to revoke it. Requests to make changes still require separate approval. Proposal access alone grants no read or execution rights.",
+        "description": "Set access for {account} by feature. Clear a selection to revoke it. For a new provider operation, save here first and then choose Reconfigure on the account. Requests always need owner approval.",
         "data": {
-          "features": "Enabled features",
-          "calendars": "Allowed calendar IDs",
-          "default_calendar": "Default calendar ID",
-          "default_task_list": "Default task list ID",
-          "local_tasks": "HA local list without sync",
-          "task_reader": "Share lists in HA using this reader",
           "owner_id": "Profile owner",
           "hint": "Profile hint",
-          "read_calendars": "Read calendars",
-          "propose_calendars": "Propose calendar changes",
-          "read_contacts": "Read contacts",
-          "read_mail": "Read mail",
-          "propose_mail": "Propose sending mail",
-          "read_tasks": "Read tasks",
-          "propose_tasks": "Propose task changes"
+          "features": "Enabled features"
         },
         "data_description": {
-          "calendars": "Enter one provider calendar ID per line or use Discover and select calendars after sign-in. An empty list blocks user reads. Publishing calendars to Home Assistant is a separate choice.",
-          "default_calendar": "Use an ID from the allowed list or leave blank to choose later.",
-          "default_task_list": "A hint only. Choose the source and list ID explicitly for every operation.",
-          "local_tasks": "Enable Tasks. Yandex personal tasks are unavailable. This list stays in HA and never syncs with Yandex or Google.",
-          "task_reader": "Optional. Choose a user with task read access to share all task lists and notes for this profile through HA entities. Viewers need no Secretary grant. Leave blank to keep sharing off.",
           "owner_id": "To review changes, the owner needs read access to the relevant feature and a paired private Telegram chat. Changing the owner clears this profile’s visible requests and decision history.",
-          "hint": "Up to 128 printable characters. Leave out secrets."
+          "hint": "Up to 128 printable characters. Leave out secrets.",
+          "features": "Disabling a feature removes its grants. Select users below for enabled features only."
+        },
+        "sections": {
+          "access_calendars": {
+            "name": "Calendars",
+            "data": {
+              "read_calendars": "Read calendars",
+              "propose_calendars": "Propose calendar changes"
+            },
+            "data_description": {
+              "read_calendars": "Only these users can read this feature through Secretary.",
+              "propose_calendars": "Allows requests for owner approval. Reading needs a separate grant."
+            }
+          },
+          "access_contacts": {
+            "name": "Contacts",
+            "data": {
+              "read_contacts": "Read contacts"
+            },
+            "data_description": {
+              "read_contacts": "Only these users can read this feature through Secretary."
+            }
+          },
+          "access_mail": {
+            "name": "Mail",
+            "data": {
+              "read_mail": "Read mail",
+              "propose_mail": "Propose sending mail"
+            },
+            "data_description": {
+              "read_mail": "Only these users can read this feature through Secretary.",
+              "propose_mail": "Allows requests for owner approval. Reading needs a separate grant."
+            }
+          },
+          "access_tasks": {
+            "name": "Tasks",
+            "data": {
+              "read_tasks": "Read tasks",
+              "propose_tasks": "Propose task changes"
+            },
+            "data_description": {
+              "read_tasks": "Only these users can read this feature through Secretary.",
+              "propose_tasks": "Allows requests for owner approval. Reading needs a separate grant."
+            }
+          },
+          "advanced": {
+            "name": "Advanced settings",
+            "description": "Calendar IDs, task storage and optional task publication",
+            "data": {
+              "calendars": "Allowed calendar IDs",
+              "default_calendar": "Default calendar ID",
+              "default_task_list": "Default task list ID",
+              "local_tasks": "HA local list without sync",
+              "task_reader": "Share lists in HA using this reader"
+            },
+            "data_description": {
+              "calendars": "Enter one provider calendar ID per line or use Discover and select calendars after sign-in. An empty list blocks user reads. Publishing calendars to Home Assistant is a separate choice.",
+              "default_calendar": "Use an ID from the allowed list or leave blank to choose later.",
+              "default_task_list": "A hint only. Choose the source and list ID explicitly for every operation.",
+              "local_tasks": "Enable Tasks. Yandex personal tasks are unavailable. This list stays in HA and never syncs with Yandex or Google.",
+              "task_reader": "Optional. Choose a user with task read access to share all task lists and notes for this profile through HA entities. Viewers need no Secretary grant. Leave blank to keep sharing off."
+            }
+          }
         }
-      },
-      "remove_account": {
-        "title": "Remove account profile",
-        "description": "Submitting deletes the selected profile, its targets and all its grants from Secretary. The provider account is unaffected.",
-        "data": {
-          "account": "Account to remove"
-        }
-      },
-      "clear_telegram": {
-        "title": "Disconnect approval chat",
-        "description": "Select the owner whose private Telegram chat you want to disconnect. This clears that owner’s visible queue and recent decisions. Other owners keep their chats.\n\nSecretary privately keeps full details of unresolved attempts to check results and prevent duplicates. Deleting the Secretary service also erases those records. [Recovery and retention](https://github.com/rus364/ha-secretary/blob/main/docs/telegram-approvals.md#recovery-and-retention)",
-        "data": {
-          "owner_id": "Profile owner"
-        }
-      },
-      "status": {
-        "title": "Account permissions",
-        "description": "Granted — {granted}\n\nMissing — {missing}\n\nYandex needs a verified default address to create invitations. If an older connection lacks login:email, use Reconfigure and select Change calendar events. Reads, changes to existing events and result checks remain available without this email permission.\n\nUse Reconfigure to renew consent or change permissions. Deleting this account entry clears user grants and stops sharing calendars and task lists. It permanently deletes local tasks, write receipts, visible reviews and decision history for this account.\n\nSecretary privately keeps full details of unresolved attempts to check results and prevent duplicates. Deleting the Secretary service also erases those records. [Recovery and retention](https://github.com/rus364/ha-secretary/blob/main/docs/telegram-approvals.md#recovery-and-retention)"
       },
       "discover": {
         "title": "Discover and select calendars",
-        "description": "Choose a connected account with List calendars permission. Only this administrator dialog shows the full list.",
-        "data": {
-          "account": "Account"
-        }
+        "description": "Submit to return to this account. Your draft is safe. Try again later or enter allowed IDs in Advanced settings."
       },
       "select_calendars": {
         "title": "Discover and select calendars",
         "description": "Choose calendars for Secretary readers of {account}. Deselecting a calendar also removes its publication and clears it as a default.",
         "data": {
           "calendars": "Allowed calendars"
+        },
+        "data_description": {
+          "calendars": "Leave empty to block all calendar access."
         }
       },
       "publish": {
-        "title": "Publish calendars to Home Assistant",
-        "description": "Choose a connected account with Read events permission. Publication starts disabled.",
-        "data": {
-          "account": "Account"
-        }
+        "title": "Optional dashboard sharing (advanced)"
       },
       "publish_calendars": {
-        "title": "Publish calendars to Home Assistant",
+        "title": "Optional dashboard sharing (advanced)",
         "description": "Selected calendars from {account} expose events, including private titles, through Home Assistant entities independently of Secretary user grants. Other users, automations and history may see them. Clear all selections to stop publishing. Previous history may remain.",
         "data": {
           "published": "Publish these calendars"
+        },
+        "data_description": {
+          "published": "Optional. Requires Read calendar events. Leave blank for Assist and Telegram only."
         }
+      },
+      "remove_account": {
+        "title": "Remove account profile",
+        "description": "Submit to remove the local profile {account}, its settings and grants. This leaves the provider account intact. If still connected, select Back and delete the connected entry first.",
+        "data": {
+          "back": "← Back without applying"
+        }
+      },
+      "telegram_menu": {
+        "title": "Telegram bot and approval owners",
+        "description": "{summary}\n\nReturn to the main menu to save. Reads work without Telegram.",
+        "menu_options": {
+          "telegram_bot": "Configure Telegram bot",
+          "telegram_add_owner": "Add or update an approval owner",
+          "telegram_remove_owner": "Disconnect one owner’s chat",
+          "telegram_remove_bot": "Disconnect bot and all chats",
+          "back": "← Back"
+        }
+      },
+      "telegram_bot": {
+        "title": "Configure Telegram bot",
+        "description": "1. Open [@BotFather](https://t.me/BotFather), send `/newbot` and follow the prompts for a name and a username ending in `bot`.\n2. Dedicate this bot to Secretary. Other polling clients and webhooks can block approvals.\n3. Paste the token below. Submit to verify the bot and check its @username in the menu.\n\nChanging bots clears all chat bindings and their visible reviews when you save. Replacing the token for the same bot keeps them.",
+        "data": {
+          "token": "Bot token",
+          "back": "← Back without applying"
+        },
+        "data_description": {
+          "token": "Keep this token private. Secretary never displays the saved token."
+        }
+      },
+      "telegram_add_owner": {
+        "title": "Add or update an approval owner",
+        "description": "Choose the Home Assistant user who owns the account. Each owner needs a separate private chat. Pairing a chat doesn’t grant account access.",
+        "data": {
+          "owner_id": "Profile owner",
+          "method": "Connection method"
+        },
+        "data_description": {
+          "method": "Use a one-time code to verify the recipient or enter a known private chat ID.",
+          "owner_id": "Leave blank to return to the Telegram menu."
+        }
+      },
+      "telegram_pair": {
+        "title": "Pair a private chat",
+        "description": "Have the owner [open this link]({link}) and tap **Start**, or send `/start {code}` in the bot’s private chat. Share the link only with this owner. It expires in 10 minutes.\n\nSubmit to check the reply. If the code expires, go back and start again.",
+        "data": {
+          "back": "← Back without applying"
+        }
+      },
+      "telegram_manual": {
+        "title": "Enter a private chat ID",
+        "description": "The owner must first start the bot in a private chat. Verify the numeric ID with the owner before binding. A manual ID cannot verify the recipient automatically.",
+        "data": {
+          "chat_id": "Private chat ID",
+          "label": "Display name",
+          "back": "← Back without applying"
+        },
+        "data_description": {
+          "chat_id": "Use the positive Telegram user ID. Group chats are unsupported.",
+          "label": "Optional. Up to 128 printable characters."
+        }
+      },
+      "telegram_confirm_owner": {
+        "title": "Confirm the recipient",
+        "description": "Home Assistant owner — {owner}\n\nTelegram — {label}\n\nPrivate chat ID — **{chat_id}**\n\nVerify both identities before submitting. Replacing a chat clears this owner’s visible requests and recent decisions. Saving the same chat keeps them.",
+        "data": {
+          "back": "← Back without applying"
+        }
+      },
+      "telegram_remove_owner": {
+        "title": "Disconnect one owner’s chat",
+        "description": "Select the owner whose private Telegram chat you want to disconnect. This clears that owner’s visible queue and recent decisions. Other owners keep their chats.\n\nSecretary privately keeps full details of unresolved attempts to check results and prevent duplicates. Deleting the Secretary service also erases those records. [Recovery and retention](https://github.com/rus364/ha-secretary/blob/main/docs/telegram-approvals.md#recovery-and-retention)",
+        "data": {
+          "owner_id": "Profile owner"
+        },
+        "data_description": {
+          "owner_id": "Leave blank to return to the Telegram menu."
+        }
+      },
+      "telegram_remove_bot": {
+        "title": "Disconnect bot and all chats",
+        "description": "Submit to disconnect the bot and every owner’s chat. This clears visible requests and recent decisions for all owners.\n\nSecretary privately keeps full details of unresolved attempts to check results and prevent duplicates. Deleting the Secretary service also erases those records. [Recovery and retention](https://github.com/rus364/ha-secretary/blob/main/docs/telegram-approvals.md#recovery-and-retention)",
+        "data": {
+          "back": "← Back without applying"
+        }
+      },
+      "status": {
+        "title": "Account permissions",
+        "description": "Granted — {granted}\n\nMissing — {missing}\n\nYandex needs a verified default address to create invitations. If an older connection lacks login:email, use Reconfigure and select Change calendar events. Reads, changes to existing events and result checks remain available without this email permission.\n\nUse Reconfigure to renew consent or change permissions. Deleting this account entry clears user grants and stops sharing calendars and task lists. It permanently deletes local tasks, write receipts, visible reviews and decision history for this account.\n\nSecretary privately keeps full details of unresolved attempts to check results and prevent duplicates. Deleting the Secretary service also erases those records. [Recovery and retention](https://github.com/rus364/ha-secretary/blob/main/docs/telegram-approvals.md#recovery-and-retention)"
+      },
+      "guides_menu": {
+        "title": "Setup guides",
+        "menu_options": {
+          "guide_google": "Google setup",
+          "guide_yandex": "Yandex setup",
+          "guide_telegram": "Telegram and household approvals",
+          "guide_assist": "Assist and shared devices",
+          "back": "← Back"
+        }
+      },
+      "back": {
+        "title": "← Back"
+      },
+      "save_and_close": {
+        "title": "Save & close"
+      },
+      "close": {
+        "title": "Done"
+      },
+      "guide_google": {
+        "title": "Google setup",
+        "description": "1. Create a project in [Google Cloud Console](https://console.cloud.google.com/). In **APIs & Services → Library**, enable Calendar API for events, People API for contacts, Gmail API for mail and Tasks API for Google Tasks. Enable only what you need.\n2. Set up the OAuth consent screen under [Google Auth Platform](https://console.cloud.google.com/auth/branding). Choose an audience and add the requested scopes under Data Access. For personal Gmail choose External. Add your account as a test user. In Testing, access can expire after 7 days.\n3. Create a [Web application OAuth client](https://console.cloud.google.com/auth/clients). With My Home Assistant, register exactly `https://my.home-assistant.io/redirect/oauth` as the redirect URI. Otherwise append `/auth/external/callback` to your HA frontend URL, including its port. Use HTTPS except on localhost.\n4. In HA, open Settings → Devices & services → ⋮ → [Application credentials](/config/application_credentials). Add Secretary, name the credential `google:home` with the lowercase `google:` prefix and enter the client ID and secret.\n5. In Secretary, choose **Add entry**. Select Google and your operations, choose the credential, allow the sign-in popup and verify the Google account. Review consent, choose allowed calendars and assign user access.\n\nSubmit to return to Setup guides."
+      },
+      "guide_yandex": {
+        "title": "Yandex setup",
+        "description": "1. Register a [Yandex OAuth app](https://oauth.yandex.ru/) for [device-code authorization](https://yandex.ru/dev/id/doc/ru/codes/screen-code-oauth). No HA callback is needed. Enable `login:info`. Add `login:email` for Mail, Contacts or event changes. It reads the default address only.\n2. For calendars, ask your Yandex 360 administrator to check [eligibility](https://yandex.ru/dev/yandex-360/calendar/ru/access). Select the required scopes from `calendar:calendars.read`, `calendar:events.read`, `calendar:free_busy.read` and `calendar:events.write`. Skip unavailable operations.\n3. For mail reading, enable [IMAP in Mail settings](https://mail.yandex.ru/#setup/client) and request `mail:imap_ro`. For sending, request `mail:smtp`. For Contacts, generate a separate [Contacts app password](https://id.yandex.ru/security/app-passwords) of 16 lowercase Latin letters. Never enter your account password.\n4. In HA, add [Application Credentials](/config/application_credentials) for Secretary with the name `yandex:home` and the app ID and secret. Keep the lowercase `yandex:` prefix.\n5. Choose **Add entry** in Secretary, select Yandex, operations and the credential. Tasks can use a local HA list. Scan the QR or [open Yandex](https://oauth.yandex.ru/device), enter the code and confirm the account. Return to HA, submit, enter the optional Contacts password and review access.\n\nSubmit to return to Setup guides."
+      },
+      "guide_telegram": {
+        "title": "Telegram and household approvals",
+        "description": "1. Open [@BotFather](https://t.me/BotFather) in Telegram. Send `/newbot`, choose a name and a username ending in `bot`. Keep the token private. Use a dedicated bot without other polling clients or webhooks.\n2. In Secretary → Configure → Telegram, choose **Configure Telegram bot**, paste the token and verify the returned @username.\n3. Choose **Add or update an approval owner** and the owner’s HA user. Share the one-time link privately. Have that person tap Start or send `/start <code>` in the private bot chat. Submit in HA, check the name and numeric chat ID, then confirm. Repeat with a different chat for each family member who owns an account.\n4. Under Manage accounts, select the owner for each account. Grant the owner read access and the requester read and proposal access for the relevant feature. Choose **Save & close**.\n5. Send `/secretary` to the bot. Open Pending requests to review the account, recipients and contents before approving, rejecting or deferring. Use Recent decisions to check outcomes.\n\nSubmit to return to Setup guides."
+      },
+      "guide_assist": {
+        "title": "Assist and shared devices",
+        "description": "1. In Home Assistant, choose a conversation agent that supports tools, enable its built-in Assist API and select the agent in your voice assistant.\n2. Give a shared terminal its own non-admin HA user, such as Kiosk. Sign in on the device as that user. Secretary checks the authenticated HA user. Saying someone else’s name cannot change access.\n3. In Secretary → Configure → Manage accounts, choose a profile. Add a short hint such as Alex — Personal to distinguish similar accounts. Keep secrets out of hints.\n4. Give Kiosk read access to Calendars and Tasks only, choose allowed calendars and leave Mail and Contacts private. Keep dashboard publication off for private data. HA entities can reach viewers outside Secretary grants.\n5. Add proposal access only where needed. Changes require private Telegram approval by the owner. Save and close, then ask Assist “Which Secretary profiles can I read?” on the shared device.\n\nSubmit to return to Setup guides."
       }
     },
     "error": {
-      "invalid_name": "Enter an account nickname with 1–128 printable characters.",
-      "duplicate_account": "This name is in use. Choose another name or edit the existing profile.",
       "invalid_calendar": "Add the default calendar ID to the allowed list or clear the default.",
       "unknown_user": "A selected user is no longer available. Clear that selection or reopen Configure.",
-      "invalid_hint": "Use up to 128 printable characters for the profile hint."
+      "invalid_hint": "Use up to 128 printable characters for the profile hint.",
+      "cannot_discover": "Could not list calendars. Check the connection, the Calendars feature and List calendars permission.",
+      "rate_limited": "Too many calendar requests. Try again later.",
+      "still_connected": "Delete the connected account entry first to clear its credentials and grants.",
+      "invalid_token": "Telegram rejected this token. Copy the full token from @BotFather and try again.",
+      "conflict": "Another client or webhook is using this bot. Stop it or create a dedicated bot for Secretary.",
+      "bot_conflict": "Another client or webhook is using this bot. Stop it or create a dedicated bot for Secretary.",
+      "unavailable": "Could not reach Telegram. Check connectivity and try again.",
+      "pairing_pending": "No matching private message yet. Check the code, tap Start in Telegram and submit again.",
+      "invalid_chat_id": "Enter a positive chat ID using digits 0–9 only, without spaces or signs.",
+      "duplicate_chat": "This chat belongs to another owner. Use a different private chat or disconnect that owner first.",
+      "invalid_label": "Use up to 128 printable characters for the display name."
     },
     "abort": {
       "options_changed": "Secretary settings changed. Your changes were not saved. Reopen Configure, review the current settings and try again.",
@@ -218,10 +456,7 @@
       "pending": "Authorization pending. Wait before checking again.",
       "slow_down": "Authorization pending. Wait before checking again.",
       "checked": "Account checked.",
-      "still_connected": "Delete the connected account entry first to clear its credentials and grants.",
-      "cannot_discover": "Could not list calendars. Check the connection, the Calendars feature and List calendars permission.",
-      "no_selection": "Connect the account, enable Calendars and select allowed calendars first.",
-      "rate_limited": "Too many calendar requests. Try again later."
+      "closed": "Settings closed."
     }
   },
   "selector": {
@@ -258,6 +493,12 @@
         "mail_send": "Send mail",
         "tasks_read": "Read tasks",
         "tasks_write": "Change tasks"
+      }
+    },
+    "pairing_method": {
+      "options": {
+        "pair": "One-time code (recommended)",
+        "manual": "Enter chat ID manually"
       }
     }
   }

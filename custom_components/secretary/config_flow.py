@@ -1,6 +1,8 @@
 """Set up and configure the Secretary service through Home Assistant."""
 
 from collections.abc import Mapping
+from copy import deepcopy
+from time import monotonic
 from typing import Any
 
 import voluptuous as vol
@@ -12,24 +14,38 @@ from homeassistant.config_entries import (
     OptionsFlow,
 )
 from homeassistant.core import callback
+from homeassistant.data_entry_flow import section
 from homeassistant.helpers import selector
 
+from . import telegram_bot_api
 from .accounts import bound, service_entry
-from .approvals import BUILTIN_ACTIONS
-from .assist_args import account_alias, valid_account
 from .calendars import _discover
-from .forms import choices, translated
+from .flow_helpers import (
+    apply_telegram_bot,
+    apply_telegram_owner,
+    display_text,
+    format_status_summary,
+    format_telegram_summary,
+    parse_chat_id,
+    remove_telegram_owner,
+)
+from .forms import (
+    active_users,
+    calendar_labels,
+    choices,
+    grant_fields,
+    grant_values,
+    selected_grants,
+    translated,
+)
 from .messages import LANGUAGES
 from .planner import DOMAIN, Problem
-from .settings import FEATURES, PROVIDERS, Settings, account_options
+from .settings import FEATURES, Settings, TelegramBotConfig, _short_text, account_options
 from .sign_in import AccountStatusFlow, SignIn
 
-_GRANT_FIELDS = {
-    f"{action}_{feature}": (action, feature)
-    for feature in FEATURES
-    for action in ("read", "propose")
-    if action == "read" or feature in BUILTIN_ACTIONS
-}
+
+def _back_field():
+    return {vol.Optional("back"): selector.BooleanSelector()}
 
 
 def _language_schema(current: str) -> vol.Schema:
@@ -69,50 +85,76 @@ class SecretaryConfigFlow(SignIn, ConfigFlow, domain=DOMAIN):
 
 
 class SecretaryOptionsFlow(OptionsFlow):
-    """Save one section at a time. The service listens for options changes."""
+    """Edit a private draft until the user explicitly saves it."""
 
-    _initial_options: Mapping[str, Any]
+    _initial_options: Mapping[str, Any] | None = None
     _account: str
-    _provider: str
 
     def _abort_if_changed(self) -> ConfigFlowResult | None:
-        """Check after any user lookup and before using the dialog's selections."""
+        # Core replaces the options mapping on change, including grant revocation.
         if self.config_entry.options is not self._initial_options:
             return self.async_abort(reason="options_changed")
         return None
 
     @property
-    def _settings(self) -> Settings:
-        return Settings.from_options(self.config_entry.options)
+    def _draft_settings(self) -> Settings:
+        return Settings.from_options(self._draft)
 
-    def _save(self, **changes: Any) -> ConfigFlowResult:
-        return self.async_create_entry(
-            title="", data={**self.config_entry.options, **changes}
-        )
+    @property
+    def _dirty(self) -> bool:
+        return self._draft != self._initial_options
 
-    async def _users(self) -> dict[str, str]:
+    def _connected(self) -> set[str]:
         return {
-            user.id: user.name or user.id
-            for user in await self.hass.auth.async_get_users()
-            if user.is_active and not user.system_generated
+            entry.data["profile"]
+            for entry in self.hass.config_entries.async_entries(DOMAIN)
+            if bound(self.config_entry, entry)
         }
 
     async def async_step_init(self, user_input=None) -> ConfigFlowResult:
-        # Core replaces the options mapping on change, including grant revocation.
-        self._initial_options = self.config_entry.options
-        items = ["language", "add_account"]
-        if self._settings.accounts:
-            items.extend(["edit_account", "discover", "publish", "remove_account"])
-        if self._settings.telegram_channels:
-            items.append("clear_telegram")
-        return self.async_show_menu(step_id="init", menu_options=items)
+        if self._initial_options is None:
+            self._initial_options = self.config_entry.options
+            self._draft = deepcopy(dict(self._initial_options))
+        users = await active_users(self.hass)
+        if abort := self._abort_if_changed():
+            return abort
+        settings = self._draft_settings
+        connected = self._connected()
+        summary = format_status_summary(
+            settings, users, self.hass.config.language, dirty=self._dirty,
+            connected={name: name in connected for name in settings.accounts},
+        )
+        items = ["manage_account"] if settings.accounts else []
+        items.extend(["telegram_menu", "language", "guides_menu"])
+        items.append("save_and_close" if self._dirty else "close")
+        return self.async_show_menu(
+            step_id="init", menu_options=items, description_placeholders={"summary": summary}
+        )
 
-    async def async_step_language(self, user_input=None) -> ConfigFlowResult:
+    async def async_step_back(self, user_input=None):
+        return await self.async_step_init()
+
+    async def async_step_save_and_close(self, user_input=None):
+        if abort := self._abort_if_changed():
+            return abort
+        if not self._dirty:
+            return self.async_abort(reason="closed")
+        return self.async_create_entry(title="", data=self._draft)
+
+    async def async_step_close(self, user_input=None):
+        if abort := self._abort_if_changed():
+            return abort
+        if self._dirty:
+            return await self.async_step_init()
+        return self.async_abort(reason="closed")
+
+    async def async_step_language(self, user_input=None):
         if abort := self._abort_if_changed():
             return abort
         if user_input is not None:
-            return self._save(language=user_input["language"])
-        settings = self._settings
+            self._draft["language"] = user_input["language"]
+            return await self.async_step_init()
+        settings = self._draft_settings
         return self.async_show_form(
             step_id="language",
             data_schema=_language_schema(settings.language),
@@ -121,213 +163,433 @@ class SecretaryOptionsFlow(OptionsFlow):
             },
         )
 
-    async def async_step_add_account(self, user_input=None) -> ConfigFlowResult:
+    async def async_step_manage_account(self, user_input=None):
         if abort := self._abort_if_changed():
             return abort
+        accounts = self._draft_settings.accounts
+        if len(accounts) == 1:
+            self._account = next(iter(accounts))
+        elif user_input is not None:
+            self._account = user_input["account"]
+        else:
+            labels = {name: name for name in accounts}
+            return self.async_show_form(
+                step_id="manage_account",
+                data_schema=vol.Schema({vol.Required("account"): choices(labels)}),
+            )
+        return await self.async_step_account_menu()
+
+    async def async_step_account_menu(self, user_input=None):
+        if abort := self._abort_if_changed():
+            return abort
+        account = self._draft_settings.accounts[self._account]
+        items = ["account"]
+        if "calendars" in account.features and self._account in self._connected():
+            items.append("discover")
+            if account.calendars:
+                items.append("publish")
+        items.extend(["remove_account", "back"])
+        return self.async_show_menu(
+            step_id="account_menu", menu_options=items,
+            description_placeholders={"account": display_text(self._account)},
+        )
+
+    async def async_step_account(self, user_input=None):
+        users = await active_users(self.hass)
+        if abort := self._abort_if_changed():
+            return abort
+        account = self._draft_settings.accounts[self._account]
+        advanced = {
+            "calendars": "\n".join(account.calendars),
+            "default_calendar": account.default_calendar or "",
+            "default_task_list": account.default_task_list or "",
+            "local_tasks": account.local_tasks,
+            "task_reader": account.task_reader if account.task_reader in users else None,
+        }
         errors = {}
         if user_input is not None:
-            name = user_input["account"].strip(" ")
-            if not valid_account(name):
-                errors["account"] = "invalid_name"
-            elif any(
-                account_alias(existing) == name
-                for existing in self.config_entry.options.get("accounts", {})
-                if isinstance(existing, str)
-            ):
-                errors["account"] = "duplicate_account"
+            # A collapsed, omitted section must not reset targets or dashboard sharing.
+            advanced = user_input.get("advanced", advanced)
+            form = {**user_input, **advanced, **selected_grants(user_input, FEATURES)}
+            accounts = self._draft["accounts"]
+            try:
+                updated = account_options(accounts[self._account], form, users)
+            except Problem as err:
+                errors["base"] = str(err)
             else:
-                self._account = name
-                self._provider = user_input["provider"]
-                return await self.async_step_account()
-        return self.async_show_form(
-            step_id="add_account",
-            data_schema=vol.Schema(
-                {
-                    vol.Required("account"): selector.TextSelector(),
-                    vol.Required("provider"): translated("provider", PROVIDERS),
-                }
+                accounts[self._account] = updated
+                return await self.async_step_account_menu()
+
+        extras = vol.Schema({
+            vol.Optional("calendars"): selector.TextSelector(
+                selector.TextSelectorConfig(multiline=True)
             ),
+            vol.Optional("default_calendar"): selector.TextSelector(),
+            vol.Optional("default_task_list"): selector.TextSelector(),
+            vol.Optional("local_tasks"): selector.BooleanSelector(),
+            vol.Optional("task_reader"): choices(users),
+        })
+        grants = grant_values(users, account.feature_read, account.feature_propose)
+        groups = {}
+        for feature in FEATURES:
+            key = f"access_{feature}"
+            suggested = grants if user_input is None else user_input.get(key, {})
+            fields = vol.Schema(grant_fields(users, (feature,)))
+            groups[vol.Optional(key)] = section(
+                self.add_suggested_values_to_schema(fields, suggested), {"collapsed": False}
+            )
+        schema = vol.Schema({
+            vol.Optional("owner_id"): choices(users),
+            vol.Optional("hint"): selector.TextSelector(),
+            vol.Optional("features"): translated("feature", FEATURES, multiple=True),
+            **groups,
+            vol.Optional("advanced"): section(
+                self.add_suggested_values_to_schema(extras, advanced), {"collapsed": True}
+            ),
+        })
+        values = {
+            "owner_id": account.owner_id if account.owner_id in users else None,
+            "hint": account.hint,
+            "features": list(account.features),
+        }
+        return self.async_show_form(
+            step_id="account",
+            data_schema=self.add_suggested_values_to_schema(
+                schema, values if user_input is None else user_input
+            ),
+            description_placeholders={"account": display_text(self._account)},
             errors=errors,
         )
 
-    def _pick_account(self, step_id: str) -> ConfigFlowResult:
-        labels = {name: name for name in self._settings.accounts}
-        return self.async_show_form(
-            step_id=step_id,
-            data_schema=vol.Schema({vol.Required("account"): choices(labels)}),
-        )
-
-    async def async_step_edit_account(self, user_input=None) -> ConfigFlowResult:
+    async def async_step_discover(self, user_input=None):
         if abort := self._abort_if_changed():
             return abort
-        if user_input is None:
-            return self._pick_account("edit_account")
-        self._account = user_input["account"]
-        self._provider = self._settings.accounts[self._account].provider
-        return await self.async_step_account()
-
-    async def async_step_discover(self, user_input=None) -> ConfigFlowResult:
-        if abort := self._abort_if_changed():
-            return abort
-        if user_input is None:
-            return self._pick_account("discover")
-        self._account = user_input["account"]
+        if user_input is not None:
+            return await self.async_step_account_menu()
+        reason = "cannot_discover"
         try:
             found = await _discover(self.hass, self._account)
-        except Problem as err:
-            reason = "rate_limited" if str(err) == "rate_limited" else "cannot_discover"
-            return self.async_abort(reason=reason)
+        except Exception as err:
+            if isinstance(err, Problem) and str(err) == "rate_limited":
+                reason = "rate_limited"
+            found = []
         if abort := self._abort_if_changed():
             return abort
-        self._labels = {
-            info.id: f"{info.name} ({info.relation}, {info.id})" for info in found
-        }
-        # Retain manual IDs and missing subscriptions unless explicitly cleared.
-        for cid in self._settings.accounts[self._account].calendars:
-            self._labels.setdefault(cid, cid)
+        self._labels = calendar_labels(found)
         if not self._labels:
-            return self.async_abort(reason="cannot_discover")
+            return self.async_show_form(
+                step_id="discover", data_schema=vol.Schema({}), errors={"base": reason}
+            )
+        # Keep manual IDs and missing subscriptions unless explicitly cleared.
+        for cid in self._draft_settings.accounts[self._account].calendars:
+            self._labels.setdefault(cid, cid)
         return await self.async_step_select_calendars()
 
-    async def async_step_publish(self, user_input=None) -> ConfigFlowResult:
+    async def async_step_publish(self, user_input=None):
         if abort := self._abort_if_changed():
             return abort
-        if user_input is None:
-            return self._pick_account("publish")
-        self._account = user_input["account"]
-        profile = self._settings.accounts[self._account]
+        profile = self._draft_settings.accounts[self._account]
         if (
-            profile.connection is None
+            self._account not in self._connected()
             or "calendars" not in profile.features
             or not profile.calendars
         ):
-            return self.async_abort(reason="no_selection")
+            return await self.async_step_account_menu()
         self._labels = {cid: cid for cid in profile.calendars}
         return await self.async_step_publish_calendars()
 
-    async def async_step_publish_calendars(self, user_input=None) -> ConfigFlowResult:
-        return self._calendar_choices("publish_calendars", "published", user_input)
+    async def async_step_publish_calendars(self, user_input=None):
+        return await self._calendar_choices("publish_calendars", "published", user_input)
 
-    async def async_step_select_calendars(self, user_input=None) -> ConfigFlowResult:
-        return self._calendar_choices("select_calendars", "calendars", user_input)
+    async def async_step_select_calendars(self, user_input=None):
+        return await self._calendar_choices("select_calendars", "calendars", user_input)
 
-    def _calendar_choices(self, step, field, user_input):
+    async def _calendar_choices(self, step, field, user_input):
         if abort := self._abort_if_changed():
             return abort
-        profile = self._settings.accounts[self._account]
+        profile = self._draft_settings.accounts[self._account]
         if user_input is not None:
             ids = list(dict.fromkeys(user_input.get(field, [])))
             if any(cid not in self._labels for cid in ids):
                 return self.async_abort(reason="options_changed")
-            accounts = dict(self.config_entry.options["accounts"])
-            updated = {**accounts[self._account], field: ids}
+            updated = self._draft["accounts"][self._account]
+            updated[field] = ids
             if field == "calendars":
                 updated["published"] = [cid for cid in profile.published if cid in ids]
                 if profile.default_calendar not in ids:
                     updated["default_calendar"] = None
-            accounts[self._account] = updated
-            return self._save(accounts=accounts)
+            return await self.async_step_account_menu()
         schema = vol.Schema({vol.Optional(field): choices(self._labels, multiple=True)})
         return self.async_show_form(
             step_id=step,
             data_schema=self.add_suggested_values_to_schema(
                 schema, {field: list(getattr(profile, field))}
             ),
-            description_placeholders={"account": self._account},
+            description_placeholders={"account": display_text(self._account)},
         )
 
-    async def async_step_remove_account(self, user_input=None) -> ConfigFlowResult:
+    async def async_step_remove_account(self, user_input=None):
         if abort := self._abort_if_changed():
             return abort
-        if user_input is None:
-            return self._pick_account("remove_account")
-        accounts = dict(self.config_entry.options["accounts"])
-        name = user_input["account"]
-        if accounts[name].get("binding") and any(
-            entry.data.get("profile") == name and bound(self.config_entry, entry)
-            for entry in self.hass.config_entries.async_entries(DOMAIN)
-        ):
-            return self.async_abort(reason="still_connected")
-        del accounts[name]
-        return self._save(accounts=accounts)
+        connected = self._account in self._connected()
+        if user_input and user_input.get("back"):
+            return await self.async_step_account_menu()
+        if user_input is not None and not connected:
+            del self._draft["accounts"][self._account]
+            return await self.async_step_init()
+        return self.async_show_form(
+            step_id="remove_account",
+            data_schema=vol.Schema(_back_field()),
+            description_placeholders={"account": display_text(self._account)},
+            errors={"base": "still_connected"} if connected else {},
+        )
 
-    async def async_step_account(self, user_input=None) -> ConfigFlowResult:
-        users = await self._users()
+    async def async_step_telegram_menu(self, user_input=None):
+        users = await active_users(self.hass)
         if abort := self._abort_if_changed():
             return abort
-        accounts = dict(self.config_entry.options.get("accounts", {}))
-        previous = accounts.get(self._account, {"provider": self._provider})
+        settings = self._draft_settings
+        items = ["telegram_bot"]
+        if settings.telegram_bot:
+            items.append("telegram_add_owner")
+            if settings.telegram_channels:
+                items.append("telegram_remove_owner")
+            items.append("telegram_remove_bot")
+        items.append("back")
+        return self.async_show_menu(
+            step_id="telegram_menu", menu_options=items,
+            description_placeholders={
+                "summary": format_telegram_summary(settings, users, self.hass.config.language)
+            },
+        )
+
+    async def async_step_telegram_bot(self, user_input=None):
+        if abort := self._abort_if_changed():
+            return abort
         errors = {}
         if user_input is not None:
-            form = {**user_input, "feature_read": {}, "feature_propose": {}}
-            for field, (action, feature) in _GRANT_FIELDS.items():
-                if field in user_input:
-                    form[f"feature_{action}"][feature] = user_input[field]
+            if user_input.get("back"):
+                return await self.async_step_telegram_menu()
+            token = user_input.get("token", "").strip()
             try:
-                accounts[self._account] = account_options(previous, form, users)
+                bot_id, username = await telegram_bot_api.async_get_me(self.hass, token)
             except Problem as err:
-                errors["base"] = str(err)
-            else:
-                return self._save(accounts=accounts)
-
-        account = self._settings.accounts.get(self._account)
-        schema = vol.Schema(
-            {
-                vol.Optional("features"): translated("feature", FEATURES, multiple=True),
-                vol.Optional("calendars"): selector.TextSelector(
-                    selector.TextSelectorConfig(multiline=True)
-                ),
-                vol.Optional("default_calendar"): selector.TextSelector(),
-                vol.Optional("default_task_list"): selector.TextSelector(),
-                vol.Optional("local_tasks"): selector.BooleanSelector(),
-                vol.Optional("task_reader"): choices(users),
-                vol.Optional("owner_id"): choices(users),
-                vol.Optional("hint"): selector.TextSelector(),
-                **{vol.Optional(field): choices(users, multiple=True) for field in _GRANT_FIELDS},
-            }
-        )
-        values = {}
-        if account:
-            values = {
-                "features": list(account.features),
-                "local_tasks": account.local_tasks,
-                "task_reader": account.task_reader if account.task_reader in users else None,
-                "calendars": "\n".join(account.calendars),
-                "default_calendar": account.default_calendar or "",
-                "default_task_list": account.default_task_list or "",
-                "owner_id": account.owner_id if account.owner_id in users else None,
-                "hint": account.hint,
-            }
-            for field, (action, feature) in _GRANT_FIELDS.items():
-                group = account.readers if action == "read" else account.proposers
-                values[field] = [uid for uid in group(feature) if uid in users]
-        # Suggested values let the user clear a field without restoring a default.
+                errors["base"] = (
+                    str(err) if str(err) in ("invalid_token", "conflict") else "unavailable"
+                )
+            if abort := self._abort_if_changed():
+                return abort
+            if not errors:
+                bot = TelegramBotConfig(token, bot_id, username)
+                self._draft = apply_telegram_bot(self._draft, bot)
+                return await self.async_step_telegram_menu()
         return self.async_show_form(
-            step_id="account",
-            data_schema=self.add_suggested_values_to_schema(
-                schema, values if user_input is None else user_input
-            ),
-            description_placeholders={"account": self._account},
+            step_id="telegram_bot",
+            data_schema=vol.Schema({
+                vol.Optional("token"): selector.TextSelector(
+                    selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
+                ),
+                **_back_field(),
+            }),
             errors=errors,
         )
 
-    async def async_step_clear_telegram(self, user_input=None) -> ConfigFlowResult:
-        users = await self._users()
+    async def async_step_telegram_add_owner(self, user_input=None):
+        users = await active_users(self.hass)
         if abort := self._abort_if_changed():
             return abort
-        channels = self._settings.telegram_channels
+        errors = {}
         if user_input is not None:
-            owner = user_input["owner_id"]
-            if owner not in channels:
-                return self.async_abort(reason="options_changed")
-            remaining = dict(self.config_entry.options["telegram_channels"])
-            del remaining[owner]
-            return self._save(telegram_channels=remaining)
+            if not user_input.get("owner_id"):
+                return await self.async_step_telegram_menu()
+            if user_input["owner_id"] not in users:
+                errors["owner_id"] = "unknown_user"
+            else:
+                self._owner_id = user_input["owner_id"]
+                self._pair_code = None
+                if user_input["method"] == "pair":
+                    return await self.async_step_telegram_pair()
+                return await self.async_step_telegram_manual()
+        return self._owner_picker(users, errors)
+
+    def _owner_picker(self, users, errors):
+        return self.async_show_form(
+            step_id="telegram_add_owner",
+            data_schema=vol.Schema({
+                vol.Optional("owner_id"): choices(users),
+                vol.Required("method", default="pair"): translated(
+                    "pairing_method", ("pair", "manual")
+                ),
+            }),
+            errors=errors,
+        )
+
+    def _duplicate_chat(self):
+        return any(
+            owner != self._owner_id and chat.chat_id == self._chat_id
+            for owner, chat in self._draft_settings.telegram_channels.items()
+        )
+
+    def _clear_pairing(self):
+        if self._pair_code is not None:
+            telegram_bot_api.clear_pairing(self.hass, self._owner_id)
+            self._pair_code = None
+
+    async def async_step_telegram_pair(self, user_input=None):
+        if abort := self._abort_if_changed():
+            return abort
+        bot = self._draft_settings.telegram_bot
+        errors = {}
+        if user_input is not None:
+            if user_input.get("back"):
+                self._clear_pairing()
+                return await self.async_step_telegram_menu()
+            try:
+                matched = await telegram_bot_api.poll_pairing(
+                    self.hass, bot.token, bot.bot_id, self._owner_id
+                )
+            except Problem as err:
+                errors["base"] = "bot_conflict" if str(err) == "conflict" else "unavailable"
+            else:
+                if not matched:
+                    if monotonic() >= getattr(self, "_pair_deadline", 0.0):
+                        self._pair_code = None
+                    errors["base"] = "pairing_pending"
+            if abort := self._abort_if_changed():
+                return abort
+            if not errors:
+                self._chat_id, self._label = matched
+                if self._duplicate_chat():
+                    self._clear_pairing()
+                    users = await active_users(self.hass)
+                    if abort := self._abort_if_changed():
+                        return abort
+                    return self._owner_picker(users, {"base": "duplicate_chat"})
+                return await self.async_step_telegram_confirm_owner()
+        if self._pair_code is None:
+            self._pair_code = telegram_bot_api.start_pairing(
+                self.hass, self._owner_id, bot.bot_id
+            )
+            self._pair_deadline = monotonic() + 600
+        return self.async_show_form(
+            step_id="telegram_pair", data_schema=vol.Schema(_back_field()),
+            description_placeholders={
+                "link": f"https://t.me/{bot.username}?start={self._pair_code}",
+                "code": self._pair_code,
+            },
+            errors=errors,
+        )
+
+    async def async_step_telegram_manual(self, user_input=None):
+        if abort := self._abort_if_changed():
+            return abort
+        errors = {}
+        if user_input is not None:
+            if user_input.get("back"):
+                return await self.async_step_telegram_menu()
+            try:
+                self._chat_id = parse_chat_id(user_input.get("chat_id"))
+            except Problem as err:
+                errors["chat_id"] = str(err)
+            else:
+                self._label = user_input.get("label", "").strip()
+                if not _short_text(self._label):
+                    errors["label"] = "invalid_label"
+                elif self._duplicate_chat():
+                    errors["base"] = "duplicate_chat"
+                else:
+                    return await self.async_step_telegram_confirm_owner()
+        return self.async_show_form(
+            step_id="telegram_manual",
+            data_schema=vol.Schema({
+                vol.Optional("chat_id"): selector.TextSelector(),
+                vol.Optional("label"): selector.TextSelector(),
+                **_back_field(),
+            }),
+            errors=errors,
+        )
+
+    async def async_step_telegram_confirm_owner(self, user_input=None):
+        users = await active_users(self.hass)
+        if abort := self._abort_if_changed():
+            return abort
+        if self._owner_id not in users:
+            self._clear_pairing()
+            return self._owner_picker(users, {"owner_id": "unknown_user"})
+        if user_input is not None:
+            if not user_input.get("back"):
+                self._draft = apply_telegram_owner(
+                    self._draft, self._owner_id, self._chat_id, self._label
+                )
+            self._clear_pairing()
+            return await self.async_step_telegram_menu()
+        return self.async_show_form(
+            step_id="telegram_confirm_owner", data_schema=vol.Schema(_back_field()),
+            description_placeholders={
+                "owner": display_text(users[self._owner_id]),
+                "label": display_text(self._label) if self._label else "—",
+                "chat_id": str(self._chat_id),
+            },
+        )
+
+    async def async_step_telegram_remove_owner(self, user_input=None):
+        users = await active_users(self.hass)
+        if abort := self._abort_if_changed():
+            return abort
+        if user_input is not None:
+            if not user_input.get("owner_id"):
+                return await self.async_step_telegram_menu()
+            try:
+                self._draft = remove_telegram_owner(self._draft, user_input["owner_id"])
+            except Problem as err:
+                return self.async_abort(reason=str(err))
+            return await self.async_step_telegram_menu()
         labels = {
-            owner: users.get(owner, binding.label or owner)
-            for owner, binding in channels.items()
+            uid: (
+                f"{users.get(uid, uid)} — {chat.label} ({chat.chat_id})"
+                if chat.label else f"{users.get(uid, uid)} ({chat.chat_id})"
+            )
+            for uid, chat in self._draft_settings.telegram_channels.items()
         }
         return self.async_show_form(
-            step_id="clear_telegram",
-            data_schema=vol.Schema({vol.Required("owner_id"): choices(labels)}),
+            step_id="telegram_remove_owner",
+            data_schema=vol.Schema({vol.Optional("owner_id"): choices(labels)}),
         )
+
+    async def async_step_telegram_remove_bot(self, user_input=None):
+        if abort := self._abort_if_changed():
+            return abort
+        if user_input is not None:
+            if not user_input.get("back"):
+                self._draft = apply_telegram_bot(self._draft, None)
+            return await self.async_step_telegram_menu()
+        return self.async_show_form(
+            step_id="telegram_remove_bot", data_schema=vol.Schema(_back_field())
+        )
+
+    async def async_step_guides_menu(self, user_input=None):
+        if abort := self._abort_if_changed():
+            return abort
+        return self.async_show_menu(
+            step_id="guides_menu",
+            menu_options=["guide_google", "guide_yandex", "guide_telegram", "guide_assist", "back"],
+        )
+
+    async def _guide(self, step, user_input):
+        if abort := self._abort_if_changed():
+            return abort
+        if user_input is not None:
+            return await self.async_step_guides_menu()
+        return self.async_show_form(step_id=step, data_schema=vol.Schema({}))
+
+    async def async_step_guide_google(self, user_input=None):
+        return await self._guide("guide_google", user_input)
+
+    async def async_step_guide_yandex(self, user_input=None):
+        return await self._guide("guide_yandex", user_input)
+
+    async def async_step_guide_telegram(self, user_input=None):
+        return await self._guide("guide_telegram", user_input)
+
+    async def async_step_guide_assist(self, user_input=None):
+        return await self._guide("guide_assist", user_input)

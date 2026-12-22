@@ -192,16 +192,26 @@ async def async_get_auth_implementation(hass, auth_domain, credential):
     return Application(hass, auth_domain, credential)
 
 
-async def applications(hass, provider: str) -> dict[str, Application]:
+async def application_inventory(hass, provider: str) -> tuple[dict[str, Application], bool]:
+    """Identify unlabelled credentials without ever offering them for sign-in."""
     try:
         implementations = await async_get_implementations(hass, DOMAIN)
     except Exception:
         raise Problem("app_missing") from None
-    return {
+    matching = {
         key: app
         for key, app in implementations.items()
         if isinstance(app, Application) and app.provider == provider
     }
+    return matching, any(
+        isinstance(app, Application) and app.provider is None
+        for app in implementations.values()
+    )
+
+
+async def applications(hass, provider: str) -> dict[str, Application]:
+    matching, _ = await application_inventory(hass, provider)
+    return matching
 
 
 async def resolve(hass, data) -> Application:

@@ -2,7 +2,11 @@
 
 from collections import Counter
 
+import voluptuous as vol
 from homeassistant.helpers import selector
+
+from .approvals import BUILTIN_ACTIONS
+from .settings import FEATURES
 
 
 def choices(
@@ -35,3 +39,52 @@ def translated(
             mode=selector.SelectSelectorMode.DROPDOWN,
         )
     )
+
+
+async def active_users(hass) -> dict[str, str]:
+    return {
+        user.id: user.name or user.id
+        for user in await hass.auth.async_get_users()
+        if user.is_active and not user.system_generated
+    }
+
+
+def calendar_labels(found) -> dict[str, str]:
+    # The editor stores one ID per line. A single selection must never grant two IDs.
+    return {
+        info.id: f"{info.name} ({info.relation}, {info.id})"
+        for info in found or () if info.id.splitlines() == [info.id]
+    }
+
+
+def _grant_keys(features):
+    for feature in features:
+        yield "read", feature
+        if feature in BUILTIN_ACTIONS:
+            yield "propose", feature
+
+
+def grant_fields(users, features):
+    return {
+        vol.Optional(f"{action}_{feature}"): choices(users, multiple=True)
+        for action, feature in _grant_keys(features)
+    }
+
+
+def grant_values(users, read, propose):
+    return {
+        f"{action}_{feature}": [uid for uid in group if uid in users]
+        for action, mapping in (("read", read), ("propose", propose))
+        for feature, group in mapping.items()
+    }
+
+
+def selected_grants(form, features):
+    """Read flat wizard fields or the editor's per-feature sections."""
+    result = {"feature_read": {}, "feature_propose": {}}
+    for action, feature in _grant_keys(features):
+        group = form.get(f"access_{feature}", form)
+        key = f"{action}_{feature}"
+        if key in group:
+            result[f"feature_{action}"][feature] = group[key]
+    return result

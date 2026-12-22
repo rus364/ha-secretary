@@ -29,14 +29,37 @@ class TranslationTest(unittest.TestCase):
         en = json.loads((translations / "en.json").read_text(encoding="utf-8"))
         ru = json.loads((translations / "ru.json").read_text(encoding="utf-8"))
         self.assertEqual(source, en)
+        self.assertEqual(
+            (COMPONENT / "strings.json").read_bytes(), (translations / "en.json").read_bytes()
+        )
         self.assertEqual(placeholders(en), placeholders(ru))
         for forms in (en, ru):
-            self.assertIn("login:email", forms["config"]["step"]["yandex"]["description"])
-            self.assertIn("login:email", forms["options"]["step"]["status"]["description"])
-            for step in ("status", "clear_telegram"):
-                notice = forms["options"]["step"][step]["description"]
+            config = forms["config"]
+            steps = forms["options"]["step"]
+            self.assertIn("login:email", config["step"]["yandex"]["description"])
+            self.assertIn("login:email", steps["status"]["description"])
+            for provider in PROVIDERS:
+                self.assertIn(provider + ":", config["error"]["missing_prefix_" + provider])
+                self.assertIn("{scopes}", config["step"][provider]["description"])
+            for step in ("status", "telegram_remove_owner", "telegram_remove_bot"):
+                notice = steps[step]["description"]
                 self.assertIn("telegram-approvals.md#recovery-and-retention", notice)
                 self.assertIn("unresolved attempts" if forms is en else "неизвестным результатом", notice)
+            for step, page in steps.items():
+                if "menu_options" in page:
+                    self.assertTrue(set(page["menu_options"]).issubset(steps), step)
+                    if step != "init":
+                        self.assertIn("←", page["menu_options"]["back"])
+            for key in ("init", "telegram_menu"):
+                self.assertEqual(placeholders(steps[key]["description"]), ["summary"])
+            for key, terms in (
+                ("google", ("google:", "redirect/oauth", "7", "Testing", "Gmail")),
+                ("yandex", ("yandex:", "IMAP", "16", "360", "login:email")),
+                ("telegram", ("@BotFather", "/start", "/secretary")),
+                ("assist", ("Assist", "HA")),
+            ):
+                for term in terms:
+                    self.assertIn(term, steps["guide_" + key]["description"])
         self.assertIn("Configure", en["options"]["abort"]["options_changed"])
         self.assertIn("Настроить", ru["options"]["abort"]["options_changed"])
         for name, values in (
@@ -44,24 +67,25 @@ class TranslationTest(unittest.TestCase):
             ("language", LANGUAGES),
             ("feature", FEATURES),
             ("provider", PROVIDERS),
+            ("pairing_method", ("pair", "manual")),
         ):
             self.assertCountEqual(en["selector"][name]["options"], values)
-        steps = en["options"]["step"]
-        self.assertTrue(set(steps["init"]["menu_options"]).issubset(steps))
+        account = en["options"]["step"]["account"]
+        grants = {
+            *(f"read_{feature}" for feature in FEATURES),
+            *(f"propose_{op.feature}" for op in OPERATIONS.values() if op.write),
+        }
+        self.assertEqual(set(en["config"]["step"]["wizard_access"]["data"]), grants)
+        self.assertEqual(set(account["data"]), {"features", "owner_id", "hint"})
+        for feature in FEATURES:
+            section = account["sections"][f"access_{feature}"]
+            self.assertEqual(
+                set(section["data"]), {key for key in grants if key.endswith("_" + feature)}
+            )
+            self.assertEqual(section["data"].keys(), section["data_description"].keys())
         self.assertEqual(
-            set(steps["account"]["data"]),
-            {
-                "features",
-                "calendars",
-                "default_calendar",
-                "default_task_list",
-                "local_tasks",
-                "task_reader",
-                "owner_id",
-                "hint",
-                *(f"read_{feature}" for feature in FEATURES),
-                *(f"propose_{op.feature}" for op in OPERATIONS.values() if op.write),
-            },
+            set(account["sections"]["advanced"]["data"]),
+            {"calendars", "default_calendar", "default_task_list", "local_tasks", "task_reader"},
         )
 
     def test_qr_and_clickable_fallback_are_public_and_constant(self):

@@ -1,5 +1,6 @@
 """Synthetic HA flow and OAuth2Session checks. Never contact a provider."""
 
+from copy import deepcopy
 import time
 import unittest
 from importlib.util import find_spec
@@ -12,6 +13,7 @@ from custom_components.secretary.accounts import (
     async_check_proposal,
     async_read_access,
 )
+from custom_components.secretary.calendars import _discover_token
 from custom_components.secretary.planner import DOMAIN, Problem
 from custom_components.secretary.providers import GOOGLE, VERIFY, digest, token_data
 from custom_components.secretary.settings import Settings
@@ -29,7 +31,7 @@ if HAS_HA:
 class SignInTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.user = SimpleNamespace(
-            id=uuid4().hex, is_active=True, system_generated=False
+            id=uuid4().hex, name="Owner", is_active=True, system_generated=False
         )
         self.service = SimpleNamespace(
             unique_id=DOMAIN, entry_id=uuid4().hex,
@@ -42,13 +44,21 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         self.service.runtime_data = Settings.from_options(self.service.options)
         self.entries = {self.service.entry_id: self.service}
         self.hass = SimpleNamespace(
-            auth=SimpleNamespace(async_get_user=AsyncMock(return_value=self.user)),
+            config=SimpleNamespace(language="en"),
+            auth=SimpleNamespace(
+                async_get_user=AsyncMock(return_value=self.user),
+                async_get_users=AsyncMock(return_value=[self.user]),
+            ),
             config_entries=SimpleNamespace(
                 async_entries=lambda *args, **kwargs: list(self.entries.values()),
                 async_get_entry=self.entries.get,
                 async_update_entry=lambda entry, **kwargs: vars(entry).update(kwargs),
             ),
         )
+        self.discover = self.enterContext(patch(
+            "custom_components.secretary.sign_in._discover_token",
+            AsyncMock(return_value=[]),
+        ))
         self.credential = SimpleNamespace(
             name="google:example", client_id=uuid4().hex, client_secret=uuid4().hex
         )
@@ -93,6 +103,11 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         self.entries[entry.entry_id] = entry
         return entry
 
+    async def finish(self, flow):
+        form = await flow.async_step_confirm({})
+        self.assertEqual(form["step_id"], "wizard_access")
+        return await flow.async_step_wizard_access({})
+
     async def browser(self):
         flow = self.flow()
         start = await flow.async_step_user()
@@ -110,6 +125,200 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         self.app._request = AsyncMock(side_effect=[self.token, {"sub": self.subject}])
         return flow
 
+    def suggested(self, result, key):
+        field = next(k for k in result["data_schema"].schema if k == key)
+        return field.description["suggested_value"]
+
+    async def test_profile_validation_and_active_owner_suggestion(self):
+        flow = self.flow()
+        self.service.options["accounts"]["Home\u00a0Office"] = {"provider": "yandex"}
+        picker = await flow.async_step_user()
+        self.assertEqual(picker["step_id"], "connect")
+        profile = await flow.async_step_connect({"account": "__new__"})
+        self.assertEqual(self.suggested(profile, "owner_id"), self.user.id)
+        valid = {"account": "Work", "provider": "google"}
+        for name in ("   ", "a\nb", "home\u00a0office", "\u00a0home", "x" * 129):
+            form = await flow.async_step_profile({**valid, "account": name})
+            self.assertEqual(form["errors"]["account"], "invalid_name")
+        invalid = await flow.async_step_profile({
+            **valid, "account": "Home Office", "hint": "a\nb", "owner_id": uuid4().hex,
+        })
+        self.assertEqual(invalid["errors"], {
+            "account": "duplicate_account", "hint": "invalid_hint", "owner_id": "unknown_user",
+        })
+        result = await flow.async_step_profile({**valid, "account": "я" * 128})
+        self.assertEqual(result["step_id"], "permissions")
+        empty = await flow.async_step_permissions({})
+        self.assertEqual(empty["errors"]["base"], "select_operations")
+        self.assertNotIn("Work", self.service.options["accounts"])
+
+    async def test_provider_prefix_warning_and_generic_missing_app(self):
+        self.service.options = {}
+        self.credential.name = "unlabelled"
+        app = credentials.Application(self.hass, "unknown", self.credential)
+        for provider in ("google", "yandex"):
+            self.apps.clear()
+            flow = self.flow()
+            self.assertEqual((await flow.async_step_user())["step_id"], "profile")
+            await flow.async_step_profile({"account": "Work", "provider": provider})
+            form = await flow.async_step_permissions({"local_tasks": True})
+            self.assertEqual(form["errors"]["base"], "add_credential")
+            self.apps["unknown"] = app
+            form = await flow._application({})
+            self.assertEqual(form["errors"]["base"], "missing_prefix_" + provider)
+            self.assertNotIn("application", form["data_schema"].schema)
+            self.credential.name = provider + ":home"
+            matching = credentials.Application(self.hass, "valid", self.credential)
+            self.apps["valid"] = matching
+            self.assertEqual(
+                await credentials.application_inventory(self.hass, provider),
+                ({"valid": matching}, True),
+            )
+            form = await flow._application({})
+            self.assertFalse(form["errors"])
+            self.assertNotIn(self.credential.client_secret, str(form))
+
+    async def new_google(self):
+        self.service.options = {"language": "en"}
+        self.kiosk = SimpleNamespace(
+            id=uuid4().hex, name="Kiosk", is_active=True, system_generated=False
+        )
+        self.hass.auth.async_get_users.return_value = [self.user, self.kiosk]
+        flow = self.flow()
+        flow.context["user_id"] = self.user.id
+        profile = await flow.async_step_user()
+        self.assertEqual(profile["step_id"], "profile")
+        self.assertEqual(self.suggested(profile, "owner_id"), self.user.id)
+        form = await flow.async_step_profile({
+            "account": "Work", "provider": "google",
+            "hint": "Personal", "owner_id": self.user.id,
+        })
+        self.assertEqual(form["step_id"], "permissions")
+        self.assertIn("local_tasks", form["data_schema"].schema)
+        consent = await flow.async_step_permissions({
+            "operations": ["mail_read", "calendar_list", "contacts_read"],
+            "local_tasks": True,
+        })
+        self.assertEqual(consent["step_id"], "google")
+        self.assertIn("calendar-json.googleapis.com", consent["description_placeholders"]["apis"])
+        redirect = "https://my.home-assistant.io/redirect/oauth"
+        self.app.google_url = AsyncMock(return_value=("https://example.invalid", redirect))
+        await flow.async_step_google({"application": "test"})
+        await flow.async_step_auth({
+            "state": {"flow_id": flow.flow_id, "redirect_uri": redirect}, "code": uuid4().hex,
+        })
+        flow.async_set_unique_id = AsyncMock()
+        flow._abort_if_unique_id_configured = Mock()
+        token = {**self.token, "scope": " ".join(flow._scopes)}
+        self.app._request = AsyncMock(side_effect=[token, {"sub": self.subject}])
+        review = await flow.async_step_exchange()
+        self.assertEqual(review["step_id"], "confirm")
+        self.assertEqual(review["description_placeholders"]["missing"], "—")
+        return flow
+
+    async def test_single_wizard_saves_binding_features_calendars_and_grants(self):
+        flow = await self.new_google()
+        self.discover.return_value = [
+            SimpleNamespace(id="team", name="Team", relation="reader"),
+            SimpleNamespace(id="team\nother", name="Invalid", relation="reader"),
+        ]
+        calendars = await flow.async_step_confirm({})
+        self.discover.assert_awaited_once_with(self.hass, "google", self.token["access_token"])
+        self.assertEqual(calendars["step_id"], "wizard_calendars")
+        self.assertEqual(set(flow._calendar_labels), {"team"})
+        bad = await flow.async_step_wizard_calendars({"calendars": ["other"]})
+        self.assertEqual(bad["errors"]["calendars"], "invalid_calendar")
+        access = await flow.async_step_wizard_calendars({"calendars": ["team"]})
+        self.assertEqual(access["step_id"], "wizard_access")
+        fields = access["data_schema"].schema
+        self.assertNotIn("propose_contacts", fields)
+        self.assertEqual(len(fields), 7)
+        for key in fields:
+            self.assertEqual(self.suggested(access, key), [self.user.id])
+        self.assertNotIn("accounts", self.service.options)
+        flow._abort_if_unique_id_configured.reset_mock()
+        saved = await flow.async_step_wizard_access({
+            "read_calendars": [self.user.id, self.kiosk.id], "read_mail": [self.user.id],
+            "read_tasks": [self.kiosk.id], "propose_tasks": [self.user.id],
+        })
+        flow._abort_if_unique_id_configured.assert_called_once()
+        self.assertEqual(saved["type"], FlowResultType.CREATE_ENTRY)
+        self.assertEqual(saved["title"], "Work (google)")
+        self.assertNotIn(self.token["access_token"], str(self.service.options))
+        account = self.service.runtime_data.accounts["Work"]
+        self.assertEqual(account.features, ("calendars", "contacts", "mail", "tasks"))
+        self.assertTrue(account.local_tasks)
+        self.assertEqual(account.binding, saved["data"]["binding"])
+        self.assertEqual(account.identity, self.uid)
+        self.assertEqual(account.owner_id, self.user.id)
+        self.assertEqual(account.hint, "Personal")
+        self.assertEqual(account.calendars, ("team",))
+        self.assertIn(self.kiosk.id, account.readers("tasks"))
+        self.assertNotIn(self.kiosk.id, account.readers("mail"))
+        self.assertEqual(account.proposers("tasks"), (self.user.id,))
+
+    async def test_calendar_failures_are_nonblocking_and_stale_drafts_abort(self):
+        for failure in (None, Problem("rate_limited"), RuntimeError(self.token["access_token"])):
+            flow = await self.new_google()
+            self.discover.side_effect = failure
+            form = await flow.async_step_confirm({})
+            self.assertEqual(form["step_id"], "wizard_access")
+            self.assertTrue(form["description_placeholders"]["note"])
+            self.assertNotIn(self.token["access_token"], str(form))
+            saved = await flow.async_step_wizard_access({})
+            self.assertEqual(saved["type"], FlowResultType.CREATE_ENTRY)
+
+        flow = await self.new_google()
+
+        def change(*args):
+            self.service.options = {"language": "ru"}
+            return []
+
+        self.discover.side_effect = change
+        self.assertEqual((await flow.async_step_confirm({}))["reason"], "options_changed")
+        self.assertEqual(self.service.options, {"language": "ru"})
+
+    async def test_final_access_rechecks_users_credentials_and_service_snapshot(self):
+        flow = await self.new_google()
+        await flow.async_step_confirm({})
+        self.apps.clear()
+        self.assertEqual((await flow.async_step_wizard_access({}))["reason"], "app_missing")
+        self.assertNotIn("accounts", self.service.options)
+        self.apps["test"] = self.app
+
+        flow = await self.new_google()
+        await flow.async_step_confirm({})
+        self.hass.auth.async_get_users.return_value = [self.user]
+        form = await flow.async_step_wizard_access({"read_tasks": [self.kiosk.id]})
+        self.assertEqual(form["errors"]["base"], "unknown_user")
+        self.assertNotIn("accounts", self.service.options)
+
+        def replace_options():
+            self.service.options = {"language": "ru"}
+            return [self.user]
+
+        self.hass.auth.async_get_users.side_effect = replace_options
+        result = await flow.async_step_wizard_access({"read_tasks": [self.user.id]})
+        self.assertEqual(result["reason"], "options_changed")
+        self.assertEqual(self.service.options, {"language": "ru"})
+
+    async def test_racing_wizards_cannot_overwrite_new_account(self):
+        first = await self.new_google()
+        second = self.flow()
+        await second.async_step_user()
+        await first.async_step_confirm({})
+        await first.async_step_wizard_access({})
+        other = await second.async_step_profile({"account": "Work", "provider": "yandex"})
+        self.assertEqual(other["reason"], "options_changed")
+        self.assertEqual(self.service.options["accounts"]["Work"]["provider"], "google")
+
+    async def test_wizard_discovery_uses_existing_transport(self):
+        with patch("custom_components.secretary.calendars._transport", new_callable=AsyncMock) as send:
+            send.return_value = {"items": [{"id": "team", "summary": "Team", "accessRole": "reader"}]}
+            found = await _discover_token(self.hass, "google", self.token["access_token"])
+        self.assertEqual([row.id for row in found], ["team"])
+        self.assertEqual(send.await_args.args[:3], (self.hass, "google", self.token["access_token"]))
+
     async def test_browser_to_entry_and_grant_reset(self):
         flow = await self.browser()
         flow.async_set_unique_id = AsyncMock()
@@ -121,7 +330,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
             self.app._request.await_args_list[0].args,
             ("POST", "https://oauth2.googleapis.com/token"),
         )
-        saved = await flow.async_step_confirm({})
+        saved = await self.finish(flow)
         self.assertEqual(saved["type"], FlowResultType.CREATE_ENTRY)
         self.assertIn("token", saved["data"])
         self.assertNotIn("token", self.service.data)
@@ -140,7 +349,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
             review["description_placeholders"],
             {"granted": "—", "missing": "gmail.readonly"},
         )
-        saved = await flow.async_step_confirm({})
+        saved = await self.finish(flow)
         self.assertEqual(saved["data"]["token"]["scope"], "")
 
     async def test_duplicate_and_stale_connection(self):
@@ -154,6 +363,35 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         self.service.options = {"accounts": {}}
         self.assertEqual((await flow.async_step_exchange())["reason"], "options_changed")
         self.app._request.assert_not_awaited()
+
+    async def test_reauth_and_reconfigure_keep_same_identity_grants_and_binding(self):
+        entry = self.account()
+        self.service.options["accounts"]["blue"].update(
+            owner_id=self.user.id, owner_nonce=uuid4().hex, hint="Work",
+            feature_propose={"mail": [self.user.id]}, features=["mail", "calendars"],
+            calendars=["team"], published=["team"],
+        )
+        previous = deepcopy(self.service.options)
+        for action in ("reauth", "reconfigure"):
+            flow = self.flow()
+            with patch.object(flow, f"_get_{action}_entry", return_value=entry):
+                form = await getattr(flow, f"async_step_{action}")(entry.data)
+            self.assertEqual(self.suggested(form, "operations"), ["mail_read"])
+            await flow.async_step_permissions({"operations": ["mail_read"]})
+            self.app.google_url = AsyncMock(return_value=("https://example.invalid", "callback"))
+            await flow.async_step_google({"application": "test"})
+            await flow.async_step_auth({
+                "state": {"flow_id": flow.flow_id, "redirect_uri": "callback"},
+                "code": uuid4().hex,
+            })
+            self.app._request = AsyncMock(side_effect=[self.token, {"sub": self.subject}])
+            self.assertEqual((await flow.async_step_exchange())["step_id"], "confirm")
+            flow.async_update_reload_and_abort = Mock()
+            await flow.async_step_confirm({})
+            updated = flow.async_update_reload_and_abort.call_args.kwargs["data"]
+            self.assertEqual(updated["binding"], entry.data["binding"])
+            self.assertEqual(self.service.options, previous)
+            self.discover.assert_not_awaited()
 
     async def test_renewal_cannot_replace_identity(self):
         entry = self.account()
@@ -237,6 +475,43 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         }
         return app, device, info
 
+    async def test_new_yandex_device_and_optional_contacts_password(self):
+        app, device, info = self.yandex()
+        self.service.options = {}
+        token = {**self.token, "scope": "login:info login:email"}
+        app._request = AsyncMock(side_effect=[device, token, info])
+        flow = self.flow()
+        flow.async_set_unique_id = AsyncMock()
+        flow._abort_if_unique_id_configured = Mock()
+        await flow.async_step_user()
+        await flow.async_step_profile({
+            "account": "Family", "provider": "yandex", "owner_id": self.user.id,
+        })
+        form = await flow.async_step_permissions({"operations": ["contacts_read"]})
+        self.assertEqual(form["step_id"], "yandex")
+        self.assertEqual(form["description_placeholders"]["scopes"], "login:email login:info")
+        await flow.async_step_yandex({"application": "test"})
+        flow._challenge.next_poll = 0
+        self.assertEqual((await flow.async_step_device({}))["step_id"], "contacts")
+        for invalid in ({"app_password": "a" * 16}, {"app_password": "a" * 15, "generated": True}):
+            form = await flow.async_step_contacts(invalid)
+            self.assertEqual(form["errors"]["base"], "invalid_app_password")
+        with (
+            patch("custom_components.secretary.sign_in.async_get_clientsession"),
+            patch("custom_components.secretary.sign_in.verify_contacts") as verify,
+        ):
+            review = await flow.async_step_contacts({"app_password": "a" * 16, "generated": True})
+            verify.assert_awaited_once()
+        self.assertEqual(review["description_placeholders"]["granted"], "CardDAV")
+        access = await flow.async_step_confirm({})
+        self.assertEqual(set(access["data_schema"].schema), {"read_contacts"})
+        self.assertEqual(self.suggested(access, "read_contacts"), [self.user.id])
+        saved = await flow.async_step_wizard_access({"read_contacts": [self.user.id]})
+        self.assertIn("contacts_password", saved["data"])
+        self.assertNotIn("contacts_password", str(self.service.options))
+        self.assertEqual(self.service.runtime_data.accounts["Family"].features, ("contacts",))
+        self.discover.assert_not_awaited()
+
     async def test_local_tasks_only_require_yandex_identity(self):
         app, device, info = self.yandex()
         self.service.options["accounts"]["blue"].update(
@@ -256,7 +531,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         flow.async_set_unique_id = AsyncMock()
         flow._abort_if_unique_id_configured = Mock()
         self.assertEqual((await flow.async_step_device({}))["step_id"], "confirm")
-        saved = await flow.async_step_confirm({})
+        saved = await self.finish(flow)
         self.assertEqual(saved["data"]["operations"], [])
         self.assertEqual(saved["data"]["token"]["scope"], "login:info")
 
@@ -279,7 +554,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         review = await flow.async_step_device({})
         self.assertEqual(review["step_id"], "confirm")
         self.assertEqual(review["description_placeholders"]["missing"], "login:email")
-        saved = await flow.async_step_confirm({})
+        saved = await self.finish(flow)
         self.assertNotIn(info["default_email"], str(saved))
         entry = SimpleNamespace(
             entry_id=uuid4().hex, unique_id="yandex:" + digest(info["id"]),
@@ -350,7 +625,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
             review["description_placeholders"],
             {"granted": "mail:imap_ro", "missing": "CardDAV"},
         )
-        saved = await flow.async_step_confirm({})
+        saved = await self.finish(flow)
         self.assertEqual(saved["data"]["token"]["scope"], requested)
         self.assertNotIn("contacts_password", saved["data"])
         profile = self.service.options["accounts"]["blue"]
@@ -380,7 +655,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             app._request.await_args_list[1].args, ("POST", "https://oauth.yandex.ru/token")
         )
-        result = await flow.async_step_confirm({})
+        result = await self.finish(flow)
         entry = SimpleNamespace(
             entry_id=uuid4().hex,
             unique_id="yandex:" + digest(info["id"]),

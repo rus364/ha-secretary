@@ -11,9 +11,26 @@ from homeassistant.config_entries import OptionsFlow
 from homeassistant.helpers import selector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
-from .accounts import Connection, bound, service_entry, set_binding
-from .application_credentials import applications, resolve
-from .forms import choices, translated
+from .accounts import Connection, bound, service_entry
+from .application_credentials import application_inventory, resolve
+from .calendars import _discover_token
+from .flow_helpers import (
+    apply_wizard_account,
+    default_owner_grants,
+    derive_features,
+    display_text,
+    provider_operations,
+    validate_nickname,
+)
+from .forms import (
+    active_users,
+    calendar_labels,
+    choices,
+    grant_fields,
+    grant_values,
+    selected_grants,
+    translated,
+)
 from .planner import DOMAIN, Problem
 from .providers import (
     EMAIL,
@@ -26,7 +43,7 @@ from .providers import (
     scopes,
     validate_session,
 )
-from .settings import Settings
+from .settings import PROVIDERS, Settings, _short_text
 from .yandex import verify_contacts
 
 APIS = {
@@ -88,6 +105,7 @@ class SignIn:
     """Shared steps for Add entry, Reconfigure and HA's reauth repair."""
 
     _target = None
+    _creating = False
 
     def _snapshot(self):
         self._service = service_entry(self.hass)
@@ -112,6 +130,9 @@ class SignIn:
             )
         return True
 
+    def _message(self, key):
+        return Settings.from_options(self._options).message(key, self.hass.config.language)
+
     async def async_step_connect(self, user_input=None):
         if user_input is None:
             if not self._snapshot():
@@ -120,23 +141,76 @@ class SignIn:
                 name: f"{name} ({profile.provider})"
                 for name, profile in self._profiles.items()
                 if not self._options["accounts"][name].get("binding")
-                and (available(profile) or profile.local_tasks)
             }
             if not profiles:
-                return self.async_abort(reason="no_profile")
+                return await self.async_step_profile()
+            # Even a profile named "__new__" must remain selectable.
+            self._new_key = "__new__"
+            while self._new_key in profiles:
+                self._new_key += "_"
+            labels = {self._new_key: self._message("new_account"), **profiles}
             return self.async_show_form(
                 step_id="connect",
-                data_schema=vol.Schema({vol.Required("account"): choices(profiles)}),
+                data_schema=vol.Schema({vol.Required("account"): choices(labels)}),
             )
         if not self._current():
             return self.async_abort(reason="options_changed")
         self._name = user_input["account"]
+        if self._name == self._new_key:
+            return await self.async_step_profile()
         if (
             self._name not in self._profiles
             or self._options["accounts"][self._name].get("binding")
         ):
             return self.async_abort(reason="options_changed")
+        profile = self._profiles[self._name]
+        self._owner_id = profile.owner_id
+        self._hint = profile.hint
+        self._calendars = list(profile.calendars)
         return await self.async_step_permissions()
+
+    async def async_step_profile(self, user_input=None):
+        users = await active_users(self.hass)
+        if not self._current():
+            return self.async_abort(reason="options_changed")
+        errors = {}
+        if user_input is not None:
+            name = user_input["account"].strip(" ")
+            try:
+                validate_nickname(self._options, name)
+            except Problem as err:
+                errors["account"] = str(err)
+            hint = user_input.get("hint", "").strip()
+            if not _short_text(hint):
+                errors["hint"] = "invalid_hint"
+            owner = user_input.get("owner_id")
+            if owner is not None and owner not in users:
+                errors["owner_id"] = "unknown_user"
+            if not errors:
+                self._creating = True
+                self._name = name
+                self._provider = user_input["provider"]
+                self._owner_id = owner
+                self._hint = hint
+                self._calendars = []
+                return await self.async_step_permissions()
+        schema = vol.Schema({
+            vol.Required("account"): selector.TextSelector(),
+            vol.Required("provider"): translated("provider", PROVIDERS),
+            vol.Optional("hint"): selector.TextSelector(),
+            vol.Optional("owner_id"): choices(users),
+        })
+        owner = self.context.get("user_id")
+        if owner not in users and len(users) == 1:
+            owner = next(iter(users))
+        suggested = {"owner_id": owner} if owner in users else {}
+        return self.async_show_form(
+            step_id="profile",
+            data_schema=self.add_suggested_values_to_schema(
+                schema, suggested if user_input is None else user_input
+            ),
+            errors=errors,
+        )
 
     async def async_step_reauth(self, entry_data):
         return await self._renew(self._get_reauth_entry())
@@ -157,22 +231,37 @@ class SignIn:
     async def async_step_permissions(self, user_input=None):
         if not self._current():
             return self.async_abort(reason="options_changed")
-        profile = self._profiles[self._name]
-        self._provider = profile.provider
-        options = available(profile)
-        if not options and not profile.local_tasks:
-            return self.async_abort(reason="no_profile")
-        if user_input is not None and (profile.local_tasks or user_input.get("operations")):
+        if self._creating:
+            options = provider_operations(self._provider)
+            self._local_tasks = bool(user_input and user_input.get("local_tasks"))
+        else:
+            profile = self._profiles[self._name]
+            self._provider = profile.provider
+            self._features = list(profile.features)
+            self._local_tasks = profile.local_tasks
+            options = available(profile)
+            if not options and not self._local_tasks:
+                return self.async_abort(reason="no_profile")
+        if user_input is not None and (self._local_tasks or user_input.get("operations")):
             self._selected = list(dict.fromkeys(user_input.get("operations", [])))
-            if not set(self._selected).issubset(options):
-                return self.async_abort(reason="unsupported")
-            self._scopes = scopes(self._provider, self._selected)
+            try:
+                if self._creating:
+                    self._features = derive_features(
+                        self._provider, self._selected, local_tasks=self._local_tasks
+                    )
+                elif not set(self._selected).issubset(options):
+                    raise Problem("unsupported")
+                self._scopes = scopes(self._provider, self._selected)
+            except Problem as err:
+                return self.async_abort(reason=str(err))
             return await self._application()
-        field = vol.Optional if profile.local_tasks else vol.Required
-        schema = vol.Schema(
-            {field("operations"): translated("operation", options, multiple=True)}
-            if options else {}
-        )
+        fields = {}
+        if options:
+            field = vol.Optional if self._creating or self._local_tasks else vol.Required
+            fields[field("operations")] = translated("operation", options, multiple=True)
+        if self._creating:
+            fields[vol.Optional("local_tasks")] = selector.BooleanSelector()
+        schema = vol.Schema(fields)
         if self._target and options:
             previous = self._previous.get("operations", [])
             schema = self.add_suggested_values_to_schema(
@@ -181,7 +270,7 @@ class SignIn:
         return self.async_show_form(
             step_id="permissions",
             data_schema=schema,
-            description_placeholders={"account": self._name},
+            description_placeholders={"account": display_text(self._name)},
             errors={"base": "select_operations"} if user_input is not None else {},
         )
 
@@ -193,12 +282,12 @@ class SignIn:
 
     async def _application(self, user_input=None):
         try:
-            apps = await applications(self.hass, self._provider)
+            apps, has_unlabelled = await application_inventory(self.hass, self._provider)
         except Problem as err:
             return self.async_abort(reason=str(err))
         if not self._current():
             return self.async_abort(reason="options_changed")
-        if not user_input or "application" not in user_input:
+        if not apps or not user_input or "application" not in user_input:
             fields = {}
             if apps:
                 self._apps = {key: app.application_id for key, app in apps.items()}
@@ -213,11 +302,12 @@ class SignIn:
                     for key, (label, api) in APIS.items()
                     if key in features
                 ) or "—"
+            missing = f"missing_prefix_{self._provider}" if has_unlabelled else "add_credential"
             return self.async_show_form(
                 step_id=self._provider,
                 data_schema=vol.Schema(fields),
                 description_placeholders=info,
-                errors={} if apps else {"base": "add_credential"},
+                errors={} if apps else {"base": missing},
             )
         key = user_input["application"]
         app = apps.get(key)
@@ -374,13 +464,101 @@ class SignIn:
         if not self._current():
             return self.async_abort(reason="options_changed")
         self._abort_if_unique_id_configured()
-        self._data["binding"] = uuid4().hex
-        set_binding(
-            self.hass, self._service, self._name,
-            identity=self._uid, binding=self._data["binding"],
+        self._calendar_note = ""
+        if (
+            "calendars" in self._features
+            and "calendar_list" in permissions(self._data, self._email)
+        ):
+            try:
+                found = await _discover_token(
+                    self.hass, self._provider, self._data["token"]["access_token"]
+                )
+            except Exception:
+                # Discovery is optional. Never surface raw provider errors or tokens.
+                found = []
+            if not self._current():
+                return self.async_abort(reason="options_changed")
+            self._calendar_labels = calendar_labels(found)
+            if self._calendar_labels:
+                return await self.async_step_wizard_calendars()
+            self._calendar_note = self._message("setup_calendars")
+        elif "calendars" in self._features and not self._calendars:
+            self._calendar_note = self._message("setup_allow")
+        return await self.async_step_wizard_access()
+
+    async def async_step_wizard_calendars(self, user_input=None):
+        if not self._current():
+            return self.async_abort(reason="options_changed")
+        errors = {}
+        if user_input is not None:
+            selected = user_input.get("calendars", [])
+            if all(cid in self._calendar_labels for cid in selected):
+                self._calendars = list(dict.fromkeys(selected))
+                return await self.async_step_wizard_access()
+            errors["calendars"] = "invalid_calendar"
+        schema = vol.Schema({
+            vol.Optional("calendars"): choices(self._calendar_labels, multiple=True)
+        })
+        return self.async_show_form(
+            step_id="wizard_calendars",
+            data_schema=self.add_suggested_values_to_schema(
+                schema, {"calendars": [c for c in self._calendars if c in self._calendar_labels]}
+            ),
+            errors=errors,
         )
-        return self.async_create_entry(
-            title=f"{self._name} ({self._provider})", data=self._data
+
+    async def async_step_wizard_access(self, user_input=None):
+        if not self._current():
+            return self.async_abort(reason="options_changed")
+        if user_input is not None:
+            # The picker and access forms may have stayed open past token expiry.
+            try:
+                await resolve(self.hass, self._data)
+                validate_session(self._data["token"])
+            except Problem as err:
+                return self.async_abort(reason=str(err))
+        users = await active_users(self.hass)
+        if not self._current():
+            return self.async_abort(reason="options_changed")
+        if self._owner_id is not None and self._owner_id not in users:
+            return self.async_abort(reason="unknown_user")
+        errors = {}
+        if user_input is not None:
+            self._abort_if_unique_id_configured()
+            self._data["binding"] = uuid4().hex
+            try:
+                updated = apply_wizard_account(
+                    self._options, self._name, self._provider,
+                    identity=self._uid, binding=self._data["binding"],
+                    features=self._features, local_tasks=self._local_tasks,
+                    calendars=self._calendars, owner_id=self._owner_id, hint=self._hint,
+                    users=users, **selected_grants(user_input, self._features),
+                    existing_profile=(
+                        None if self._creating else self._options["accounts"][self._name]
+                    ),
+                )
+            except Problem as err:
+                errors["base"] = str(err)
+            else:
+                previous = getattr(self._service, "runtime_data", None)
+                self.hass.config_entries.async_update_entry(self._service, options=updated)
+                if previous is not None and getattr(self._service, "runtime_data", None) is previous:
+                    self._service.runtime_data = Settings.from_options(self._service.options)
+                return self.async_create_entry(
+                    title=f"{self._name} ({self._provider})", data=self._data
+                )
+
+        read, propose = default_owner_grants(self._features, self._owner_id)
+        return self.async_show_form(
+            step_id="wizard_access",
+            data_schema=self.add_suggested_values_to_schema(
+                vol.Schema(grant_fields(users, self._features)),
+                grant_values(users, read, propose) if user_input is None else user_input,
+            ),
+            description_placeholders={
+                "account": display_text(self._name), "note": self._calendar_note,
+            },
+            errors=errors,
         )
 
     def _replace(self):

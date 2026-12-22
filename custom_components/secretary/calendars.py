@@ -391,6 +391,14 @@ class _Reader:
         return snapshot
 
 
+async def _discover_token(hass, provider: str, token: str) -> list[CalendarInfo]:
+    """List calendars during administrator sign-in, before a connection exists."""
+    async def request(url, params=None, body=None):
+        return await _transport(hass, provider, token, url, params, body)
+
+    return await calendar_api.calendars(request, provider == "google", None, None)
+
+
 async def _discover(hass, name) -> list[CalendarInfo]:
     """Private to the HA administrator options flow. Never use for Assist."""
     reader = _Reader(hass, name, None, "calendar_list", None, managed=True)

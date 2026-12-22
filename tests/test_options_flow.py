@@ -7,8 +7,8 @@ from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 from custom_components.secretary.accounts import bound, set_binding
-from custom_components.secretary.assist_args import LENGTHS
-from custom_components.secretary.planner import DOMAIN
+from custom_components.secretary import telegram_bot_api as api
+from custom_components.secretary.planner import DOMAIN, Problem
 from custom_components.secretary.settings import Settings
 
 HAS_HA = find_spec("homeassistant") is not None
@@ -27,9 +27,9 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         self.user = SimpleNamespace(
             id=uuid4().hex, name="Reader", is_active=True, system_generated=False
         )
-        self.grants = {"features": ["mail"], "read_mail": [self.user.id]}
+        self.grants = {"features": ["mail"], "access_mail": {"read_mail": [self.user.id]}}
         self.entry = SimpleNamespace(
-            entry_id=uuid4().hex,
+            entry_id=uuid4().hex, unique_id=DOMAIN, data={},
             options={
                 "language": "en",
                 "accounts": {"blue": {
@@ -38,7 +38,13 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
                 }},
             },
         )
+        self.entries = [self.entry]
         self.hass = SimpleNamespace(
+            data={},
+            config_entries=SimpleNamespace(
+                async_entries=lambda domain: self.entries,
+                async_update_entry=lambda entry, **changes: vars(entry).update(changes),
+            ),
             config=SimpleNamespace(language="en"),
             auth=SimpleNamespace(async_get_users=AsyncMock(return_value=[self.user])),
         )
@@ -52,7 +58,7 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         flow.handler = self.entry.entry_id
         flow.flow_id = uuid4().hex
         flow.context = {"source": "init"}
-        await flow.async_step_init()
+        self.menu = await flow.async_step_init()
         return flow
 
     def save(self, result):
@@ -73,62 +79,7 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["type"], FlowResultType.ABORT)
         self.assertEqual(result["reason"], "options_changed")
 
-    async def edit_profile(self):
-        flow = await self.open_dialog()
-        await flow.async_step_edit_account()
-        form = await flow.async_step_edit_account({"account": "blue"})
-        self.assertEqual(form["step_id"], "account")
-        return flow
-
-    async def test_discovery_and_publication_are_separate_dialogs(self):
-        self.entry.options["accounts"]["blue"].update(
-            features=["calendars"], binding=uuid4().hex, identity="google:" + uuid4().hex
-        )
-        flow = await self.open_dialog()
-        selection = {"account": "blue"}
-        found = [SimpleNamespace(id="team", name="Shared", relation="reader")]
-        with patch(
-            "custom_components.secretary.config_flow._discover",
-            AsyncMock(return_value=found),
-        ):
-            form = await flow.async_step_discover(selection)
-        self.assertEqual(form["step_id"], "select_calendars")
-        self.save(await flow.async_step_select_calendars({"calendars": ["team"]}))
-        profile = self.entry.options["accounts"]["blue"]
-        self.assertEqual(profile["calendars"], ["team"])
-        self.assertFalse(profile["published"])
-        publisher = await self.open_dialog()
-        publish = await publisher.async_step_publish(selection)
-        self.assertEqual(publish["step_id"], "publish_calendars")
-        self.save(await publisher.async_step_publish_calendars({"published": ["team"]}))
-        self.assertEqual(self.entry.options["accounts"]["blue"]["published"], ["team"])
-        clear = await self.open_dialog()
-        await clear.async_step_publish(selection)
-        self.save(await clear.async_step_publish_calendars({}))
-        self.assertEqual(self.entry.options["accounts"]["blue"]["published"], [])
-
-    async def test_contacts_only_offer_read_access(self):
-        flow = await self.open_dialog()
-        form = await flow.async_step_edit_account({"account": "blue"})
-        fields = form["data_schema"].schema
-        self.assertIn("read_contacts", fields)
-        self.assertNotIn("propose_contacts", fields)
-        self.save(await flow.async_step_account({
-            "features": ["contacts"],
-            "read_contacts": [self.user.id],
-            "propose_contacts": [self.user.id],
-        }))
-        profile = Settings.from_options(self.entry.options).accounts["blue"]
-        self.assertEqual(profile.readers("contacts"), (self.user.id,))
-        self.assertFalse(profile.proposers("contacts"))
-
-    async def test_connected_profile_binding_and_separate_grants_survive_edits(self):
-        self.entry.unique_id = DOMAIN
-        self.entry.data = {}
-        proposer = SimpleNamespace(
-            id=uuid4().hex, name="Proposer", is_active=True, system_generated=False
-        )
-        self.hass.auth.async_get_users.return_value = [self.user, proposer]
+    def connect(self):
         provider = SimpleNamespace(
             unique_id="google:" + uuid4().hex,
             data={
@@ -138,168 +89,327 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
                 "profile": "blue",
             },
         )
-        self.hass.config_entries = SimpleNamespace(
-            async_entries=lambda domain: [self.entry, provider],
-            async_update_entry=lambda entry, **changes: vars(entry).update(changes),
-        )
-        stale = await self.edit_profile()
+        self.entries.append(provider)
         set_binding(
             self.hass, self.entry, "blue",
             identity=provider.unique_id, binding=provider.data["binding"],
         )
-        self.assert_stale(await stale.async_step_account(self.grants))
-        self.assertFalse(self.entry.options["accounts"]["blue"]["feature_read"])
-        grants = {
-            **self.grants,
-            "features": ["mail", "calendars"],
-            "calendars": "team\nproject",
-            "default_calendar": "team",
-            "propose_mail": [proposer.id], "owner_id": self.user.id, "hint": "Work",
-        }
-        editor = await self.edit_profile()
-        self.save(await editor.async_step_account(grants))
-        publisher = await self.open_dialog()
-        await publisher.async_step_publish({"account": "blue"})
-        self.save(await publisher.async_step_publish_calendars({"published": ["team"]}))
-        editor = await self.edit_profile()
-        expanded = {
-            **grants, "features": ["mail", "calendars", "tasks"],
-            "local_tasks": True, "task_reader": self.user.id, "default_task_list": "queue",
-            "read_tasks": [self.user.id],
-        }
-        self.save(await editor.async_step_account(expanded))
-        self.assertEqual(self.entry.options["accounts"]["blue"]["published"], ["team"])
-        publisher = await self.open_dialog()
-        await publisher.async_step_publish({"account": "blue"})
-        self.save(await publisher.async_step_publish_calendars({"published": ["project"]}))
-        language = await self.open_dialog()
-        self.save(await language.async_step_language({"language": "ru"}))
+        return provider
 
+    async def edit_profile(self):
+        flow = await self.open_dialog()
+        menu = await flow.async_step_manage_account()
+        self.assertEqual(menu["step_id"], "account_menu")
+        self.assertIn("blue", menu["description_placeholders"]["account"])
+        form = await flow.async_step_account()
+        self.assertEqual(form["step_id"], "account")
+        return flow
+
+    async def test_persistent_navigation_and_save_only_on_request(self):
+        flow = await self.open_dialog()
+        self.assertEqual(self.menu["menu_options"], [
+            "manage_account", "telegram_menu", "language", "guides_menu", "close"
+        ])
+        self.assertIn("blue", self.menu["description_placeholders"]["summary"])
+        self.assertEqual((await flow.async_step_close())["reason"], "closed")
+        flow = await self.open_dialog()
+        self.assertEqual((await flow.async_step_language())["step_id"], "language")
+        result = await flow.async_step_language({"language": "ru"})
+        self.assertEqual(result["step_id"], "init")
+        self.assertIn("save_and_close", result["menu_options"])
+        self.assertNotIn("close", result["menu_options"])
+        self.assertIn("несохранённые", result["description_placeholders"]["summary"])
+        preview = await flow.async_step_language()
+        self.assertEqual(preview["description_placeholders"]["preview"], "Чем могу помочь?")
+        await flow.async_step_manage_account()
+        await flow.async_step_account()
+        menu = await flow.async_step_account({**self.grants, "hint": "Work"})
+        self.assertEqual(menu["step_id"], "account_menu")
+        self.assertEqual(menu["menu_options"], ["account", "remove_account", "back"])
+        main = await flow.async_step_back()
+        self.assertEqual(main["step_id"], "init")
+        self.assertIn("Work", main["description_placeholders"]["summary"])
+        self.assertEqual(self.entry.options["language"], "en")
+        self.assertNotIn("hint", self.entry.options["accounts"]["blue"])
+        self.save(await flow.async_step_save_and_close())
+        self.assertEqual(self.entry.options["language"], "ru")
+        self.assertEqual(self.entry.options["accounts"]["blue"]["hint"], "Work")
+
+    async def test_empty_service_and_guides_loop(self):
+        self.entry.options = {}
+        flow = await self.open_dialog()
+        self.assertNotIn("manage_account", self.menu["menu_options"])
+        self.assertIn("Add entry", self.menu["description_placeholders"]["summary"])
+        guides = await flow.async_step_guides_menu()
+        expected = ["guide_google", "guide_yandex", "guide_telegram", "guide_assist", "back"]
+        self.assertEqual(guides["menu_options"], expected)
+        for step in expected[:-1]:
+            page = getattr(flow, "async_step_" + step)
+            form = await page()
+            self.assertEqual(form["step_id"], step)
+            self.assertEqual(form["data_schema"].schema, {})
+            self.assertEqual((await page({}))["step_id"], "guides_menu")
+        main = await flow.async_step_back()
+        self.assertEqual(main["step_id"], "init")
+        self.assertIn("close", main["menu_options"])
+
+    async def test_picker_removal_and_stale_editor(self):
+        self.entry.options["accounts"]["second"] = {"provider": "yandex"}
+        stale = await self.open_dialog()
+        flow = await self.open_dialog()
+        picker = await flow.async_step_manage_account()
+        self.assertEqual(picker["step_id"], "manage_account")
+        await flow.async_step_manage_account({"account": "second"})
+        await flow.async_step_remove_account()
+        menu = await flow.async_step_remove_account({})
+        self.assertEqual(menu["step_id"], "init")
+        self.assertIn("second", self.entry.options["accounts"])
+        self.save(await flow.async_step_save_and_close())
+        self.assertEqual(set(self.entry.options["accounts"]), {"blue"})
+        self.assert_stale(await stale.async_step_manage_account({"account": "second"}))
+
+    async def test_connected_editor_advanced_settings_grants_and_publication(self):
+        stale = await self.edit_profile()
+        provider = self.connect()
+        self.assert_stale(await stale.async_step_account(self.grants))
+        kiosk = SimpleNamespace(
+            id=uuid4().hex, name="Kiosk", is_active=True, system_generated=False
+        )
+        self.hass.auth.async_get_users.return_value = [self.user, kiosk]
+        flow = await self.edit_profile()
+        form = await flow.async_step_account()
+        schema = form["data_schema"]
+        self.assertIn("advanced", schema.schema)
+        self.assertIn("access_contacts", schema.schema)
+        values = {
+            **self.grants, "features": ["calendars", "contacts", "mail", "tasks"],
+            "owner_id": self.user.id, "hint": "Work",
+            "access_contacts": {"read_contacts": [self.user.id]},
+            "access_tasks": {"read_tasks": [kiosk.id]},
+            "access_calendars": {"read_calendars": [kiosk.id]},
+            "access_mail": {"read_mail": [self.user.id], "propose_mail": [self.user.id]},
+            "advanced": {
+                "calendars": "team\nproject", "default_calendar": "team",
+                "local_tasks": True, "default_task_list": "queue", "task_reader": kiosk.id,
+            },
+        }
+        invalid = await flow.async_step_account({
+            **values, "advanced": {"default_calendar": "missing"},
+        })
+        self.assertEqual(invalid["errors"]["base"], "invalid_calendar")
+        menu = await flow.async_step_account(schema(values))
+        self.assertEqual(menu["step_id"], "account_menu")
+        self.assertIn("discover", menu["menu_options"])
+        self.assertIn("publish", menu["menu_options"])
+        publish = await flow.async_step_publish()
+        self.assertEqual(publish["step_id"], "publish_calendars")
+        saved = await flow.async_step_publish_calendars({"published": ["team"]})
+        self.assertEqual(saved["step_id"], "account_menu")
+        await flow.async_step_account()
+        del values["advanced"]
+        values["access_contacts"]["propose_contacts"] = [self.user.id]
+        await flow.async_step_account(values)
+        blocked = await flow.async_step_remove_account({})
+        self.assertEqual(blocked["errors"]["base"], "still_connected")
+        self.assertEqual((await flow.async_step_remove_account({"back": True}))["step_id"], "account_menu")
+        await flow.async_step_back()
+        self.save(await flow.async_step_save_and_close())
         self.assertTrue(bound(self.entry, provider))
         profile = Settings.from_options(self.entry.options).accounts["blue"]
-        self.assertEqual(
-            profile.connection, ("google", provider.data["binding"], provider.unique_id)
-        )
-        self.assertEqual(profile.readers("mail"), (self.user.id,))
-        self.assertEqual(profile.proposers("mail"), (proposer.id,))
-        self.assertFalse(profile.readers("calendars"))
         self.assertEqual(profile.owner_id, self.user.id)
         self.assertEqual(profile.hint, "Work")
+        self.assertEqual(profile.readers("calendars"), (kiosk.id,))
+        self.assertEqual(profile.readers("tasks"), (kiosk.id,))
+        self.assertEqual(profile.readers("mail"), (self.user.id,))
+        self.assertEqual(profile.proposers("mail"), (self.user.id,))
+        self.assertFalse(profile.proposers("contacts"))
         self.assertEqual(profile.calendars, ("team", "project"))
         self.assertEqual(profile.default_calendar, "team")
-        self.assertEqual(profile.published, ("project",))
-        self.assertTrue(profile.local_tasks)
-        self.assertEqual(profile.task_reader, self.user.id)
+        self.assertEqual(profile.published, ("team",))
         self.assertEqual(profile.default_task_list, "queue")
-        removal = await self.open_dialog()
-        blocked = await removal.async_step_remove_account({"account": "blue"})
-        self.assertEqual(blocked["reason"], "still_connected")
+        self.assertEqual(profile.task_reader, kiosk.id)
+        self.assertTrue(profile.local_tasks)
 
-    async def test_removal_invalidates_open_editor_and_both_pickers(self):
-        editor = await self.edit_profile()
-        edit_picker = await self.open_dialog()
-        await edit_picker.async_step_edit_account()
-        remove_picker = await self.open_dialog()
-        await remove_picker.async_step_remove_account()
-
-        removal = await self.open_dialog()
-        await removal.async_step_remove_account()
-        selection = {"account": "blue"}
-        self.save(await removal.async_step_remove_account(selection))
-
-        self.assert_stale(await editor.async_step_account(self.grants))
-        self.assert_stale(await edit_picker.async_step_edit_account(selection))
-        self.assert_stale(await remove_picker.async_step_remove_account(selection))
-        self.assertEqual(self.entry.options["accounts"], {})
-
-    async def test_account_nickname_must_be_usable_in_assist(self):
-        flow = await self.open_dialog()
-        limit = LENGTHS["account"]
-        for name in ("   ", "home\u00a0office", "\u00a0home", "a\nb", "x" * (limit + 1)):
-            with self.subTest(name=name):
-                result = await flow.async_step_add_account({"provider": "google", "account": name})
-                self.assertEqual(result["type"], FlowResultType.FORM)
-                self.assertEqual(result["step_id"], "add_account")
-                self.assertEqual(result["errors"], {"account": "invalid_name"})
-        name = "я" * limit
-        form = await flow.async_step_add_account({"provider": "google", "account": name})
-        self.assertEqual(form["step_id"], "account")
-        self.save(await flow.async_step_account({}))
-        self.assertIn(name, self.entry.options["accounts"])
-
-    async def test_new_nickname_cannot_shadow_legacy_assist_alias(self):
-        self.entry.options["accounts"]["Home\u00a0Office"] = {"provider": "google"}
-        flow = await self.open_dialog()
-        result = await flow.async_step_add_account(
-            {"provider": "yandex", "account": "Home Office"}
+    async def test_discovery_failure_retry_selection_and_publication(self):
+        self.connect()
+        self.entry.options["accounts"]["blue"].update(
+            features=["calendars"], calendars=["old"], default_calendar="old",
+            published=["old"],
         )
-        self.assertEqual(result["type"], FlowResultType.FORM)
-        self.assertEqual(result["step_id"], "add_account")
-        self.assertEqual(result["errors"], {"account": "duplicate_account"})
+        flow = await self.open_dialog()
+        await flow.async_step_language({"language": "ru"})
+        await flow.async_step_manage_account()
+        found = [SimpleNamespace(id="team", name="Shared", relation="reader")]
+        with patch(
+            "custom_components.secretary.config_flow._discover",
+            AsyncMock(side_effect=[Problem("rate_limited"), found]),
+        ):
+            failed = await flow.async_step_discover()
+            self.assertEqual(failed["errors"]["base"], "rate_limited")
+            self.assertEqual((await flow.async_step_discover({}))["step_id"], "account_menu")
+            form = await flow.async_step_discover()
+        self.assertEqual(form["step_id"], "select_calendars")
+        self.assertIn("old", flow._labels)
+        result = await flow.async_step_select_calendars({"calendars": ["team"]})
+        self.assertEqual(result["step_id"], "account_menu")
+        self.assertFalse(flow._draft_settings.accounts["blue"].published)
+        self.assertIsNone(flow._draft_settings.accounts["blue"].default_calendar)
+        await flow.async_step_publish()
+        menu = await flow.async_step_publish_calendars({"published": ["team"]})
+        self.assertEqual(menu["step_id"], "account_menu")
+        await flow.async_step_publish()
+        await flow.async_step_publish_calendars({})
+        await flow.async_step_back()
+        self.save(await flow.async_step_save_and_close())
+        self.assertEqual(self.entry.options["language"], "ru")
+        self.assertEqual(self.entry.options["accounts"]["blue"]["calendars"], ["team"])
+        self.assertEqual(self.entry.options["accounts"]["blue"]["published"], [])
 
-    async def test_concurrent_add_cannot_replace_new_profile(self):
-        self.entry.options = {"language": "en"}
-        first = await self.open_dialog()
-        second = await self.open_dialog()
-        for flow, provider in ((first, "google"), (second, "yandex")):
-            await flow.async_step_add_account()
-            form = await flow.async_step_add_account(
-                {"account": "blue", "provider": provider}
-            )
-            self.assertEqual(form["step_id"], "account")
-
-        self.save(await first.async_step_account({}))
-        self.assert_stale(await second.async_step_account(self.grants))
-        profile = self.entry.options["accounts"]["blue"]
-        self.assertEqual(profile["provider"], "google")
-        self.assertEqual(profile["feature_read"], {})
-
-    async def test_revocation_during_user_lookup_invalidates_submission(self):
+    async def test_revocation_during_lookup_and_concurrent_save(self):
         editor = await self.edit_profile()
+        stale = await self.open_dialog()
+        await stale.async_step_language({"language": "ru"})
         revoker = await self.edit_profile()
-        revoked = await revoker.async_step_account({"features": ["mail"]})
-        self.save_during_user_lookup(revoked)
+        await revoker.async_step_account({"features": ["mail"]})
+        self.save_during_user_lookup(await revoker.async_step_save_and_close())
         self.assert_stale(await editor.async_step_account(self.grants))
+        self.assert_stale(await stale.async_step_save_and_close())
+        self.assert_stale(await stale.async_step_language({"language": "ru"}))
+        self.assert_stale(await stale.async_step_back())
         self.assertEqual(self.entry.options["accounts"]["blue"]["feature_read"], {})
+        self.assertEqual(self.entry.options["language"], "en")
 
-    async def test_language_change_invalidates_open_menu_and_language_form(self):
-        menu = await self.open_dialog()
-        stale = await self.open_dialog()
-        await stale.async_step_language()
-        current = await self.open_dialog()
-        await current.async_step_language()
-        self.save(await current.async_step_language({"language": "ru"}))
-        self.assert_stale(await menu.async_step_add_account())
-        self.assert_stale(await stale.async_step_language({"language": "en"}))
+    async def bot_dialog(self):
+        flow = await self.open_dialog()
+        self.token, self.bot_id = uuid4().hex, uuid4().int
+        self.chat = (uuid4().int >> 80) + 1
+        menu = await flow.async_step_telegram_menu()
+        self.assertEqual(menu["menu_options"], ["telegram_bot", "back"])
+        with patch.object(api, "async_get_me", return_value=(self.bot_id, "test_bot")) as get:
+            result = await flow.async_step_telegram_bot({"token": self.token})
+            get.assert_awaited_once_with(self.hass, self.token)
+        self.assertIn("telegram_add_owner", result["menu_options"])
+        self.assertIn("@test_bot", result["description_placeholders"]["summary"])
+        self.assertNotIn(self.token, str(result))
+        return flow
 
-        fresh = await self.open_dialog()
-        form = await fresh.async_step_language()
-        self.assertEqual(
-            form["description_placeholders"]["preview"], "Чем могу помочь?"
-        )
-        unchanged = await fresh.async_step_language({"language": "ru"})
-        self.assertEqual(unchanged["type"], FlowResultType.CREATE_ENTRY)
-        self.assertEqual(unchanged["data"], self.entry.options)
+    async def manual(self, flow, owner, chat_id):
+        step = await flow.async_step_telegram_add_owner({"owner_id": owner, "method": "manual"})
+        self.assertEqual(step["step_id"], "telegram_manual")
+        check = await flow.async_step_telegram_manual({"chat_id": str(chat_id), "label": "Home"})
+        self.assertEqual(check["step_id"], "telegram_confirm_owner")
+        self.assertEqual(check["description_placeholders"]["chat_id"], str(chat_id))
+        result = await flow.async_step_telegram_confirm_owner({})
+        self.assertEqual(result["step_id"], "telegram_menu")
+        self.assertIn("telegram_remove_owner", result["menu_options"])
 
-    async def test_disconnecting_one_owner_preserves_other_channels_and_profiles(self):
-        second = uuid4().hex
-        channels = {
-            owner: {"owner_id": owner, "chat_id": (uuid4().int >> 80) + 1, "nonce": uuid4().hex}
-            for owner in (self.user.id, second)
-        }
-        self.entry.options.update(
-            telegram_channels=channels,
-            telegram_bot={"bot_id": uuid4().int, "token": uuid4().hex, "username": "test_bot"},
+    async def test_bot_validation_replacement_and_disconnect(self):
+        flow = await self.bot_dialog()
+        await self.manual(flow, self.user.id, self.chat)
+        first = flow._draft_settings.telegram_for(self.user.id)
+        form = await flow.async_step_telegram_bot()
+        self.assertNotIn(self.token, str(form))
+        self.assertEqual(form["data_schema"].schema["token"].config["type"], "password")
+        for error in ("invalid_token", "conflict", "unavailable"):
+            with patch.object(api, "async_get_me", side_effect=Problem(error)):
+                form = await flow.async_step_telegram_bot({"token": self.token})
+            self.assertEqual(form["errors"]["base"], error)
+            self.assertNotIn(self.token, str(form))
+            self.assertEqual(flow._draft_settings.telegram_for(self.user.id), first)
+        replacement = uuid4().hex
+        with patch.object(api, "async_get_me", return_value=(self.bot_id, "renamed_bot")):
+            await flow.async_step_telegram_bot({"token": replacement})
+        self.assertEqual(flow._draft_settings.telegram_bot.token, replacement)
+        self.assertEqual(flow._draft_settings.telegram_for(self.user.id), first)
+        with patch.object(api, "async_get_me", return_value=(uuid4().int, "new_bot")):
+            menu = await flow.async_step_telegram_bot({"token": uuid4().hex})
+        self.assertNotIn("telegram_remove_owner", menu["menu_options"])
+        self.assertFalse(flow._draft_settings.telegram_channels)
+        await self.manual(flow, self.user.id, self.chat)
+        await flow.async_step_telegram_remove_bot()
+        menu = await flow.async_step_telegram_remove_bot({})
+        self.assertEqual(menu["menu_options"], ["telegram_bot", "back"])
+        self.assertNotIn("telegram_channels", flow._draft)
+        self.assertIn("close", (await flow.async_step_back())["menu_options"])
+
+    async def test_pending_and_conflicting_pairing_retry_then_confirm(self):
+        flow = await self.bot_dialog()
+        owner = self.user.id
+        code = uuid4().hex
+        with (
+            patch.object(api, "start_pairing", return_value=code) as start,
+            patch.object(api, "poll_pairing", side_effect=[
+                None, Problem("conflict"), Problem("unavailable"), (self.chat, "Private")
+            ]) as poll,
+            patch.object(api, "clear_pairing") as clear,
+        ):
+            step = await flow.async_step_telegram_add_owner({"owner_id": owner, "method": "pair"})
+            self.assertEqual(step["step_id"], "telegram_pair")
+            self.assertEqual(step["description_placeholders"]["link"], f"https://t.me/test_bot?start={code}")
+            for error in ("pairing_pending", "bot_conflict", "unavailable"):
+                step = await flow.async_step_telegram_pair({})
+                self.assertEqual(step["errors"]["base"], error)
+                self.assertEqual(step["description_placeholders"]["code"], code)
+                self.assertNotIn(self.token, str(step))
+            confirm = await flow.async_step_telegram_pair({})
+            self.assertEqual(confirm["step_id"], "telegram_confirm_owner")
+            start.assert_called_once_with(self.hass, owner, self.bot_id)
+            poll.assert_awaited_with(self.hass, self.token, self.bot_id, owner)
+            for value in ("Reader", "Private", str(self.chat)):
+                self.assertIn(value, str(confirm["description_placeholders"]))
+            self.assertFalse(flow._draft_settings.telegram_channels)
+            await flow.async_step_telegram_confirm_owner({})
+            clear.assert_called_once_with(self.hass, owner)
+        self.assertNotIn("telegram_bot", self.entry.options)
+        main = await flow.async_step_back()
+        self.assertNotIn(self.token, str(main))
+        self.save(await flow.async_step_save_and_close())
+        self.assertEqual(Settings.from_options(self.entry.options).telegram_for(owner).chat_id, self.chat)
+
+    async def test_manual_validation_duplicate_pairing_nonces_and_owner_removal(self):
+        flow = await self.bot_dialog()
+        other = SimpleNamespace(
+            id=uuid4().hex, name="Second", is_active=True, system_generated=False
         )
-        accounts = self.entry.options["accounts"]
-        stale = await self.open_dialog()
-        await stale.async_step_clear_telegram()
-        clear = await self.open_dialog()
-        await clear.async_step_clear_telegram()
-        self.save_during_user_lookup(
-            await clear.async_step_clear_telegram({"owner_id": self.user.id})
-        )
-        self.assert_stale(await stale.async_step_clear_telegram({"owner_id": second}))
-        self.assertEqual(self.entry.options["telegram_channels"], {second: channels[second]})
-        self.assertEqual(self.entry.options["accounts"], accounts)
-        self.assertIsNotNone(Settings.from_options(self.entry.options).telegram_for(second))
+        self.hass.auth.async_get_users.return_value = [self.user, other]
+        await self.manual(flow, self.user.id, self.chat)
+        nonce = flow._draft_settings.telegram_for(self.user.id).nonce
+        await self.manual(flow, self.user.id, self.chat)
+        self.assertEqual(flow._draft_settings.telegram_for(self.user.id).nonce, nonce)
+        await flow.async_step_telegram_add_owner({"owner_id": other.id, "method": "manual"})
+        invalid = await flow.async_step_telegram_manual({"chat_id": "-1"})
+        self.assertEqual(invalid["errors"]["chat_id"], "invalid_chat_id")
+        duplicate = await flow.async_step_telegram_manual({"chat_id": str(self.chat)})
+        self.assertEqual(duplicate["errors"]["base"], "duplicate_chat")
+        await flow.async_step_telegram_manual({"back": True})
+        await flow.async_step_telegram_add_owner({"owner_id": other.id, "method": "pair"})
+        with (
+            patch.object(api, "poll_pairing", return_value=(self.chat, "Duplicate")),
+            patch.object(api, "clear_pairing", wraps=api.clear_pairing) as clear,
+        ):
+            duplicate = await flow.async_step_telegram_pair({})
+            self.assertEqual(duplicate["errors"]["base"], "duplicate_chat")
+            clear.assert_called_once_with(self.hass, other.id)
+        self.assertEqual(duplicate["step_id"], "telegram_add_owner")
+        self.assertEqual((await flow.async_step_telegram_add_owner({}))["step_id"], "telegram_menu")
+        await self.manual(flow, other.id, self.chat + 1)
+        self.assertEqual(len(flow._draft_settings.telegram_channels), 2)
+        await flow.async_step_telegram_remove_owner()
+        result = await flow.async_step_telegram_remove_owner({"owner_id": other.id})
+        self.assertEqual(result["step_id"], "telegram_menu")
+        await flow.async_step_back()
+        self.save(await flow.async_step_save_and_close())
+        channels = self.entry.options["telegram_channels"]
+        self.assertEqual(set(channels), {self.user.id})
+        self.assertEqual(channels[self.user.id]["nonce"], nonce)
+
+    async def test_options_change_while_verifying_bot(self):
+        flow = await self.open_dialog()
+
+        def replace(*args):
+            self.entry.options = {"language": "ru"}
+            return uuid4().int, "test_bot"
+
+        with patch.object(api, "async_get_me", side_effect=replace):
+            self.assert_stale(await flow.async_step_telegram_bot({"token": uuid4().hex}))
+        self.assertNotIn("telegram_bot", flow._draft)
