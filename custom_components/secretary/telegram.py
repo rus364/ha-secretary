@@ -264,12 +264,16 @@ class Telegram:
             if profile.owner_id == self.owner
         }
 
-    def selected(self, owner: str) -> bool:
+    def active_snapshot(self, owner: str) -> bool:
+        """A Store failure closes the queue without replacing the owner binding."""
         return (
-            not self.closed and owner == self.owner and _SERVICE in self.hass.data
+            owner == self.owner and _SERVICE in self.hass.data
             and self.entry.options is self.options and self.entry.runtime_data is self.settings
             and self.hass.config_entries.async_get_entry(self.entry.entry_id) is self.entry
         )
+
+    def selected(self, owner: str) -> bool:
+        return not self.closed and self.active_snapshot(owner)
 
     def other_attempts(self, proposal: Proposal) -> list[tuple[str, str, Proposal]] | None:
         """Return detached matches, or None if the submission must stay blocked."""
@@ -355,12 +359,13 @@ class Telegram:
         except Exception:
             return False
 
-    async def users(self, owner: str) -> set[str]:
+    async def users(self, owner: str, *, allow_closed: bool = False) -> set[str]:
         users = {
             u.id for u in await self.hass.auth.async_get_users()
             if u.is_active and not u.system_generated
         }
-        return users if owner in users and self.selected(owner) else set()
+        active = self.active_snapshot(owner) if allow_closed else self.selected(owner)
+        return users if owner in users and active else set()
 
     async def send(self, screen: Screen, message_id: int | None = None) -> int | None:
         """Only arm buttons on an acknowledged message in this private chat."""
@@ -379,8 +384,13 @@ class Telegram:
             )
         return sent if self.selected(self.owner) else None
 
-    async def answer(self, callback_id: str, *, stale: bool = False) -> None:
-        if self.selected(self.owner):
+    async def answer(
+        self, callback_id: str, *, stale: bool = False, allow_closed: bool = False,
+    ) -> None:
+        active = (
+            self.active_snapshot(self.owner) if stale and allow_closed else self.selected(self.owner)
+        )
+        if active:
             await api.async_answer_callback_query(
                 self.hass, self.bot.token, callback_id,
                 self.menu.label("telegram_stale" if stale else "secretary"), show_alert=stale,
@@ -438,27 +448,34 @@ async def async_start(hass: HomeAssistant, entry: ConfigEntry[Settings]) -> None
     options, settings = entry.options, entry.runtime_data
     if _can_scan_storage(hass):
         await _cleanup_orphaned(hass, entry.entry_id)
-    known = await _owners(hass, entry.entry_id)
-    bindings = {
-        digest(owner): binding for owner, binding in settings.telegram_channels.items()
-        if settings.telegram_bot
-    }
-    keys = known | bindings.keys()
-    if entry.options is not options:
-        return
-    # Record new keys before the first possible write to their private stores.
-    if keys != known:
-        await _store(hass, entry.entry_id).async_save({"owners": sorted(keys)})
-        if await _owners(hass, entry.entry_id) != keys:
-            _LOGGER.warning("Secretary could not verify the approval store index")
-            return
-
     poller = hass.data.get(_RELOADING)
     if poller and poller.bot != settings.telegram_bot:
         # The bot itself may have changed while Core was unloading the old entry.
         await poller.async_stop()
         poller = None
     runtime = _Runtime(settings, poller)
+    bindings = {
+        digest(owner): binding for owner, binding in settings.telegram_channels.items()
+        if settings.telegram_bot
+    }
+    try:
+        disk_keys = await _disk_owners(hass, entry.entry_id)
+    except OSError:
+        _LOGGER.warning("Secretary could not scan for private approval stores. Writes are blocked")
+        runtime.unreadable_books.add("storage_scan")
+        keys = set()
+    else:
+        known = await _owners(hass, entry.entry_id)
+        keys = known | disk_keys | bindings.keys()
+        if entry.options is not options:
+            return
+        # Record new and recovered keys before writing any private stores.
+        if keys != known:
+            await _store(hass, entry.entry_id).async_save({"owners": sorted(keys)})
+            if await _owners(hass, entry.entry_id) != keys:
+                _LOGGER.warning("Secretary could not verify the approval store index")
+                return
+
     for key in sorted(keys):
         try:
             data = await _store(hass, entry.entry_id, key).async_load()
@@ -551,11 +568,16 @@ def _can_scan_storage(hass: HomeAssistant) -> bool:
 
 
 def _orphaned_entries(directory: str, active: set[str]) -> list[str]:
-    index = re.compile(rf"{re.escape(DOMAIN)}\.approvals\.([a-zA-Z0-9_-]+)\.owners")
-    return sorted(
-        match[1] for path in Path(directory).iterdir()
-        if (match := index.fullmatch(path.name)) and match[1] not in active and path.is_file()
+    root = Path(directory)
+    if not root.exists():
+        return []
+    pattern = re.compile(
+        rf"{re.escape(DOMAIN)}\.approvals\.([a-zA-Z0-9_-]+)\.(?:owners|[0-9a-f]{{64}})"
     )
+    return sorted({
+        match[1] for path in root.iterdir()
+        if (match := pattern.fullmatch(path.name)) and match[1] not in active and path.is_file()
+    })
 
 
 async def _cleanup_orphaned(hass: HomeAssistant, entry_id: str) -> None:
@@ -587,12 +609,20 @@ def _stored_owners(directory: str, entry_id: str) -> set[str]:
     }
 
 
-async def _recover_owners(
-    hass: HomeAssistant, entry_id: str, entry: ConfigEntry | None, data: object,
-) -> tuple[set[str], bool]:
+async def _disk_owners(hass: HomeAssistant, entry_id: str) -> set[str]:
+    """An absent or valid index can still omit a former owner's book."""
+    if not _can_scan_storage(hass):
+        return set()
+    return await hass.async_add_executor_job(
+        _stored_owners, hass.config.path(".storage"), entry_id,
+    )
+
+
+def _recover_owners(
+    hass: HomeAssistant, entry: ConfigEntry | None, data: object,
+) -> set[str]:
     """Recover deletion targets only. Never use a partial index to authorize reviews."""
     keys = set()
-    incomplete = False
     if isinstance(data, dict) and isinstance(data.get("owners"), list):
         keys.update(key for key in data["owners"] if _owner_key(key))
 
@@ -616,16 +646,9 @@ async def _recover_owners(
                     add_owner(row.get("owner_id"))
 
     if runtime := hass.data.get(_SERVICE):
-        keys.update(runtime.books.keys() | runtime.unreadable_books)
-    if _can_scan_storage(hass):
-        try:
-            keys.update(await hass.async_add_executor_job(
-                _stored_owners, hass.config.path(".storage"), entry_id,
-            ))
-        except OSError:
-            incomplete = True
-            _LOGGER.warning("Secretary could not scan for private approval stores")
-    return keys, incomplete
+        keys.update(runtime.books)
+        keys.update(key for key in runtime.unreadable_books if _owner_key(key))
+    return keys
 
 
 async def _remove_verified(
@@ -662,7 +685,13 @@ async def async_remove(
         keys = _owner_index(data)
     except Exception:
         _LOGGER.warning("Secretary could not read the approval index. Recovering store keys")
-        keys, incomplete = await _recover_owners(hass, entry_id, entry, data)
+        keys = _recover_owners(hass, entry, data)
+
+    try:
+        keys.update(await _disk_owners(hass, entry_id))
+    except OSError:
+        incomplete = True
+        _LOGGER.warning("Secretary could not scan for private approval stores")
 
     failed: list[str] = []
     for key in sorted(keys):
@@ -673,7 +702,7 @@ async def async_remove(
             _LOGGER.warning("Secretary could not remove an approval store")
 
     if incomplete:
-        # Orphan cleanup needs the original index to trigger another scan.
+        # Preserve all indexed keys until discovery succeeds.
         raise RuntimeError("Secretary could not discover all private approval stores")
     if failed:
         try:

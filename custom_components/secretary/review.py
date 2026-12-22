@@ -743,10 +743,11 @@ class Reviews:
 
     def is_known_stale(self, incoming: Incoming) -> bool:
         """Only bypass the queue when this token cannot belong to a live screen."""
-        if (
-            incoming.callback_id is None or incoming.chat_id != self._channel.chat_id
-            or not self._channel.selected(self._owner) or incoming.value in self._inflight
-        ):
+        if incoming.callback_id is None or incoming.chat_id != self._channel.chat_id:
+            return False
+        if self._channel.closed:
+            return self._channel.active_snapshot(self._owner)
+        if not self._channel.selected(self._owner) or incoming.value in self._inflight:
             return False
         logical = self._screens.get(incoming.message_id, {}).get(incoming.value)
         if logical is None:
@@ -765,14 +766,16 @@ class Reviews:
         return self._stale_section(logical)
 
     async def answer_stale(self, incoming: Incoming) -> bool:
-        if not self._channel.selected(self._owner):
-            return self._channel.closed
+        if not self._channel.active_snapshot(self._owner):
+            return False
         if incoming.callback_id is None or incoming.chat_id != self._channel.chat_id:
             return True
-        users = await self._channel.users(self._owner)
+        users = await self._channel.users(self._owner, allow_closed=self._channel.closed)
         if not users:
-            return self._channel.closed or self._channel.selected(self._owner)
-        await self._channel.answer(incoming.callback_id, stale=True)
+            return self._channel.active_snapshot(self._owner)
+        await self._channel.answer(
+            incoming.callback_id, stale=True, allow_closed=self._channel.closed,
+        )
         return True
 
     async def receive(self, incoming: Incoming) -> bool:
@@ -781,6 +784,9 @@ class Reviews:
             return await self.answer_stale(incoming)
         async with self._lock:
             if not self._channel.selected(self._owner):
+                # A Store write may have failed while this callback waited for the lock.
+                if incoming.callback_id is not None:
+                    return await self.answer_stale(incoming)
                 return self._channel.closed
             if incoming.chat_id != self._channel.chat_id:
                 return True
