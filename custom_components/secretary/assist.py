@@ -23,6 +23,8 @@ from .telegram import all_reviews, get_reviews
 _CHOICE_SECONDS = 900
 _MAX_CHOICES = 128
 _DOMAIN_DOTS = frozenset(".\uff0e")
+_IDEOGRAPHIC_DOTS = frozenset("\u3002\uff61")
+_TIME_COLONS = frozenset(":\uff1a")
 _PROSE_ANGLES = frozenset("<>﹤﹥＜＞")
 _LOCAL_PUNCT = frozenset(".!#$%&'*+/=?^_`{|}~-")
 _ERRORS = {
@@ -57,6 +59,15 @@ def _is_domain(ch: str) -> bool:
     return category(ch)[0] in ("L", "M", "N") or ch == "-"
 
 
+def _is_clock_time(text: str, start: int, end: int) -> bool:
+    return (
+        text[start:end].isdigit()
+        and end + 1 < len(text)
+        and text[end] in _TIME_COLONS
+        and text[end + 1].isdigit()
+    )
+
+
 def _redact_emails(text: str) -> str:
     """Redact email-like addresses with dotted domains."""
     parts: list[str] = []
@@ -78,15 +89,27 @@ def _redact_emails(text: str) -> str:
             continue
 
         dots = 0
-        while (
-            end + 1 < length
-            and text[end] in _DOMAIN_DOTS
-            and _is_domain(text[end + 1])
-        ):
+        used_dot = False
+        while end + 1 < length:
+            sep = text[end]
+            if sep in _DOMAIN_DOTS:
+                is_dot = True
+            elif not used_dot and sep in _IDEOGRAPHIC_DOTS:
+                is_dot = False
+            else:
+                break
+            if not _is_domain(text[end + 1]):
+                break
+            label_start = end + 1
+            label_end = label_start + 1
+            while label_end < length and _is_domain(text[label_end]):
+                label_end += 1
+            # Never treat a clock time such as 14:00 or １４：００ as a domain label.
+            if _is_clock_time(text, label_start, label_end):
+                break
             dots += 1
-            end += 2
-            while end < length and _is_domain(text[end]):
-                end += 1
+            used_dot = used_dot or is_dot
+            end = label_end
         if dots:
             parts.extend((text[pos:start], "[redacted]"))
             pos = cursor = end
