@@ -131,7 +131,7 @@ class TaskTest(unittest.IsolatedAsyncioTestCase):
         self.enterContext(patch.object(telegram, "_store", return_value=self.book))
         self.enterContext(patch.object(telegram, "_schedule_expiry", return_value=lambda: None))
         self.chat = private_chat()
-        self.bot = bot_entry()
+        self.bot = bot_entry(self.chat)
         self.service = entry(
             unique_id=DOMAIN, data={},
             options={"accounts": {}, **telegram_options(self.bot, self.owner.id, self.chat)},

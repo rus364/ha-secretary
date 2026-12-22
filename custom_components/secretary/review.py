@@ -146,7 +146,10 @@ class Reviews:
 
             account, feature, calendar = record.account, record.feature, record.calendar
             owner = self._settings.owner_for(account)
-            if owner is None or proposer not in await self._channel.users(owner):
+            if (
+                owner is None or not self._channel.selected(owner)
+                or proposer not in await self._channel.users(owner)
+            ):
                 raise Problem("no_access")
             if (
                 (meeting is not None and (
@@ -260,8 +263,7 @@ class Reviews:
         current = self._channel.registration(account, feature)
         assigned = self._settings.owner_for(account)
         return (
-            self._channel.live() and current is not None
-            and self._settings.telegram_for(assigned) is not None
+            current is not None and self._channel.selected(assigned, loaded=True) is not None
             and (handler is None or current.handler is handler)
             and (builtin is None or current.builtin is builtin)
             and (owner is None or owner == assigned)
@@ -292,7 +294,8 @@ class Reviews:
             if (
                 self._dispatch is not dispatch or not dispatch.matches(self._owner)
                 or not proposal.permitted(self._settings, dispatch.proposer, dispatch.owner)
-                or request.expires <= _now() or not self._channel.live()
+                or request.expires <= _now()
+                or not self._channel.selected(dispatch.owner, loaded=True)
                 or self._registration(request.proposal) is not dispatch.registration
                 or (request.uncertain if key is None else not self._reserved(request, key))
             ):
@@ -367,6 +370,8 @@ class Reviews:
         self, registration: Registration, key: str, proposal: Proposal
     ) -> tuple[Outcome, set[str]]:
         """Revalidate the caller and adapter after the read-only provider call."""
+        if not self._channel.selected(self._owner, loaded=True):
+            return Outcome.UNKNOWN, set()
         try:
             result = await registration.handler.reconcile(key, proposal)
         except Exception:
@@ -631,13 +636,13 @@ class Reviews:
         owner, value, message_id = incoming
         async with self._lock:
             self._owner = owner
-            if not self._channel.live():
+            if not self._channel.selected(owner, loaded=True):
                 return
             await self._expire()
             if message_id is not None:
                 if not await self._channel.users(self._owner):
                     return
-                await self._channel.answer(event.data["id"])
+                await self._channel.answer(owner, event.data["id"])
             users = await self._channel.users(self._owner)
             if not users:
                 return

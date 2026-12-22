@@ -19,14 +19,17 @@ from custom_components.secretary import (
 from custom_components.secretary.accounts import Connection, bound, set_binding
 from custom_components.secretary.approvals import (
     LIFETIME,
+    MAIL_SEND,
     MAX_HISTORY,
     SECTIONS,
     Handler,
     Meeting,
     Outcome,
     Proposal,
+    status_key,
 )
 from custom_components.secretary.planner import DOMAIN, Problem
+from custom_components.secretary.providers import scopes
 from custom_components.secretary.settings import Account
 from custom_components.secretary.telegram_ui import COMMAND, DECIDE, PAGE, PREFIX, VIEW
 
@@ -57,10 +60,21 @@ def private_chat():
     return (uuid4().int >> 80) + 1
 
 
-def bot_entry():
+def bot_entry(*chats):
+    listeners = []
+
+    def listen(callback):
+        listeners.append(callback)
+        return lambda: listeners.remove(callback)
+
     return NS(
         domain="telegram_bot", state=NS(value="loaded"),
         entry_id=uuid4().hex, unique_id=str(private_chat()),
+        subentries={
+            uuid4().hex: NS(subentry_type="allowed_chat_ids", data={"chat_id": chat})
+            for chat in chats
+        },
+        add_update_listener=listen, listeners=listeners,
     )
 
 
@@ -94,8 +108,8 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.enterContext(
             patch.object(telegram, "_schedule_expiry", return_value=lambda: None)
         )
-        self.bot = bot_entry()
         self.chat, self.other = private_chat(), private_chat()
+        self.bot = bot_entry(self.chat, self.other)
         options = telegram_options(self.bot, self.owner.id, self.chat)
         self.binding = options["telegram_channels"][self.owner.id]
         features = ["calendars", "mail", "tasks"]
@@ -328,16 +342,20 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sent[self.mid]["chat_id"], self.chat)
         self.assertIn(PREFIX + "pending", self.buttons().values())
 
-    async def test_owners_with_shared_read_grants_cannot_review_each_others_requests(self):
+    async def pair_owners(self):
         other = user()
         self.hass.auth.async_get_users.return_value.append(other)
-        readers = {"calendars": [self.owner.id, other.id]}
+        readers = {**self.profile["feature_read"], "calendars": [self.owner.id, other.id]}
         blue = {**self.profile, "feature_read": readers}
         connection = {"binding": uuid4().hex, "identity": "google:" + uuid4().hex}
         green = {**blue, **connection, "owner_id": other.id}
         self.register(green, self.handler, "green")
         paired = {self.owner.id: self.binding, **channels(other.id, self.other)}
         await self.reload(accounts={"blue": blue, "green": green}, telegram_channels=paired)
+        return paired, connection
+
+    async def test_owners_with_shared_read_grants_cannot_review_each_others_requests(self):
+        paired, connection = await self.pair_owners()
         blue_key = await self.propose()
         self.assertEqual(self.sent[self.mid]["chat_id"], self.chat)
         blue_mid, approve = self.mid, self.buttons()["Approve"]
@@ -370,6 +388,128 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         await self.open_request(green_key)
         await self.tap("Reject")
         self.assertFalse(self.store.data["pending"])
+
+    async def test_removed_private_chat_revokes_only_its_owner(self):
+        paired, connection = await self.pair_owners()
+        green = replace(self.proposal, account="green", **connection)
+        original = self.chat
+        self.chat = self.other
+        await self.propose(replace(green, title="Green history"))
+        await self.tap("Reject")
+        retained = await self.propose(green)
+        self.chat = original
+        await self.propose(replace(self.proposal, title="Blue history"))
+        await self.tap("Reject")
+        self.execute.side_effect = TimeoutError
+        uncertain = await self.propose()
+        await self.tap("Approve")
+        check = self.callback(self.buttons()["Check result"])
+
+        # Assist status requires a built-in request on a connected profile.
+        provider = await self.load_provider("blue")
+        provider.state = NS(value="loaded")
+        operations = ["mail_read", "mail_send"]
+        provider.data.update(
+            operations=operations, token={"scope": " ".join(scopes("google", operations))}
+        )
+        provider.runtime_data.unregister_mail = telegram.register_builtin(
+            self.hass, "blue", "mail", self.handler,
+            profile=self.entry.runtime_data.accounts["blue"],
+        )
+        pending = await self.propose(Proposal(
+            account="blue", provider="google", binding=self.profile["binding"],
+            identity=self.profile["identity"], feature="mail", builtin=True,
+            source="sender@example.invalid",
+            destination="To: recipient@example.invalid | Cc: - | Bcc: -",
+            action=MAIL_SEND, title="Synthetic", content="Private", revision="1", conflicts=(),
+        ))
+        approve = self.callback(self.buttons()["Approve"])
+        key = status_key(pending)
+        self.assertEqual(await self.reviews.status(self.proposer.id, key), ("pending", "mail"))
+
+        allowed = self.bot.subentries
+        self.bot.subentries = {
+            ref: row for ref, row in allowed.items() if row.data["chat_id"] != original
+        }
+        # Status must fail closed even before HA delivers the update notification.
+        with self.assertRaisesRegex(Problem, "no_access"):
+            await self.reviews.status(self.proposer.id, key)
+        self.bot.subentries = allowed
+        await self.emit(approve)
+        await self.emit(check)
+        await self.flush_updates()
+        self.assertEqual(
+            self.entry.options["telegram_channels"],
+            {owner: row for owner, row in paired.items() if owner != self.owner.id},
+        )
+        self.assertEqual([r["id"] for r in self.store.data["pending"]], [retained])
+        self.assertEqual([d["account"] for d in self.store.data["history"]], ["green"])
+        self.assertEqual(set(self.store.data["unresolved"]), {uncertain})
+        self.assertEqual(set(self.store.data["binding"]), {"green"})
+
+        await self.emit(approve)
+        await self.emit(check)
+        with self.assertRaisesRegex(Problem, "no_access"):
+            await self.reviews.status(self.proposer.id, key)
+        self.check.assert_not_awaited()
+        self.execute.assert_awaited_once_with(uncertain, self.proposal)
+        self.execute.side_effect = self.write
+        self.chat = self.other
+        await self.open_request(retained)
+        await self.tap("Approve")
+        self.assertEqual(self.writes[0][:2], (retained, green))
+
+    async def test_allowlist_removal_during_reservation_stops_dispatch(self):
+        await self.propose()
+        save = self.store.async_save
+        listener, = self.bot.listeners
+
+        async def remove_chat(data):
+            await save(data)
+            if any(row["uncertain"] for row in data["pending"]):
+                self.bot.subentries.clear()
+                await listener(self.hass, self.bot)
+
+        self.store.async_save = remove_chat
+        await self.tap("Approve")
+        self.execute.assert_not_awaited()
+        self.assertEqual(self.entry.options["telegram_channels"], {})
+        await self.flush_updates()
+        self.assertIsNone(self.reviews)
+        self.assertIsNone(self.store.data)
+
+    async def test_startup_revokes_chat_removed_while_offline(self):
+        await self.propose()
+        await self.stop()
+        self.bot.state.value = "not_loaded"
+        for row in self.bot.subentries.values():
+            row.subentry_type = "unrelated"
+        await self.start()
+        self.assertEqual(self.entry.options["telegram_channels"], {})
+        self.assertIsNone(self.reviews)
+        self.assertIsNone(self.store.data)
+
+    async def test_bot_listener_revokes_disallowed_chat_even_while_unloaded(self):
+        paired, _ = await self.pair_owners()
+        await self.propose()
+        old = self.callback(self.buttons()["Approve"])
+        self.bot.state.value = "not_loaded"
+        listener, = self.bot.listeners
+        await listener(self.hass, self.bot)
+        self.assertEqual(self.entry.options["telegram_channels"], paired)
+        for row in self.bot.subentries.values():
+            if row.data["chat_id"] == self.chat:
+                row.data["chat_id"] = float(self.chat)
+        await listener(self.hass, self.bot)
+        self.assertNotIn(self.owner.id, self.entry.options["telegram_channels"])
+        await self.flush_updates()
+        self.assertNotIn(listener, self.bot.listeners)
+        self.assertFalse(self.store.data["pending"])
+        self.bot.state.value = "loaded"
+        await self.emit(old)
+        self.execute.assert_not_awaited()
+        self.chat = self.other
+        await self.assert_menu()
 
     async def test_reassigning_a_profile_revokes_reviews_even_if_both_chats_stay_paired(self):
         other = user()

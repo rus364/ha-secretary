@@ -264,7 +264,7 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
             side_effect=lambda hass, e: self.receipts.setdefault(e.entry_id, harness.MemoryStore()),
         ))
         self.chat = harness.private_chat()
-        self.bot = harness.bot_entry()
+        self.bot = harness.bot_entry(self.chat)
         self.service = harness.entry(
             unique_id=DOMAIN, data={},
             options={
