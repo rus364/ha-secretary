@@ -462,24 +462,28 @@ async def async_start(hass: HomeAssistant, entry: ConfigEntry[Settings]) -> None
     else:
         try:
             index = _store(hass, entry.entry_id)
-        except ModuleNotFoundError as err:
+            known = _owner_index(await index.async_load())
+            keys = known | disk_keys | bindings.keys()
+            if entry.options is not options:
+                return
+            # Record new and recovered keys before writing any private stores.
+            if keys != known:
+                await index.async_save({"owners": sorted(keys)})
+                if _owner_index(await _store(hass, entry.entry_id).async_load()) != keys:
+                    raise RuntimeError("Approval store index did not persist")
+        except Exception as err:
             # The offline service lifecycle can run without Core or Telegram.
-            if settings.telegram_bot or settings.telegram_channels or err.name not in (
-                "homeassistant", "homeassistant.helpers", "homeassistant.helpers.storage",
+            if (
+                not settings.telegram_bot and not settings.telegram_channels
+                and isinstance(err, ModuleNotFoundError)
+                and err.name in (
+                    "homeassistant", "homeassistant.helpers", "homeassistant.helpers.storage",
+                )
             ):
-                raise
-            return
-        known = _owner_index(await index.async_load())
-        keys = known | disk_keys | bindings.keys()
-        if entry.options is not options:
-            return
-        # Record new and recovered keys before writing any private stores.
-        if keys != known:
-            await index.async_save({"owners": sorted(keys)})
-            if _owner_index(await _store(hass, entry.entry_id).async_load()) != keys:
-                _LOGGER.warning("Secretary could not verify the approval store index")
-                runtime.unreadable_books.add("storage_index")
-                keys = set()
+                return
+            _LOGGER.warning("Secretary could not access the approval store index. Writes are blocked")
+            runtime.unreadable_books.add("storage_index")
+            keys = set()
 
     for key in sorted(keys):
         try:
@@ -524,7 +528,7 @@ async def async_start(hass: HomeAssistant, entry: ConfigEntry[Settings]) -> None
 
     if entry.options is not options or not settings.telegram_bot:
         return
-    # A failed book can leave its original channel closed. Only answer old buttons.
+    # Without a verified book, a paired channel can only answer stale buttons.
     for owner_id, binding in settings.telegram_channels.items():
         if owner_id not in runtime.reviews:
             runtime.unavailable_channels[owner_id] = Telegram(hass, entry, binding)

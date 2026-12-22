@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from uuid import uuid4
@@ -94,8 +94,12 @@ async def async_lists(
 async def async_search(
     hass, user_id: str, target: TaskList, *, query: str = "", view: str = "open",
     on: str = "", offset: int = 0, limit: int = 20,
+    title_preview: Callable[[str], str] | None = None,
 ) -> list[Match]:
-    """Use an explicit local reference day for due and overdue comparisons."""
+    """Use an explicit local day for due and overdue comparisons.
+
+    A custom preview receives the full task title.
+    """
     window = _window(offset, limit)
     if (
         not isinstance(query, str) or len(query) > 200
@@ -117,11 +121,15 @@ async def async_search(
             continue
         if needle not in task.title.casefold() and needle not in task.notes.casefold():
             continue
-        results.append(Match(
-            task.id, task.revision, _short(task.title, 160), _short(task.notes, 160),
-            task.scheduled, task.deadline, task.done, task.assigned,
-        ))
-    return results[window]
+        results.append(task)
+    return [
+        Match(
+            task.id, task.revision,
+            title_preview(task.title) if title_preview is not None else _short(task.title, 160),
+            _short(task.notes, 160), task.scheduled, task.deadline, task.done, task.assigned,
+        )
+        for task in results[window]
+    ]
 
 
 async def async_propose(

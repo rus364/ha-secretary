@@ -3030,20 +3030,88 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         await self.open_request(key)
         self.assertIn("Approve", self.buttons())
 
-    async def test_owner_index_error_rolls_back_forwarded_platform(self):
+    async def test_unreadable_owner_index_keeps_calendar_loaded_and_alerts_owner(self):
+        key = await self.propose()
+        old = self.buttons()["Approve"], self.mid
         entries = self.mock_calendar_platform()
         published = {**self.profile, "published": ["team"]}
-        with patch.object(self.stores["owners"], "async_load", side_effect=OSError):
-            with self.assertRaises(OSError):
-                await self.reload(accounts={"blue": published})
-        entries.async_unload_platforms.assert_awaited_once_with(self.entry, ["calendar"])
+        with (
+            patch.object(self.stores["owners"], "async_load", side_effect=OSError) as load,
+            self.assertLogs(telegram.__name__, level="WARNING") as logs,
+        ):
+            await self.reload(accounts={"blue": published})
+        load.assert_awaited_once()
+        self.assertEqual(logs.output, [
+            f"WARNING:{telegram.__name__}:"
+            "Secretary could not access the approval store index. Writes are blocked",
+        ])
+        entries.async_forward_entry_setups.assert_awaited_once_with(self.entry, ["calendar"])
+        entries.async_unload_platforms.assert_not_awaited()
+        self.assertIsNotNone(self.settings_updated)
         self.assertFalse(telegram.all_reviews(self.hass))
-        self.assertIsNone(self.settings_updated)
-        self.assertIsNone(telegram.get_reviews(self.hass, owner_id=self.owner.id))
-        await self.start()
-        await self.assert_menu()
-        await self.stop()
-        self.assertEqual(entries.async_unload_platforms.await_count, 2)
+        self.assertIsNone(telegram.get_reviews(self.hass, account="blue"))
+        await self.assert_unavailable_channel(*old)
+
+        await self.reload()
+        await self.open_request(key)
+        await self.tap("Approve")
+        self.execute.assert_awaited_once_with(key, self.proposal)
+
+    async def test_unreadable_owner_index_keeps_calendar_loaded_with_bot_disconnected(self):
+        await self.propose()
+        saved = await self.store.async_load()
+        entries = self.mock_calendar_platform()
+        connected = {**self.entry.options, "accounts": {
+            "blue": {**self.profile, "published": ["team"]},
+        }}
+        api.BotPoller.start.reset_mock()
+        self.update_entry(self.entry, options=apply_telegram_bot(connected, None))
+        with (
+            patch.object(self.stores["owners"], "async_load", side_effect=OSError) as load,
+            self.assertLogs(telegram.__name__, level="WARNING"),
+        ):
+            await self.flush_updates()
+        load.assert_awaited_once()
+        entries.async_forward_entry_setups.assert_awaited_once_with(self.entry, ["calendar"])
+        entries.async_unload_platforms.assert_not_awaited()
+        self.assertIsNotNone(self.settings_updated)
+        self.assertIsNone(self.entry.runtime_data.telegram_bot)
+        self.assertFalse(self.entry.runtime_data.telegram_channels)
+        api.BotPoller.start.assert_not_called()
+        self.assertFalse(telegram.all_reviews(self.hass))
+        self.assertIsNone(telegram.get_reviews(self.hass, account="blue"))
+        with self.assertRaisesRegex(Problem, "no_access"):
+            await self.propose()
+        self.execute.assert_not_awaited()
+        self.assertEqual(await self.store.async_load(), saved)
+
+        await self.reload()
+        self.assertIsNone(await self.store.async_load())
+        self.update_entry(self.entry, options=connected)
+        await self.flush_updates()
+        key = await self.propose()
+        await self.tap("Approve")
+        self.execute.assert_awaited_once_with(key, self.proposal)
+
+    async def test_owner_index_repair_io_failures_block_writes_until_reload(self):
+        key = await self.propose()
+        index = self.stores["owners"]
+        for method, failure in (("async_save", OSError), ("async_load", [None, OSError])):
+            with self.subTest(method=method):
+                await index.async_remove()
+                with (
+                    patch.object(index, method, side_effect=failure),
+                    self.assertLogs(telegram.__name__, level="WARNING"),
+                ):
+                    await self.reload()
+                runtime = self.hass.data[telegram._SERVICE]
+                self.assertEqual(runtime.unreadable_books, {"storage_index"})
+                self.assertFalse(runtime.books)
+                self.assertFalse(telegram.all_reviews(self.hass))
+                with self.assertRaisesRegex(Problem, "no_access"):
+                    await self.propose()
+        await self.reload()
+        self.assertIn(key, self.reviews._book.pending)
 
     async def test_rapid_binding_changes_during_reload_use_last_snapshot(self):
         await self.propose()

@@ -204,7 +204,7 @@ def _redact_emails(text: str) -> str:
             if not is_dot and not (
                 enclosed
                 or (text[prev_start:end].isascii() and label.isascii())
-                or (close is None and dots == 0 and text[start:at].isascii())
+                or (dots == 0 and text[start:at].isascii())
             ):
                 break
             # An IPv4 address's last octet can look like an hour before a port.
@@ -761,13 +761,13 @@ class _Call:
             rows = await self.checked(
                 tasks.async_search(
                     self.hass, self.user, target, offset=offset, limit=limit + 1,
-                    **_pick(args, "query view on"),
+                    title_preview=_preview, **_pick(args, "query view on"),
                 ), *operations,
             )
             items = []
             for row in rows[:limit]:
                 item = {
-                    "untrusted_title": _preview(row.title), "done": row.done,
+                    "untrusted_title": row.title, "done": row.done,
                     "scheduled": row.scheduled, "deadline": row.deadline,
                 }
                 if not row.done and not row.assigned:

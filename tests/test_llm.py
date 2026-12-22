@@ -117,7 +117,7 @@ PREVIEW_CASES = (
     ("Contact ＜alice@例え。テスト＞", "Contact ＜[redacted]＞"),
     ("Contact (alice@例え。テスト)", "Contact ([redacted])"),
     ("Contact <alice@例え。sub。テスト>", "Contact <[redacted]>"),
-    ("Contact <alice@例え。テスト)", "Contact <alice@例え。テスト)"),
+    ("Contact <alice@例え。テスト)", "Contact <[redacted])"),
     ("mailto:alice@example.invalid", "mailto:[redacted]"),
     ("alice@example.invalid", "[redacted]"),
     ("x" * 156 + " alice@example.invalid after", "x" * 156 + " [r…"),
@@ -1344,6 +1344,22 @@ class TaskCalls(Calls):
         for private in ("Window", "a/b?", "i#d", "v1"):
             self.assertNotIn(private, json.dumps(rows))
         return {**args, "task": task["task"]}, first["task_list"]
+
+    async def test_task_previews_redact_addresses_before_clipping(self):
+        args = {"account": "one", "source": "google"}
+        lists = await self.call("search", **args, kind="lists")
+        args["task_list"] = lists["items"][1]["task_list"]
+        prefix = "x" * 147 + " "
+        for title, expected in (
+            ("x" * 148 + "alice@example.invalid", "[redacted]"),
+            (prefix + "alice@example.invalid", prefix + "[redacted]"),
+            ("Standup @ Office", "Standup @ Office"),
+        ):
+            with self.subTest(title=title):
+                self.f.google.row["title"] = title
+                rows = await self.call("search", **args, kind="tasks")
+                task, = rows["items"]
+                self.assertEqual(task["untrusted_title"], expected)
 
     async def test_task_profile_discovery_recovers_after_identity_outage(self):
         for account, source in (("one", "google"), ("home", "local")):
