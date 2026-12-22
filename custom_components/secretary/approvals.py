@@ -473,8 +473,8 @@ class Decision(ProfileScope):
     action: str
     status: str
     when: int
-    # Keep the Store v1 shape readable on rollback. A task digest also records
-    # its source so a grant on another source cannot unlock the decision.
+    # Keep the Store v1 shape readable on rollback. A prefix records the task
+    # source for access checks or identifies a solo calendar creation.
     meeting_key: str = ""
 
     @property
@@ -484,6 +484,10 @@ class Decision(ProfileScope):
     @property
     def task_source(self) -> str:
         return self.meeting_key.rpartition(":")[0]
+
+    @property
+    def calendar_solo(self) -> bool:
+        return self.feature == "calendars" and self.meeting_key.rpartition(":")[0] == "solo"
 
 
 @dataclass
@@ -571,6 +575,8 @@ class Book:
         key = decision_key(request.proposer, status_key(request.id)) if p.builtin else ""
         if key and p.feature == "tasks":
             key = f"{p.source}:{key}"
+        elif key and p.feature == "calendars" and p.action == "create" and not p.attendees:
+            key = f"solo:{key}"
         self.history.insert(
             0,
             Decision(

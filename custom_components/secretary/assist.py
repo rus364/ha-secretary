@@ -25,7 +25,11 @@ _MAX_CHOICES = 128
 _DOMAIN_DOTS = frozenset(".\uff0e")
 _IDEOGRAPHIC_DOTS = frozenset("\u3002\uff61")
 _TIME_COLONS = frozenset(":\uff1a")
-_PROSE_ANGLES = frozenset("<>﹤﹥＜＞")
+_DELIMITERS = {
+    "<": ">", "＜": "＞", "﹤": "﹥", "«": "»", "‹": "›", "⟨": "⟩",
+    "(": ")", "（": "）", "[": "]", "［": "］",
+}
+_PROSE_DELIMITERS = _DELIMITERS.keys() | _DELIMITERS.values()
 _LOCAL_PUNCT = frozenset(".!#$%&'*+/=?^_`{|}~-")
 _ERRORS = {
     "invalid_arguments", "select_again", "choose_calendar", "clarify_person",
@@ -51,8 +55,8 @@ def current_service(hass):
 def _is_local(ch: str) -> bool:
     if ch in _LOCAL_PUNCT:
         return True
-    # Angle-bracket variants are Unicode symbols (Sm) that delimit addresses in prose.
-    return ch not in _PROSE_ANGLES and category(ch)[0] in ("L", "M", "N", "S")
+    # Some prose delimiters are Unicode symbols and would also match a local part.
+    return ch not in _PROSE_DELIMITERS and category(ch)[0] in ("L", "M", "N", "S")
 
 
 def _is_domain(ch: str) -> bool:
@@ -98,6 +102,18 @@ def _redact_emails(text: str) -> str:
         if end == cursor:
             continue
 
+        # A matching closer distinguishes an enclosed address from prose.
+        enclosed = False
+        if start > pos and (close := _DELIMITERS.get(text[start - 1])):
+            probe = end
+            while probe < length and (
+                _is_domain(text[probe])
+                or text[probe] in _DOMAIN_DOTS
+                or text[probe] in _IDEOGRAPHIC_DOTS
+            ):
+                probe += 1
+            enclosed = probe < length and text[probe] == close
+
         dots = 0
         used_dot = False
         prev_start = cursor
@@ -118,7 +134,9 @@ def _redact_emails(text: str) -> str:
             while label_end < length and _is_domain(text[label_end]):
                 label_end += 1
             label = text[label_start:label_end]
-            if not is_dot and not (text[prev_start:end].isascii() and label.isascii()):
+            if not is_dot and not (
+                enclosed or (text[prev_start:end].isascii() and label.isascii())
+            ):
                 break
             # An IPv4 address's last octet can look like an hour before a port.
             all_numeric_domain = all_numeric and dots >= 2

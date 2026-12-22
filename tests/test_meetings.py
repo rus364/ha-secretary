@@ -561,27 +561,39 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
                     self.hass, self.writer.id, backend.ref, prepared.request_id,
                 ), "applied")
 
-    async def test_recent_solo_decisions_use_the_localized_calendar_event_label(self):
-        for backend, lang, action, status, label in (
-            (self.blue, "en", "approve", "applied", "Create calendar event"),
-            (self.green, "ru", "reject", "rejected", "Создать событие в календаре"),
+    async def test_recent_solo_and_invitation_decisions_keep_their_labels_after_restart(self):
+        for backend, lang, cases in (
+            (self.blue, "en", (
+                (self.prepare, "reject", "rejected", "Create meeting and invite"),
+                (self.prepare_solo, "approve", "applied", "Create calendar event"),
+            )),
+            (self.green, "ru", (
+                (self.prepare_solo, "reject", "rejected", "Создать событие в календаре"),
+                (self.prepare, "approve", "applied", "Создать встречу и пригласить"),
+            )),
         ):
-            with self.subTest(language=lang, status=status):
-                self.calendar_only(backend)
+            with self.subTest(language=lang):
                 self.hass.config.language = lang
-                await self.prepare_solo(backend)
-                await self.tap(self.service.runtime_data.message(action, lang))
-                self.assertEqual(self.book.data["history"][0]["status"], status)
+                decisions = []
+                for prepare, action, outcome, label in cases:
+                    prepared = await prepare(backend)
+                    self.assertEqual(prepared.status, "pending")
+                    await self.tap(self.service.runtime_data.message(action, lang))
+                    status_args = (self.hass, self.writer.id, backend.ref, prepared.request_id)
+                    self.assertEqual(await meetings.async_status(*status_args), outcome)
+                    decisions.append((status_args, outcome, label))
 
+                await self.restart()
                 await self.open_menu()
                 await self.tap(self.service.runtime_data.message("recent", lang))
                 rendered = self.sent[-1]["message"]
-                outcome = self.service.runtime_data.message(status, lang)
-                self.assertIn(
-                    f'{outcome} · <code>"{backend.ref.account}"</code> · <code>"{label}"</code>',
-                    rendered,
-                )
-                self.assertNotIn(self.service.runtime_data.message("meeting_create", lang), rendered)
+                for status_args, outcome, label in decisions:
+                    self.assertEqual(await meetings.async_status(*status_args), outcome)
+                    outcome_label = self.service.runtime_data.message(outcome, lang)
+                    self.assertIn(
+                        f'{outcome_label} · <code>"{backend.ref.account}"</code> · <code>"{label}"</code>',
+                        rendered,
+                    )
 
     async def test_solo_event_rejects_blank_title_and_invalid_location(self):
         for fields in (
@@ -1693,6 +1705,24 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         custom.refresh.assert_not_awaited()
         custom.execute.assert_not_awaited()
         custom.reconcile.assert_not_awaited()
+
+    async def test_recent_custom_calendar_create_keeps_its_literal_action(self):
+        await self.prepare_solo(self.blue)
+        snapshot = Proposal.load(self.book.data["pending"][0]["proposal"])
+        await self.tap("Reject")
+
+        await self.stop(self.providers["blue"])
+        profile = self.service.runtime_data.accounts["blue"]
+        handler = Handler(AsyncMock(side_effect=lambda p: p), AsyncMock(), AsyncMock())
+        self.custom_calendar(profile, handler)
+        reviews = telegram.get_reviews(self.hass, account="blue")
+        await reviews.propose(self.writer.id, replace(snapshot, meeting=None, builtin=False))
+        await self.tap("Reject")
+
+        self.assertEqual(self.book.data["history"][0]["meeting_key"], "")
+        await self.open_menu()
+        await self.tap("Recent decisions")
+        self.assertIn('Rejected · <code>"blue"</code> · <code>"create"</code>', self.sent[-1]["message"])
 
     async def test_custom_attempt_cannot_be_reconciled_or_retried_by_meetings(self):
         await self.prepare(self.blue)
