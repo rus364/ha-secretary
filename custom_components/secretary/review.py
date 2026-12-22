@@ -157,6 +157,10 @@ class Reviews:
                 ))
                 or not record.matches(self._settings)
                 or not self.serving(account, feature, owner=owner, builtin=True)
+                or (
+                    isinstance(record, Proposal) and status != "uncertain"
+                    and not record.permitted(self._settings, proposer, owner)
+                )
                 or not self._settings.can_propose(account, proposer, feature, calendar=calendar)
                 or not self._settings.can_read(account, owner, feature, calendar=calendar)
                 or (

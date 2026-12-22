@@ -14,7 +14,7 @@ from uuid import uuid4
 from custom_components.secretary import (
     _bind_adapters, accounts, calendars, meeting_api, meetings, people, review, telegram,
 )
-from custom_components.secretary.approvals import Handler, Outcome, Proposal
+from custom_components.secretary.approvals import Handler, Outcome, Proposal, status_key
 from custom_components.secretary.calendar_api import GOOGLE, YANDEX, CalendarRef
 from custom_components.secretary.planner import DOMAIN, Problem
 from custom_components.secretary.providers import digest, scopes
@@ -1899,6 +1899,35 @@ class MeetingsTest(unittest.IsolatedAsyncioTestCase):
         for detail in ("Lee", GUEST, "Approve"):
             self.assertNotIn(detail, json.dumps(self.sent[-1]))
         self.assertFalse(self.blue.writes)
+
+    async def test_contact_status_requires_both_readers_until_submission(self):
+        result = await self.prepare(self.blue, person=await self.resolve("Lee"))
+        key = status_key(result.request_id)
+        reads = self.service.options["accounts"]["blue"]["feature_read"]
+        expires = self.book.data["pending"][0]["expires"]
+
+        async def status():
+            return await telegram.get_reviews(self.hass).status(self.writer.id, key)
+
+        self.assertEqual(await status(), ("pending", "calendars"))
+        for revoked, remaining in (("requester", self.owner), ("owner", self.writer)):
+            with self.subTest(revoked=revoked):
+                reads["contacts"] = [remaining.id]
+                await self.restart()
+                with self.assertRaisesRegex(Problem, "no_access"):
+                    await status()
+                with patch.object(review, "_now", return_value=expires):
+                    with self.assertRaisesRegex(Problem, "no_access"):
+                        await status()
+
+        reads["contacts"] = list(self.users)
+        await self.restart()
+        await self.click(VIEW + result.request_id)
+        self.blue.failure = "lost"
+        await self.tap("Approve")
+        reads["contacts"] = []
+        await self.restart()
+        self.assertEqual(await status(), ("uncertain", "calendars"))
 
     async def test_uncertain_contact_needs_calendar_read_and_original_connection(self):
         result = await self.prepare(self.blue, person=await self.resolve("Lee"))

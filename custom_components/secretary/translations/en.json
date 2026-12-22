@@ -135,7 +135,6 @@
           "read_calendars": "Read calendars",
           "propose_calendars": "Propose calendar changes",
           "read_contacts": "Read contacts",
-          "propose_contacts": "Propose contact changes",
           "read_mail": "Read mail",
           "propose_mail": "Propose sending mail",
           "read_tasks": "Read tasks",

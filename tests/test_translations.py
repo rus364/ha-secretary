@@ -59,7 +59,8 @@ class TranslationTest(unittest.TestCase):
                 "task_reader",
                 "owner_id",
                 "hint",
-                *(f"{action}_{feature}" for feature in FEATURES for action in ("read", "propose")),
+                *(f"read_{feature}" for feature in FEATURES),
+                *(f"propose_{op.feature}" for op in OPERATIONS.values() if op.write),
             },
         )
 

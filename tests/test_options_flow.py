@@ -107,6 +107,21 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         self.save(await clear.async_step_publish_calendars({}))
         self.assertEqual(self.entry.options["accounts"]["blue"]["published"], [])
 
+    async def test_contacts_only_offer_read_access(self):
+        flow = await self.open_dialog()
+        form = await flow.async_step_edit_account({"account": "blue"})
+        fields = form["data_schema"].schema
+        self.assertIn("read_contacts", fields)
+        self.assertNotIn("propose_contacts", fields)
+        self.save(await flow.async_step_account({
+            "features": ["contacts"],
+            "read_contacts": [self.user.id],
+            "propose_contacts": [self.user.id],
+        }))
+        profile = Settings.from_options(self.entry.options).accounts["blue"]
+        self.assertEqual(profile.readers("contacts"), (self.user.id,))
+        self.assertFalse(profile.proposers("contacts"))
+
     async def test_connected_profile_binding_and_separate_grants_survive_edits(self):
         self.entry.unique_id = DOMAIN
         self.entry.data = {}

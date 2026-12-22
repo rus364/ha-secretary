@@ -15,6 +15,7 @@ from homeassistant.core import callback
 from homeassistant.helpers import selector
 
 from .accounts import bound, service_entry
+from .approvals import BUILTIN_ACTIONS
 from .assist_args import account_alias, valid_account
 from .calendars import _discover
 from .forms import choices, translated
@@ -22,6 +23,13 @@ from .messages import LANGUAGES
 from .planner import DOMAIN, Problem
 from .settings import FEATURES, PROVIDERS, Settings, account_options
 from .sign_in import AccountStatusFlow, SignIn
+
+_GRANT_FIELDS = {
+    f"{action}_{feature}": (action, feature)
+    for feature in FEATURES
+    for action in ("read", "propose")
+    if action == "read" or feature in BUILTIN_ACTIONS
+}
 
 
 def _language_schema(current: str) -> vol.Schema:
@@ -251,12 +259,10 @@ class SecretaryOptionsFlow(OptionsFlow):
         previous = accounts.get(self._account, {"provider": self._provider})
         errors = {}
         if user_input is not None:
-            form = dict(user_input)
-            for action in ("read", "propose"):
-                form[f"feature_{action}"] = {
-                    feature: user_input[f"{action}_{feature}"] for feature in FEATURES
-                    if f"{action}_{feature}" in user_input
-                }
+            form = {**user_input, "feature_read": {}, "feature_propose": {}}
+            for field, (action, feature) in _GRANT_FIELDS.items():
+                if field in user_input:
+                    form[f"feature_{action}"][feature] = user_input[field]
             try:
                 accounts[self._account] = account_options(previous, form, users)
             except Problem as err:
@@ -277,10 +283,7 @@ class SecretaryOptionsFlow(OptionsFlow):
                 vol.Optional("task_reader"): choices(users),
                 vol.Optional("owner_id"): choices(users),
                 vol.Optional("hint"): selector.TextSelector(),
-                **{
-                    vol.Optional(f"{action}_{feature}"): choices(users, multiple=True)
-                    for feature in FEATURES for action in ("read", "propose")
-                },
+                **{vol.Optional(field): choices(users, multiple=True) for field in _GRANT_FIELDS},
             }
         )
         values = {}
@@ -294,12 +297,10 @@ class SecretaryOptionsFlow(OptionsFlow):
                 "default_task_list": account.default_task_list or "",
                 "owner_id": account.owner_id if account.owner_id in users else None,
                 "hint": account.hint,
-                **{
-                    f"{action}_{feature}": [uid for uid in group(feature) if uid in users]
-                    for feature in FEATURES
-                    for action, group in (("read", account.readers), ("propose", account.proposers))
-                },
             }
+            for field, (action, feature) in _GRANT_FIELDS.items():
+                group = account.readers if action == "read" else account.proposers
+                values[field] = [uid for uid in group(feature) if uid in users]
         # Suggested values let the user clear a field without restoring a default.
         return self.async_show_form(
             step_id="account",
