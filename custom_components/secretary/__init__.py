@@ -203,7 +203,7 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     if entry.unique_id == DOMAIN:
         from .telegram import async_remove
 
-        await async_remove(hass, entry.entry_id)
+        await async_remove(hass, entry.entry_id, entry)
     elif "operations" in entry.data:
         from .task_data import store
 

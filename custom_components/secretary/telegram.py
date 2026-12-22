@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import timedelta
 import logging
+from pathlib import Path
 import re
 from typing import TYPE_CHECKING
 
@@ -93,26 +94,36 @@ def all_reviews(hass: HomeAssistant) -> tuple[Reviews, ...]:
     return tuple(runtime.reviews.values()) if runtime else ()
 
 
+def _store_prefix(entry_id: str) -> str:
+    return f"{DOMAIN}.approvals.{entry_id}."
+
+
 def _store(hass: HomeAssistant, entry_id: str, suffix: str = "owners"):
     from homeassistant.helpers.storage import Store
 
     return Store(
-        hass, 1, f"{DOMAIN}.approvals.{entry_id}.{suffix}", private=True, atomic_writes=True
+        hass, 1, _store_prefix(entry_id) + suffix, private=True, atomic_writes=True
     )
 
 
-async def _owners(hass: HomeAssistant, entry_id: str) -> set[str]:
-    """Index only digests so offline removals and detached attempts stay discoverable."""
-    data = await _store(hass, entry_id).async_load()
+def _owner_key(key: object) -> bool:
+    return isinstance(key, str) and re.fullmatch("[0-9a-f]{64}", key) is not None
+
+
+def _owner_index(data: object) -> set[str]:
     if data is None:
         return set()
     if (
         not isinstance(data, dict) or not isinstance(data.get("owners"), list)
-        or not all(isinstance(key, str) and re.fullmatch("[0-9a-f]{64}", key)
-                   for key in data["owners"])
+        or not all(_owner_key(key) for key in data["owners"])
     ):
         raise RuntimeError("Invalid approval store index")
     return set(data["owners"])
+
+
+async def _owners(hass: HomeAssistant, entry_id: str) -> set[str]:
+    """Index only digests so offline removals and detached attempts stay discoverable."""
+    return _owner_index(await _store(hass, entry_id).async_load())
 
 
 async def _persist(
@@ -172,11 +183,24 @@ class _Runtime:
         self.owners = {b.chat_id: owner for owner, b in settings.telegram_channels.items()}
         self.poller = poller
 
-    async def receive(self, update: dict) -> None:
+    def _route(self, update: dict) -> tuple[Reviews, api.Incoming] | None:
         if incoming := api.parse_update(update):
             reviews = self.reviews.get(self.owners.get(incoming.chat_id))
             if reviews:
-                await reviews.receive(incoming)
+                return reviews, incoming
+        return None
+
+    def fast_stale(self, update: dict) -> Awaitable[None] | None:
+        if routed := self._route(update):
+            reviews, incoming = routed
+            if reviews.is_known_stale(incoming):
+                return reviews.answer_stale(incoming)
+        return None
+
+    async def receive(self, update: dict) -> None:
+        if routed := self._route(update):
+            reviews, incoming = routed
+            await reviews.receive(incoming)
 
 
 class Telegram:
@@ -352,7 +376,7 @@ async def async_reload(hass: HomeAssistant, entry: ConfigEntry[Settings], previo
         hass.data.pop(_RELOADING, None)
         current = hass.data.get(_SERVICE)
         if current is not None and current is not old_runtime and current.poller is poller:
-            poller.resume(current.receive)
+            poller.resume(current.receive, fast_stale=current.fast_stale)
         else:
             if current is old_runtime:
                 # A failed platform unload leaves the options listener active.
@@ -429,7 +453,9 @@ async def async_start(hass: HomeAssistant, entry: ConfigEntry[Settings]) -> None
     if entry.options is not options or not settings.telegram_bot:
         return
     if poller is None:
-        runtime.poller = api.BotPoller(hass, settings.telegram_bot, runtime.receive)
+        runtime.poller = api.BotPoller(
+            hass, settings.telegram_bot, runtime.receive, fast_stale=runtime.fast_stale,
+        )
     hass.data[_SERVICE] = runtime
     for reviews in runtime.reviews.values():
         entry.async_on_unload(_schedule_expiry(hass, reviews))
@@ -438,16 +464,87 @@ async def async_start(hass: HomeAssistant, entry: ConfigEntry[Settings]) -> None
 
 
 async def async_stop(hass: HomeAssistant) -> None:
-    # Revoke selection before draining. An active handler can still save a
-    # proven non-submission to its original Store, but cannot start a write.
-    if runtime := hass.data.pop(_SERVICE, None):
-        if runtime.poller is not None and runtime.poller is not hass.data.get(_RELOADING):
-            await runtime.poller.async_stop()
-        for reviews in runtime.reviews.values():
-            await reviews.close()
+    runtime = hass.data.get(_SERVICE)
+    if runtime is None:
+        return
+    poller = runtime.poller
+    if poller is not None and poller.stopping:
+        # Keep the current registry available to an HA shutdown already draining it.
+        await poller.async_stop()
+        if hass.data.get(_SERVICE) is not runtime:
+            return
+        poller = None
+    # Normal unload revokes selection before waiting for active Store transitions.
+    hass.data.pop(_SERVICE)
+    if poller is not None and poller is not hass.data.get(_RELOADING):
+        await poller.async_stop()
+    for reviews in runtime.reviews.values():
+        await reviews.close()
 
 
-async def async_remove(hass: HomeAssistant, entry_id: str) -> None:
-    for key in await _owners(hass, entry_id):
-        await _store(hass, entry_id, key).async_remove()
-    await _store(hass, entry_id).async_remove()
+def _stored_owners(directory: str, entry_id: str) -> set[str]:
+    prefix = _store_prefix(entry_id)
+    return {
+        key for path in Path(directory).iterdir()
+        if path.name.startswith(prefix) and _owner_key(key := path.name[len(prefix):])
+        and path.is_file()
+    }
+
+
+async def _recover_owners(
+    hass: HomeAssistant, entry_id: str, entry: ConfigEntry | None, data: object,
+) -> set[str]:
+    """Recover deletion targets only. Never use a partial index to authorize reviews."""
+    keys = set()
+    if isinstance(data, dict) and isinstance(data.get("owners"), list):
+        keys.update(key for key in data["owners"] if _owner_key(key))
+
+    def add_owner(owner: object) -> None:
+        if isinstance(owner, str) and owner:
+            try:
+                keys.add(digest(owner))
+            except UnicodeEncodeError:
+                _LOGGER.warning("Secretary could not identify one approval owner")
+
+    options = getattr(entry, "options", None)
+    if isinstance(options, Mapping):
+        for field in ("telegram_channels", "accounts"):
+            rows = options.get(field)
+            if not isinstance(rows, Mapping):
+                continue
+            for name, row in rows.items():
+                if field == "telegram_channels":
+                    add_owner(name)
+                if isinstance(row, Mapping):
+                    add_owner(row.get("owner_id"))
+
+    if runtime := hass.data.get(_SERVICE):
+        keys.update(runtime.books.keys() | runtime.unreadable_books)
+    if hasattr(getattr(hass, "config", None), "path") and hasattr(hass, "async_add_executor_job"):
+        try:
+            keys.update(await hass.async_add_executor_job(
+                _stored_owners, hass.config.path(".storage"), entry_id,
+            ))
+        except OSError:
+            _LOGGER.warning("Secretary could not scan for private approval stores")
+    return keys
+
+
+async def async_remove(
+    hass: HomeAssistant, entry_id: str, entry: ConfigEntry | None = None,
+) -> None:
+    index = _store(hass, entry_id)
+    data = None
+    try:
+        data = await index.async_load()
+        keys = _owner_index(data)
+    except Exception:
+        _LOGGER.warning("Secretary could not read the approval index. Recovering store keys")
+        keys = await _recover_owners(hass, entry_id, entry, data)
+
+    for key in [*sorted(keys), None]:
+        try:
+            store = index if key is None else _store(hass, entry_id, key)
+            await store.async_remove()
+        except Exception:
+            _LOGGER.warning("Secretary could not remove an approval store")

@@ -105,6 +105,7 @@ class Reviews:
         self._owner = channel.owner
         self._book = book
         self._screens: dict[int, dict[str, str]] = {}
+        self._inflight: frozenset[str] = frozenset()
         self._cards: dict[str, Card] = {}
         self._page: Page | None = None
         self._reply_to: int | None = None
@@ -590,15 +591,20 @@ class Reviews:
             mapping[token] = action
             rows.append(f"{label}:{token}")
 
-        sent = await self._channel.send(Screen(screen.text, rows), target)
-        if sent is not None:
-            # Retire the original keyboard on fallback and renew an edited screen's place.
-            if target is not None:
-                self._screens.pop(target, None)
-            self._screens[sent] = mapping
-            if len(self._screens) > 128:
-                del self._screens[next(iter(self._screens))]
-        return sent
+        # Telegram can deliver a tap before we get the message ID back.
+        self._inflight = frozenset(mapping)
+        try:
+            sent = await self._channel.send(Screen(screen.text, rows), target)
+            if sent is not None:
+                # Retire the original keyboard on fallback and renew an edited screen's place.
+                if target is not None:
+                    self._screens.pop(target, None)
+                self._screens[sent] = mapping
+                if len(self._screens) > 128:
+                    del self._screens[next(iter(self._screens))]
+            return sent
+        finally:
+            self._inflight = frozenset()
 
     async def _show(
         self, request: Request, notice: str = "", *, refreshed: Refreshed | None = None
@@ -705,8 +711,27 @@ class Reviews:
         if message_id := await self._send(screen):
             self._page = Page(message_id, section, account, registration, buttons)
 
+    def is_known_stale(self, incoming: Incoming) -> bool:
+        """Only bypass the queue when this token cannot belong to a live screen."""
+        return (
+            incoming.callback_id is not None and incoming.chat_id == self._channel.chat_id
+            and self._channel.selected(self._owner)
+            and incoming.value not in self._screens.get(incoming.message_id, {})
+            and incoming.value not in self._inflight
+        )
+
+    async def answer_stale(self, incoming: Incoming) -> None:
+        if (
+            incoming.callback_id is not None and incoming.chat_id == self._channel.chat_id
+            and self._channel.selected(self._owner) and await self._channel.users(self._owner)
+        ):
+            await self._channel.answer(incoming.callback_id, stale=True)
+
     async def receive(self, incoming: Incoming) -> None:
         """Authenticate navigation and bind all replies to the triggering message."""
+        if self.is_known_stale(incoming):
+            await self.answer_stale(incoming)
+            return
         async with self._lock:
             if (
                 incoming.chat_id != self._channel.chat_id
@@ -716,8 +741,7 @@ class Reviews:
             if incoming.callback_id is not None:
                 logical = self._screens.get(incoming.message_id, {}).get(incoming.value)
                 if logical is None:
-                    if await self._channel.users(self._owner):
-                        await self._channel.answer(incoming.callback_id, stale=True)
+                    await self.answer_stale(incoming)
                     return
                 incoming = replace(incoming, value=logical)
             await self._expire()
