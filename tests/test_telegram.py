@@ -2097,6 +2097,45 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         await self.reload()
         self.assertIn(pending, self.reviews._book.pending)
 
+    async def test_failed_owner_index_save_keeps_both_chats_online_for_alerts(self):
+        pending = await self.propose()
+        approve = self.callback(self.buttons()["Approve"])
+        index = self.stores["owners"]
+        index.drop = True
+        api.BotPoller.start.reset_mock()
+        with self.assertLogs(telegram.__name__, level="WARNING"):
+            paired, connection = await self.pair_owners()
+        runtime = self.hass.data[telegram._SERVICE]
+        self.assertEqual(runtime.unreadable_books, {"storage_index"})
+        self.assertFalse(runtime.books)
+        self.assertFalse(telegram.all_reviews(self.hass))
+        self.assertEqual(set(runtime.unavailable_channels), set(paired))
+        green = replace(self.proposal, account="green", **connection)
+        before = len(self.calls)
+        for owner, binding in paired.items():
+            self.assertIsNone(telegram.get_reviews(self.hass, owner_id=owner))
+            await self.emit(message(binding["chat_id"], COMMAND))
+        for proposal in (self.proposal, green):
+            with self.assertRaisesRegex(Problem, "no_access"):
+                await self.propose(proposal)
+        self.assertEqual(len(self.calls), before)
+
+        api.BotPoller.start.assert_called_once()
+        deliver = await self.start_polling()
+        await self.assert_fast_stale_alerts(
+            deliver, approve, callback(self.other, PREFIX + "pending", 1),
+        )
+        self.assertFalse(runtime.poller._poll_task.done())
+        self.execute.assert_not_awaited()
+
+        index.drop = False
+        await self.reload()
+        self.assertEqual(len(telegram.all_reviews(self.hass)), 2)
+        self.assertIn(pending, self.reviews._book.pending)
+        await self.assert_menu()
+        await self.propose(green)
+        self.assertEqual(self.sent[self.mid]["chat_id"], self.other)
+
     async def test_incomplete_scan_preserves_corrupt_index_for_startup_cleanup(self):
         await self.stop()
         _, unavailable, DiskStore = self.mock_disk_stores()
@@ -3044,6 +3083,21 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             "text": text, "show_alert": True,
         })])
 
+    async def assert_fast_stale_alerts(self, deliver, *taps):
+        poller = self.hass.data[telegram._SERVICE].poller
+        before = len(self.calls)
+        with patch.object(poller, "dispatch", wraps=poller.dispatch) as dispatch:
+            await deliver(*taps)
+            await asyncio.wait_for(poller.async_finish_stale_checks(), 2)
+        dispatch.assert_not_awaited()
+        self.assertCountEqual(self.calls[before:], [
+            ("answerCallbackQuery", {
+                "callback_query_id": tap["callback_query"]["id"],
+                "text": "Menu expired — send /secretary", "show_alert": True,
+            })
+            for tap in taps
+        ])
+
     async def test_repeated_view_does_not_invalidate_new_approval_buttons(self):
         key = await self.propose()
         await self.tap("Decide later")
@@ -3228,6 +3282,65 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(key, self.reviews._book.pending)
         self.assertFalse(self.reviews._channel.closed)
         self.execute.assert_not_awaited()
+
+    async def test_replaced_card_registration_bypasses_busy_chat_and_failed_expiry(self):
+        clock = self.enterContext(patch.object(review, "_now", return_value=100))
+        expired = await self.propose(replace(self.proposal, title="Expiring"))
+        clock.return_value += 1
+        current = await self.propose()
+        approve, mid = self.buttons()["Approve"], self.mid
+        await self.assert_menu()
+        poller = self.hass.data[telegram._SERVICE].poller
+        async with self.blocked_agenda() as deliver:
+            tap = self.callback(approve, mid)
+            self.assertFalse(self.reviews.is_known_stale(api.parse_update(tap)))
+            self.unregister["calendars"]()
+            self.register(self.profile, self.handler)
+            clock.return_value = self.reviews._book.pending[expired].expires
+            self.assertGreater(self.reviews._book.pending[current].expires, clock.return_value)
+            self.store.drop = True
+            await self.assert_fast_stale_alerts(deliver, tap)
+            self.hass.config.language = "ru"
+            await asyncio.wait_for(self.assert_stale_alert(
+                self.callback(approve, mid), text="Меню устарело — отправьте /secretary",
+            ), 2)
+            self.assertTrue(self.reviews._lock.locked())
+        await asyncio.wait_for(asyncio.gather(*poller._workers), 2)
+        self.assertIn(expired, self.reviews._book.pending)
+        self.assertFalse(self.reviews._channel.closed)
+        self.execute.assert_not_awaited()
+
+    async def test_replaced_page_or_target_registration_bypasses_failed_expiry(self):
+        green = {**self.profile, "binding": uuid4().hex, "identity": "google:" + uuid4().hex}
+        unregister = self.register(green, self.handler, "green")
+        await self.reload(accounts={"blue": self.profile, "green": green})
+        clock = self.enterContext(patch.object(review, "_now", return_value=100))
+        deliver = await self.start_polling()
+        for account, profile, release in (
+            ("blue", self.profile, self.unregister["calendars"]),
+            ("green", green, unregister),
+        ):
+            with self.subTest(account=account):
+                expired = await self.propose()
+                await self.assert_menu()
+                await self.tap("Agenda")
+                next_page = self.buttons()["Next"]
+                with patch.object(self.store, "drop", True):
+                    async with self.reviews._lock:
+                        tap = self.callback(next_page)
+                        waiting = asyncio.create_task(self.assert_stale_alert(tap))
+                        await asyncio.sleep(0)  # The live button is waiting for the review lock.
+                        self.assertFalse(waiting.done())
+                        release()
+                        self.register(profile, self.handler, account)
+                        clock.return_value += LIFETIME
+                    await asyncio.wait_for(waiting, 2)
+                    await self.assert_fast_stale_alerts(deliver, self.callback(next_page))
+                    await self.assert_stale_alert(self.callback(next_page))
+                self.assertIn(expired, self.reviews._book.pending)
+                self.assertFalse(self.reviews._channel.closed)
+                self.execute.assert_not_awaited()
+        self.assertEqual(self.browse.await_count, 2)
 
     async def test_approval_and_view_expire_while_waiting_for_review_lock(self):
         clock = self.enterContext(patch.object(review, "_now", return_value=100))

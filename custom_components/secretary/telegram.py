@@ -474,7 +474,8 @@ async def async_start(hass: HomeAssistant, entry: ConfigEntry[Settings]) -> None
             await _store(hass, entry.entry_id).async_save({"owners": sorted(keys)})
             if await _owners(hass, entry.entry_id) != keys:
                 _LOGGER.warning("Secretary could not verify the approval store index")
-                return
+                runtime.unreadable_books.add("storage_index")
+                keys = set()
 
     for key in sorted(keys):
         try:

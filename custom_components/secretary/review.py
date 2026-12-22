@@ -741,9 +741,28 @@ class Reviews:
         feature = SECTIONS.get(value[len(PREFIX):])
         return not feature or not any(self._targets(feature))
 
-    def _stale_request(self, key: str) -> bool:
+    def _stale_request(self, key: str, card: Card | None = None) -> bool:
         request = self._book.pending.get(key)
-        return request is None or (not request.uncertain and request.expires <= _now())
+        if request is None or (not request.uncertain and request.expires <= _now()):
+            return True
+        p = request.proposal
+        return (
+            card is not None
+            and card.registration is not self._channel.registration(p.account, p.feature)
+        )
+
+    def _stale_page(self, message_id: int | None, value: str) -> bool:
+        page = self._page
+        if not page or page.message_id != message_id or value not in page.buttons:
+            return True
+        target, expected = page.buttons[value]
+        feature = SECTIONS[page.section]
+        targets = list(self._targets(feature))
+        return (
+            target >= len(targets)
+            or self._channel.registration(targets[target][0], feature) is not expected
+            or self._channel.registration(page.account, feature) is not page.registration
+        )
 
     def is_known_stale(self, incoming: Incoming) -> bool:
         """Only bypass the queue when this token cannot belong to a live screen."""
@@ -759,11 +778,10 @@ class Reviews:
         if logical.startswith(DECIDE):
             for key, card in self._cards.items():
                 if card.message_id == incoming.message_id and logical in card.buttons:
-                    return self._stale_request(key)
+                    return self._stale_request(key, card)
             return True
         if logical.startswith(PAGE):
-            page = self._page
-            return not page or page.message_id != incoming.message_id or logical not in page.buttons
+            return self._stale_page(incoming.message_id, logical)
         if logical.startswith(VIEW):
             return self._stale_request(logical[len(VIEW):])
         return self._stale_section(logical)
@@ -825,16 +843,9 @@ class Reviews:
             request = self._book.pending.get(value[len(VIEW):])
             stale = not request or not self._visible(request, users)
         elif value.startswith(PAGE):
-            stale = not page or page.message_id != incoming.message_id or value not in page.buttons
+            stale = self._stale_page(incoming.message_id, value)
             if not stale:
                 target, expected = page.buttons[value]
-                feature = SECTIONS[page.section]
-                targets = list(self._targets(feature))
-                stale = (
-                    target >= len(targets)
-                    or self._channel.registration(targets[target][0], feature) is not expected
-                    or self._channel.registration(page.account, feature) is not page.registration
-                )
         else:
             stale = self._stale_section(value)
 
