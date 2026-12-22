@@ -105,8 +105,15 @@ def _local_start(text: str, pos: int, at: int) -> int:
 
 
 def _redact_emails(text: str) -> str:
-    """Redact email-like addresses with dotted domains."""
+    """Redact email-like addresses with dotted domains or address literals."""
     matches: list[tuple[int, int]] = []
+
+    def add_match(start: int, end: int) -> None:
+        # The confirmed quoted address can contain earlier matches.
+        while matches and start < matches[-1][1]:
+            start = min(start, matches.pop()[0])
+        matches.append((start, end))
+
     cursor = 0
     length = len(text)
     while (at := text.find("@", cursor)) != -1:
@@ -116,6 +123,15 @@ def _redact_emails(text: str) -> str:
             start = max(start, matches[-1][1])
         if start == at:
             continue
+
+        if cursor < length and text[cursor] == "[":
+            close = text.find("]", cursor + 1)
+            if close > cursor + 1:
+                inner = text[cursor + 1 : close]
+                if not any(ch.isspace() for ch in inner) and ("." in inner or ":" in inner):
+                    cursor = close + 1
+                    add_match(start, cursor)
+                    continue
 
         end = cursor
         while end < length and _is_domain(text[end]):
@@ -173,10 +189,7 @@ def _redact_emails(text: str) -> str:
             prev_start, end = label_start, label_end
             all_numeric = all_numeric and label.isascii() and label.isdigit()
         if dots:
-            # The confirmed quoted address can contain earlier matches.
-            while matches and start < matches[-1][1]:
-                start = min(start, matches.pop()[0])
-            matches.append((start, end))
+            add_match(start, end)
             cursor = end
 
     parts: list[str] = []

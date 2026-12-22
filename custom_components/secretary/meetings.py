@@ -546,7 +546,7 @@ class MeetingAdapter:
         return eid
 
     def _matches(self, p, event):
-        if not self.google and p.action == "create":
+        if not self.google and p.action == "create" and p.attendees:
             # Older receipts predate the organizer proof. They still require
             # the provider's ORGANIZER relation and the exact guest set.
             proof = self.runtime.calendar_organizer if p.revision == "new" else p.revision

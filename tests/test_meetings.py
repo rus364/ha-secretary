@@ -545,6 +545,28 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(backend.busy_queries)
                 self.assertFalse(backend.notifications)
 
+    async def test_yandex_solo_event_receipt_survives_default_address_change(self):
+        entry = self.providers["green"]
+        prepared = await self.prepare_solo(self.green)
+        self.green.read_error = (503, {})
+        await self.tap("Approve")
+        self.assertTrue(self.book.data["pending"][0]["uncertain"])
+        _, event_id = self.receipts[entry.entry_id].data[prepared.request_id]
+        self.assertEqual(event_id, self.green.key)
+
+        await self.restart()
+        new_address = "changed@example.invalid"
+        entry.runtime_data._verify.return_value = new_address
+        self.green.read_error = None
+        await self.open_request(prepared.request_id)
+        await self.tap("Check result")
+        self.assertEqual(
+            entry.runtime_data.calendar_organizer,
+            digest(entry.data["binding"] + "\n" + new_address),
+        )
+        self.assertEqual(self.book.data["history"][0]["status"], "applied")
+        self.assertEqual(len(self.green.writes), 1)
+
     async def test_solo_event_location_edit_is_reviewed_before_writing(self):
         for backend in (self.blue, self.green):
             with self.subTest(provider=backend.ref.account):
