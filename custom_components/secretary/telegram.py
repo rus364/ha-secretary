@@ -163,22 +163,21 @@ class Incoming:
 
 
 def _incoming(update: dict) -> Incoming | None:
+    chat = api.update_chat(update)
+    if chat is None:
+        return None
     if "callback_query" in update:
         query = update["callback_query"]
-        if not isinstance(query, dict):
-            return None
-        message, value, callback = query.get("message"), query.get("data"), query.get("id")
-        chat = api.private_chat(message, query.get("from"))
+        message, value, callback = query["message"], query.get("data"), query.get("id")
         if (
-            chat and _positive(message.get("message_id"))
+            _positive(message.get("message_id"))
             and isinstance(callback, str) and callback
             and isinstance(value, str) and (value == COMMAND or value.startswith(PREFIX))
         ):
             return Incoming(chat, value, message["message_id"], callback)
-    elif isinstance(message := update.get("message"), dict):
-        chat = api.private_chat(message, message.get("from"))
-        value = message.get("text")
-        if chat and isinstance(value, str) and (value == COMMAND or value.startswith("sec-")):
+    else:
+        value = update["message"].get("text")
+        if isinstance(value, str) and (value == COMMAND or value.startswith("sec-")):
             return Incoming(chat, value)
     return None
 
@@ -373,22 +372,15 @@ async def async_reload(hass: HomeAssistant, entry: ConfigEntry[Settings], previo
     # Core still needs to drain the old snapshot and rebind the adapters. Hold
     # updates until the new registry is ready, including during Store cleanup.
     poller = runtime.poller
-    ready = asyncio.Event()
-
-    async def paused(update):
-        await ready.wait()
-        await poller.dispatch(update)
-
     hass.data[_RELOADING] = poller
-    poller.dispatch = paused
+    poller.pause()
     try:
         await hass.config_entries.async_reload(entry.entry_id)
     finally:
         hass.data.pop(_RELOADING, None)
         current = hass.data.get(_SERVICE)
         if current and current.poller is poller:
-            poller.dispatch = current.receive
-            ready.set()
+            poller.resume(current.receive)
         else:
             await poller.async_stop()
 
@@ -470,6 +462,8 @@ async def async_start(hass: HomeAssistant, entry: ConfigEntry[Settings]) -> None
 
 
 async def async_stop(hass: HomeAssistant) -> None:
+    # Revoke selection before draining. An active handler can still save a
+    # proven non-submission to its original Store, but cannot start a write.
     if runtime := hass.data.pop(_SERVICE, None):
         if runtime.poller is not hass.data.get(_RELOADING):
             await runtime.poller.async_stop()

@@ -14,6 +14,7 @@ from custom_components.secretary import (
     async_remove_entry,
     async_setup_entry,
     async_unload_entry,
+    mail_google,
     review,
     telegram,
     telegram_bot_api as api,
@@ -192,6 +193,11 @@ class BotApiTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.requests[-1][1:], ({
             "allowed_updates": ["message", "callback_query"], "offset": 4, "timeout": 25,
         }, 35, False))
+        await api.async_get_updates(self.hass, token, offset=8, limit=1)
+        self.assertEqual(self.requests[-1][1]["limit"], 1)
+        self.result = [{"update_id": 8}, {"update_id": 9}]
+        with self.assertRaisesRegex(Problem, "unavailable"):
+            await api.async_get_updates(self.hass, token, offset=8, limit=1)
 
     async def test_pairing_replacement_private_sender_bot_expiry_and_replay(self):
         bot, owner, chat = self.bot.bot_id, self.owner, self.chat
@@ -251,14 +257,20 @@ class BotApiTest(unittest.IsolatedAsyncioTestCase):
         polls = []
         waiting = asyncio.Event()
 
-        async def poll(hass, token, *, offset, timeout=25):
+        async def poll(hass, token, *, offset, timeout=25, limit=100):
             polls.append((offset, timeout))
             if timeout == 0:
                 return backlog if offset is None else [pairing, latest]
             waiting.set()
             await asyncio.Event().wait()
 
-        dispatch = AsyncMock()
+        replayed = asyncio.Event()
+
+        async def record(update):
+            if update == latest:
+                replayed.set()
+
+        dispatch = AsyncMock(side_effect=record)
         poller = api.BotPoller(self.hass, bot, dispatch)
         with patch.object(api, "_watch_stop"), patch.object(api, "async_get_updates", poll):
             self.assertEqual(
@@ -270,7 +282,7 @@ class BotApiTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(manager.buffered[bot.bot_id], [*backlog, latest])
             poller.start("Secretary")
             try:
-                await asyncio.wait_for(waiting.wait(), 2)
+                await asyncio.wait_for(asyncio.gather(waiting.wait(), replayed.wait()), 2)
                 self.assertEqual(
                     [call.args[0] for call in dispatch.await_args_list], [*backlog, latest],
                 )
@@ -294,37 +306,44 @@ class BotApiTest(unittest.IsolatedAsyncioTestCase):
     async def test_probe_never_evicts_backlog_on_overflow_or_interrupted_replay(self):
         bot = self.bot
         api.start_pairing(self.hass, self.owner, bot.bot_id)
-        first = [{"update_id": 1, **message(self.chat, COMMAND)}]
-        second = [{"update_id": 2, **message(self.chat, COMMAND)}]
+        first = [{"update_id": n, **message(self.chat, COMMAND)} for n in (1, 2, 3)]
+        second = [{"update_id": n, **message(self.chat, COMMAND)} for n in (4, 5, 6)]
         with (
-            patch.object(api, "_UPDATE_LIMIT", 1),
-            patch.object(api, "_MAX_BUFFERED", 1),
+            patch.object(api, "_UPDATE_LIMIT", 3),
+            patch.object(api, "_MAX_BUFFERED", 3),
             patch.object(api, "async_get_updates", side_effect=[first, second]),
         ):
             self.assertIsNone(await api.poll_pairing(self.hass, bot.token, bot.bot_id, self.owner))
         manager = api._manager(self.hass)
         self.assertEqual(manager.buffered[bot.bot_id], first)
-        self.assertEqual(manager.probe_offset[bot.bot_id], 2)
+        self.assertEqual(manager.probe_offset[bot.bot_id], 4)
 
-        started = asyncio.Event()
+        started, finish = asyncio.Event(), asyncio.Event()
+        handled = []
 
         async def dispatch(update):
             started.set()
-            await asyncio.Event().wait()
+            await finish.wait()
+            handled.append(update)
 
         poller = api.BotPoller(self.hass, bot, dispatch)
         with (
             patch.object(api, "_watch_stop"),
+            patch.object(api, "_UPDATE_LIMIT", 2),
             patch.object(api, "async_get_updates", side_effect=AssertionError) as poll,
         ):
             poller.start("Secretary")
             try:
                 await asyncio.wait_for(started.wait(), 2)
+                # One active, one queued, one still in the probe buffer.
+                self.assertEqual(manager.buffered[bot.bot_id], first[2:])
             finally:
+                asyncio.get_running_loop().call_soon(finish.set)
                 await poller.async_stop()
             poll.assert_not_awaited()
-        self.assertEqual(manager.buffered[bot.bot_id], first)
-        self.assertEqual(manager.probe_offset[bot.bot_id], 2)
+        self.assertEqual(handled, first[:1])
+        self.assertEqual(manager.buffered[bot.bot_id], first[1:])
+        self.assertEqual(manager.probe_offset[bot.bot_id], 4)
 
     async def test_polling_backoff_offset_pairing_and_shutdown(self):
         bot = self.bot
@@ -332,11 +351,12 @@ class BotApiTest(unittest.IsolatedAsyncioTestCase):
         updates = [
             {"update_id": 17, **message(self.chat, "/start " + code)},
             {"update_id": 13, **message(self.chat, COMMAND)},
+            {"update_id": 14, **message(self.chat, COMMAND)},
         ]
         offsets, delays = [], []
         waiting = asyncio.Event()
 
-        async def poll(hass, token, *, offset):
+        async def poll(hass, token, *, offset, limit):
             offsets.append(offset)
             if len(offsets) < 3:
                 raise Problem("unavailable")
@@ -347,7 +367,7 @@ class BotApiTest(unittest.IsolatedAsyncioTestCase):
             waiting.set()
             await asyncio.Event().wait()
 
-        dispatch = AsyncMock(side_effect=[ValueError(bot.token), None])
+        dispatch = AsyncMock(side_effect=[ValueError(bot.token), asyncio.CancelledError(), None])
         poller = api.BotPoller(self.hass, bot, dispatch)
         with (
             patch.object(api, "async_get_updates", side_effect=poll),
@@ -363,7 +383,7 @@ class BotApiTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(
                 await api.poll_pairing(self.hass, bot.token, bot.bot_id, self.owner), (self.chat, ""),
             )
-            task = poller._task
+            task = poller._poll_task
             await watch.call_args.args[1](None)
             self.assertTrue(task.cancelled())
             await poller.async_stop()
@@ -372,59 +392,146 @@ class BotApiTest(unittest.IsolatedAsyncioTestCase):
         ])
         self.assertEqual(offsets, [None] * 5 + [18])
         self.assertEqual(delays, [1, 2, 30, 60])
-        self.assertEqual(dispatch.await_count, 2)
+        self.assertEqual([call.args[0] for call in dispatch.await_args_list], updates)
         self.assertEqual(sum("Another consumer" in line for line in logs.output), 1)
         self.assertNotIn(bot.token, str(logs.output))
         self.assertNotIn(bot.bot_id, api._manager(self.hass).running)
 
-    async def test_slow_chat_does_not_block_other_updates_and_is_drained(self):
-        slow, other, drained = asyncio.Event(), asyncio.Event(), asyncio.Event()
+    async def test_cross_batch_chats_drain_active_and_replay_only_queued_updates(self):
+        first = {"update_id": 1, **message(self.chat, COMMAND)}
+        other = {"update_id": 2, **message(self.chat + 1, COMMAND)}
+        queued = {"update_id": 3, **callback(self.chat, PREFIX + "pending", 1)}
+        slow, release, fast = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        polling, cancelled = asyncio.Event(), asyncio.Event()
+        started, finished, offsets = [], [], []
 
         async def dispatch(update):
-            if update["update_id"] == 1:
+            started.append(update)
+            if update == first:
                 slow.set()
-                try:
-                    await asyncio.Event().wait()
-                finally:
-                    drained.set()
-            else:
-                other.set()
+                await release.wait()
+            elif update == other:
+                fast.set()
+            finished.append(update)
 
-        updates = [
-            {"update_id": 1, **message(self.chat, COMMAND)},
-            {"update_id": 2, **message(self.chat + 1, COMMAND)},
-        ]
-        offsets = []
-        confirmed = asyncio.Event()
-
-        async def poll(hass, token, *, offset):
-            offsets.append(offset)
+        async def poll(hass, token, *, offset, limit):
+            offsets.append((offset, limit))
             if offset is None:
-                return updates
-            confirmed.set()
-            await asyncio.Event().wait()
+                return [first]
+            if offset == 2:
+                await slow.wait()
+                return [other, queued]
+            polling.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                cancelled.set()
 
+        manager = api._manager(self.hass)
+        stopping = None
         poller = api.BotPoller(self.hass, self.bot, dispatch)
         with patch.object(api, "_watch_stop"), patch.object(api, "async_get_updates", poll):
             poller.start("Secretary")
             try:
-                await asyncio.wait_for(asyncio.gather(slow.wait(), other.wait()), 2)
-                self.assertFalse(drained.is_set())
+                await asyncio.wait_for(asyncio.gather(fast.wait(), polling.wait()), 2)
+                self.assertEqual(offsets[:2], [(None, 100), (2, 99)])
+                self.assertEqual(poller.offset, 4)
+                self.assertEqual(started, [first, other])
+                self.assertEqual(finished, [other])
+                stopping = asyncio.create_task(poller.async_stop())
+                await asyncio.wait_for(cancelled.wait(), 2)
+                self.assertFalse(stopping.done())
+                self.assertIn(self.bot.bot_id, manager.running)
+                self.assertEqual(manager.buffered[self.bot.bot_id], [queued])
             finally:
-                await poller.async_stop()
-            self.assertTrue(drained.is_set())
-            self.assertIsNone(poller.offset)
-            self.assertEqual(offsets, [None])
+                release.set()
+                await asyncio.wait_for(stopping or poller.async_stop(), 2)
+            self.assertEqual(finished, [other, first])
+            self.assertNotIn(self.bot.bot_id, manager.running)
 
-            replay = AsyncMock()
+            polling.clear()
+            replayed = asyncio.Event()
+            replay = AsyncMock(side_effect=lambda _: replayed.set())
             restarted = api.BotPoller(self.hass, self.bot, replay)
             restarted.start("Secretary")
             try:
-                await asyncio.wait_for(confirmed.wait(), 2)
+                await asyncio.wait_for(asyncio.gather(replayed.wait(), polling.wait()), 2)
+                self.assertEqual([offset for offset, _ in offsets], [None, 2, 4, 4])
+                replay.assert_awaited_once_with(queued)
+                self.assertNotIn(self.bot.bot_id, manager.buffered)
             finally:
                 await restarted.async_stop()
-        self.assertEqual(offsets, [None, None, 3])
-        self.assertCountEqual([call.args[0] for call in replay.await_args_list], updates)
+
+    async def test_same_chat_fifo_and_backpressure_resume_after_dispatch(self):
+        first, second, third = [
+            {"update_id": n, **message(self.chat, COMMAND)} for n in (1, 2, 3)
+        ]
+        slow, release, complete = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        handled, polls = [], []
+
+        async def dispatch(update):
+            if update == first:
+                slow.set()
+                await release.wait()
+            handled.append(update)
+            if update == third:
+                complete.set()
+
+        async def poll(hass, token, *, offset, limit):
+            polls.append((offset, limit))
+            if offset is None:
+                return [first, second]
+            if offset == 3:
+                return [third]
+            await asyncio.Event().wait()
+
+        poller = api.BotPoller(self.hass, self.bot, dispatch)
+        with (
+            patch.object(api, "_watch_stop"),
+            patch.object(api, "_UPDATE_LIMIT", 2),
+            patch.object(api, "async_get_updates", poll),
+        ):
+            poller.start("Secretary")
+            try:
+                await asyncio.wait_for(slow.wait(), 2)
+                self.assertEqual(polls, [(None, 2)])
+                self.assertFalse(handled)
+                release.set()
+                await asyncio.wait_for(complete.wait(), 2)
+                self.assertEqual(handled, [first, second, third])
+            finally:
+                release.set()
+                await poller.async_stop()
+
+    async def test_cancelling_stop_cancels_active_worker_and_releases_bot(self):
+        active, interrupted, stopped = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def dispatch(update):
+            active.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                interrupted.set()
+
+        async def poll(hass, token, *, offset, limit):
+            if offset is None:
+                return [{"update_id": 1, **message(self.chat, COMMAND)}]
+            try:
+                await asyncio.Event().wait()
+            finally:
+                stopped.set()
+
+        poller = api.BotPoller(self.hass, self.bot, dispatch)
+        with patch.object(api, "_watch_stop"), patch.object(api, "async_get_updates", poll):
+            poller.start("Secretary")
+            await asyncio.wait_for(active.wait(), 2)
+            stopping = asyncio.create_task(poller.async_stop())
+            await asyncio.wait_for(stopped.wait(), 2)
+            stopping.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await stopping
+            self.assertTrue(interrupted.is_set())
+            self.assertNotIn(self.bot.bot_id, api._manager(self.hass).running)
 
     async def test_unload_cancels_blocked_poll_and_removes_stop_hook(self):
         entered = asyncio.Event()
@@ -437,7 +544,7 @@ class BotApiTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(api, "_watch_stop") as watch, patch.object(api, "async_get_updates", wait):
             poller.start("Secretary")
             await asyncio.wait_for(entered.wait(), 2)
-            task = poller._task
+            task = poller._poll_task
             await poller.async_stop()
             self.assertTrue(task.cancelled())
             watch.return_value.assert_called_once_with()
@@ -456,6 +563,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.writes = []
         self.calls = []
         self.store = MemoryStore()
+        self.start_poller = api.BotPoller.start
         self.stores = mock_channels(self, self.store)
         self.enterContext(patch.object(api, "_post", side_effect=self.post))
         self.chat, self.other = private_chat(), private_chat()
@@ -611,6 +719,36 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         await self.stop()
         await self.start()
 
+    async def start_polling(self):
+        """Run the real poller for this snapshot, with one synthetic batch at a time."""
+        poller = self.hass.data[telegram._SERVICE].poller
+        self.hass.async_create_background_task = lambda coro, name: asyncio.create_task(
+            coro, name=name
+        )
+        batches = asyncio.Queue()
+        polling = asyncio.Event()
+
+        async def poll(hass, token, *, offset, limit):
+            polling.set()
+            return await batches.get()
+
+        self.enterContext(patch.object(api, "_watch_stop"))
+        self.enterContext(patch.object(api, "async_set_my_commands", return_value=True))
+        self.enterContext(patch.object(api, "async_get_updates", poll))
+        self.start_poller(poller, "Secretary")
+        self.addAsyncCleanup(poller.async_stop)
+        await asyncio.wait_for(polling.wait(), 2)
+
+        async def deliver(*updates):
+            polling.clear()
+            batches.put_nowait([
+                {"update_id": n, **update}
+                for n, update in enumerate(updates, poller.offset or 1)
+            ])
+            await asyncio.wait_for(polling.wait(), 2)
+
+        return deliver
+
     async def post(self, hass, token, method, data):
         self.assertIs(hass, self.hass)
         self.assertEqual(token, self.entry.options["telegram_bot"]["token"])
@@ -765,23 +903,12 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         check = self.callback(self.buttons()["Check result"])
 
         # Assist status requires a built-in request on a connected profile.
-        provider = await self.load_provider("blue")
-        provider.state = NS(value="loaded")
-        operations = ["mail_read", "mail_send"]
-        provider.data.update(
-            operations=operations, token={"scope": " ".join(scopes("google", operations))}
-        )
+        provider, draft = await self.mail_draft()
         provider.runtime_data.unregister_mail = telegram.register_builtin(
             self.hass, "blue", "mail", self.handler,
             profile=self.entry.runtime_data.accounts["blue"],
         )
-        pending = await self.propose(Proposal(
-            account="blue", provider="google", binding=self.profile["binding"],
-            identity=self.profile["identity"], feature="mail", builtin=True,
-            source="sender@example.invalid",
-            destination="To: recipient@example.invalid | Cc: - | Bcc: -",
-            action=MAIL_SEND, title="Synthetic", content="Private", revision="1", conflicts=(),
-        ))
+        pending = await self.propose(draft)
         approve = self.callback(self.buttons()["Approve"])
         key = status_key(pending)
         self.assertEqual(await self.reviews.status(self.proposer.id, key), ("pending", "mail"))
@@ -819,28 +946,104 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         await self.tap("Approve")
         self.assertEqual(self.writes[0][:2], (retained, green))
 
+    async def mail_draft(self):
+        provider = await self.load_provider("blue")
+        provider.state = NS(value="loaded")
+        operations = ["mail_read", "mail_send"]
+        provider.data.update(
+            operations=operations, token={"scope": " ".join(scopes("google", operations))}
+        )
+        return provider, Proposal(
+            account="blue", provider="google", binding=self.profile["binding"],
+            identity=self.profile["identity"], feature="mail", builtin=True,
+            source="sender@example.invalid",
+            destination="To: recipient@example.invalid | Cc: - | Bcc: -",
+            action=MAIL_SEND, title="Synthetic", content="Private", revision="1", conflicts=(),
+        )
+
+    async def test_language_reload_drains_mail_verification_and_releases_reservation(self):
+        _, draft = await self.mail_draft()
+        await self.reload()  # Install the built-in mail adapter for the loaded profile.
+        verifying, finish = asyncio.Event(), asyncio.Event()
+        refused = []
+
+        async def source(client):
+            if client.gate.write_pending:
+                verifying.set()
+                await finish.wait()
+                try:
+                    client.gate.guard()
+                except Problem as err:
+                    refused.append(str(err))
+                    raise
+            return draft.source
+
+        self.enterContext(patch.object(mail_google.Gmail, "source", source))
+        submit = self.enterContext(patch.object(mail_google.Gmail, "submit"))
+        key = await self.propose(draft)
+        old_reviews = self.reviews
+        deliver = await self.start_polling()
+        try:
+            await deliver(self.callback(self.buttons()["Approve"]))
+            await asyncio.wait_for(verifying.wait(), 2)
+            self.assertTrue(self.store.data["pending"][0]["uncertain"])
+            self.update_entry(self.entry, options={**self.entry.options, "language": "ru"})
+            reloading = asyncio.create_task(self.flush_updates())
+            await asyncio.wait_for(self.reload_started.wait(), 2)
+            self.assertFalse(reloading.done())
+            self.assertFalse(old_reviews._channel.closed)
+            self.assertIsNone(telegram.get_reviews(self.hass, account="blue"))
+        finally:
+            finish.set()
+        await asyncio.wait_for(reloading, 2)
+        self.assertEqual(refused, ["no_access"])
+        submit.assert_not_awaited()
+        self.assertTrue(old_reviews._channel.closed)
+        self.assertEqual(self.entry.runtime_data.language, "ru")
+        self.assertFalse(self.store.data["pending"][0]["uncertain"])
+        self.assertFalse(self.reviews._book.pending[key].uncertain)
+        await self.open_request(key)
+        self.assertIn("Подтвердить", self.buttons())
+        self.assertNotIn("Проверить результат", self.buttons())
+
     async def test_channel_reload_holds_updates_for_the_new_snapshot(self):
         paired, _ = await self.pair_owners()
         poller = self.hass.data[telegram._SERVICE].poller
         poller.offset = 41
+        deliver = await self.start_polling()
         self.chat = self.other
-        during_reload = []
 
         async def reload(entry_id):
             await self.stop()
-            for chat in (self.channel["chat_id"], self.other):
-                during_reload.append(asyncio.create_task(poller.dispatch(message(chat, COMMAND))))
-            await asyncio.sleep(0)
-            self.assertTrue(all(not task.done() for task in during_reload))
+            await deliver(message(self.channel["chat_id"], COMMAND), message(self.other, COMMAND))
+            self.assertFalse(self.sent)
             await self.start()
 
         paired = {owner: row for owner, row in paired.items() if owner != self.owner.id}
         self.hass.config_entries.async_reload.side_effect = reload
         self.update_entry(self.entry, options={**self.entry.options, "telegram_channels": paired})
         await self.flush_updates()
-        await asyncio.wait_for(asyncio.gather(*during_reload), 2)
-        self.assertEqual(poller.offset, 41)
+        await asyncio.wait_for(asyncio.gather(*poller._workers), 2)
+        self.assertEqual(poller.offset, 43)
         self.assertEqual([screen["chat_id"] for screen in self.sent.values()], [self.other])
+
+    async def test_failed_channel_reload_rebuffers_paused_commands(self):
+        poller = self.hass.data[telegram._SERVICE].poller
+        deliver = await self.start_polling()
+        command = self.message(COMMAND)
+
+        async def reload(entry_id):
+            await self.stop()
+            await deliver(command)
+            return False
+
+        self.hass.config_entries.async_reload.side_effect = reload
+        self.update_entry(self.entry, options={**self.entry.options, "telegram_channels": {}})
+        await asyncio.wait_for(self.flush_updates(), 2)
+        manager = api._manager(self.hass)
+        self.assertNotIn(poller.bot.bot_id, manager.running)
+        self.assertEqual(manager.buffered[poller.bot.bot_id], [{"update_id": 1, **command}])
+        self.assertFalse(self.sent)
 
     async def test_channel_removal_during_reservation_stops_dispatch(self):
         await self.propose()

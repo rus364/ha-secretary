@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from collections.abc import Awaitable, Callable
-from contextlib import suppress
 from dataclasses import dataclass
 import logging
 import re
@@ -123,13 +123,17 @@ async def async_answer_callback_query(
         return False
 
 
-async def async_get_updates(hass, token, *, offset=None, timeout=25) -> list[dict]:
+async def async_get_updates(
+    hass, token, *, offset=None, timeout=25, limit=_UPDATE_LIMIT,
+) -> list[dict]:
     payload = {"timeout": timeout, "allowed_updates": ["message", "callback_query"]}
     if offset is not None:
         payload["offset"] = offset
+    if limit < _UPDATE_LIMIT:
+        payload["limit"] = limit
     result = await _post(hass, token, "getUpdates", payload, wait=timeout)
     if (
-        not isinstance(result, list) or len(result) > _UPDATE_LIMIT
+        not isinstance(result, list) or len(result) > min(limit, _UPDATE_LIMIT)
         or not all(
             isinstance(row, dict) and type(row.get("update_id")) is int and row["update_id"] >= 0
             for row in result
@@ -150,6 +154,17 @@ def private_chat(message, sender) -> int | None:
         and chat["id"] == sender["id"]
     ):
         return chat["id"]
+    return None
+
+
+def update_chat(update: dict) -> int | None:
+    """Use the same private sender identity for scheduling and routing."""
+    if "callback_query" in update:
+        query = update["callback_query"]
+        if isinstance(query, dict):
+            return private_chat(query.get("message"), query.get("from"))
+    elif isinstance(message := update.get("message"), dict):
+        return private_chat(message, message.get("from"))
     return None
 
 
@@ -273,11 +288,17 @@ class BotPoller:
         self.bot = bot
         self.dispatch = dispatch
         self.offset: int | None = None
-        self._task: asyncio.Task | None = None
+        self._poll_task: asyncio.Task | None = None
+        self._queues: dict[int | None, deque[dict]] = {}
+        self._workers: set[asyncio.Task] = set()
+        self._pending = 0  # Includes the update being handled by each worker.
+        self._space = asyncio.Event()
+        self._ready = asyncio.Event()
+        self._ready.set()
         self._unsubscribe = None
 
     def start(self, description: str) -> None:
-        if self._task is not None:
+        if self._poll_task is not None:
             return
         manager = _manager(self.hass)
         if self.bot.bot_id in manager.running:
@@ -285,7 +306,7 @@ class BotPoller:
         self._unsubscribe = _watch_stop(self.hass, self._stopping)
         manager.running.add(self.bot.bot_id)
         try:
-            self._task = self.hass.async_create_background_task(
+            self._poll_task = self.hass.async_create_background_task(
                 self._run(description), "Secretary Telegram polling"
             )
         except BaseException:
@@ -293,6 +314,14 @@ class BotPoller:
             self._unsubscribe()
             self._unsubscribe = None
             raise
+
+    def pause(self) -> None:
+        """Hold updates in their queues while Core replaces the owner registry."""
+        self._ready.clear()
+
+    def resume(self, dispatch: Callable[[dict], Awaitable[None]]) -> None:
+        self.dispatch = dispatch
+        self._ready.set()
 
     async def _stopping(self, _event) -> None:
         self._unsubscribe = None
@@ -302,14 +331,36 @@ class BotPoller:
         if self._unsubscribe:
             self._unsubscribe()
             self._unsubscribe = None
-        if self._task is not None:
-            task = self._task
-            task.cancel()
-            with suppress(asyncio.CancelledError):
-                await task
-            if task is self._task:
-                self._task = None
-                _manager(self.hass).running.discard(self.bot.bot_id)
+        poll = self._poll_task
+        if poll is None:
+            return
+        manager = _manager(self.hass)
+        bot_id = self.bot.bot_id
+        try:
+            poll.cancel()
+            # Don't yield between stopping intake and taking the unstarted work.
+            # A worker removes an update only when it enters dispatch.
+            waiting = []
+            for queue in self._queues.values():
+                waiting.extend(queue)
+                queue.clear()
+            if waiting:
+                self._pending -= len(waiting)
+                waiting.sort(key=lambda row: row["update_id"])
+                manager.buffered.setdefault(bot_id, [])[:0] = waiting
+            if self.offset is not None:
+                manager.probe_offset[bot_id] = self.offset
+            self._ready.set()
+
+            # Cancelling this gather also cancels the workers. Cancelling just
+            # the long poll lets active approvals finish their Store transitions.
+            await asyncio.gather(poll, *self._workers, return_exceptions=True)
+            if not poll.cancelled():
+                poll.result()
+        finally:
+            if self._poll_task is poll:
+                self._poll_task = None
+                manager.running.discard(bot_id)
 
     async def _run(self, description: str) -> None:
         manager = _manager(self.hass)
@@ -324,33 +375,66 @@ class BotPoller:
             _LOGGER.warning("Could not register the Secretary Telegram command")
 
         bot_id = self.bot.bot_id
+        self.offset = manager.probe_offset.pop(bot_id, self.offset)
         buffered = manager.buffered.get(bot_id, [])
         while buffered:
-            # Keep the current page available if shutdown interrupts replay.
-            await self._dispatch_batch(buffered[:_UPDATE_LIMIT])
-            del buffered[:_UPDATE_LIMIT]
+            limit = await self._capacity()
+            self._enqueue(buffered[:limit])
+            del buffered[:limit]
         manager.buffered.pop(bot_id, None)
-        self.offset = manager.probe_offset.pop(bot_id, self.offset)
         await self._poll(manager)
 
-    async def _dispatch(self, update: dict) -> None:
-        try:
-            await self.dispatch(update)
-        except Exception:
-            _LOGGER.warning("Secretary could not handle a Telegram update")
+    async def _capacity(self) -> int:
+        """Only the fetch loop adds work, so free space can only grow during a poll."""
+        if self._pending >= _UPDATE_LIMIT:
+            self._space.clear()
+            await self._space.wait()
+        return _UPDATE_LIMIT - self._pending
 
-    async def _dispatch_batch(self, updates: list[dict]) -> None:
-        """Run different chats concurrently and drain this page on cancellation."""
-        async with asyncio.TaskGroup() as handlers:
-            for update in updates:
-                handlers.create_task(self._dispatch(update))
+    def _enqueue(self, updates: list[dict]) -> None:
+        for update in updates:
+            chat = update_chat(update)
+            self._pending += 1
+            if chat in self._queues:
+                self._queues[chat].append(update)
+                continue
+            self._queues[chat] = deque([update])
+            worker = asyncio.create_task(self._worker(chat), name="Secretary Telegram chat")
+            self._workers.add(worker)
+            worker.add_done_callback(self._workers.discard)
+
+    async def _worker(self, chat: int | None) -> None:
+        queue = self._queues[chat]
+        try:
+            while queue:
+                if not self._ready.is_set():
+                    await self._ready.wait()
+                    continue
+                update = queue.popleft()
+                try:
+                    await self.dispatch(update)
+                except asyncio.CancelledError:
+                    # A cancelled provider operation need not cancel its chat worker.
+                    if asyncio.current_task().cancelling():
+                        raise
+                    _LOGGER.warning("Secretary Telegram update was interrupted")
+                except Exception:
+                    _LOGGER.warning("Secretary could not handle a Telegram update")
+                finally:
+                    self._pending -= 1
+                    self._space.set()
+        finally:
+            del self._queues[chat]
 
     async def _poll(self, manager: PairingManager) -> None:
         delay = 1
         next_warning = 0.0
         while True:
+            limit = await self._capacity()
             try:
-                updates = await async_get_updates(self.hass, self.bot.token, offset=self.offset)
+                updates = await async_get_updates(
+                    self.hass, self.bot.token, offset=self.offset, limit=limit
+                )
             except Problem as err:
                 if str(err) == "conflict":
                     if monotonic() >= next_warning:
@@ -363,8 +447,8 @@ class BotPoller:
             delay = 1
             if not updates:
                 continue
+            # The next poll acknowledges this batch. Queue it without yielding.
+            self.offset = max(self.offset or 0, max(row["update_id"] for row in updates) + 1)
             for update in updates:
                 manager.receive(self.bot.bot_id, update)
-            await self._dispatch_batch(updates)
-            # Fetching with this offset acknowledges every update in the batch.
-            self.offset = max(self.offset or 0, max(row["update_id"] for row in updates) + 1)
+            self._enqueue(updates)
