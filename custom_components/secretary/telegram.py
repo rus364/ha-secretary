@@ -121,11 +121,6 @@ def _owner_index(data: object) -> set[str]:
     return set(data["owners"])
 
 
-async def _owners(hass: HomeAssistant, entry_id: str) -> set[str]:
-    """Index only digests so offline removals and detached attempts stay discoverable."""
-    return _owner_index(await _store(hass, entry_id).async_load())
-
-
 async def _persist(
     hass: HomeAssistant, entry_id: str, key: str, binding: dict | None, book: Book,
     *, resolved: str | None = None, block: bool = False,
@@ -465,14 +460,23 @@ async def async_start(hass: HomeAssistant, entry: ConfigEntry[Settings]) -> None
         runtime.unreadable_books.add("storage_scan")
         keys = set()
     else:
-        known = await _owners(hass, entry.entry_id)
+        try:
+            index = _store(hass, entry.entry_id)
+        except ModuleNotFoundError as err:
+            # The offline service lifecycle can run without Core or Telegram.
+            if settings.telegram_bot or settings.telegram_channels or err.name not in (
+                "homeassistant", "homeassistant.helpers", "homeassistant.helpers.storage",
+            ):
+                raise
+            return
+        known = _owner_index(await index.async_load())
         keys = known | disk_keys | bindings.keys()
         if entry.options is not options:
             return
         # Record new and recovered keys before writing any private stores.
         if keys != known:
-            await _store(hass, entry.entry_id).async_save({"owners": sorted(keys)})
-            if await _owners(hass, entry.entry_id) != keys:
+            await index.async_save({"owners": sorted(keys)})
+            if _owner_index(await _store(hass, entry.entry_id).async_load()) != keys:
                 _LOGGER.warning("Secretary could not verify the approval store index")
                 runtime.unreadable_books.add("storage_index")
                 keys = set()

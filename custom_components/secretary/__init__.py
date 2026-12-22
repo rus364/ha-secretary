@@ -98,9 +98,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
                 for platform in platforms:
                     hass.data[_PLATFORM_KEYS[platform]] = entry.entry_id
                 await hass.config_entries.async_forward_entry_setups(entry, platforms)
-            if entry.options is options and (
-                "telegram_channels" in options or "telegram_bot" in options
-            ):
+            if entry.options is options:
                 from .telegram import async_start
 
                 await async_start(hass, entry)

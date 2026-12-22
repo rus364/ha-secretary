@@ -745,7 +745,11 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
         await calendars._discover(self.hass, "blue")
         self.assertTrue(await async_unload_entry(self.hass, self.service))
         self.hass.config_entries.async_forward_entry_setups = AsyncMock()
-        await async_setup_entry(self.hass, self.service)
+        with patch(
+            "custom_components.secretary.telegram._store",
+            return_value=SimpleNamespace(async_load=AsyncMock(return_value=None)),
+        ):
+            await async_setup_entry(self.hass, self.service)
         published = await calendars._read(self.hass, None, [BLUE], START, END, managed=True)
         self.assertEqual((published.status, published.events), ("denied", ()))
         self.assertTrue(await async_unload_entry(self.hass, entry))

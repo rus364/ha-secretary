@@ -26,8 +26,9 @@ _MAX_CHOICES = 128
 _DOMAIN_DOTS = frozenset(".\uff0e")
 _IDEOGRAPHIC_DOTS = frozenset("\u3002\uff61")
 _TIME_COLONS = frozenset(":\uff1a")
+_ANGLE_DELIMITERS = {"<": ">", "＜": "＞", "﹤": "﹥"}
 _DELIMITERS = {
-    "<": ">", "＜": "＞", "﹤": "﹥", "«": "»", "‹": "›", "⟨": "⟩",
+    **_ANGLE_DELIMITERS, "«": "»", "‹": "›", "⟨": "⟩",
     "(": ")", "（": "）", "[": "]", "［": "］",
 }
 _PROSE_DELIMITERS = _DELIMITERS.keys() | _DELIMITERS.values()
@@ -133,7 +134,7 @@ def _is_address_literal(inner: str) -> bool:
 
 
 def _redact_emails(text: str) -> str:
-    """Redact email-like addresses with dotted domains or address literals."""
+    """Redact dotted addresses, address literals and explicit angle-bracket mailboxes."""
     matches: list[tuple[int, int]] = []
 
     def add_match(start: int, end: int) -> None:
@@ -216,7 +217,11 @@ def _redact_emails(text: str) -> str:
             used_dot = used_dot or is_dot
             prev_start, end = label_start, label_end
             all_numeric = all_numeric and label.isascii() and label.isdigit()
-        if dots:
+        if dots or (
+            start > 0 and end < length
+            and text[end] == _ANGLE_DELIMITERS.get(text[start - 1])
+            and not any(ch.isspace() for ch in text[start:at])
+        ):
             add_match(start, end)
             cursor = end
 

@@ -51,6 +51,13 @@ PREVIEW_CASES = (
     ("@team sync", "@team sync"),
     ("user@", "user@"),
     ("user@localhost.", "user@localhost."),
+    ("user@host", "user@host"),
+    ("Casey <casey@household>", "Casey <[redacted]>"),
+    ("<casey@household>", "<[redacted]>"),
+    ("予約確認＜casey@household＞", "予約確認＜[redacted]＞"),
+    ("﹤casey@household﹥", "﹤[redacted]﹥"),
+    ("(user@host) and <user@host＞", "(user@host) and <user@host＞"),
+    ('<"standup notes"@office> and <user@host >', '<"standup notes"@office> and <user@host >'),
     ("朝会@会議室。資料確認", "朝会@会議室。資料確認"),
     ("朝会@会議室。Zoom", "朝会@会議室。Zoom"),
     ("朝会@会議室。14:00開始", "朝会@会議室。14:00開始"),
@@ -787,6 +794,17 @@ class Scheduling(Calls):
         self.f.users[stranger.id] = stranger
         result = await self.call("search", kind="profiles", user=stranger.id)
         self.assertEqual(result["items"], [])
+
+    async def test_profiles_redact_single_label_angle_bracket_mailboxes_in_owner_names(self):
+        for name, expected in (
+            ("Casey <casey@household>", "Casey <[redacted]>"),
+            ("<casey@household>", "<[redacted]>"),
+        ):
+            with self.subTest(name=name):
+                self.f.owner.name = name
+                result = await self.call("search", kind="profiles")
+                self.assertEqual(result["items"][0]["owner"], expected)
+                self.assertNotIn("casey@household", json.dumps(result))
 
     async def test_profiles_omit_missing_inactive_system_and_email_only_owners(self):
         profile = self.f.service.options["accounts"]["blue"]

@@ -2,7 +2,6 @@
 
 from collections.abc import Mapping
 from copy import deepcopy
-from time import monotonic
 from typing import Any
 
 import voluptuous as vol
@@ -485,7 +484,7 @@ class SecretaryOptionsFlow(OptionsFlow):
 
     def _clear_pairing(self):
         if self._pair_code is not None:
-            telegram_bot_api.clear_pairing(self.hass, self._owner_id)
+            telegram_bot_api.clear_pairing(self.hass, self._owner_id, self._pair_code)
             self._pair_code = None
 
     async def async_step_telegram_pair(self, user_input=None):
@@ -493,24 +492,20 @@ class SecretaryOptionsFlow(OptionsFlow):
             return abort
         bot = self._draft_settings.telegram_bot
         errors = {}
-        if user_input is not None:
-            if user_input.get("back"):
-                self._clear_pairing()
-                return await self.async_step_telegram_menu()
+        if user_input is not None and user_input.get("back"):
+            self._clear_pairing()
+            return await self.async_step_telegram_menu()
+        if user_input is not None and self._pair_code is not None:
+            matched = None
             try:
                 matched = await telegram_bot_api.poll_pairing(
-                    self.hass, bot.token, bot.bot_id, self._owner_id
+                    self.hass, bot.token, bot.bot_id, self._owner_id, code=self._pair_code
                 )
             except Problem as err:
                 errors["base"] = "bot_conflict" if str(err) == "conflict" else "unavailable"
-            else:
-                if not matched:
-                    if monotonic() >= getattr(self, "_pair_deadline", 0.0):
-                        self._pair_code = None
-                    errors["base"] = "pairing_pending"
             if abort := self._abort_if_changed():
                 return abort
-            if not errors:
+            if matched is not None:
                 self._chat_id, self._label = matched
                 if self._duplicate_chat():
                     self._clear_pairing()
@@ -519,11 +514,15 @@ class SecretaryOptionsFlow(OptionsFlow):
                         return abort
                     return self._owner_picker(users, {"base": "duplicate_chat"})
                 return await self.async_step_telegram_confirm_owner()
+            if not telegram_bot_api.has_pairing(
+                self.hass, self._owner_id, bot.bot_id, self._pair_code
+            ):
+                self._pair_code = None
+            errors.setdefault("base", "pairing_pending")
         if self._pair_code is None:
             self._pair_code = telegram_bot_api.start_pairing(
                 self.hass, self._owner_id, bot.bot_id
             )
-            self._pair_deadline = monotonic() + 600
         return self.async_show_form(
             step_id="telegram_pair", data_schema=vol.Schema(_back_field()),
             description_placeholders={

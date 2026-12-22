@@ -3,7 +3,7 @@
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from custom_components.secretary import async_setup_entry, async_unload_entry
@@ -17,6 +17,11 @@ from custom_components.secretary.settings import (
 
 class LifecycleTest(unittest.IsolatedAsyncioTestCase):
     async def test_empty_setup_reload_and_recreate_from_saved_options(self):
+        self.enterContext(patch(
+            "custom_components.secretary.telegram._store",
+            side_effect=ModuleNotFoundError(name="homeassistant.helpers.storage"),
+        ))
+
         def service(options):
             return SimpleNamespace(
                 entry_id=uuid4().hex, options=options,

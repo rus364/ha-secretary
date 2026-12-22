@@ -219,7 +219,7 @@ def _label(sender: dict) -> str:
 @dataclass(repr=False)
 class _Pairing:
     bot_id: int
-    code: str | None
+    code: str
     expires: float
     match: tuple[int, str] | None = None
 
@@ -262,11 +262,14 @@ class PairingManager:
             self._next_size_warning = now + 300
         return None
 
-    def current(self, owner: str, bot_id: int) -> _Pairing | None:
+    def current(self, owner: str, bot_id: int, code: str | None = None) -> _Pairing | None:
         pairing = self.pending.get(owner)
         if pairing and pairing.expires <= monotonic():
             del self.pending[owner]
-        elif pairing and _positive(bot_id) and pairing.bot_id == bot_id:
+        elif (
+            pairing and _positive(bot_id) and pairing.bot_id == bot_id
+            and (code is None or pairing.code == code)
+        ):
             return pairing
         return None
 
@@ -282,8 +285,7 @@ class PairingManager:
         text = message["text"].strip()
         for owner in tuple(self.pending):
             pairing = self.current(owner, bot_id)
-            if pairing and pairing.code and text == "/start " + pairing.code:
-                pairing.code = None
+            if pairing and pairing.match is None and text == "/start " + pairing.code:
                 pairing.match = chat_id, _label(sender)
                 return True
         return False
@@ -303,23 +305,34 @@ def start_pairing(hass, owner_id: str, bot_id: int, ttl_seconds: int = 600) -> s
     return code
 
 
-def check_pairing(hass, owner_id: str, bot_id: int) -> tuple[int, str] | None:
-    pairing = _manager(hass).current(owner_id, bot_id)
+def has_pairing(hass, owner_id: str, bot_id: int, code: str) -> bool:
+    return _manager(hass).current(owner_id, bot_id, code) is not None
+
+
+def check_pairing(
+    hass, owner_id: str, bot_id: int, code: str | None = None,
+) -> tuple[int, str] | None:
+    pairing = _manager(hass).current(owner_id, bot_id, code)
     return pairing.match if pairing else None
 
 
-def clear_pairing(hass, owner_id: str) -> None:
-    _manager(hass).pending.pop(owner_id, None)
+def clear_pairing(hass, owner_id: str, code: str | None = None) -> None:
+    pending = _manager(hass).pending
+    pairing = pending.get(owner_id)
+    if pairing is not None and (code is None or pairing.code == code):
+        del pending[owner_id]
 
 
-async def poll_pairing(hass, token: str, bot_id: int, owner_id: str) -> tuple[int, str] | None:
+async def poll_pairing(
+    hass, token: str, bot_id: int, owner_id: str, code: str | None = None,
+) -> tuple[int, str] | None:
     """Page through a stopped bot's backlog, retaining updates for the poller."""
     manager = _manager(hass)
     async with manager.probe:
         pages = 0
         limit = _UPDATE_LIMIT
         while pages < _PROBE_PAGES:
-            pairing = manager.current(owner_id, bot_id)
+            pairing = manager.current(owner_id, bot_id, code)
             if not pairing or pairing.match or bot_id in manager.running:
                 break
             saved = manager.get_offset(bot_id)
@@ -338,6 +351,9 @@ async def poll_pairing(hass, token: str, bot_id: int, owner_id: str) -> tuple[in
                     break
                 limit = smaller
                 continue
+            # Leave this page for the newer dialog if the challenge changed during the request.
+            if manager.current(owner_id, bot_id, code) is not pairing:
+                break
             pages += 1
             full = len(updates) == limit
             limit = _UPDATE_LIMIT
@@ -359,7 +375,7 @@ async def poll_pairing(hass, token: str, bot_id: int, owner_id: str) -> tuple[in
             manager.probe_offset[bot_id] = _next_offset(offset, updates)
             if not full:
                 break
-        return check_pairing(hass, owner_id, bot_id)
+        return check_pairing(hass, owner_id, bot_id, code)
 
 
 def _watch_stop(hass, callback):

@@ -580,16 +580,16 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
     async def test_pending_and_conflicting_pairing_retry_then_confirm(self):
         flow = await self.bot_dialog()
         owner = self.user.id
-        code = uuid4().hex
         with (
-            patch.object(api, "start_pairing", return_value=code) as start,
+            patch.object(api, "start_pairing", wraps=api.start_pairing) as start,
             patch.object(api, "poll_pairing", side_effect=[
                 None, Problem("conflict"), Problem("unavailable"), (self.chat, "Private")
             ]) as poll,
-            patch.object(api, "clear_pairing") as clear,
+            patch.object(api, "clear_pairing", wraps=api.clear_pairing) as clear,
         ):
             step = await flow.async_step_telegram_add_owner({"owner_id": owner, "method": "pair"})
             self.assertEqual(step["step_id"], "telegram_pair")
+            code = step["description_placeholders"]["code"]
             self.assertEqual(step["description_placeholders"]["link"], f"https://t.me/test_bot?start={code}")
             for error in ("pairing_pending", "bot_conflict", "unavailable"):
                 step = await flow.async_step_telegram_pair({})
@@ -599,17 +599,65 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
             confirm = await flow.async_step_telegram_pair({})
             self.assertEqual(confirm["step_id"], "telegram_confirm_owner")
             start.assert_called_once_with(self.hass, owner, self.bot_id)
-            poll.assert_awaited_with(self.hass, self.token, self.bot_id, owner)
+            poll.assert_awaited_with(self.hass, self.token, self.bot_id, owner, code=code)
             for value in ("Reader", "Private", str(self.chat)):
                 self.assertIn(value, str(confirm["description_placeholders"]))
             self.assertFalse(flow._draft_settings.telegram_channels)
             await flow.async_step_telegram_confirm_owner({})
-            clear.assert_called_once_with(self.hass, owner)
+            clear.assert_called_once_with(self.hass, owner, code)
         self.assertNotIn("telegram_bot", self.entry.options)
         main = await flow.async_step_back()
         self.assertNotIn(self.token, str(main))
         self.save(await flow.async_step_save_and_close())
         self.assertEqual(Settings.from_options(self.entry.options).telegram_for(owner).chat_id, self.chat)
+
+    async def test_superseded_pairing_tab_gets_fresh_code_instead_of_other_tabs_match(self):
+        configured = await self.bot_dialog()
+        self.save(await configured.async_step_save_and_close())
+        owner = self.user.id
+        pair = {"owner_id": owner, "method": "pair"}
+        first = await self.open_dialog()
+        first_step = await first.async_step_telegram_add_owner(pair)
+        second = await self.open_dialog()
+        second_step = await second.async_step_telegram_add_owner(pair)
+        code = second_step["description_placeholders"]["code"]
+        chat = {"id": self.chat, "type": "private"}
+        self.assertTrue(api._manager(self.hass).receive(self.bot_id, {
+            "message": {"chat": chat, "from": {"id": self.chat}, "text": "/start " + code},
+        }))
+
+        with patch.object(api, "async_get_updates") as fetch:
+            refreshed = await first.async_step_telegram_pair({})
+            fetch.assert_not_awaited()
+        self.assertEqual(refreshed["step_id"], "telegram_pair")
+        self.assertEqual(refreshed["errors"], {"base": "pairing_pending"})
+        self.assertNotIn(
+            refreshed["description_placeholders"]["code"],
+            (code, first_step["description_placeholders"]["code"]),
+        )
+        self.assertFalse(first._draft_settings.telegram_channels)
+
+    async def test_back_in_superseded_pairing_tab_keeps_other_tabs_challenge_active(self):
+        configured = await self.bot_dialog()
+        self.save(await configured.async_step_save_and_close())
+        pair = {"owner_id": self.user.id, "method": "pair"}
+        first = await self.open_dialog()
+        await first.async_step_telegram_add_owner(pair)
+        second = await self.open_dialog()
+        step = await second.async_step_telegram_add_owner(pair)
+        code = step["description_placeholders"]["code"]
+
+        menu = await first.async_step_telegram_pair({"back": True})
+        self.assertEqual(menu["step_id"], "telegram_menu")
+        chat = {"id": self.chat, "type": "private"}
+        self.assertTrue(api._manager(self.hass).receive(self.bot_id, {
+            "message": {"chat": chat, "from": {"id": self.chat}, "text": "/start " + code},
+        }))
+        with patch.object(api, "async_get_updates") as fetch:
+            confirm = await second.async_step_telegram_pair({})
+            fetch.assert_not_awaited()
+        self.assertEqual(confirm["step_id"], "telegram_confirm_owner")
+        self.assertEqual(confirm["description_placeholders"]["chat_id"], str(self.chat))
 
     async def test_manual_validation_duplicate_pairing_nonces_and_owner_removal(self):
         flow = await self.bot_dialog()
@@ -627,14 +675,16 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         duplicate = await flow.async_step_telegram_manual({"chat_id": str(self.chat)})
         self.assertEqual(duplicate["errors"]["base"], "duplicate_chat")
         await flow.async_step_telegram_manual({"back": True})
-        await flow.async_step_telegram_add_owner({"owner_id": other.id, "method": "pair"})
+        step = await flow.async_step_telegram_add_owner({"owner_id": other.id, "method": "pair"})
         with (
             patch.object(api, "poll_pairing", return_value=(self.chat, "Duplicate")),
             patch.object(api, "clear_pairing", wraps=api.clear_pairing) as clear,
         ):
             duplicate = await flow.async_step_telegram_pair({})
             self.assertEqual(duplicate["errors"]["base"], "duplicate_chat")
-            clear.assert_called_once_with(self.hass, other.id)
+            clear.assert_called_once_with(
+                self.hass, other.id, step["description_placeholders"]["code"]
+            )
         self.assertEqual(duplicate["step_id"], "telegram_add_owner")
         self.assertEqual((await flow.async_step_telegram_add_owner({}))["step_id"], "telegram_menu")
         await self.manual(flow, other.id, self.chat + 1)

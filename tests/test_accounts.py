@@ -31,6 +31,10 @@ class AccountTest(unittest.IsolatedAsyncioTestCase):
         self.enterContext(
             patch("custom_components.secretary.task_data.store", return_value=AsyncMock())
         )
+        self.enterContext(patch(
+            "custom_components.secretary.telegram._store",
+            return_value=SimpleNamespace(async_load=AsyncMock(return_value=None)),
+        ))
         self.meeting_store = AsyncMock()
         self.enterContext(
             patch("custom_components.secretary.meetings.receipt_store", return_value=self.meeting_store)

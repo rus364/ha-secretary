@@ -36,6 +36,7 @@ from custom_components.secretary.approvals import (
     Proposal,
     status_key,
 )
+from custom_components.secretary.flow_helpers import apply_telegram_bot
 from custom_components.secretary.planner import DOMAIN, Problem
 from custom_components.secretary.providers import digest, scopes
 from custom_components.secretary.settings import (
@@ -247,19 +248,49 @@ class BotApiTest(unittest.IsolatedAsyncioTestCase):
             message(chat, text + " extra"), message(chat, "/start  " + code),
         ):
             manager.receive(bot, update)
-        self.assertIsNone(api.check_pairing(self.hass, owner, bot))
-        manager.receive(bot, valid)
-        manager.receive(bot, message(chat + 1, text, username="replay"))
-        self.assertEqual(api.check_pairing(self.hass, owner, bot), (chat, "@tester"))
+        self.assertIsNone(api.check_pairing(self.hass, owner, bot, code))
+        api.clear_pairing(self.hass, owner, first)
+        self.assertTrue(api.has_pairing(self.hass, owner, bot, code))
+        self.assertTrue(manager.receive(bot, valid))
+        self.assertFalse(manager.receive(bot, message(chat + 1, text, username="replay")))
+        self.assertIsNone(api.check_pairing(self.hass, owner, bot, first))
+        self.assertIsNone(await api.poll_pairing(self.hass, self.bot.token, bot, owner, first))
+        self.assertEqual(self.requests, [])
+        api.clear_pairing(self.hass, owner, first)
+        self.assertEqual(api.check_pairing(self.hass, owner, bot, code), (chat, "@tester"))
         self.assertIsNone(api.check_pairing(self.hass, uuid4().hex, bot))
         self.assertIsNone(api.check_pairing(self.hass, owner, bot + 1))
-        api.clear_pairing(self.hass, owner)
-        self.assertIsNone(api.check_pairing(self.hass, owner, bot))
+        api.clear_pairing(self.hass, owner, code)
+        self.assertFalse(api.has_pairing(self.hass, owner, bot, code))
         with patch.object(api, "monotonic", return_value=10) as clock:
             code = api.start_pairing(self.hass, owner, bot)
             clock.return_value += 600
             manager.receive(bot, message(chat, "/start " + code))
             self.assertIsNone(api.check_pairing(self.hass, owner, bot))
+
+    async def test_pairing_probe_leaves_updates_for_replacement_challenge(self):
+        bot, owner = self.bot, self.owner
+        original = api.start_pairing(self.hass, owner, bot.bot_id)
+        replacements = []
+
+        async def replace_during_fetch(*args, **kwargs):
+            code = api.start_pairing(self.hass, owner, bot.bot_id)
+            replacements.append(code)
+            self.result = [{"update_id": 5, **message(self.chat, "/start " + code)}]
+            return self.result
+
+        with patch.object(api, "async_get_updates", side_effect=replace_during_fetch) as fetch:
+            match = await api.poll_pairing(self.hass, bot.token, bot.bot_id, owner, original)
+            self.assertIsNone(match)
+            fetch.assert_awaited_once()
+        replacement, = replacements
+        self.assertTrue(api.has_pairing(self.hass, owner, bot.bot_id, replacement))
+        self.assertIsNone(api.check_pairing(self.hass, owner, bot.bot_id, replacement))
+        self.assertEqual(
+            await api.poll_pairing(self.hass, bot.token, bot.bot_id, owner, replacement),
+            (self.chat, ""),
+        )
+        self.assertNotIn("offset", self.requests[-1][1])
 
     async def test_first_setup_probe_and_cached_match(self):
         bot = self.bot.bot_id
@@ -1286,6 +1317,45 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         await self.open_request(retained)
         await self.tap("Approve")
         self.assertEqual(self.writes[0][:2], (retained, green))
+
+    async def test_disconnecting_bot_and_all_chats_prunes_saved_books_on_reload(self):
+        await self.propose(replace(self.proposal, title="Past decision"))
+        await self.tap("Reject")
+        self.execute.side_effect = TimeoutError
+        uncertain = await self.propose()
+        await self.tap("Approve")
+
+        provider, draft = await self.mail_draft()
+        provider.runtime_data.unregister_mail = telegram.register_builtin(
+            self.hass, "blue", "mail", self.handler,
+            profile=self.entry.runtime_data.accounts["blue"],
+        )
+        pending = await self.propose(draft)
+        original = await self.store.async_load()
+        self.assertEqual(
+            {row["id"]: row["uncertain"] for row in original["pending"]},
+            {uncertain: True, pending: False},
+        )
+        self.assertEqual(len(original["history"]), 1)
+        blocked = {uuid4().hex: [digest("previously confirmed synthetic write")]}
+        await self.store.async_save({**original, "blocked": blocked})
+
+        options = apply_telegram_bot(self.entry.options, None)
+        self.assertNotIn("telegram_bot", options)
+        self.assertNotIn("telegram_channels", options)
+        self.update_entry(self.entry, options=options)
+        api.BotPoller.start.reset_mock()
+        await self.flush_updates()
+
+        saved = await self.store.async_load()
+        self.assertIsNone(saved["binding"])
+        self.assertEqual(saved["pending"], [])
+        self.assertEqual(saved["history"], [])
+        self.assertEqual(Book.load(saved).unresolved, {uncertain: self.proposal})
+        self.assertEqual(saved["meeting_callers"], {uncertain: digest(uncertain + self.proposer.id)})
+        self.assertEqual(saved["blocked"], blocked)
+        self.assertNotIn(telegram._SERVICE, self.hass.data)
+        api.BotPoller.start.assert_not_called()
 
     async def mail_draft(self):
         provider = await self.load_provider("blue")
