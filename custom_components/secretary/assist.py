@@ -105,18 +105,31 @@ def _local_start(text: str, pos: int, at: int) -> int:
     return start
 
 
+def _normalize_ipv4(value: str) -> str | None:
+    parts = value.split(".")
+    if len(parts) != 4 or not all(
+        1 <= len(part) <= 3 and part.isascii() and part.isdigit() and int(part) <= 255
+        for part in parts
+    ):
+        return None
+    return ".".join(str(int(part)) for part in parts)
+
+
 def _is_address_literal(inner: str) -> bool:
     if inner[:5].lower() == "ipv6:":
+        addr = inner[5:]
+        head, sep, tail = addr.rpartition(":")
+        if sep and "." in tail:
+            normalized = _normalize_ipv4(tail)
+            if normalized is None:
+                return False
+            addr = f"{head}:{normalized}"
         try:
-            IPv6Address(inner[5:])
+            IPv6Address(addr)
         except ValueError:
             return False
         return True
-    parts = inner.split(".")
-    return len(parts) == 4 and all(
-        1 <= len(part) <= 3 and part.isascii() and part.isdigit() and int(part) <= 255
-        for part in parts
-    )
+    return _normalize_ipv4(inner) is not None
 
 
 def _redact_emails(text: str) -> str:

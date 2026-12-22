@@ -67,6 +67,10 @@ PREVIEW_CASES = (
     ("alice@127.0.0.1", "[redacted]"),
     ("Delivery failed for postmaster@[192.0.2.10]", "Delivery failed for [redacted]"),
     ("Delivery failed for postmaster@[192.0.2.010]", "Delivery failed for [redacted]"),
+    (
+        "Delivery failed for postmaster@[IPv6:::ffff:192.0.2.010]",
+        "Delivery failed for [redacted]",
+    ),
     ("Bounce from postmaster@[IPv6:2001:db8::1]", "Bounce from [redacted]"),
     ("<postmaster@[192.0.2.10]>, alice@example.invalid", "<[redacted]>, [redacted]"),
     ('Contact "person@dept.example internal"@[IPv6:2001:db8::1]', "Contact [redacted]"),
