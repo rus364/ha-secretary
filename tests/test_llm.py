@@ -40,6 +40,8 @@ PREVIEW_CASES = (
     ('"Standup @ Office"', '"Standup @ Office"'),
     ("Standup @[Room A]", "Standup @[Room A]"),
     ("Meet @[HQ]", "Meet @[HQ]"),
+    ("Standup@[14:00]", "Standup@[14:00]"),
+    ("Review@[Room.A]", "Review@[Room.A]"),
     ("Standup@[Room A: 14:00] and Meet@[HQ]", "Standup@[Room A: 14:00] and Meet@[HQ]"),
     ('Say "hi" @ 14:00', 'Say "hi" @ 14:00'),
     ('She said "meet me"@home', 'She said "meet me"@home'),

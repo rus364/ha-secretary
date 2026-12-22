@@ -6,6 +6,7 @@ import asyncio
 from contextvars import Context
 from dataclasses import dataclass, replace
 from datetime import datetime
+from ipaddress import IPv4Address, IPv6Address
 import json
 import time
 from unicodedata import category
@@ -104,6 +105,17 @@ def _local_start(text: str, pos: int, at: int) -> int:
     return start
 
 
+def _is_address_literal(inner: str) -> bool:
+    try:
+        if inner[:5].lower() == "ipv6:":
+            IPv6Address(inner[5:])
+        else:
+            IPv4Address(inner)
+    except ValueError:
+        return False
+    return True
+
+
 def _redact_emails(text: str) -> str:
     """Redact email-like addresses with dotted domains or address literals."""
     matches: list[tuple[int, int]] = []
@@ -128,7 +140,7 @@ def _redact_emails(text: str) -> str:
             close = text.find("]", cursor + 1)
             if close > cursor + 1:
                 inner = text[cursor + 1 : close]
-                if not any(ch.isspace() for ch in inner) and ("." in inner or ":" in inner):
+                if _is_address_literal(inner):
                     cursor = close + 1
                     add_match(start, cursor)
                     continue
