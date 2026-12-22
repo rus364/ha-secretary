@@ -470,9 +470,8 @@ class Reviews:
     async def _check_previous(self, registration: Registration, request: Request) -> None:
         """A binding change cannot turn an ambiguous attempt into a safe retry."""
         p = request.proposal
-        for prior in self._book.blocked.values():
-            if prior.blocks_confirmed(p):
-                await self._block_private_retry(prior)
+        if self._book.is_blocked(p):
+            await self._block_private_retry(p)
         for other in self._book.pending.values():
             if not other.proposal.blocks_retry(p, uncertain=other.uncertain):
                 continue
@@ -522,6 +521,9 @@ class Reviews:
             if result is Outcome.APPLIED:
                 self._discard_retries(prior)
                 if private:
+                    if unknown_owner:
+                        # Digest the task with the adapter ownership proven by its receipt.
+                        self._book.unresolved[key] = prior
                     await self._channel.save(self._book, resolved=key, block=True)
                     raise Problem("unavailable")
             await self._channel.save(self._book, resolved=key)
@@ -733,6 +735,12 @@ class Reviews:
         if message_id := await self._send(screen):
             self._page = Page(message_id, section, account, registration, buttons)
 
+    def _stale_section(self, value: str) -> bool:
+        if value in (COMMAND, PREFIX + "pending", PREFIX + "recent"):
+            return False
+        feature = SECTIONS.get(value[len(PREFIX):])
+        return not feature or not any(self._targets(feature))
+
     def is_known_stale(self, incoming: Incoming) -> bool:
         """Only bypass the queue when this token cannot belong to a live screen."""
         if (
@@ -751,7 +759,10 @@ class Reviews:
         if logical.startswith(PAGE):
             page = self._page
             return not page or page.message_id != incoming.message_id or logical not in page.buttons
-        return False
+        if logical.startswith(VIEW):
+            request = self._book.pending.get(logical[len(VIEW):])
+            return request is None or (not request.uncertain and request.expires <= _now())
+        return self._stale_section(logical)
 
     async def answer_stale(self, incoming: Incoming) -> bool:
         if not self._channel.selected(self._owner):
@@ -815,9 +826,8 @@ class Reviews:
                     or self._channel.registration(targets[target][0], feature) is not expected
                     or self._channel.registration(page.account, feature) is not page.registration
                 )
-        elif value not in (COMMAND, PREFIX + "pending", PREFIX + "recent"):
-            feature = SECTIONS.get(value[len(PREFIX):])
-            stale = not feature or not any(self._targets(feature))
+        else:
+            stale = self._stale_section(value)
 
         if incoming.callback_id:
             await self._channel.answer(incoming.callback_id, stale=stale)
@@ -953,13 +963,14 @@ class Reviews:
         await self._pending("unavailable")
 
     def _duplicate(self, request: Request, current: Proposal) -> bool:
-        return self._channel.blocked_elsewhere(current) or any(
-            p.blocks_confirmed(current) for p in self._book.blocked.values()
-        ) or any(
-            p.blocks_retry(current) for p in self._book.unresolved.values()
-        ) or any(
-            r is not request and r.proposal.blocks_retry(current, uncertain=r.uncertain)
-            for r in self._book.pending.values()
+        return (
+            self._channel.blocked_elsewhere(current)
+            or self._book.is_blocked(current)
+            or any(p.blocks_retry(current) for p in self._book.unresolved.values())
+            or any(
+                r is not request and r.proposal.blocks_retry(current, uncertain=r.uncertain)
+                for r in self._book.pending.values()
+            )
         )
 
     async def _revise(self, request: Request, refreshed: Refreshed) -> None:

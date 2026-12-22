@@ -199,8 +199,11 @@ def parse_update(update: dict) -> Incoming | None:
             return Incoming(chat, value, message["message_id"], callback)
     else:
         value = update["message"].get("text")
-        if isinstance(value, str) and (value == COMMAND or value.startswith("sec-")):
-            return Incoming(chat, value)
+        if isinstance(value, str):
+            if value.strip() == COMMAND:
+                return Incoming(chat, COMMAND)
+            if value.startswith("sec-"):
+                return Incoming(chat, value)
     return None
 
 

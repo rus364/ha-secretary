@@ -139,8 +139,11 @@ async def _persist(
         prior = snapshot.unresolved.pop(resolved)
         snapshot.meeting_callers.pop(resolved, None)
         if block:
+            digests = tuple(sorted(prior.confirmed_digests()))
+            if not digests:
+                return False
             snapshot.blocked = book.blocked.copy()
-            snapshot.blocked[resolved] = prior
+            snapshot.blocked[resolved] = digests
     store = _store(hass, entry_id, key)
     if binding is None and not snapshot.unresolved and not snapshot.blocked:
         await store.async_remove()
@@ -251,7 +254,7 @@ class Telegram:
             if owner_key == self.key:
                 continue
             book = stored.book
-            if any(prior.blocks_confirmed(proposal) for prior in book.blocked.values()):
+            if book.is_blocked(proposal):
                 return None
             if any(
                 r.uncertain and r.proposal.blocks_retry(proposal) for r in book.pending.values()

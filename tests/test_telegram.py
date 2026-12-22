@@ -29,6 +29,7 @@ from custom_components.secretary.approvals import (
     MAX_HISTORY,
     MAX_PENDING,
     SECTIONS,
+    Book,
     Handler,
     Meeting,
     Outcome,
@@ -142,6 +143,16 @@ class BotApiTest(unittest.IsolatedAsyncioTestCase):
 
     def encode(self):
         return json.dumps({"ok": True, "result": self.result}).encode()
+
+    def test_command_ignores_surrounding_whitespace_and_preserves_edit_text(self):
+        for value in ("/secretary ", " /secretary\n"):
+            self.assertEqual(
+                api.parse_update(message(self.chat, value)), api.Incoming(self.chat, COMMAND)
+            )
+        self.assertIsNone(api.parse_update(message(self.chat, "/secretary extra")))
+        edit = "sec-code  body with trailing space "
+        self.assertEqual(api.parse_update(message(self.chat, edit)), api.Incoming(self.chat, edit))
+        self.assertIsNone(api.parse_update(message(self.chat, " " + edit)))
 
     async def test_identity_commands_and_strict_delivery(self):
         token = self.bot.token
@@ -2057,16 +2068,44 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             await self.propose(retry)
         self.assertFalse(self.store.data["unresolved"])
         self.assertNotIn("meeting_callers", self.store.data)
-        self.assertEqual(Proposal.load(self.store.data["blocked"][second]), second_proposal)
+        self.assert_private_block(second, second_proposal)
         await self.reload()
         other = telegram.get_reviews(self.hass, account="blue")
         self.assertEqual(list(other._book.pending), [fresh])
         self.assertFalse(other._book.history)
-        with self.assertRaisesRegex(Problem, "^unavailable$"):
-            await self.propose(retry)
+        equivalent = replace(
+            retry, start="2026-06-09T10:00:00.000+01:00", end="2026-06-09T09:45Z",
+            attendees=tuple(reversed(retry.attendees)),
+        )
+        for candidate in (retry, equivalent):
+            with self.assertRaisesRegex(Problem, "^unavailable$"):
+                await self.propose(candidate)
         self.check.assert_awaited_once_with(second, retry)
         self.refresh.assert_awaited_once_with(current)
         self.assertEqual(self.execute.await_count, 2)
+
+    def assert_private_block(self, key, proposal):
+        blocked = self.store.data["blocked"]
+        saved = blocked[key]
+        self.assertIsInstance(saved, list)
+        self.assertTrue(saved)
+        for item in saved:
+            self.assertRegex(item, r"^[0-9a-f]{64}\Z")
+        self.assertEqual(saved, sorted(proposal.confirmed_digests()))
+        encoded = json.dumps(blocked)
+        self.assertNotIn("@", encoded)
+        for field in (proposal.source, proposal.destination, proposal.title, proposal.content):
+            self.assertNotIn(json.dumps(field)[1:-1], encoded)
+
+    def test_malformed_private_confirmations_are_rejected(self):
+        valid = "a" * 64
+        for blocked in (
+            None, [], {"": [valid]}, {1: [valid]}, {"key": []}, {"key": valid},
+            {"key": {"title": "Private"}}, {"key": [valid, None]},
+            {"key": [valid.upper()]}, {"key": ["g" * 64]}, {"key": [valid[:-1]]},
+        ):
+            with self.subTest(blocked=blocked), self.assertRaises(ValueError):
+                Book.load({"pending": [], "history": [], "blocked": blocked})
 
     async def confirm_private_mail(self, draft):
         self.execute.side_effect = TimeoutError
@@ -2083,25 +2122,30 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             await self.reviews.propose(self.owner.id, draft)
         self.check.assert_awaited_once_with(key, draft)
         await self.reload()
-        self.assertEqual(self.reviews._book.blocked, {key: draft})
+        self.assert_private_block(key, draft)
+        self.assertEqual(self.reviews._book.blocked, {
+            key: tuple(self.store.data["blocked"][key]),
+        })
         self.assertFalse(self.reviews._book.unresolved)
         self.execute.side_effect = self.write
         self.execute.reset_mock()
 
-    def test_confirmed_writes_block_equivalent_envelopes_and_calendar_instants(self):
+    async def test_private_custom_send_blocks_equivalent_envelopes_after_reload(self):
         draft = replace(
             self.mail_proposal(), builtin=False, content="First\nSecond",
             destination="To: one@example.invalid, two@example.invalid | Cc: - | Bcc: -",
         )
         equivalent = replace(
-            draft, content="First\r\nSecond",
+            draft, content="First\r\nSecond", source="sender@EXAMPLE.invalid", revision="new",
             destination="To: two@EXAMPLE.invalid, one@example.invalid | Cc: - | Bcc: -",
         )
+        await self.confirm_private_mail(draft)
         self.assertFalse(draft.same_write(equivalent))
-        self.assertTrue(draft.blocks_confirmed(equivalent))
-        self.assertTrue(self.proposal.blocks_confirmed(
-            replace(self.proposal, start="2026-06-09T10:00:00+01:00")
-        ))
+        with self.assertRaisesRegex(Problem, "^unavailable$"):
+            await self.propose(equivalent)
+        self.assertFalse(self.reviews._book.pending)
+        self.assertEqual(self.check.await_count, 1)
+        self.execute.assert_not_awaited()
 
     async def test_private_custom_send_blocks_only_matching_drafts_after_reload(self):
         draft = replace(self.mail_proposal(), builtin=False, destination="recipient key A")
@@ -2210,7 +2254,9 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             await self.propose(proposals[-1])
 
         await self.reload(accounts=accounts, telegram_channels=paired)
-        self.assertEqual(self.reviews._book.blocked, attempts)
+        self.assertEqual(self.reviews._book.blocked, {
+            key: tuple(sorted(proposal.confirmed_digests())) for key, proposal in attempts.items()
+        })
         for proposal in proposals:
             with self.assertRaisesRegex(Problem, "^unavailable$"):
                 await self.propose(proposal)
@@ -2839,6 +2885,50 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.sent), sent + 1)
         self.assertEqual(poller._pending, 0)
         self.execute.assert_not_awaited()
+
+    async def test_busy_chat_answers_stale_pending_links_but_keeps_uncertain_checks(self):
+        clock = self.enterContext(patch.object(review, "_now", return_value=100))
+        rejected = await self.propose()
+        expiring = await self.propose(replace(self.proposal, title="Expiring"))
+        uncertain = await self.propose(replace(self.proposal, title="Uncertain"))
+        self.execute.side_effect = TimeoutError
+        await self.tap("Approve")
+
+        await self.open_pending()
+        first = self.callback(self.actions()[VIEW + rejected])
+        await self.open_pending()
+        removed = self.callback(self.actions()[VIEW + rejected])
+        expired = self.callback(self.actions()[VIEW + expiring])
+        check = self.callback(self.actions()[VIEW + uncertain])
+        await self.emit(first)
+        await self.tap("Reject")
+        self.assertNotIn(rejected, self.reviews._book.pending)
+
+        await self.assert_menu()
+        mail = self.callback(self.actions()[PREFIX + "mail"])
+        accounts = self.entry.runtime_data.accounts
+        poller = self.hass.data[telegram._SERVICE].poller
+        async with self.blocked_agenda() as deliver:
+            # Expiry cannot prune the second request while Agenda holds the lock.
+            clock.return_value += LIFETIME
+            self.assertIn(expiring, self.reviews._book.pending)
+            before = len(self.calls)
+            with patch.dict(accounts, blue=replace(accounts["blue"], features=("calendars",))):
+                await deliver(removed, expired, mail, check)
+                await asyncio.wait_for(poller.async_finish_stale_checks(), 2)
+            self.assertTrue(self.reviews._lock.locked())
+            self.assertCountEqual(self.calls[before:], [
+                ("answerCallbackQuery", {
+                    "callback_query_id": update["callback_query"]["id"],
+                    "text": "Menu expired — send /secretary", "show_alert": True,
+                })
+                for update in (removed, expired, mail)
+            ])
+        await asyncio.wait_for(asyncio.gather(*poller._workers), 2)
+        self.assertEqual(self.answered[-1]["callback_query_id"], check["callback_query"]["id"])
+        self.assertFalse(self.answered[-1]["show_alert"])
+        self.assertIn("Check result", self.buttons())
+        self.assertEqual(list(self.reviews._book.pending), [uncertain])
 
     async def test_card_and_page_buttons_wait_for_delivery_before_stale_checks(self):
         await self.reload(accounts={"blue": {**self.profile, "calendars": ["team", "other"]}})
@@ -3533,8 +3623,15 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             return replace(self.proposal, start=start)
 
         local = at("2026-06-09T09:00")
-        self.assertTrue(local.same_write(at("2026-06-09T09:00:00.000")))
+        equivalent = at("2026-06-09T09:00:00.000")
+        self.assertTrue(local.same_write(equivalent))
+        self.assertEqual(local.confirmed_digests(), equivalent.confirmed_digests())
         self.assertFalse(local.same_write(self.proposal))
+        digests = self.proposal.confirmed_digests()
+        self.assertTrue(digests.isdisjoint(local.confirmed_digests()))
+        self.assertNotEqual(
+            at("2026-06-09").confirmed_digests(), at("2026-06-09T00:00").confirmed_digests()
+        )
         self.assertFalse(at("2026-06-09").same_write(at("2026-06-09T00:00")))
         self.assertFalse(at("2026-06-09").same_write(at("2026-06-09T00:00Z")))
         self.assertFalse(at("legacy start").same_write(at("legacy end")))
@@ -3558,6 +3655,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(change=change):
                 other = replace(self.proposal, **change)
                 self.assertFalse(self.proposal.same_write(other))
+                self.assertTrue(digests.isdisjoint(other.confirmed_digests()))
 
     def test_calendar_retry_keeps_opaque_identifiers_and_other_features_exact(self):
         guest, other = self.proposal.attendees
@@ -3759,7 +3857,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
                 await self.reviews.propose(self.owner.id, deletion)
             self.assertFalse(self.store.data["unresolved"])
             self.assertNotIn("meeting_callers", self.store.data)
-            self.assertEqual(Proposal.load(self.store.data["blocked"][key]), deletion)
+            self.assert_private_block(key, deletion)
             self.assertFalse(self.store.data["pending"])
         self.check.assert_awaited_once_with(key, deletion)
         self.refresh.assert_not_awaited()
@@ -4186,6 +4284,34 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             destination="list", title="Private title", content="Private notes",
             attendees=(), start="", end="", time_zone="", conflicts=(),
         )
+
+    async def test_private_task_confirmation_uses_receipt_proven_ownership(self):
+        task = replace(
+            self.task_proposal(), builtin=True, source="google", revision="new",
+            scheduled="2026-06-09", deadline="2026-06-10",
+        )
+        telegram.register_builtin(
+            self.hass, "blue", "tasks", self.handler,
+            profile=self.entry.runtime_data.accounts["blue"],
+        )
+        key = uuid4().hex
+        unmarked = replace(task, builtin=None)
+        self.assertFalse(unmarked.confirmed_digests())
+        await self.store.async_save(Book(unresolved={key: unmarked}).dump())
+        await self.reload()
+        self.check.return_value = Outcome.APPLIED
+        with patch.object(self.reviews._channel, "has_task_receipt", return_value=True):
+            with self.assertRaisesRegex(Problem, "^unavailable$"):
+                await self.propose(task)
+        self.check.assert_awaited_once_with(key, task)
+        self.assert_private_block(key, task)
+        self.assertFalse(self.store.data["unresolved"])
+        await self.reload()
+        with self.assertRaisesRegex(Problem, "^unavailable$"):
+            await self.propose(replace(task, list_title="Renamed"))
+        self.assertFalse(self.reviews._book.is_blocked(replace(task, deadline="2026-06-11")))
+        self.assertFalse(self.reviews._book.is_blocked(replace(task, scheduled="2026-06-08")))
+        self.execute.assert_not_awaited()
 
     async def test_unmarked_custom_tasks_keep_common_actions_and_exact_edits(self):
         for action in ("create", "edit", "complete"):

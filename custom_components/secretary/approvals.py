@@ -4,8 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from enum import Enum
+import json
 import re
 from typing import Any
 from uuid import uuid4
@@ -14,8 +15,10 @@ from . import task_data
 from .mail_model import (
     MAIL_REPLY,
     MAIL_SEND,
+    Recipients,
     draft_targets,
     envelope_match,
+    mailbox,
     normalize_newlines,
 )
 from .meeting_api import ACTIONS as MEETING_ACTIONS
@@ -72,6 +75,17 @@ def _time_key(value: str) -> str | tuple[datetime, str]:
         return value
     # fromisoformat truncates fractions beyond microseconds.
     return stamp, (match[1] or "")[6:].rstrip("0")
+
+
+def _time_digest_key(value: str) -> str:
+    """Serialize the same instants, wall times and raw values compared by _time_key."""
+    key = _time_key(value)
+    if isinstance(key, str):
+        return f"raw:{key}"
+    stamp, extra = key
+    if stamp.tzinfo is not None:
+        return f"utc:{stamp.astimezone(timezone.utc).isoformat()}|{extra}"
+    return f"naive:{stamp.isoformat()}|{extra}"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -250,9 +264,35 @@ class Proposal(ProfileScope):
             )
         return match is not False
 
-    def blocks_confirmed(self, other: Proposal) -> bool:
-        """Block proven retries of a confirmed private write without blocking ambiguous drafts."""
-        return self.retry_match(other, uncertain=False) is True or self.same_write(other)
+    def confirmed_digests(self) -> frozenset[str]:
+        """Non-reversible duplicate keys for confirmed private writes."""
+        if not self.identity or self.builtin is None or not self.dispatchable():
+            return frozenset()
+        operation = [self.provider, self.identity, self.builtin, self.action]
+        write = [*operation, self.source, self.destination, self.resource, self.title, self.content]
+        payloads = []
+        if self.feature == "calendars":
+            payloads.append([
+                "v1", "calendars", *write, self.time_zone,
+                _time_digest_key(self.start), _time_digest_key(self.end),
+                sorted(self._attendee_key()),
+            ])
+        elif self.feature == "tasks":
+            payloads.append(["v1", "tasks", *write, self.scheduled, self.deadline])
+        elif self.feature == "mail":
+            revision = self.revision if self.builtin else ""
+            payloads.append(["v1", "mail:exact", *write, revision])
+            try:
+                sender = mailbox(self.source)
+                recipients = Recipients.retry_key(self.destination)
+            except Problem:
+                pass  # Opaque custom envelopes prove only an exact write.
+            else:
+                payloads.append([
+                    "v1", "mail:proven", *operation, sender, recipients,
+                    self.resource, self.title, normalize_newlines(self.content), revision,
+                ])
+        return frozenset(digest(json.dumps(payload, separators=(",", ":"))) for payload in payloads)
 
     def retry_match(self, other: Proposal, *, uncertain: bool) -> bool | None:
         """Only True proves a retry. None blocks while submission is uncertain."""
@@ -455,7 +495,13 @@ class Book:
     unresolved: dict[str, Proposal] = field(default_factory=dict)
     meeting_callers: dict[str, str] = field(default_factory=dict)
     # Confirmed private writes block duplicates without occupying queue slots.
-    blocked: dict[str, Proposal] = field(default_factory=dict)
+    blocked: dict[str, tuple[str, ...]] = field(default_factory=dict)
+
+    def is_blocked(self, proposal: Proposal) -> bool:
+        digests = proposal.confirmed_digests()
+        return bool(digests) and any(
+            not digests.isdisjoint(saved) for saved in self.blocked.values()
+        )
 
     @classmethod
     def load(cls, data: dict[str, Any]) -> Book:
@@ -467,9 +513,20 @@ class Book:
         book.unresolved = {
             key: Proposal.load(p) for key, p in data.get("unresolved", {}).items()
         }
-        book.blocked = {
-            key: Proposal.load(p) for key, p in data.get("blocked", {}).items()
-        }
+        blocked = data.get("blocked", {})
+        if not isinstance(blocked, dict):
+            raise ValueError("Invalid private confirmation index")
+        for key, digests in blocked.items():
+            if (
+                not isinstance(key, str) or not key
+                or not isinstance(digests, list) or not digests
+                or not all(
+                    isinstance(item, str) and re.fullmatch("[0-9a-f]{64}", item)
+                    for item in digests
+                )
+            ):
+                raise ValueError("Invalid private confirmation")
+            book.blocked[key] = tuple(digests)
         book.meeting_callers = {
             key: value for key, value in data.get("meeting_callers", {}).items()
             if key in book.unresolved
@@ -502,7 +559,7 @@ class Book:
             "history": [asdict(d) for d in self.history],
             "unresolved": {key: asdict(p) for key, p in self.unresolved.items()},
             **(
-                {"blocked": {key: asdict(p) for key, p in self.blocked.items()}}
+                {"blocked": {key: list(digests) for key, digests in self.blocked.items()}}
                 if self.blocked else {}
             ),
             **({"meeting_callers": dict(self.meeting_callers)} if self.meeting_callers else {}),
