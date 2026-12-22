@@ -202,8 +202,9 @@ class Reviews:
             return status, feature
 
     async def close(self) -> None:
-        self._channel.closed = True
         async with self._lock:
+            # Let earlier lock waiters return their updates to the paused poller.
+            self._channel.closed = True
             self._screens.clear()
             self._cards.clear()
             self._page = None
@@ -754,22 +755,22 @@ class Reviews:
 
     async def answer_stale(self, incoming: Incoming) -> bool:
         if not self._channel.selected(self._owner):
-            return False
+            return self._channel.closed
         if incoming.callback_id is None or incoming.chat_id != self._channel.chat_id:
             return True
         users = await self._channel.users(self._owner)
         if not users:
-            return self._channel.selected(self._owner)
+            return self._channel.closed or self._channel.selected(self._owner)
         await self._channel.answer(incoming.callback_id, stale=True)
         return True
 
     async def receive(self, incoming: Incoming) -> bool:
-        """Return False only if the registry lost selection before handling began."""
+        """Only a superseded registry can retry. A failed owner Store is terminal."""
         if self.is_known_stale(incoming):
             return await self.answer_stale(incoming)
         async with self._lock:
             if not self._channel.selected(self._owner):
-                return False
+                return self._channel.closed
             if incoming.chat_id != self._channel.chat_id:
                 return True
             if incoming.callback_id is not None:
@@ -779,10 +780,10 @@ class Reviews:
                 incoming = replace(incoming, value=logical)
             await self._expire()
             if not self._channel.selected(self._owner):
-                return False
+                return self._channel.closed
             users = await self._channel.users(self._owner)
             if not users:
-                return self._channel.selected(self._owner)
+                return self._channel.closed or self._channel.selected(self._owner)
             self._reply_to = incoming.message_id
             try:
                 await self._handle(incoming, users)

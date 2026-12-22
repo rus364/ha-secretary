@@ -341,7 +341,9 @@ class Telegram:
             sent = await api.async_edit_message_text(
                 self.hass, self.bot.token, self.chat_id, message_id, screen.text, screen.rows
             )
-        if sent is None and self.selected(self.owner):
+        if sent is None and self.selected(self.owner) and (
+            message_id is None or await self.users(self.owner)
+        ):
             sent = await api.async_send_message(
                 self.hass, self.bot.token, self.chat_id, screen.text, screen.rows
             )
@@ -370,33 +372,35 @@ class Telegram:
 
 
 async def async_reload(hass: HomeAssistant, entry: ConfigEntry[Settings], previous: Mapping) -> None:
-    """Keep the update offset and running poll across a channel-only options reload."""
+    """Pause delivery before Core unloads platforms. Reuse a poll only for channel changes."""
     old_runtime = hass.data.get(_SERVICE)
-    if old_runtime is None or old_runtime.poller is None or any(
-        previous.get(key) != entry.options.get(key)
-        for key in previous.keys() | entry.options.keys() if key != "telegram_channels"
-    ):
+    poller = old_runtime.poller if old_runtime is not None else None
+    if poller is None:
         await hass.config_entries.async_reload(entry.entry_id)
         return
 
-    # Core still needs to drain the old snapshot and rebind the adapters. Hold
-    # updates until the new registry is ready, including during Store cleanup.
-    poller = old_runtime.poller
-    hass.data[_RELOADING] = poller
-    poller.pause()
+    reuse = poller.pause() and all(
+        previous.get(key) == entry.options.get(key)
+        for key in previous.keys() | entry.options.keys() if key != "telegram_channels"
+    )
+    if reuse:
+        hass.data[_RELOADING] = poller
     try:
         await hass.config_entries.async_reload(entry.entry_id)
     finally:
-        hass.data.pop(_RELOADING, None)
+        if reuse:
+            hass.data.pop(_RELOADING, None)
         current = hass.data.get(_SERVICE)
-        if current is not None and current is not old_runtime and current.poller is poller:
-            poller.resume(current.receive, fast_stale=current.fast_stale)
-        else:
-            if current is old_runtime:
-                # A failed platform unload leaves the options listener active.
-                # Its next reload must start a new poller to replay queued updates.
-                old_runtime.poller = None
+        if current is old_runtime:
+            # A failed platform unload leaves the options listener active.
+            # Its next reload must start a new poller to replay queued updates.
+            old_runtime.poller = None
             await poller.async_stop()
+        elif reuse:
+            if current is not None and current.poller is poller:
+                poller.resume(current.receive, fast_stale=current.fast_stale)
+            else:
+                await poller.async_stop()
 
 
 async def async_start(hass: HomeAssistant, entry: ConfigEntry[Settings]) -> None:
@@ -490,14 +494,15 @@ async def async_stop(hass: HomeAssistant) -> None:
         if hass.data.get(_SERVICE) is not runtime:
             return
         poller = None
-    # Channel-only reload already paused the poller and will resume it.
-    if poller is hass.data.get(_RELOADING):
-        poller = None
     if poller is not None:
         poller.pause()
     hass.data.pop(_SERVICE)
     if poller is not None:
-        await poller.async_stop()
+        if poller is hass.data.get(_RELOADING):
+            # Chat workers drain through the review lock. Fast callbacks bypass it.
+            await poller.async_finish_stale_checks()
+        else:
+            await poller.async_stop()
     for reviews in runtime.reviews.values():
         await reviews.close()
 

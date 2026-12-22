@@ -384,10 +384,11 @@ class BotPoller:
         self._offset_at: float | None = None
         self._stop_future: asyncio.Future[None] | None = None
         self._draining = False
+        self._restart_required = False
         self._generation = 0
         self._poll_task: asyncio.Task | None = None
         self._queues: dict[int | None, deque[dict]] = {}
-        self._workers: set[asyncio.Task] = set()
+        self._workers: dict[asyncio.Task, bool] = {}  # True for a lock-free stale check.
         self._pending = 0  # Includes the update being handled by each worker.
         self._space = asyncio.Event()
         self._ready = asyncio.Event()
@@ -401,6 +402,7 @@ class BotPoller:
         if self.bot.bot_id in manager.running:
             raise Problem("conflict")
         self._unsubscribe = _watch_stop(self.hass, self._stopping)
+        self._restart_required = False
         manager.running.add(self.bot.bot_id)
         try:
             self._poll_task = self.hass.async_create_background_task(
@@ -412,9 +414,16 @@ class BotPoller:
             self._unsubscribe = None
             raise
 
-    def pause(self) -> None:
-        """Hold updates in their queues while Core replaces the owner registry."""
+    def pause(self) -> bool:
+        """Hold deliveries and report whether all work can resume in place."""
         self._ready.clear()
+        return not self._restart_required
+
+    async def async_finish_stale_checks(self) -> None:
+        """Let fast callbacks return refused updates before the old channels close."""
+        checks = [worker for worker, stale in self._workers.items() if stale]
+        if checks:
+            await asyncio.gather(*checks, return_exceptions=True)
 
     def resume(
         self, dispatch: _Dispatch, *, fast_stale: _FastStale | None = None,
@@ -503,6 +512,9 @@ class BotPoller:
         buffered = manager.buffered.get(bot_id, [])
         while buffered:
             limit = await self._capacity()
+            if self._restart_required:
+                # A refusal was merged back into this same backlog while we waited.
+                return
             self._enqueue(buffered[:limit])
             del buffered[:limit]
         manager.buffered.pop(bot_id, None)
@@ -536,8 +548,8 @@ class BotPoller:
                     continue
                 self._queues[chat] = deque([update])
                 worker = asyncio.create_task(self._worker(chat), name="Secretary Telegram chat")
-            self._workers.add(worker)
-            worker.add_done_callback(self._workers.discard)
+            self._workers[worker] = stale is not None
+            worker.add_done_callback(self._workers.pop)
 
     async def _worker(self, chat: int | None) -> None:
         queue = self._queues[chat]
@@ -573,6 +585,11 @@ class BotPoller:
             else:
                 queue.appendleft(update)
                 self._pending += 1
+        else:
+            # Core replaced the options before the reload listener could pause us.
+            # Only startup replays the shared buffer, even for channel-only changes.
+            self._restart_required = True
+            self._buffer([update])
 
     async def _handle(self, update: dict, stale: Awaitable[bool | None] | None = None) -> bool:
         try:
