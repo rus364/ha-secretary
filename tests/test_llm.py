@@ -37,8 +37,16 @@ START = schedule.START.isoformat()
 END = schedule.END.isoformat()
 PREVIEW_CASES = (
     ("Standup @ Office", "Standup @ Office"),
+    ("Встреча @ Офис", "Встреча @ Офис"),
     ("Lunch @ cafe @ 13:00", "Lunch @ cafe @ 13:00"),
+    ("Review @ 14:00", "Review @ 14:00"),
     ("@team sync", "@team sync"),
+    ("user@", "user@"),
+    ("mailto:alice@büro.de", "mailto:[redacted]"),
+    ("<alice@büro.de>.", "<[redacted]>."),
+    ("(иван@пример.рф)", "([redacted])"),
+    ("Send to user+tag@sub.büro.de", "Send to [redacted]"),
+    ("Send to o'neil@büro.de", "Send to [redacted]"),
     ("Email alice@example.invalid about Q2", "Email [redacted] about Q2"),
     ("Contact: Bob <bob.smith+1@sub.domain.org>.", "Contact: Bob <[redacted]>."),
     ("mailto:alice@example.invalid", "mailto:[redacted]"),
@@ -172,7 +180,7 @@ class Scheduling(Calls):
                 self.f.calendar_only(backend)
                 calendar = await self.calendar(backend.ref.account)
                 fields = self.solo_fields(calendar)
-                if not backend.google:
+                if backend.google:
                     fields.update(people=[], location="")
                 backend.existing()
                 conflict = await self.call("prepare", **fields)
@@ -189,8 +197,25 @@ class Scheduling(Calls):
                 self.assertFalse(backend.writes)
                 await self.f.tap("Approve")
                 await self.status(key, "applied")
+                (_, _, _, body, _), = backend.writes
+                self.assertNotIn("location", body)
                 self.assertFalse(backend.busy_queries)
                 self.assertFalse(backend.searches)
+
+    async def test_solo_event_writes_a_supplied_location_after_approval(self):
+        for backend in (self.f.blue, self.f.green):
+            with self.subTest(provider=backend.ref.account):
+                self.f.calendar_only(backend)
+                calendar = await self.calendar(backend.ref.account)
+                pending = await self.call(
+                    "prepare", **self.solo_fields(calendar), location="Room A",
+                )
+                self.assertIn("Room A", self.f.sent[-1]["message"])
+                self.assertFalse(backend.writes)
+                await self.f.tap("Approve")
+                await self.status(pending["request"], "applied")
+                (_, _, _, body, _), = backend.writes
+                self.assertEqual(body["location"], "Room A")
 
     async def test_only_create_accepts_empty_people_and_empty_location(self):
         calendar = await self.calendar()
@@ -672,8 +697,8 @@ class Scheduling(Calls):
             "mail": [self.f.owner.id], "tasks": [self.f.owner.id],
         })
         profile["local_tasks"] = True
-        profile["hint"] = "Family calendar (family@example.invalid)"
-        self.f.owner.name = "  Casey <casey@example.invalid>  "
+        profile["hint"] = "Family calendar (иван@пример.рф)"
+        self.f.owner.name = "  Bob (alice@büro.de)  "
         entry = self.f.providers["blue"]
         entry.data["operations"].append("mail_read")
         entry.data["token"]["scope"] = " ".join(scopes("google", entry.data["operations"]))
@@ -683,11 +708,11 @@ class Scheduling(Calls):
         first, second = result["items"]
         self.assertEqual(first, {
             "account": "blue", "provider": "google", "features": ["calendars", "contacts"],
-            "hint": "Family calendar ([redacted])", "owner": "Casey <[redacted]>",
+            "hint": "Family calendar ([redacted])", "owner": "Bob ([redacted])",
         })
         self.assertNotIn("hint", second)
         self.assertNotIn(self.f.owner.id, json.dumps(result))
-        self.assertNotIn("@example.invalid", json.dumps(result))
+        self.assertNotIn("@", json.dumps(result))
         owner_profiles = await self.call("search", kind="profiles", user=self.f.owner.id)
         self.assertEqual(owner_profiles["items"][0]["features"], ["calendars", "contacts", "mail", "tasks"])
 
@@ -704,8 +729,8 @@ class Scheduling(Calls):
     async def test_profiles_omit_missing_inactive_system_and_email_only_owners(self):
         profile = self.f.service.options["accounts"]["blue"]
         for fields in (
-            {}, {"name": "  "}, {"name": "casey@example.invalid"}, {"name": self.f.owner.id},
-            {"name": "Inactive", "is_active": False},
+            {}, {"name": "  "}, {"name": "casey@example.invalid"}, {"name": "alice@büro.de"},
+            {"name": self.f.owner.id}, {"name": "Inactive", "is_active": False},
             {"name": "System", "system_generated": True},
         ):
             with self.subTest(fields=fields), patch.dict(vars(self.f.owner), fields):

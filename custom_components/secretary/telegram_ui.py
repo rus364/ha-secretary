@@ -109,7 +109,7 @@ class Menu:
             item.feature == "calendars" and item.action in BUILTIN_ACTIONS["calendars"]
             and (item.meeting_key if isinstance(item, Decision) else item.meeting)
         ):
-            if isinstance(item, Proposal) and item.action == "create" and not item.attendees:
+            if item.action == "create" and (isinstance(item, Decision) or not item.attendees):
                 return self.label("meeting_create_solo")
             return self.label("meeting_" + item.action)
         if item.feature == "tasks" and item.action in BUILTIN_ACTIONS["tasks"]:

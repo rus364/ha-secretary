@@ -22,10 +22,11 @@ from .telegram import all_reviews, get_reviews
 
 _CHOICE_SECONDS = 900
 _MAX_CHOICES = 128
+# Start at a token boundary and consume each address component without backtracking.
 _EMAIL_RE = re.compile(
-    r"(?<![A-Za-z0-9.!#$%&'*+/=?^_`{|}~-])"
-    r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@"
-    r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+"
+    r"(?<![^\s@<>()\[\],;:\"])"
+    r"[^\s@<>()\[\],;:\"]++@"
+    r"[\w-]++(?:\.[\w-]++)++"
 )
 _ERRORS = {
     "invalid_arguments", "select_again", "choose_calendar", "clarify_person",

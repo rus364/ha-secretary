@@ -274,7 +274,9 @@ def mutation(p, key, before):
         return "PATCH", url, params, body
     if p.action != "create":
         raise Problem("invalid_meeting")
-    body.update(summary=p.title, location=p.content)
+    body.update(summary=p.title)
+    if p.content:
+        body["location"] = p.content
     if google:
         body.update(id=insert_id(key), attendees=[{"email": e} for e in p.attendees])
     else:

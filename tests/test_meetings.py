@@ -192,6 +192,7 @@ class Provider:
             return 412, {}
         if method == "POST":
             self.existing()
+            self.row.pop("location", None)
             if self.google:
                 self.row.update(body)
             else:
@@ -461,7 +462,9 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
                 self.hass, self.writer.id, backend.ref, result.request_id
             ), "pending")
             self.assertFalse(backend.writes)
-            for text in (GUEST, "Room", "Duration in minutes", "Notifications", "UTC"):
+            for text in (
+                "Create meeting and invite", GUEST, "Room", "Duration in minutes", "Notifications", "UTC",
+            ):
                 self.assertIn(text, self.sent[-1]["message"])
             self.assertNotIn("Task storage", self.sent[-1]["message"])
             await asyncio.gather(self.tap("Approve"), self.tap("Approve"))
@@ -532,7 +535,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await meetings.async_status(*status_args), "applied")
                 (method, url, params, body, match), = backend.writes
                 self.assertEqual((method, url, match), ("POST", backend.events, None))
-                self.assertEqual(body["location"], "")
+                self.assertNotIn("location", body)
                 self.assertEqual(body["attendees" if backend.google else "participants"], [])
                 if backend.google:
                     self.assertEqual(params["sendUpdates"], "none")
@@ -542,18 +545,43 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(backend.notifications)
 
     async def test_solo_event_location_edit_is_reviewed_before_writing(self):
-        self.calendar_only(self.blue)
-        prepared = await self.prepare_solo(self.blue)
-        await self.tap("Edit content")
-        reviews = telegram.get_reviews(self.hass, account="blue")
-        await self.reply_edit(reviews._cards[prepared.request_id].edit_code)
-        self.assertIn("New office", self.sent[-1]["message"])
-        self.assertFalse(self.blue.writes)
-        await self.tap("Approve")
-        self.assertEqual(self.blue.writes[0][3]["location"], "New office")
-        self.assertEqual(await meetings.async_status(
-            self.hass, self.writer.id, self.blue.ref, prepared.request_id,
-        ), "applied")
+        for backend in (self.blue, self.green):
+            with self.subTest(provider=backend.ref.account):
+                self.calendar_only(backend)
+                prepared = await self.prepare_solo(backend)
+                await self.tap("Edit content")
+                reviews = telegram.get_reviews(self.hass, account=backend.ref.account)
+                await self.reply_edit(reviews._cards[prepared.request_id].edit_code)
+                self.assertIn("New office", self.sent[-1]["message"])
+                self.assertFalse(backend.writes)
+                await self.tap("Approve")
+                (_, _, _, body, _), = backend.writes
+                self.assertEqual(body["location"], "New office")
+                self.assertEqual(await meetings.async_status(
+                    self.hass, self.writer.id, backend.ref, prepared.request_id,
+                ), "applied")
+
+    async def test_recent_solo_decisions_use_the_localized_calendar_event_label(self):
+        for backend, lang, action, status, label in (
+            (self.blue, "en", "approve", "applied", "Create calendar event"),
+            (self.green, "ru", "reject", "rejected", "Создать событие в календаре"),
+        ):
+            with self.subTest(language=lang, status=status):
+                self.calendar_only(backend)
+                self.hass.config.language = lang
+                await self.prepare_solo(backend)
+                await self.tap(self.service.runtime_data.message(action, lang))
+                self.assertEqual(self.book.data["history"][0]["status"], status)
+
+                await self.open_menu()
+                await self.tap(self.service.runtime_data.message("recent", lang))
+                rendered = self.sent[-1]["message"]
+                outcome = self.service.runtime_data.message(status, lang)
+                self.assertIn(
+                    f'{outcome} · <code>"{backend.ref.account}"</code> · <code>"{label}"</code>',
+                    rendered,
+                )
+                self.assertNotIn(self.service.runtime_data.message("meeting_create", lang), rendered)
 
     async def test_solo_event_rejects_blank_title_and_invalid_location(self):
         for fields in (
