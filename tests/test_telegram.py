@@ -9,13 +9,14 @@ import re
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import DEFAULT, AsyncMock, patch
 from uuid import uuid4
 
 from custom_components.secretary import (
     async_remove_entry,
     async_setup_entry,
     async_unload_entry,
+    mail,
     mail_google,
     review,
     telegram,
@@ -728,6 +729,61 @@ class BotApiTest(unittest.IsolatedAsyncioTestCase):
                 release.set()
                 await poller.async_stop()
 
+    async def test_refused_fast_callback_rejoins_paused_queue_without_freeing_capacity(self):
+        tap = {"update_id": 1, **callback(self.chat, PREFIX + "expired", 1)}
+        release = asyncio.Event()
+
+        async def stale(update):
+            await release.wait()
+            return False
+
+        dispatch = AsyncMock()
+        poller = api.BotPoller(self.hass, self.bot, dispatch, fast_stale=stale)
+        poller._enqueue([tap])
+        poller.pause()
+        release.set()
+        await asyncio.wait_for(asyncio.gather(*poller._workers), 2)
+        dispatch.assert_not_awaited()
+        self.assertEqual(poller._pending, 1)
+        self.assertEqual(list(poller._queues[self.chat]), [tap])
+        resumed = AsyncMock(return_value=None)
+        poller.resume(resumed)
+        await asyncio.wait_for(asyncio.gather(*poller._workers), 2)
+        resumed.assert_awaited_once_with(tap)
+        self.assertEqual(poller._pending, 0)
+
+    async def test_stop_buffers_refused_fast_callback_before_later_commands(self):
+        tap = {"update_id": 1, **callback(self.chat, PREFIX + "expired", 1)}
+        command = {"update_id": 2, **message(self.chat, COMMAND)}
+        active, release = asyncio.Event(), asyncio.Event()
+
+        async def stale():
+            active.set()
+            await release.wait()
+            return False
+
+        async def poll(hass, token, *, offset, limit):
+            if offset is None:
+                return [tap]
+            try:
+                await asyncio.Event().wait()
+            finally:
+                release.set()
+
+        dispatch = AsyncMock()
+        poller = api.BotPoller(self.hass, self.bot, dispatch, fast_stale=lambda _: stale())
+        with patch.object(api, "_watch_stop"), patch.object(api, "async_get_updates", poll):
+            poller.start("Secretary")
+            try:
+                await asyncio.wait_for(active.wait(), 2)
+                poller.pause()
+                poller._enqueue([command])
+            finally:
+                await asyncio.wait_for(poller.async_stop(), 2)
+        dispatch.assert_not_awaited()
+        self.assertEqual(api._manager(self.hass).buffered[self.bot.bot_id], [tap, command])
+        self.assertEqual(poller._pending, 0)
+
     async def test_shutdown_drains_probe_buffer_during_startup(self):
         manager = api._manager(self.hass)
         command = {"update_id": 3, **message(self.chat, COMMAND)}
@@ -738,7 +794,8 @@ class BotApiTest(unittest.IsolatedAsyncioTestCase):
             registering.set()
             await asyncio.Event().wait()
 
-        dispatch = AsyncMock()
+        # Shutdown must not buffer a refused update for another run.
+        dispatch = AsyncMock(return_value=False)
         poller = api.BotPoller(self.hass, self.bot, dispatch)
         with (
             patch.object(api, "_watch_stop") as watch,
@@ -1206,7 +1263,10 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         provider.data.update(
             operations=operations, token={"scope": " ".join(scopes("google", operations))}
         )
-        return provider, Proposal(
+        return provider, self.mail_proposal()
+
+    def mail_proposal(self):
+        return Proposal(
             account="blue", provider="google", binding=self.profile["binding"],
             identity=self.profile["identity"], feature="mail", builtin=True,
             source="sender@example.invalid",
@@ -1325,6 +1385,86 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(poller.fast_stale, self.hass.data[telegram._SERVICE].fast_stale)
         self.assertEqual([screen["chat_id"] for screen in self.sent.values()], [self.other])
 
+    async def reload_with_waiting_update(self, update, *, channel_only):
+        """Hold the review lock in propose until the old registry is revoked."""
+        saving, release, received = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        save, receive = self.store.async_save, self.reviews.receive
+
+        async def hold_save(data):
+            await save(data)
+            saving.set()
+            await release.wait()
+
+        async def receive_before_reload(incoming):
+            received.set()
+            return await receive(incoming)
+
+        old = self.hass.data[telegram._SERVICE].poller
+        deliver = await self.start_polling()
+        with (
+            patch.object(self.store, "async_save", hold_save),
+            patch.object(self.reviews, "receive", receive_before_reload),
+        ):
+            proposal = asyncio.create_task(self.propose())
+            try:
+                await asyncio.wait_for(saving.wait(), 2)
+                await deliver(update)
+                await asyncio.wait_for(received.wait(), 2)
+                self.assertTrue(self.reviews._lock.locked())
+                self.assertFalse(old._queues[self.chat])
+                self.assertEqual(old._pending, 1)
+                options = dict(self.entry.options)
+                if channel_only:
+                    options["telegram_channels"] = {self.owner.id: {**self.channel, "label": "New"}}
+                else:
+                    options["language"] = "ru"
+                self.update_entry(self.entry, options=options)
+                reloading = asyncio.create_task(self.flush_updates())
+                await asyncio.wait_for(self.reload_started.wait(), 2)
+                self.assertNotIn(telegram._SERVICE, self.hass.data)
+                self.assertFalse(reloading.done())
+            finally:
+                release.set()
+            key, _ = await asyncio.wait_for(asyncio.gather(proposal, reloading), 2)
+        self.assertIn(key, self.reviews._book.pending)
+        current = self.hass.data[telegram._SERVICE].poller
+        if channel_only:
+            self.assertIs(current, old)
+        else:
+            self.assertIsNot(current, old)
+            await self.start_polling()
+        await asyncio.wait_for(asyncio.gather(*current._workers), 2)
+        self.assertEqual(current.offset, 2)
+        self.assertEqual((old._pending, current._pending), (0, 0))
+        self.assertFalse(api._manager(self.hass).buffered)
+        self.execute.assert_not_awaited()
+
+    async def test_channel_reload_replays_command_waiting_on_proposal(self):
+        await self.reload_with_waiting_update(self.message(COMMAND), channel_only=True)
+        self.assertEqual([method for method, _ in self.calls], ["sendMessage"])
+        self.assertIn("Pending requests", self.buttons())
+        self.assertIn(PREFIX + "pending", self.actions())
+
+    async def test_full_reload_replays_command_waiting_on_proposal(self):
+        await self.reload_with_waiting_update(self.message(COMMAND), channel_only=False)
+        self.assertEqual([method for method, _ in self.calls], ["sendMessage"])
+        self.assertIn(PREFIX + "pending", self.actions())
+
+    async def check_waiting_callback(self, channel_only, expected):
+        await self.assert_menu()
+        tap = self.callback(self.buttons()["Pending requests"])
+        await self.reload_with_waiting_update(tap, channel_only=channel_only)
+        self.assertEqual(self.calls[1:], [("answerCallbackQuery", {
+            "callback_query_id": tap["callback_query"]["id"],
+            "text": expected, "show_alert": True,
+        })])
+
+    async def test_channel_reload_expires_live_callback_waiting_on_proposal(self):
+        await self.check_waiting_callback(True, "Menu expired — send /secretary")
+
+    async def test_full_reload_expires_live_callback_waiting_on_proposal(self):
+        await self.check_waiting_callback(False, "Меню устарело — отправьте /secretary")
+
     async def test_failed_channel_reload_rebuffers_paused_commands(self):
         poller = self.hass.data[telegram._SERVICE].poller
         deliver = await self.start_polling()
@@ -1420,6 +1560,36 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         await self.delete_entry(self.entry.entry_id)
         self.assertTrue(all(store.data is None for store in self.stores.values()))
 
+    async def test_service_removal_retries_transient_owner_failure_once(self):
+        await self.propose()
+        index = self.stores["owners"]
+        with (
+            patch.object(
+                self.store, "async_remove", wraps=self.store.async_remove,
+                side_effect=[OSError, DEFAULT],
+            ) as remove,
+            patch.object(index, "async_remove", wraps=index.async_remove) as remove_index,
+        ):
+            await self.delete_entry(self.entry.entry_id)
+        self.assertEqual(remove.await_count, 2)
+        remove_index.assert_awaited_once()
+        self.assertTrue(all(store.data is None for store in self.stores.values()))
+
+    async def test_service_removal_reports_persistent_index_failure(self):
+        await self.propose()
+        index = self.stores["owners"]
+        with (
+            patch.object(index, "async_remove", side_effect=OSError) as remove,
+            self.assertLogs(telegram.__name__, level="WARNING"),
+            self.assertRaisesRegex(
+                RuntimeError, "^Secretary could not remove the approval store index$",
+            ),
+        ):
+            await self.delete_entry(self.entry.entry_id)
+        self.assertEqual(remove.await_count, 2)
+        self.assertIsNone(self.store.data)
+        self.assertIsNotNone(index.data)
+
     async def test_unreadable_index_removes_option_owners_and_former_owner_on_disk(self):
         await self.stop()
         channel_owner, account_owner, former = (uuid4().hex for _ in range(3))
@@ -1469,9 +1639,12 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
                 self.stores[broken], "async_remove", side_effect=OSError(broken),
             ) as failed,
             self.assertLogs(telegram.__name__, level="WARNING") as logs,
+            self.assertRaisesRegex(
+                RuntimeError, "^Secretary could not remove all private approval stores$",
+            ),
         ):
             await async_remove_entry(self.hass, self.entry)
-        failed.assert_awaited_once()
+        self.assertEqual(failed.await_count, 2)
         self.assertNotIn(broken, str(logs.output))
         self.assertEqual(
             set(self.stores), {"owners", digest(self.owner.id), unreadable, partial, broken},
@@ -1483,6 +1656,72 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         )
         await async_remove_entry(self.hass, self.entry)
         self.assertTrue(all(store.data is None for store in self.stores.values()))
+
+    async def test_start_retries_orphaned_removal_and_preserves_active_entries(self):
+        provider = await self.load_provider("blue")
+        pending = await self.propose()
+        await self.stop()
+        root = self.enterContext(TemporaryDirectory())
+        directory = Path(root, ".storage")
+        directory.mkdir()
+        self.hass.config.path = lambda name: str(Path(root, name))
+        self.hass.async_add_executor_job = AsyncMock(side_effect=asyncio.to_thread)
+        unavailable = set()
+
+        class DiskStore:
+            def __init__(self, hass, entry_id, suffix="owners"):
+                self.path = directory / f"{DOMAIN}.approvals.{entry_id}.{suffix}"
+
+            async def async_load(self):
+                return json.loads(self.path.read_text()) if self.path.exists() else None
+
+            async def async_save(self, data):
+                self.path.write_text(json.dumps(data))
+
+            async def async_remove(self):
+                if self.path in unavailable:
+                    raise OSError
+                self.path.unlink(missing_ok=True)
+
+        self.enterContext(patch.object(telegram, "_store", DiskStore))
+        removed = NS(entry_id=uuid4().hex, unique_id=DOMAIN)
+        first, second = digest(self.owner.id), digest(uuid4().hex)
+        index = DiskStore(self.hass, removed.entry_id)
+        broken = DiskStore(self.hass, removed.entry_id, first)
+        healthy = DiskStore(self.hass, removed.entry_id, second)
+        await index.async_save({"owners": [first, second]})
+        await broken.async_save(self.store.data)
+        await healthy.async_save(self.store.data)
+        unavailable.add(broken.path)
+        with (
+            self.assertLogs(telegram.__name__, level="WARNING"),
+            self.assertRaisesRegex(RuntimeError, "could not remove all private approval stores"),
+        ):
+            await async_remove_entry(self.hass, removed)
+        self.assertFalse(healthy.path.exists())
+        self.assertTrue(broken.path.exists())
+        self.assertEqual(await index.async_load(), {"owners": [first]})
+
+        # The current service and another registered entry have their own indexes.
+        active = DiskStore(self.hass, self.entry.entry_id, first)
+        await active.async_save(self.store.data)
+        for entry in (self.entry, provider):
+            await DiskStore(self.hass, entry.entry_id).async_save({"owners": [first]})
+        backup = directory / f"{DOMAIN}.approvals.{uuid4().hex}.owners.bak"
+        backup.touch()
+        with self.assertLogs(telegram.__name__, level="WARNING"):
+            await self.start()
+        self.assertIn(pending, self.reviews._book.pending)
+        self.assertTrue(index.path.exists())
+        await self.stop()
+        unavailable.clear()
+        await self.start()
+        self.assertFalse(index.path.exists())
+        self.assertFalse(broken.path.exists())
+        self.assertIn(pending, self.reviews._book.pending)
+        self.assertEqual(await active.async_load(), self.store.data)
+        self.assertTrue(DiskStore(self.hass, provider.entry_id).path.exists())
+        self.assertTrue(backup.exists())
 
     async def test_reassigning_a_profile_revokes_reviews_even_if_both_chats_stay_paired(self):
         other = user()
@@ -1593,6 +1832,109 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.check.assert_awaited_once_with(second, retry)
         self.refresh.assert_awaited_once_with(current)
         self.assertEqual(self.execute.await_count, 2)
+
+    async def confirm_private_mail(self, draft):
+        self.execute.side_effect = TimeoutError
+        key = await self.propose(draft)
+        await self.tap("Approve")
+        self.assertTrue(self.reviews._book.pending[key].uncertain)
+        profile = {
+            **self.profile, "feature_propose": {"mail": [self.owner.id, self.proposer.id]},
+        }
+        self.chat = self.other
+        await self.reload(accounts={"blue": profile}, telegram_channels=self.selection(self.chat))
+        self.check.return_value = Outcome.APPLIED
+        with self.assertRaisesRegex(Problem, "^unavailable$"):
+            await self.reviews.propose(self.owner.id, draft)
+        self.check.assert_awaited_once_with(key, draft)
+        await self.reload()
+        self.assertEqual(self.reviews._book.blocked, {key: draft})
+        self.assertFalse(self.reviews._book.unresolved)
+        self.execute.side_effect = self.write
+        self.execute.reset_mock()
+
+    def test_confirmed_writes_block_equivalent_envelopes_and_calendar_instants(self):
+        draft = replace(
+            self.mail_proposal(), builtin=False, content="First\nSecond",
+            destination="To: one@example.invalid, two@example.invalid | Cc: - | Bcc: -",
+        )
+        equivalent = replace(
+            draft, content="First\r\nSecond",
+            destination="To: two@EXAMPLE.invalid, one@example.invalid | Cc: - | Bcc: -",
+        )
+        self.assertFalse(draft.same_write(equivalent))
+        self.assertTrue(draft.blocks_confirmed(equivalent))
+        self.assertTrue(self.proposal.blocks_confirmed(
+            replace(self.proposal, start="2026-06-09T10:00:00+01:00")
+        ))
+
+    async def test_private_custom_send_blocks_only_matching_drafts_after_reload(self):
+        draft = replace(self.mail_proposal(), builtin=False, destination="recipient key A")
+        await self.confirm_private_mail(draft)
+        with self.assertRaisesRegex(Problem, "^unavailable$"):
+            await self.propose(draft)
+        for other in (
+            replace(draft, destination="recipient key B"),
+            replace(draft, action="deliver draft"),
+            replace(draft, resource="parent key"),
+        ):
+            with self.subTest(draft=other):
+                key = await self.propose(other)
+                self.assertEqual(self.reviews._book.pending[key].proposal, other)
+                self.execute.assert_not_awaited()
+                await self.tap("Approve")
+                self.execute.assert_awaited_once_with(key, other)
+                self.execute.reset_mock()
+        self.assertEqual(self.check.await_count, 1)
+
+    async def test_private_builtin_send_blocks_normalized_retry_but_allows_custom_review(self):
+        unregister = telegram.register_builtin(
+            self.hass, "blue", "mail", self.handler,
+            profile=self.entry.runtime_data.accounts["blue"],
+        )
+        draft = replace(
+            self.mail_proposal(), content="First\nSecond",
+            destination="To: one@example.invalid, two@example.invalid | Cc: - | Bcc: -",
+        )
+        await self.confirm_private_mail(draft)
+        gate = NS(
+            profile=self.entry.runtime_data.accounts["blue"], reviews=self.reviews,
+            client=NS(source=AsyncMock(return_value=draft.source)),
+        )
+        with patch.object(mail, "Gate", return_value=gate), self.assertRaisesRegex(
+            Problem, "^unavailable$"
+        ):
+            await mail.async_prepare(
+                self.hass, "blue", self.proposer.id, subject=draft.title, body="First\r\nSecond",
+                to=["two@EXAMPLE.invalid", "one@example.invalid"],
+            )
+        self.assertFalse(self.reviews._book.pending)
+        self.execute.assert_not_awaited()
+
+        # A different owner's queue must apply the same private confirmation rules.
+        new_owner = self.proposer.id
+        profile = {
+            **self.profile, "owner_id": new_owner, "owner_nonce": uuid4().hex,
+            "feature_read": {"mail": [new_owner]},
+        }
+        self.chat = private_chat()
+        await self.reload(
+            accounts={"blue": profile}, telegram_channels=channels(new_owner, self.chat),
+        )
+        with self.assertRaisesRegex(Problem, "^unavailable$"):
+            await self.propose(draft)
+        unregister()
+        self.register(profile, self.handler, feature="mail")
+        for other in (
+            replace(draft, builtin=False),
+            replace(draft, builtin=False, destination="opaque group"),
+        ):
+            key = await self.propose(other)
+            self.execute.assert_not_awaited()
+            await self.tap("Approve")
+            self.execute.assert_awaited_once_with(key, other)
+            self.execute.reset_mock()
+        self.assertEqual(self.check.await_count, 1)
 
     async def test_private_confirmations_release_capacity_and_survive_detachment(self):
         paired, _ = await self.pair_owners()

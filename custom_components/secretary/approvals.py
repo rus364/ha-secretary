@@ -250,6 +250,10 @@ class Proposal(ProfileScope):
             )
         return match is not False
 
+    def blocks_confirmed(self, other: Proposal) -> bool:
+        """Block proven retries of a confirmed private write without blocking ambiguous drafts."""
+        return self.retry_match(other, uncertain=False) is True or self.same_write(other)
+
     def retry_match(self, other: Proposal, *, uncertain: bool) -> bool | None:
         """Only True proves a retry. None blocks while submission is uncertain."""
         if self.feature != other.feature:

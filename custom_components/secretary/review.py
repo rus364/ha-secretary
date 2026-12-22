@@ -470,7 +470,7 @@ class Reviews:
         """A binding change cannot turn an ambiguous attempt into a safe retry."""
         p = request.proposal
         for prior in self._book.blocked.values():
-            if prior.blocks_retry(p):
+            if prior.blocks_confirmed(p):
                 await self._block_private_retry(prior)
         for other in self._book.pending.values():
             if not other.proposal.blocks_retry(p, uncertain=other.uncertain):
@@ -752,39 +752,40 @@ class Reviews:
             return not page or page.message_id != incoming.message_id or logical not in page.buttons
         return False
 
-    async def answer_stale(self, incoming: Incoming) -> None:
+    async def answer_stale(self, incoming: Incoming) -> bool:
+        if not self._channel.selected(self._owner):
+            return False
         if (
             incoming.callback_id is not None and incoming.chat_id == self._channel.chat_id
-            and self._channel.selected(self._owner) and await self._channel.users(self._owner)
+            and await self._channel.users(self._owner)
         ):
             await self._channel.answer(incoming.callback_id, stale=True)
+        return True
 
-    async def receive(self, incoming: Incoming) -> None:
-        """Authenticate navigation and bind all replies to the triggering message."""
+    async def receive(self, incoming: Incoming) -> bool:
+        """Return False only if the registry lost selection before handling began."""
         if self.is_known_stale(incoming):
-            await self.answer_stale(incoming)
-            return
+            return await self.answer_stale(incoming)
         async with self._lock:
-            if (
-                incoming.chat_id != self._channel.chat_id
-                or not self._channel.selected(self._owner)
-            ):
-                return
+            if not self._channel.selected(self._owner):
+                return False
+            if incoming.chat_id != self._channel.chat_id:
+                return True
             if incoming.callback_id is not None:
                 logical = self._screens.get(incoming.message_id, {}).get(incoming.value)
                 if logical is None:
-                    await self.answer_stale(incoming)
-                    return
+                    return await self.answer_stale(incoming)
                 incoming = replace(incoming, value=logical)
             await self._expire()
             users = await self._channel.users(self._owner)
             if not users:
-                return
+                return True
             self._reply_to = incoming.message_id
             try:
                 await self._handle(incoming, users)
             finally:
                 self._reply_to = None
+            return True
 
     async def _handle(self, incoming: Incoming, users: set[str]) -> None:
         value = incoming.value
@@ -949,7 +950,7 @@ class Reviews:
 
     def _duplicate(self, request: Request, current: Proposal) -> bool:
         return self._channel.blocked_elsewhere(current) or any(
-            p.blocks_retry(current) for p in self._book.blocked.values()
+            p.blocks_confirmed(current) for p in self._book.blocked.values()
         ) or any(
             p.blocks_retry(current) for p in self._book.unresolved.values()
         ) or any(

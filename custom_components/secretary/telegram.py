@@ -195,17 +195,18 @@ class _Runtime:
                 return reviews, incoming
         return None
 
-    def fast_stale(self, update: dict) -> Awaitable[None] | None:
+    def fast_stale(self, update: dict) -> Awaitable[bool] | None:
         if routed := self._route(update):
             reviews, incoming = routed
             if reviews.is_known_stale(incoming):
                 return reviews.answer_stale(incoming)
         return None
 
-    async def receive(self, update: dict) -> None:
+    async def receive(self, update: dict) -> bool:
         if routed := self._route(update):
             reviews, incoming = routed
-            await reviews.receive(incoming)
+            return await reviews.receive(incoming)
+        return True
 
 
 class Telegram:
@@ -250,7 +251,7 @@ class Telegram:
             if owner_key == self.key:
                 continue
             book = stored.book
-            if any(prior.blocks_retry(proposal) for prior in book.blocked.values()):
+            if any(prior.blocks_confirmed(proposal) for prior in book.blocked.values()):
                 return None
             if any(
                 r.uncertain and r.proposal.blocks_retry(proposal) for r in book.pending.values()
@@ -401,6 +402,8 @@ async def async_reload(hass: HomeAssistant, entry: ConfigEntry[Settings], previo
 async def async_start(hass: HomeAssistant, entry: ConfigEntry[Settings]) -> None:
     """Reconcile removed owners too, without rewriting unaffected books."""
     options, settings = entry.options, entry.runtime_data
+    if _can_scan_storage(hass):
+        await _cleanup_orphaned(hass, entry.entry_id)
     known = await _owners(hass, entry.entry_id)
     bindings = {
         digest(owner): binding for owner, binding in settings.telegram_channels.items()
@@ -487,12 +490,48 @@ async def async_stop(hass: HomeAssistant) -> None:
         if hass.data.get(_SERVICE) is not runtime:
             return
         poller = None
-    # Normal unload revokes selection before waiting for active Store transitions.
+    # Channel-only reload already paused the poller and will resume it.
+    if poller is hass.data.get(_RELOADING):
+        poller = None
+    if poller is not None:
+        poller.pause()
     hass.data.pop(_SERVICE)
-    if poller is not None and poller is not hass.data.get(_RELOADING):
+    if poller is not None:
         await poller.async_stop()
     for reviews in runtime.reviews.values():
         await reviews.close()
+
+
+def _can_scan_storage(hass: HomeAssistant) -> bool:
+    return (
+        hasattr(getattr(hass, "config", None), "path")
+        and hasattr(hass, "async_add_executor_job")
+    )
+
+
+def _orphaned_entries(directory: str, active: set[str]) -> list[str]:
+    index = re.compile(rf"{re.escape(DOMAIN)}\.approvals\.([a-zA-Z0-9_-]+)\.owners")
+    return sorted(
+        match[1] for path in Path(directory).iterdir()
+        if (match := index.fullmatch(path.name)) and match[1] not in active and path.is_file()
+    )
+
+
+async def _cleanup_orphaned(hass: HomeAssistant, entry_id: str) -> None:
+    """Retry incomplete removals while keeping the active service available on errors."""
+    try:
+        active = {entry_id} | {e.entry_id for e in hass.config_entries.async_entries(DOMAIN)}
+        orphaned = await hass.async_add_executor_job(
+            _orphaned_entries, hass.config.path(".storage"), active,
+        )
+    except Exception:
+        _LOGGER.warning("Secretary could not scan for orphaned approval stores")
+        return
+    for orphan_id in orphaned:
+        try:
+            await async_remove(hass, orphan_id)
+        except Exception:
+            _LOGGER.warning("Secretary could not finish removing orphaned approval stores")
 
 
 def _stored_owners(directory: str, entry_id: str) -> set[str]:
@@ -533,7 +572,7 @@ async def _recover_owners(
 
     if runtime := hass.data.get(_SERVICE):
         keys.update(runtime.books.keys() | runtime.unreadable_books)
-    if hasattr(getattr(hass, "config", None), "path") and hasattr(hass, "async_add_executor_job"):
+    if _can_scan_storage(hass):
         try:
             keys.update(await hass.async_add_executor_job(
                 _stored_owners, hass.config.path(".storage"), entry_id,
@@ -541,6 +580,14 @@ async def _recover_owners(
         except OSError:
             _LOGGER.warning("Secretary could not scan for private approval stores")
     return keys
+
+
+async def _remove_store(store) -> None:
+    try:
+        await store.async_remove()
+    except Exception:
+        await asyncio.sleep(0)
+        await store.async_remove()
 
 
 async def async_remove(
@@ -558,7 +605,7 @@ async def async_remove(
     failed: list[str] = []
     for key in sorted(keys):
         try:
-            await _store(hass, entry_id, key).async_remove()
+            await _remove_store(_store(hass, entry_id, key))
         except Exception:
             failed.append(key)
             _LOGGER.warning("Secretary could not remove an approval store")
@@ -568,8 +615,9 @@ async def async_remove(
             await index.async_save({"owners": failed})
         except Exception:
             _LOGGER.warning("Secretary could not update the approval index")
-        return
+        raise RuntimeError("Secretary could not remove all private approval stores")
     try:
-        await index.async_remove()
+        await _remove_store(index)
     except Exception:
         _LOGGER.warning("Secretary could not remove the approval index")
+        raise RuntimeError("Secretary could not remove the approval store index") from None

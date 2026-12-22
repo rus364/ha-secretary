@@ -365,14 +365,15 @@ def _watch_stop(hass, callback):
     return hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, callback)
 
 
-_FastStale = Callable[[dict], Awaitable[None] | None]
+_Dispatch = Callable[[dict], Awaitable[bool | None]]
+_FastStale = Callable[[dict], Awaitable[bool | None] | None]
 
 
 class BotPoller:
     """One update consumer per bot, including while waiting out a Telegram conflict."""
 
     def __init__(
-        self, hass, bot: TelegramBotConfig, dispatch: Callable[[dict], Awaitable[None]],
+        self, hass, bot: TelegramBotConfig, dispatch: _Dispatch,
         *, fast_stale: _FastStale | None = None,
     ) -> None:
         self.hass = hass
@@ -382,6 +383,7 @@ class BotPoller:
         self.offset: int | None = None
         self._offset_at: float | None = None
         self._stop_future: asyncio.Future[None] | None = None
+        self._draining = False
         self._poll_task: asyncio.Task | None = None
         self._queues: dict[int | None, deque[dict]] = {}
         self._workers: set[asyncio.Task] = set()
@@ -414,7 +416,7 @@ class BotPoller:
         self._ready.clear()
 
     def resume(
-        self, dispatch: Callable[[dict], Awaitable[None]], *, fast_stale: _FastStale | None = None,
+        self, dispatch: _Dispatch, *, fast_stale: _FastStale | None = None,
     ) -> None:
         self.dispatch = dispatch
         self.fast_stale = fast_stale
@@ -441,6 +443,7 @@ class BotPoller:
         manager = _manager(self.hass)
         bot_id = self.bot.bot_id
         self._stop_future = asyncio.get_running_loop().create_future()
+        self._draining = drain
         try:
             poll.cancel()
             if drain:
@@ -455,8 +458,7 @@ class BotPoller:
                     queue.clear()
                 if waiting:
                     self._pending -= len(waiting)
-                    waiting.sort(key=lambda row: row["update_id"])
-                    manager.buffered.setdefault(bot_id, [])[:0] = waiting
+                    self._buffer(waiting)
             self._expire_offset()
             if self.offset is not None and self._offset_at is not None:
                 manager.probe_offset[bot_id] = self.offset, self._offset_at
@@ -469,10 +471,17 @@ class BotPoller:
             if not poll.cancelled():
                 poll.result()
         finally:
+            self._draining = False
             self._poll_task = None
             manager.running.discard(bot_id)
             self._stop_future.set_result(None)
             self._stop_future = None
+
+    def _buffer(self, updates: list[dict]) -> None:
+        """Merge queued work and late refusals in Telegram update order."""
+        buffered = _manager(self.hass).buffered.setdefault(self.bot.bot_id, [])
+        buffered.extend(updates)
+        buffered.sort(key=lambda row: row["update_id"])
 
     async def _run(self, description: str) -> None:
         manager = _manager(self.hass)
@@ -498,8 +507,8 @@ class BotPoller:
         await self._poll(manager)
 
     async def _capacity(self) -> int:
-        """Only the fetch loop adds work, so free space can only grow during a poll."""
-        if self._pending >= _UPDATE_LIMIT:
+        """A refused update can reclaim its slot before the fetch loop wakes."""
+        while self._pending >= _UPDATE_LIMIT:
             self._space.clear()
             await self._space.wait()
         return _UPDATE_LIMIT - self._pending
@@ -515,7 +524,7 @@ class BotPoller:
             self._pending += 1
             if stale is not None:
                 worker = asyncio.create_task(
-                    self._handle(update, stale), name="Secretary Telegram stale callback"
+                    self._stale_worker(update, stale), name="Secretary Telegram stale callback"
                 )
             else:
                 chat = update_chat(update)
@@ -534,16 +543,33 @@ class BotPoller:
                 if not self._ready.is_set():
                     await self._ready.wait()
                     continue
-                await self._handle(queue.popleft())
+                update = queue.popleft()
+                if not await self._handle(update):
+                    self._retry(update, queue)
         finally:
             del self._queues[chat]
 
-    async def _handle(self, update: dict, stale: Awaitable[None] | None = None) -> None:
-        try:
-            if stale is not None:
-                await stale
+    async def _stale_worker(self, update: dict, stale: Awaitable[bool | None]) -> None:
+        if not await self._handle(update, stale):
+            self._retry(update)
+
+    def _retry(self, update: dict, queue: deque[dict] | None = None) -> None:
+        """Replay only during registry replacement, never spin on a closed owner."""
+        if self.stopping:
+            if not self._draining:
+                self._buffer([update])
+        elif not self._ready.is_set():
+            if queue is None:
+                # Fast stale checks have no chat worker of their own.
+                self._enqueue([update])
             else:
-                await self.dispatch(update)
+                queue.appendleft(update)
+                self._pending += 1
+
+    async def _handle(self, update: dict, stale: Awaitable[bool | None] | None = None) -> bool:
+        try:
+            result = await (stale if stale is not None else self.dispatch(update))
+            return result is not False
         except asyncio.CancelledError:
             # A cancelled provider operation need not cancel its chat worker.
             if asyncio.current_task().cancelling():
@@ -554,6 +580,7 @@ class BotPoller:
         finally:
             self._pending -= 1
             self._space.set()
+        return True
 
     def _expire_offset(self) -> None:
         if self.offset is not None and _offset_expired(self._offset_at):
