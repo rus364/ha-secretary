@@ -18,6 +18,7 @@ from custom_components.secretary.approvals import Handler, Outcome, Proposal, st
 from custom_components.secretary.calendar_api import GOOGLE, YANDEX, CalendarRef
 from custom_components.secretary.planner import DOMAIN, Problem
 from custom_components.secretary.providers import digest, scopes
+from custom_components.secretary.settings import telegram_channel_options
 from custom_components.secretary.telegram_ui import PREFIX, VIEW
 
 if __package__:
@@ -1790,18 +1791,68 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.blue.writes), 1)
         self.assertEqual(self.blue.notifications, [GUEST])
 
-    @unittest.skipUnless(
-        find_spec("aiohttp") and find_spec("defusedxml"), "Requires CardDAV dependencies"
-    )
-    async def test_unresolved_yandex_create_does_not_reopen_carddav(self):
-        from custom_components.secretary import yandex
-
+    def enable_yandex_contacts(self):
         entry = self.providers["green"]
         entry.data["operations"].append("contacts_read")
         entry.data.update(contacts_user=digest(HOST), contacts_password=uuid4().hex)
         entry.data["token"]["scope"] = " ".join(scopes("yandex", entry.data["operations"]))
         entry.runtime_data._verify.return_value = HOST
         entry.runtime_data._check_card = AsyncMock()
+        return entry
+
+    async def test_reassigned_yandex_contact_receipt_matches_confirmed_email_privately(self):
+        entry = self.enable_yandex_contacts()
+        lookup = AsyncMock(return_value=[("one", ["Leslie Reed"], [GUEST])])
+        with patch.dict("sys.modules", {"custom_components.secretary.yandex": NS(contacts=lookup)}):
+            person = await people.async_resolve(
+                self.hass, self.writer.id, self.green.ref, "Leslie Reed"
+            )
+            result = await self.prepare(self.green, person=person)
+            self.green.read_error = (403, {})
+            await self.tap("Approve")
+        key = result.request_id
+        self.assertTrue(self.book.data["pending"][0]["uncertain"])
+        self.assertEqual(self.receipts[entry.entry_id].data[key][1], self.green.key)
+
+        self.green.read_error = None
+        self.writer = harness.user()
+        owner = self.writer.id
+        self.users[owner] = self.writer
+        settings = self.service.runtime_data
+        self.service.options["telegram_channels"][owner] = telegram_channel_options(
+            settings, owner, settings.telegram_bot.bot_id, harness.private_chat()
+        )
+        self.service.options["accounts"]["green"].update(
+            owner_id=owner, owner_nonce=uuid4().hex, features=["calendars"],
+            feature_read={"calendars": [owner]}, feature_propose={"calendars": [owner]},
+        )
+        await self.restart()
+        self.assertIn(key, self.book.data["unresolved"])
+        sent = len(self.sent)
+        with (
+            patch.object(accounts, "async_read_access", wraps=accounts.async_read_access) as read,
+            self.assertRaisesRegex(Problem, "^unavailable$"),
+        ):
+            # The default invitee uses a confirmed email, without the original Contacts proof.
+            await self.prepare(self.green)
+        read.assert_any_await(
+            self.hass, "green", "calendar_read", owner, calendar=self.green.ref.calendar
+        )
+        self.assertFalse(self.book.data["unresolved"])
+        self.assertFalse(self.book.data.get("meeting_callers"))
+        current = telegram.get_reviews(self.hass, owner_id=owner)._book
+        self.assertFalse(current.pending)
+        self.assertFalse(current.history)
+        self.assertEqual(len(self.sent), sent)
+        self.assertEqual(len(self.green.writes), 1)
+
+    @unittest.skipUnless(
+        find_spec("aiohttp") and find_spec("defusedxml"), "Requires CardDAV dependencies"
+    )
+    async def test_unresolved_yandex_create_does_not_reopen_carddav(self):
+        from custom_components.secretary import yandex
+
+        entry = self.enable_yandex_contacts()
         rows = [("one", ["Leslie Reed"], [GUEST])]
         with patch.object(yandex, "contacts", return_value=rows) as lookup:
             lookup.return_value = [("owner", ["Self"], [HOST.upper()])]

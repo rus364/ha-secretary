@@ -30,7 +30,8 @@ from .settings import Settings
 from .telegram_ui import COMMAND, DECIDE, PAGE, PREFIX, VIEW, Screen
 
 if TYPE_CHECKING:
-    from .telegram import Incoming, Telegram
+    from .telegram import Telegram
+    from .telegram_bot_api import Incoming
 
 
 def _now() -> int:
@@ -408,8 +409,14 @@ class Reviews:
                 removed = True
         return removed
 
+    def _receipt_snapshot(self, prior: Proposal, current: Proposal) -> Proposal:
+        """Receipt digests can include verification details specific to a connection."""
+        if prior.account == current.account and prior.matches(self._settings):
+            return prior
+        return current
+
     async def _check_other_owners(self, registration: Registration, request: Request) -> None:
-        """Use only the current submission for lookup and keep every outcome private."""
+        """Keep another owner's verification details and outcome private."""
         proposal = request.proposal
         matches = self._channel.other_attempts(proposal)
         if matches is None:
@@ -420,7 +427,9 @@ class Reviews:
                 or prior.builtin != registration.builtin or not prior.same_write(proposal)
             ):
                 raise Problem("unavailable")
-            result, users = await self._lookup(registration, key, proposal)
+            # Only a built-in adapter may check the previous owner's exact snapshot.
+            lookup = self._receipt_snapshot(prior, proposal) if registration.builtin else proposal
+            result, users = await self._lookup(registration, key, lookup)
             if (
                 not self._allowed(request, users)
                 or (result is not Outcome.APPLIED and result is not Outcome.NOT_APPLIED)
@@ -477,13 +486,7 @@ class Reviews:
                     raise Problem("unavailable")
                 ambiguous = True
                 continue
-            # Never forward another connection's revision or conflict details.
-            lookup = (
-                prior
-                if prior.account == request.proposal.account
-                and prior.matches(self._settings)
-                else request.proposal
-            )
+            lookup = self._receipt_snapshot(prior, request.proposal)
             result, users = await self._lookup(registration, key, lookup)
             if not self._allowed(request, users):
                 raise Problem("unavailable")

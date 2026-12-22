@@ -292,6 +292,44 @@ class BotApiTest(unittest.IsolatedAsyncioTestCase):
             finally:
                 await poller.async_stop()
 
+    async def test_pairing_skips_noise_and_buffers_only_private_secretary_updates(self):
+        bot = self.bot
+        code = api.start_pairing(self.hass, self.owner, bot.bot_id)
+        group = message(self.chat, COMMAND)
+        group["message"]["chat"]["type"] = "group"
+        no_id = callback(self.chat, COMMAND, 1)
+        no_id["callback_query"]["id"] = ""
+        noise = (
+            group, message(self.chat, "unrelated"), message(self.chat, COMMAND, id=self.chat + 1),
+            {"edited_message": message(self.chat, COMMAND)["message"]},
+            callback(self.chat, COMMAND, 0), no_id, callback(self.chat, "/other", 1),
+            callback(self.chat, PREFIX + "pending", 1, kind="group"),
+        )
+        updates = [{"update_id": i, **noise[i % len(noise)]} for i in range(1, 251)]
+        expected = [
+            {"update_id": 15, **message(self.chat, COMMAND)},
+            {"update_id": 120, **callback(self.chat, PREFIX + "pending", 1)},
+            {"update_id": 220, **message(self.chat, "sec-code replacement")},
+            {"update_id": 240, **callback(self.chat, COMMAND, 2)},
+        ]
+        for row in expected:
+            updates[row["update_id"] - 1] = row
+        updates.append({"update_id": 251, **message(self.chat, "/start " + code)})
+
+        pages = [updates[:100], updates[100:200], updates[200:]]
+        with (
+            patch.object(api, "_MAX_BUFFERED", len(expected)),
+            patch.object(api, "async_get_updates", side_effect=pages) as poll,
+        ):
+            self.assertEqual(
+                await api.poll_pairing(self.hass, bot.token, bot.bot_id, self.owner),
+                (self.chat, ""),
+            )
+        self.assertEqual([call.kwargs["offset"] for call in poll.await_args_list], [None, 101, 201])
+        manager = api._manager(self.hass)
+        self.assertEqual(manager.probe_offset[bot.bot_id], 252)
+        self.assertEqual(manager.buffered[bot.bot_id], expected)
+
     async def test_pairing_leaves_unmatched_short_page_on_telegram(self):
         bot = self.bot
         api.start_pairing(self.hass, self.owner, bot.bot_id)

@@ -14,6 +14,7 @@ from time import monotonic
 from .bounded import read_json
 from .planner import DOMAIN, Problem
 from .settings import TelegramBotConfig, _positive
+from .telegram_ui import COMMAND, PREFIX
 
 _LOGGER = logging.getLogger(__name__)
 _PAIRING = f"{DOMAIN}.pairing"
@@ -168,6 +169,35 @@ def update_chat(update: dict) -> int | None:
     return None
 
 
+@dataclass(frozen=True)
+class Incoming:
+    chat_id: int
+    value: str
+    message_id: int | None = None
+    callback_id: str | None = None
+
+
+def parse_update(update: dict) -> Incoming | None:
+    """Recognize the same private commands, edits and callbacks for replay and delivery."""
+    chat = update_chat(update)
+    if chat is None:
+        return None
+    if "callback_query" in update:
+        query = update["callback_query"]
+        message, value, callback = query["message"], query.get("data"), query.get("id")
+        if (
+            _positive(message.get("message_id"))
+            and isinstance(callback, str) and callback
+            and isinstance(value, str) and (value == COMMAND or value.startswith(PREFIX))
+        ):
+            return Incoming(chat, value, message["message_id"], callback)
+    else:
+        value = update["message"].get("text")
+        if isinstance(value, str) and (value == COMMAND or value.startswith("sec-")):
+            return Incoming(chat, value)
+    return None
+
+
 def _label(sender: dict) -> str:
     username = sender.get("username")
     if isinstance(username, str) and _USERNAME.fullmatch(username):
@@ -256,16 +286,22 @@ async def poll_pairing(hass, token: str, bot_id: int, owner_id: str) -> tuple[in
             updates = await async_get_updates(
                 hass, token, offset=manager.probe_offset.get(bot_id), timeout=0
             )
-            unhandled = [row for row in updates if not manager.receive(bot_id, row)]
+            matched = False
+            replay = []
+            for row in updates:
+                if manager.receive(bot_id, row):
+                    matched = True
+                elif parse_update(row) is not None:
+                    replay.append(row)
             full = len(updates) == _UPDATE_LIMIT
-            if not full and len(unhandled) == len(updates):
+            if not full and not matched:
                 # Leave a short unmatched page on Telegram for the next probe.
                 break
             # The next request confirms this page. Never evict work to advance.
             buffered = manager.buffered.setdefault(bot_id, [])
-            if len(buffered) + len(unhandled) > _MAX_BUFFERED:
+            if len(buffered) + len(replay) > _MAX_BUFFERED:
                 break
-            buffered.extend(unhandled)
+            buffered.extend(replay)
             manager.probe_offset[bot_id] = max(row["update_id"] for row in updates) + 1
             if not full:
                 break

@@ -15,8 +15,8 @@ from .approvals import BUILTIN_ACTIONS, SECTIONS, Book, Handler, Proposal, Regis
 from .planner import DOMAIN, Problem
 from .providers import digest
 from .review import Reviews
-from .settings import Account, Settings, TelegramBinding, _positive
-from .telegram_ui import COMMAND, PREFIX, Menu, Screen
+from .settings import Account, Settings, TelegramBinding
+from .telegram_ui import Menu, Screen
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -154,34 +154,6 @@ def _schedule_expiry(hass: HomeAssistant, reviews: Reviews) -> Callable[[], None
     return async_track_time_interval(hass, tick, timedelta(minutes=1))
 
 
-@dataclass(frozen=True)
-class Incoming:
-    chat_id: int
-    value: str
-    message_id: int | None = None
-    callback_id: str | None = None
-
-
-def _incoming(update: dict) -> Incoming | None:
-    chat = api.update_chat(update)
-    if chat is None:
-        return None
-    if "callback_query" in update:
-        query = update["callback_query"]
-        message, value, callback = query["message"], query.get("data"), query.get("id")
-        if (
-            _positive(message.get("message_id"))
-            and isinstance(callback, str) and callback
-            and isinstance(value, str) and (value == COMMAND or value.startswith(PREFIX))
-        ):
-            return Incoming(chat, value, message["message_id"], callback)
-    else:
-        value = update["message"].get("text")
-        if isinstance(value, str) and (value == COMMAND or value.startswith("sec-")):
-            return Incoming(chat, value)
-    return None
-
-
 @dataclass
 class _OwnerBook:
     """Serialize Store changes even when the former owner has no active chat."""
@@ -201,7 +173,7 @@ class _Runtime:
         self.poller = poller
 
     async def receive(self, update: dict) -> None:
-        if incoming := _incoming(update):
+        if incoming := api.parse_update(update):
             reviews = self.reviews.get(self.owners.get(incoming.chat_id))
             if reviews:
                 await reviews.receive(incoming)
