@@ -47,13 +47,15 @@ PREVIEW_CASES = (
     ("alice@bu\u0308ro.de", "[redacted]"),
     ("alice@büro.de", "[redacted]"),
     ("иван@пример.рф", "[redacted]"),
+    ("📧@example.invalid", "[redacted]"),
     ("Contact：alice@example.invalid", "Contact：[redacted]"),
+    ("Contact: alice@example.invalid。次は資料確認", "Contact: [redacted]。次は資料確認"),
     ("«alice@büro.de»", "«[redacted]»"),
     ("mailto:alice@उदाहरण.भारत", "mailto:[redacted]"),
     ("mailto:alice@büro.de", "mailto:[redacted]"),
     ("<alice@büro.de>.", "<[redacted]>."),
     ("(иван@пример.рф)", "([redacted])"),
-    ("«zoe\u0308@büro。de．example｡invalid｡»", "«[redacted]｡»"),
+    ("«zoe\u0308@büro.de.example.invalid｡»", "«[redacted]｡»"),
     ("alice@büro.de, bob@example.invalid", "[redacted], [redacted]"),
     ("Send to user+tag@sub.büro.de", "Send to [redacted]"),
     ("Send to o'neil@büro.de", "Send to [redacted]"),
@@ -740,7 +742,7 @@ class Scheduling(Calls):
         profile = self.f.service.options["accounts"]["blue"]
         for fields in (
             {}, {"name": "  "}, {"name": "casey@example.invalid"}, {"name": "alice@büro.de"},
-            {"name": "alice@उदाहरण.भारत"}, {"name": "alice@bu\u0308ro.de"},
+            {"name": "alice@उदाहरण.भारत"}, {"name": "alice@bu\u0308ro.de"}, {"name": "📧@example.invalid"},
             {"name": self.f.owner.id}, {"name": "Inactive", "is_active": False},
             {"name": "System", "system_generated": True},
         ):

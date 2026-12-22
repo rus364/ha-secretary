@@ -23,7 +23,6 @@ from .telegram import all_reviews, get_reviews
 _CHOICE_SECONDS = 900
 _MAX_CHOICES = 128
 _LOCAL_PUNCT = frozenset(".!#$%&'*+/=?^_`{|}~-")
-_DOMAIN_DOTS = frozenset(".\u3002\uff0e\uff61")
 _ERRORS = {
     "invalid_arguments", "select_again", "choose_calendar", "clarify_person",
     "clarify_address", "unknown_person", "invalid_email", "invalid_meeting",
@@ -46,7 +45,10 @@ def current_service(hass):
 
 
 def _is_local(ch: str) -> bool:
-    return category(ch)[0] in ("L", "M", "N") or ch in _LOCAL_PUNCT
+    # ASCII angle brackets are Unicode symbols but delimit addresses in prose.
+    return ch not in "<>" and (
+        category(ch)[0] in ("L", "M", "N", "S") or ch in _LOCAL_PUNCT
+    )
 
 
 def _is_domain(ch: str) -> bool:
@@ -54,7 +56,7 @@ def _is_domain(ch: str) -> bool:
 
 
 def _redact_emails(text: str) -> str:
-    """Redact email-like addresses with dotted domains."""
+    """Redact email-like addresses with ASCII dots between domain labels."""
     parts: list[str] = []
     pos = cursor = 0
     length = len(text)
@@ -76,7 +78,7 @@ def _redact_emails(text: str) -> str:
         dots = 0
         while (
             end + 1 < length
-            and text[end] in _DOMAIN_DOTS
+            and text[end] == "."
             and _is_domain(text[end + 1])
         ):
             dots += 1
