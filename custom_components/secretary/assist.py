@@ -31,6 +31,7 @@ _DELIMITERS = {
     **_ANGLE_DELIMITERS, "«": "»", "‹": "›", "⟨": "⟩",
     "(": ")", "（": "）", "[": "]", "［": "］",
 }
+_CLOSERS = frozenset(_DELIMITERS.values())
 _PROSE_DELIMITERS = _DELIMITERS.keys() | _DELIMITERS.values()
 _LOCAL_PUNCT = frozenset(".!#$%&'*+/=?^_`{|}~-")
 _ERRORS = {
@@ -168,7 +169,7 @@ def _redact_emails(text: str) -> str:
         if end == cursor:
             continue
 
-        # A matching closer distinguishes an enclosed address from prose.
+        # A recognized closer helps distinguish an enclosed address from prose.
         enclosed = False
         close = _DELIMITERS.get(text[start - 1]) if start else None
         if close:
@@ -179,7 +180,7 @@ def _redact_emails(text: str) -> str:
                 or text[probe] in _IDEOGRAPHIC_DOTS
             ):
                 probe += 1
-            enclosed = probe < length and text[probe] == close
+            enclosed = probe < length and text[probe] in _CLOSERS
 
         dots = 0
         used_dot = False

@@ -118,6 +118,7 @@ PREVIEW_CASES = (
     ("Contact (alice@例え。テスト)", "Contact ([redacted])"),
     ("Contact <alice@例え。sub。テスト>", "Contact <[redacted]>"),
     ("Contact <alice@例え。テスト)", "Contact <[redacted])"),
+    ("Contact <利用者@例え。テスト)", "Contact <[redacted])"),
     ("mailto:alice@example.invalid", "mailto:[redacted]"),
     ("alice@example.invalid", "[redacted]"),
     ("x" * 156 + " alice@example.invalid after", "x" * 156 + " [r…"),
