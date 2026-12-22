@@ -103,7 +103,7 @@ class Reviews:
         self._settings = channel.settings
         self._owner = channel.owner
         self._book = book
-        self._screens: dict[int, None] = {}
+        self._screens: dict[int, frozenset[str]] = {}
         self._cards: dict[str, Card] = {}
         self._page: Page | None = None
         self._reply_to: int | None = None
@@ -575,9 +575,10 @@ class Reviews:
                     del self._cards[key]
         message_id = await self._channel.send(screen, target)
         if message_id is not None:
-            # An edit renews the message's place among this session's screens.
-            self._screens.pop(message_id, None)
-            self._screens[message_id] = None
+            # Retire the original keyboard on fallback and renew an edited screen's place.
+            if target is not None:
+                self._screens.pop(target, None)
+            self._screens[message_id] = frozenset(row.rsplit(":", 1)[1] for row in screen.rows)
             if len(self._screens) > 128:
                 del self._screens[next(iter(self._screens))]
         return message_id
@@ -695,7 +696,10 @@ class Reviews:
                 or not self._channel.selected(self._owner)
             ):
                 return
-            if incoming.callback_id is not None and incoming.message_id not in self._screens:
+            if (
+                incoming.callback_id is not None
+                and incoming.value not in self._screens.get(incoming.message_id, ())
+            ):
                 if await self._channel.users(self._owner):
                     await self._channel.answer(incoming.callback_id, stale=True)
                 return

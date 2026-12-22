@@ -175,14 +175,19 @@ class ProviderChat:
     async def open_pending(self):
         await self.open_menu()
         mid = self.sent[-1]["message_id"]
+        self.assertIn(PREFIX + "pending", self.buttons().values())
         await self.click(PREFIX + "pending")
         self.assertIn(COMMAND, self.buttons().values())
         self.assertEqual(self.sent[-1]["message_id"], mid)
 
-    async def open_request(self, key):
+    async def pending_link(self, key):
         await self.open_pending()
         self.assertIn(VIEW + key, self.buttons().values())
-        await self.click(VIEW + key)
+        return VIEW + key, self.sent[-1]["message_id"]
+
+    async def open_request(self, key):
+        link = await self.pending_link(key)
+        await self.click(*link)
 
 
 class TaskTest(ProviderChat, unittest.IsolatedAsyncioTestCase):
@@ -714,18 +719,18 @@ class TaskTest(ProviderChat, unittest.IsolatedAsyncioTestCase):
         target, = await self.lists("home", "local")
         first = await self.propose(target, action="create", title="Last slot")
         blocked = await self.propose(target, action="create", title="No room")
-        await self.click(VIEW + first)
+        await self.open_request(first)
         await self.tap("Approve")
         store = self.stores[self.providers["home"].entry_id]
         self.assertEqual(list(store.data["receipts"]), [first])
 
         with patch.object(store, "async_save", wraps=store.async_save) as save:
-            await self.click(VIEW + blocked)
+            await self.open_request(blocked)
             await self.tap("Approve")
             pending, = self.book.data["pending"]
             self.assertEqual(pending["id"], blocked)
             self.assertFalse(pending["uncertain"])
-            await self.click(VIEW + blocked)
+            await self.open_request(blocked)
             await self.tap("Reject")
             self.assertFalse(self.book.data["pending"])
 
@@ -984,7 +989,7 @@ class TaskTest(ProviderChat, unittest.IsolatedAsyncioTestCase):
         other.current()
         await self.tap("Approve")
         self.assertFalse(self.google.writes)
-        await self.click(VIEW + key)
+        await self.open_request(key)
         await self.tap("Approve")
         self.assertEqual(len(self.google.writes), 1)
 

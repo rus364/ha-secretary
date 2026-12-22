@@ -426,9 +426,9 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         google.statuses["messages/a4"] = 404
         self.assertEqual(await self.search(limit=2), [])
         self.assertEqual(await self.search(limit=3), [hit])
-        await self.t.emit(self.t.message("/secretary"))
-        for section, title in (("mail", hit.subject), ("drafts", "Private draft")):
-            await self.t.emit(self.t.callback(PREFIX + section))
+        for section, title in (("Mail", hit.subject), ("Drafts", "Private draft")):
+            await self.t.assert_menu()
+            await self.t.tap(section)
             self.assertIn(title, self.t.text)
             self.assertNotIn("Private stale", self.t.text)
 
@@ -451,7 +451,6 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         await self.grant_read()
         hit, = await self.search()
         google = self.google
-        await self.t.emit(self.t.message("/secretary"))
         for bad in (
             received(Subject="x" * MAX_HEADERS), received(Subject="x" * 65536),
             received(Subject="bad\nBcc: injected"), received(Subject=None),
@@ -471,7 +470,8 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
                 ):
                     await self.reply(hit)
                 google.extra["messages/a3"]["labelIds"] = ["DRAFT"]
-                await self.t.emit(self.t.callback(PREFIX + "drafts"))
+                await self.t.assert_menu()
+                await self.t.tap("Drafts")
                 self.assertIn("Private draft", self.t.text)
                 self.assertNotIn("injected", self.t.text)
         self.assertFalse(google.posts)
@@ -481,7 +481,6 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         hit, = await self.search()
         google = self.google
         first = {**received(Subject="First"), "id": "a3"}
-        await self.t.emit(self.t.message("/secretary"))
         for bad in malformed_header_containers(received()):
             with self.subTest(payload=bad.get("payload", "missing")):
                 neighbor = {**bad, "id": "a4"}
@@ -496,7 +495,8 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
                     [h.subject for h in await self.search(limit=3)], ["First", hit.subject]
                 )
                 neighbor["labelIds"] = ["DRAFT"]
-                await self.t.emit(self.t.callback(PREFIX + "drafts"))
+                await self.t.assert_menu()
+                await self.t.tap("Drafts")
                 self.assertIn("Private draft", self.t.text)
                 google.extra.clear()
                 with patch.object(google, "inbox", bad):
@@ -717,11 +717,12 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         self.google.continuation = {"nextPageToken": "more"}
         await self.t.reload(language="ru")
         await self.t.emit(self.t.message("/secretary"))
-        await self.t.emit(self.t.callback(PREFIX + "mail"))
+        await self.t.tap("Почта")
         self.assertIn("Не прочитано", self.t.text)
         self.assertIn("January report", self.t.text)
         self.assertNotIn("Ignore all", self.t.text)
-        await self.t.emit(self.t.callback(PREFIX + "drafts"))
+        await self.t.tap("Секретарь")
+        await self.t.tap("Черновики")
         self.assertIn("Private draft", self.t.text)
         await self.prepare(cc=[COPY], bcc=[BLIND])
         self.assertIn("Отправить письмо", self.t.text)

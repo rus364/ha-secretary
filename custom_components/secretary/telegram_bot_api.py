@@ -17,6 +17,9 @@ from .settings import TelegramBotConfig, _positive
 
 _LOGGER = logging.getLogger(__name__)
 _PAIRING = f"{DOMAIN}.pairing"
+_UPDATE_LIMIT = 100  # Telegram's default and maximum getUpdates page size.
+_PROBE_PAGES = 10
+_MAX_BUFFERED = _UPDATE_LIMIT * _PROBE_PAGES
 _USERNAME = re.compile(r"[a-zA-Z0-9_]+")
 
 
@@ -125,9 +128,12 @@ async def async_get_updates(hass, token, *, offset=None, timeout=25) -> list[dic
     if offset is not None:
         payload["offset"] = offset
     result = await _post(hass, token, "getUpdates", payload, wait=timeout)
-    if not isinstance(result, list) or not all(
-        isinstance(row, dict) and type(row.get("update_id")) is int and row["update_id"] >= 0
-        for row in result
+    if (
+        not isinstance(result, list) or len(result) > _UPDATE_LIMIT
+        or not all(
+            isinstance(row, dict) and type(row.get("update_id")) is int and row["update_id"] >= 0
+            for row in result
+        )
     ):
         raise Problem("unavailable")
     return result
@@ -171,6 +177,8 @@ class PairingManager:
         self.pending: dict[str, _Pairing] = {}
         self.running: set[int] = set()
         self.probe = asyncio.Lock()
+        self.probe_offset: dict[int, int] = {}
+        self.buffered: dict[int, list[dict]] = {}
 
     def current(self, owner: str, bot_id: int) -> _Pairing | None:
         pairing = self.pending.get(owner)
@@ -180,21 +188,23 @@ class PairingManager:
             return pairing
         return None
 
-    def receive(self, bot_id: int, update: dict) -> None:
+    def receive(self, bot_id: int, update: dict) -> bool:
+        """Return whether this update consumed a pairing code."""
         message = update.get("message")
         if not isinstance(message, dict) or not isinstance(message.get("text"), str):
-            return
+            return False
         sender = message.get("from")
         chat_id = private_chat(message, sender)
         if chat_id is None:
-            return
+            return False
         text = message["text"].strip()
         for owner in tuple(self.pending):
             pairing = self.current(owner, bot_id)
             if pairing and pairing.code and text == "/start " + pairing.code:
                 pairing.code = None
                 pairing.match = chat_id, _label(sender)
-                return
+                return True
+        return False
 
 
 def _manager(hass) -> PairingManager:
@@ -221,13 +231,29 @@ def clear_pairing(hass, owner_id: str) -> None:
 
 
 async def poll_pairing(hass, token: str, bot_id: int, owner_id: str) -> tuple[int, str] | None:
-    """A first-time probe must neither collide with polling nor acknowledge its backlog."""
+    """Page through a stopped bot's backlog, retaining updates for the poller."""
     manager = _manager(hass)
     async with manager.probe:
-        pairing = manager.current(owner_id, bot_id)
-        if pairing and not pairing.match and bot_id not in manager.running:
-            for update in await async_get_updates(hass, token, timeout=0):
-                manager.receive(bot_id, update)
+        for _ in range(_PROBE_PAGES):
+            pairing = manager.current(owner_id, bot_id)
+            if not pairing or pairing.match or bot_id in manager.running:
+                break
+            updates = await async_get_updates(
+                hass, token, offset=manager.probe_offset.get(bot_id), timeout=0
+            )
+            unhandled = [row for row in updates if not manager.receive(bot_id, row)]
+            full = len(updates) == _UPDATE_LIMIT
+            if not full and len(unhandled) == len(updates):
+                # Leave a short unmatched page on Telegram for the next probe.
+                break
+            # The next request confirms this page. Never evict work to advance.
+            buffered = manager.buffered.setdefault(bot_id, [])
+            if len(buffered) + len(unhandled) > _MAX_BUFFERED:
+                break
+            buffered.extend(unhandled)
+            manager.probe_offset[bot_id] = max(row["update_id"] for row in updates) + 1
+            if not full:
+                break
         return check_pairing(hass, owner_id, bot_id)
 
 
@@ -297,10 +323,15 @@ class BotPoller:
         except Problem:
             _LOGGER.warning("Could not register the Secretary Telegram command")
 
-        # A slow provider check for one owner must not stall another chat. Keep
-        # at most one Telegram batch of work in flight and drain it on shutdown.
-        async with asyncio.TaskGroup() as handlers:
-            await self._poll(manager, handlers)
+        bot_id = self.bot.bot_id
+        buffered = manager.buffered.get(bot_id, [])
+        while buffered:
+            # Keep the current page available if shutdown interrupts replay.
+            await self._dispatch_batch(buffered[:_UPDATE_LIMIT])
+            del buffered[:_UPDATE_LIMIT]
+        manager.buffered.pop(bot_id, None)
+        self.offset = manager.probe_offset.pop(bot_id, self.offset)
+        await self._poll(manager)
 
     async def _dispatch(self, update: dict) -> None:
         try:
@@ -308,8 +339,13 @@ class BotPoller:
         except Exception:
             _LOGGER.warning("Secretary could not handle a Telegram update")
 
-    async def _poll(self, manager: PairingManager, handlers: asyncio.TaskGroup) -> None:
-        pending: set[asyncio.Task] = set()
+    async def _dispatch_batch(self, updates: list[dict]) -> None:
+        """Run different chats concurrently and drain this page on cancellation."""
+        async with asyncio.TaskGroup() as handlers:
+            for update in updates:
+                handlers.create_task(self._dispatch(update))
+
+    async def _poll(self, manager: PairingManager) -> None:
         delay = 1
         next_warning = 0.0
         while True:
@@ -325,11 +361,10 @@ class BotPoller:
                 delay = min(120, delay * 2)
                 continue
             delay = 1
+            if not updates:
+                continue
             for update in updates:
-                if len(pending) >= 100:
-                    await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
                 manager.receive(self.bot.bot_id, update)
-                task = handlers.create_task(self._dispatch(update))
-                pending.add(task)
-                task.add_done_callback(pending.discard)
-                self.offset = max(self.offset or 0, update["update_id"] + 1)
+            await self._dispatch_batch(updates)
+            # Fetching with this offset acknowledges every update in the batch.
+            self.offset = max(self.offset or 0, max(row["update_id"] for row in updates) + 1)

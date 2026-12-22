@@ -240,6 +240,92 @@ class BotApiTest(unittest.IsolatedAsyncioTestCase):
             "timeout": 0, "allowed_updates": ["message", "callback_query"],
         })
 
+    async def test_pairing_pages_past_backlog_and_replays_unhandled_updates(self):
+        bot = self.bot
+        code = api.start_pairing(self.hass, self.owner, bot.bot_id)
+        backlog = [
+            {"update_id": index, **message(self.chat, COMMAND)} for index in range(1, 101)
+        ]
+        pairing = {"update_id": 101, **message(self.chat, "/start " + code)}
+        latest = {"update_id": 102, **message(self.chat, COMMAND)}
+        polls = []
+        waiting = asyncio.Event()
+
+        async def poll(hass, token, *, offset, timeout=25):
+            polls.append((offset, timeout))
+            if timeout == 0:
+                return backlog if offset is None else [pairing, latest]
+            waiting.set()
+            await asyncio.Event().wait()
+
+        dispatch = AsyncMock()
+        poller = api.BotPoller(self.hass, bot, dispatch)
+        with patch.object(api, "_watch_stop"), patch.object(api, "async_get_updates", poll):
+            self.assertEqual(
+                await api.poll_pairing(self.hass, bot.token, bot.bot_id, self.owner),
+                (self.chat, ""),
+            )
+            self.assertEqual(polls, [(None, 0), (101, 0)])
+            manager = api._manager(self.hass)
+            self.assertEqual(manager.buffered[bot.bot_id], [*backlog, latest])
+            poller.start("Secretary")
+            try:
+                await asyncio.wait_for(waiting.wait(), 2)
+                self.assertEqual(
+                    [call.args[0] for call in dispatch.await_args_list], [*backlog, latest],
+                )
+                self.assertEqual(polls[-1], (103, 25))
+                self.assertNotIn(bot.bot_id, manager.buffered)
+                self.assertNotIn(bot.bot_id, manager.probe_offset)
+            finally:
+                await poller.async_stop()
+
+    async def test_pairing_leaves_unmatched_short_page_on_telegram(self):
+        bot = self.bot
+        api.start_pairing(self.hass, self.owner, bot.bot_id)
+        self.result = [{"update_id": 1, **message(self.chat, COMMAND)}]
+        for _ in range(2):
+            self.assertIsNone(await api.poll_pairing(self.hass, bot.token, bot.bot_id, self.owner))
+            self.assertNotIn("offset", self.requests[-1][1])
+        manager = api._manager(self.hass)
+        self.assertNotIn(bot.bot_id, manager.buffered)
+        self.assertNotIn(bot.bot_id, manager.probe_offset)
+
+    async def test_probe_never_evicts_backlog_on_overflow_or_interrupted_replay(self):
+        bot = self.bot
+        api.start_pairing(self.hass, self.owner, bot.bot_id)
+        first = [{"update_id": 1, **message(self.chat, COMMAND)}]
+        second = [{"update_id": 2, **message(self.chat, COMMAND)}]
+        with (
+            patch.object(api, "_UPDATE_LIMIT", 1),
+            patch.object(api, "_MAX_BUFFERED", 1),
+            patch.object(api, "async_get_updates", side_effect=[first, second]),
+        ):
+            self.assertIsNone(await api.poll_pairing(self.hass, bot.token, bot.bot_id, self.owner))
+        manager = api._manager(self.hass)
+        self.assertEqual(manager.buffered[bot.bot_id], first)
+        self.assertEqual(manager.probe_offset[bot.bot_id], 2)
+
+        started = asyncio.Event()
+
+        async def dispatch(update):
+            started.set()
+            await asyncio.Event().wait()
+
+        poller = api.BotPoller(self.hass, bot, dispatch)
+        with (
+            patch.object(api, "_watch_stop"),
+            patch.object(api, "async_get_updates", side_effect=AssertionError) as poll,
+        ):
+            poller.start("Secretary")
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+            finally:
+                await poller.async_stop()
+            poll.assert_not_awaited()
+        self.assertEqual(manager.buffered[bot.bot_id], first)
+        self.assertEqual(manager.probe_offset[bot.bot_id], 2)
+
     async def test_polling_backoff_offset_pairing_and_shutdown(self):
         bot = self.bot
         code = api.start_pairing(self.hass, self.owner, bot.bot_id)
@@ -304,23 +390,41 @@ class BotApiTest(unittest.IsolatedAsyncioTestCase):
             else:
                 other.set()
 
+        updates = [
+            {"update_id": 1, **message(self.chat, COMMAND)},
+            {"update_id": 2, **message(self.chat + 1, COMMAND)},
+        ]
+        offsets = []
+        confirmed = asyncio.Event()
+
         async def poll(hass, token, *, offset):
+            offsets.append(offset)
             if offset is None:
-                return [{"update_id": 1, **message(self.chat, COMMAND)}]
-            if offset == 2:
-                await slow.wait()
-                return [{"update_id": 2, **message(self.chat + 1, COMMAND)}]
+                return updates
+            confirmed.set()
             await asyncio.Event().wait()
 
         poller = api.BotPoller(self.hass, self.bot, dispatch)
         with patch.object(api, "_watch_stop"), patch.object(api, "async_get_updates", poll):
             poller.start("Secretary")
             try:
-                await asyncio.wait_for(other.wait(), 2)
+                await asyncio.wait_for(asyncio.gather(slow.wait(), other.wait()), 2)
                 self.assertFalse(drained.is_set())
             finally:
                 await poller.async_stop()
-        self.assertTrue(drained.is_set())
+            self.assertTrue(drained.is_set())
+            self.assertIsNone(poller.offset)
+            self.assertEqual(offsets, [None])
+
+            replay = AsyncMock()
+            restarted = api.BotPoller(self.hass, self.bot, replay)
+            restarted.start("Secretary")
+            try:
+                await asyncio.wait_for(confirmed.wait(), 2)
+            finally:
+                await restarted.async_stop()
+        self.assertEqual(offsets, [None, None, 3])
+        self.assertCountEqual([call.args[0] for call in replay.await_args_list], updates)
 
     async def test_unload_cancels_blocked_poll_and_removes_stop_hook(self):
         entered = asyncio.Event()
@@ -624,7 +728,8 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         await self.emit(self.callback(approve, blue_mid))
         self.assertEqual(self.mid, green_mid)
         self.execute.assert_not_awaited()
-        await self.emit(self.callback(PREFIX + "agenda"))
+        await self.tap("Secretary")
+        await self.tap("Agenda")
         self.assertIn("green", self.text)
         self.assertNotIn("Next", self.buttons())
 
@@ -633,7 +738,8 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.execute.assert_awaited_once_with(blue_key, self.proposal)
         self.assertEqual(self.mid, blue_mid)
         self.chat = self.other
-        await self.emit(self.callback(PREFIX + "recent", green_mid))
+        await self.tap("Secretary", green_mid)
+        await self.tap("Recent decisions")
         self.assertEqual(self.mid, green_mid)
         self.assertNotIn("Completed", self.text)
         await self.reload(telegram_channels={**paired, **self.selection(original)})
@@ -1177,10 +1283,83 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(other._book.history[0].status, "rejected")
         self.assertFalse(other._book.pending)
 
-    async def test_store_error_rolls_back_forwarded_platform(self):
+    async def test_unreadable_owner_book_isolated_but_blocks_writes_until_reload(self):
+        _, connection = await self.pair_owners()
+        original = await self.propose()
+        green = replace(self.proposal, account="green", **connection)
+        retained = await self.propose(green)
+        entries = self.mock_calendar_platform()
+        accounts = self.entry.options["accounts"]
+        published = {**accounts["blue"], "published": ["team"]}
+        with (
+            patch.object(self.store, "async_load", side_effect=OSError),
+            self.assertLogs(telegram.__name__, level="WARNING"),
+        ):
+            await self.reload(accounts={**accounts, "blue": published})
+        entries.async_forward_entry_setups.assert_awaited_once_with(self.entry, ["calendar"])
+        entries.async_unload_platforms.assert_not_awaited()
+        self.assertIsNone(telegram.get_reviews(self.hass, account="blue"))
+        self.assertEqual(self.store.data["pending"][0]["id"], original)
+        before = len(self.calls)
+        await self.emit(self.message(COMMAND))
+        self.assertEqual(len(self.calls), before)
+
+        self.chat = self.other
+        await self.assert_menu()
+        await self.tap("Agenda")
+        self.assertIn("green", self.text)
+        await self.tap("Pending requests")
+        await self.emit(self.callback(VIEW + retained))
+        self.assertIn("Approve", self.buttons())
+        self.refresh.reset_mock()
+        with self.assertRaisesRegex(Problem, "unavailable"):
+            await self.propose(replace(green, title="Another meeting"))
+        await self.tap("Approve")
+        self.refresh.assert_not_awaited()
+        self.execute.assert_not_awaited()
+        await self.emit(self.callback(VIEW + retained))
+        await self.tap("Reject")
+        other = telegram.get_reviews(self.hass, account="green")
+        self.assertEqual(other._book.history[0].status, "rejected")
+        self.assertFalse(other._book.pending)
+
+        await self.reload()
+        self.assertIn(original, self.reviews._book.pending)
+        await self.propose(green)
+
+    async def test_cleanup_readback_failure_keeps_the_other_chat_available(self):
+        paired, connection = await self.pair_owners()
+        await self.propose()
+        remaining = {owner: row for owner, row in paired.items() if owner != self.owner.id}
+        saved = await self.store.async_load()
+        with (
+            patch.object(self.store, "async_load", side_effect=[saved, OSError]),
+            self.assertLogs(telegram.__name__, level="WARNING"),
+        ):
+            await self.reload(telegram_channels=remaining)
+        self.chat = self.other
+        await self.assert_menu()
+        with self.assertRaisesRegex(Problem, "unavailable"):
+            await self.propose(replace(self.proposal, account="green", **connection))
+
+    async def test_malformed_single_owner_book_stays_unavailable_until_reload(self):
+        key = await self.propose()
+        saved = await self.store.async_load()
+        del self.store.data["history"]
+        with self.assertLogs(telegram.__name__, level="WARNING"):
+            await self.reload()
+        self.assertFalse(telegram.all_reviews(self.hass))
+        self.assertIsNotNone(self.settings_updated)
+        self.assertNotIn("history", self.store.data)
+        await self.store.async_save(saved)
+        await self.reload()
+        await self.open_request(key)
+        self.assertIn("Approve", self.buttons())
+
+    async def test_owner_index_error_rolls_back_forwarded_platform(self):
         entries = self.mock_calendar_platform()
         published = {**self.profile, "published": ["team"]}
-        with patch.object(self.store, "async_load", side_effect=OSError):
+        with patch.object(self.stores["owners"], "async_load", side_effect=OSError):
             with self.assertRaises(OSError):
                 await self.reload(accounts={"blue": published})
         entries.async_unload_platforms.assert_awaited_once_with(self.entry, ["calendar"])
@@ -1256,6 +1435,9 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(edit.await_args.args[3], menu + 1)
         self.assertEqual(self.mid, menu + 2)
         self.assertEqual(self.calls[-1][0], "sendMessage")
+        await self.assert_stale_alert(
+            self.callback(VIEW + key, menu + 1), text="Menu expired — send /secretary",
+        )
         await self.emit(old)
         self.execute.assert_not_awaited()
         await self.tap("Approve")
@@ -1263,13 +1445,27 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.calls[-1][1]["message_id"], menu + 2)
         await self.assert_menu()
 
-    async def assert_stale_alert(self, update):
+    async def assert_stale_alert(self, update, *, text="Меню устарело — отправьте /secretary"):
         before = len(self.calls)
         await self.emit(update)
         self.assertEqual(self.calls[before:], [("answerCallbackQuery", {
             "callback_query_id": update["callback_query"]["id"],
-            "text": "Меню устарело — отправьте /secretary", "show_alert": True,
+            "text": text, "show_alert": True,
         })])
+
+    async def test_repeated_view_does_not_invalidate_new_approval_buttons(self):
+        key = await self.propose()
+        await self.tap("Decide later")
+        mid = self.mid
+        await self.emit(self.callback(VIEW + key, mid))
+        self.assertEqual(self.mid, mid)
+        approve = self.callback(self.buttons()["Approve"], mid)
+        await self.assert_stale_alert(
+            self.callback(VIEW + key, mid), text="Menu expired — send /secretary",
+        )
+        self.execute.assert_not_awaited()
+        await self.emit(approve)
+        self.execute.assert_awaited_once_with(key, self.proposal)
 
     async def test_reload_expires_the_entire_menu_including_retained_request_links(self):
         key = await self.propose()
@@ -1528,9 +1724,11 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
                 before = self.mid
                 await self.emit(self.callback(VIEW + key))
                 self.assertEqual(self.mid, before)
-                await self.emit(self.callback(PREFIX + "recent"))
+                await self.tap("Secretary")
+                await self.tap("Recent decisions")
                 self.assertNotIn("old decision", self.text)
-                await self.emit(self.callback(PREFIX + "agenda"))
+                await self.tap("Secretary")
+                await self.tap("Agenda")
                 self.assertIn("Unavailable", self.text)
                 self.assertNotIn("Planning", str(self.store.data))
                 with self.assertRaisesRegex(Problem, "no_access"):
@@ -1597,6 +1795,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('<code>"create"</code>', self.text)
                 self.assertNotIn(meeting, self.text)
             await self.tap(reject)
+            await self.emit(self.callback(COMMAND))
             await self.emit(self.callback(PREFIX + "recent"))
             self.assertIn('<code>"create"</code>', self.text)
             self.assertNotIn(meeting, self.text)
@@ -2470,7 +2669,8 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.register(profile, self.handler)
         await self.emit(stale)
         self.browse.assert_awaited_once_with("agenda", "team")
-        await self.emit(self.callback(PREFIX + "agenda"))
+        await self.tap("Secretary")
+        await self.tap("Agenda")
         await self.tap("Next")
         self.browse.assert_awaited_with("agenda", "other")
 

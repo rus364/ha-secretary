@@ -16,7 +16,6 @@ from custom_components.secretary.approvals import Book, MAX_HISTORY
 from custom_components.secretary.messages import ENGLISH, RUSSIAN
 from custom_components.secretary.planner import DOMAIN, Problem
 from custom_components.secretary.providers import digest, scopes
-from custom_components.secretary.telegram_ui import PREFIX
 
 if __package__:
     from . import test_mail as inbox, test_meetings as schedule, test_tasks as todo
@@ -1222,7 +1221,8 @@ class MailCalls(Calls):
         await self.status(key, "pending")
         await self.t.tap("Reject")
         await self.status(key, "rejected")
-        await self.t.emit(self.t.callback(PREFIX + "recent"))
+        await self.t.tap("Secretary")
+        await self.t.tap("Recent decisions")
         self.assertIn("Send email", self.t.text)
         self.t.profile["feature_propose"]["mail"] = []
         await self.t.reload()

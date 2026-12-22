@@ -197,6 +197,7 @@ class _Runtime:
         self.settings = settings
         self.reviews: dict[str, Reviews] = {}
         self.books: dict[str, _OwnerBook] = {}
+        self.unreadable_books: set[str] = set()
         self.owners = {b.chat_id: owner for owner, b in settings.telegram_channels.items()}
         self.poller = poller
 
@@ -242,7 +243,7 @@ class Telegram:
     def other_attempts(self, proposal: Proposal) -> list[tuple[str, str, Proposal]] | None:
         """Return detached matches, or None if the submission must stay blocked."""
         runtime = self.hass.data.get(_SERVICE)
-        if runtime is None:
+        if runtime is None or runtime.unreadable_books:
             return None
         matches = []
         for owner_key, stored in runtime.books.items():
@@ -417,13 +418,19 @@ async def async_start(hass: HomeAssistant, entry: ConfigEntry[Settings]) -> None
         poller = None
     runtime = _Runtime(settings, poller)
     for key in sorted(keys):
-        data = await _store(hass, entry.entry_id, key).async_load()
+        try:
+            data = await _store(hass, entry.entry_id, key).async_load()
+            book = Book.load(data) if data is not None else Book()
+        except Exception:
+            # Missing evidence of unresolved writes must block retries across owners.
+            runtime.unreadable_books.add(key)
+            _LOGGER.warning("Secretary could not load one approval book. Writes are blocked")
+            continue
         if entry.options is not options:
             return
         channel = Telegram(hass, entry, bindings[key]) if key in bindings else None
-        book = Book.load(data) if data else Book()
         stored = runtime.books[key] = _OwnerBook(book, channel)
-        if data:
+        if data is not None:
             previous = data.get("binding")
             identity = channel.identity if channel else None
             retained = {
@@ -431,7 +438,13 @@ async def async_start(hass: HomeAssistant, entry: ConfigEntry[Settings]) -> None
                 if isinstance(previous, Mapping) and previous.get(account) == target
             }
             if book.prune(settings, retained) or previous != identity:
-                if not await _persist(hass, entry.entry_id, key, identity, book):
+                try:
+                    verified = await _persist(hass, entry.entry_id, key, identity, book)
+                except Exception:
+                    # Cleanup also loads a fresh copy to verify the saved book.
+                    runtime.unreadable_books.add(key)
+                    verified = False
+                if not verified:
                     _LOGGER.warning("Secretary could not verify approval store cleanup")
                     continue
         stored.lock = asyncio.Lock()
