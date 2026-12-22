@@ -186,6 +186,7 @@ class _Runtime:
     def __init__(self, settings: Settings, poller: api.BotPoller | None) -> None:
         self.settings = settings
         self.reviews: dict[str, Reviews] = {}
+        self.unavailable_channels: dict[str, Telegram] = {}
         self.books: dict[str, _OwnerBook] = {}
         self.unreadable_books: set[str] = set()
         self.owners = {b.chat_id: owner for owner, b in settings.telegram_channels.items()}
@@ -198,17 +199,43 @@ class _Runtime:
                 return reviews, incoming
         return None
 
+    def _unavailable(self, update: dict) -> tuple[Telegram, api.Incoming] | None:
+        if incoming := api.parse_update(update):
+            if incoming.callback_id is not None:
+                channel = self.unavailable_channels.get(self.owners.get(incoming.chat_id))
+                if channel is not None:
+                    return channel, incoming
+        return None
+
+    async def _answer_unavailable(self, channel: Telegram, incoming: api.Incoming) -> bool:
+        if not channel.selected(channel.owner):
+            return channel.closed
+        if incoming.callback_id is None or incoming.chat_id != channel.chat_id:
+            return True
+        users = await channel.users(channel.owner)
+        if not users:
+            return channel.closed or channel.selected(channel.owner)
+        await channel.answer(incoming.callback_id, stale=True)
+        return True
+
     def fast_stale(self, update: dict) -> Awaitable[bool] | None:
         if routed := self._route(update):
             reviews, incoming = routed
             if reviews.is_known_stale(incoming):
                 return reviews.answer_stale(incoming)
+        elif unavailable := self._unavailable(update):
+            channel, incoming = unavailable
+            if channel.selected(channel.owner):
+                return self._answer_unavailable(channel, incoming)
         return None
 
     async def receive(self, update: dict) -> bool:
         if routed := self._route(update):
             reviews, incoming = routed
             return await reviews.receive(incoming)
+        if unavailable := self._unavailable(update):
+            channel, incoming = unavailable
+            return await self._answer_unavailable(channel, incoming)
         return True
 
 
@@ -475,6 +502,10 @@ async def async_start(hass: HomeAssistant, entry: ConfigEntry[Settings]) -> None
 
     if entry.options is not options or not settings.telegram_bot:
         return
+    # A failed book can leave its original channel closed. Only answer old buttons.
+    for owner_id, binding in settings.telegram_channels.items():
+        if owner_id not in runtime.reviews:
+            runtime.unavailable_channels[owner_id] = Telegram(hass, entry, binding)
     if poller is None:
         runtime.poller = api.BotPoller(
             hass, settings.telegram_bot, runtime.receive, fast_stale=runtime.fast_stale,
@@ -506,6 +537,8 @@ async def async_stop(hass: HomeAssistant) -> None:
             await poller.async_finish_stale_checks()
         else:
             await poller.async_stop()
+    for channel in runtime.unavailable_channels.values():
+        channel.closed = True
     for reviews in runtime.reviews.values():
         await reviews.close()
 
@@ -543,9 +576,12 @@ async def _cleanup_orphaned(hass: HomeAssistant, entry_id: str) -> None:
 
 
 def _stored_owners(directory: str, entry_id: str) -> set[str]:
+    root = Path(directory)
+    if not root.exists():
+        return set()
     prefix = _store_prefix(entry_id)
     return {
-        key for path in Path(directory).iterdir()
+        key for path in root.iterdir()
         if path.name.startswith(prefix) and _owner_key(key := path.name[len(prefix):])
         and path.is_file()
     }
@@ -553,9 +589,10 @@ def _stored_owners(directory: str, entry_id: str) -> set[str]:
 
 async def _recover_owners(
     hass: HomeAssistant, entry_id: str, entry: ConfigEntry | None, data: object,
-) -> set[str]:
+) -> tuple[set[str], bool]:
     """Recover deletion targets only. Never use a partial index to authorize reviews."""
     keys = set()
+    incomplete = False
     if isinstance(data, dict) and isinstance(data.get("owners"), list):
         keys.update(key for key in data["owners"] if _owner_key(key))
 
@@ -586,8 +623,9 @@ async def _recover_owners(
                 _stored_owners, hass.config.path(".storage"), entry_id,
             ))
         except OSError:
+            incomplete = True
             _LOGGER.warning("Secretary could not scan for private approval stores")
-    return keys
+    return keys, incomplete
 
 
 async def _remove_verified(
@@ -618,12 +656,13 @@ async def async_remove(
 ) -> None:
     index = _store(hass, entry_id)
     data = None
+    incomplete = False
     try:
         data = await index.async_load()
         keys = _owner_index(data)
     except Exception:
         _LOGGER.warning("Secretary could not read the approval index. Recovering store keys")
-        keys = await _recover_owners(hass, entry_id, entry, data)
+        keys, incomplete = await _recover_owners(hass, entry_id, entry, data)
 
     failed: list[str] = []
     for key in sorted(keys):
@@ -633,6 +672,9 @@ async def async_remove(
             failed.append(key)
             _LOGGER.warning("Secretary could not remove an approval store")
 
+    if incomplete:
+        # Orphan cleanup needs the original index to trigger another scan.
+        raise RuntimeError("Secretary could not discover all private approval stores")
     if failed:
         try:
             await index.async_save({"owners": failed})
