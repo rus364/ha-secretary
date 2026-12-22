@@ -26,6 +26,7 @@ from .flow_helpers import (
     display_text,
     format_status_summary,
     format_telegram_summary,
+    granted_operations,
     parse_chat_id,
     remove_telegram_owner,
     telegram_token_pending_save,
@@ -197,14 +198,14 @@ class SecretaryOptionsFlow(OptionsFlow):
         entry = self._connected().get(self._account)
         if "calendars" in account.features and entry is not None:
             saved = Settings.from_options(self._initial_options).accounts.get(self._account)
-            operations = entry.data.get("operations", ())
-            if "calendar_list" not in operations:
+            granted = granted_operations(entry.data)
+            if "calendar_list" not in granted:
                 note = settings.message("setup_reconfigure_calendars", self.hass.config.language)
             elif saved is not None and "calendars" in saved.features:
                 items.append("discover")
             else:
                 note = settings.message("setup_save_calendars", self.hass.config.language)
-            if account.calendars:
+            if account.calendars and ("calendar_read" in granted or account.published):
                 items.append("publish")
         items.extend(["remove_account", "back"])
         return self.async_show_menu(
@@ -309,14 +310,19 @@ class SecretaryOptionsFlow(OptionsFlow):
     async def async_step_publish(self, user_input=None):
         if abort := self._abort_if_changed():
             return abort
+        entry = self._connected().get(self._account)
         profile = self._draft_settings.accounts[self._account]
+        granted = granted_operations(entry.data if entry is not None else None)
+        can_publish = "calendar_read" in granted
         if (
-            self._account not in self._connected()
+            entry is None
             or "calendars" not in profile.features
             or not profile.calendars
+            or (not can_publish and not profile.published)
         ):
             return await self.async_step_account_menu()
-        self._labels = {cid: cid for cid in profile.calendars}
+        allowed = profile.calendars if can_publish else profile.published
+        self._labels = {cid: cid for cid in allowed}
         return await self.async_step_publish_calendars()
 
     async def async_step_publish_calendars(self, user_input=None):

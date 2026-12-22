@@ -8,7 +8,7 @@ from typing import Any
 from .approvals import BUILTIN_ACTIONS
 from .assist_args import account_alias, valid_account
 from .planner import Problem
-from .providers import OPERATIONS
+from .providers import OPERATIONS, permissions
 from .settings import (
     FEATURES,
     PROVIDERS,
@@ -23,6 +23,19 @@ def provider_operations(provider: str) -> tuple[str, ...]:
     if provider not in PROVIDERS:
         raise Problem("unsupported")
     return tuple(key for key, op in OPERATIONS.items() if getattr(op, provider))
+
+
+def granted_operations(entry_data: Mapping[str, Any] | None) -> set[str]:
+    """Return operations backed by the entry's stored OAuth scopes."""
+    if (
+        isinstance(entry_data, Mapping)
+        and entry_data.get("provider") in PROVIDERS
+        and isinstance(entry_data.get("operations"), list)
+        and isinstance(entry_data.get("token"), Mapping)
+        and isinstance(entry_data["token"].get("scope"), str)
+    ):
+        return set(permissions(entry_data, None))
+    return set()
 
 
 def _supported_operations(provider: str, operations: Iterable[str]) -> set[str]:

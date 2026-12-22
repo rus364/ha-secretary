@@ -10,6 +10,7 @@ from uuid import uuid4
 from custom_components.secretary.accounts import bound, set_binding
 from custom_components.secretary import telegram_bot_api as api
 from custom_components.secretary.planner import DOMAIN, Problem
+from custom_components.secretary.providers import scopes
 from custom_components.secretary.settings import Settings
 
 HAS_HA = find_spec("homeassistant") is not None
@@ -80,17 +81,24 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["type"], FlowResultType.ABORT)
         self.assertEqual(result["reason"], "options_changed")
 
-    def connect(self):
+    def set_operations(self, provider, operations):
+        requested = scopes(provider.data["provider"], operations)
+        provider.data.update(operations=operations, token={"scope": " ".join(requested)})
+
+    def connect(self, operations=None):
+        name = self.entry.options["accounts"]["blue"]["provider"]
         provider = SimpleNamespace(
-            unique_id="google:" + uuid4().hex,
+            unique_id=name + ":" + uuid4().hex,
             data={
                 "service_id": self.entry.entry_id,
-                "provider": "google",
+                "provider": name,
                 "binding": uuid4().hex,
                 "profile": "blue",
-                "operations": ["mail_read", "calendar_list", "calendar_read"],
             },
         )
+        if operations is None:
+            operations = ["mail_read", "calendar_list", "calendar_read"]
+        self.set_operations(provider, operations)
         self.entries.append(provider)
         set_binding(
             self.hass, self.entry, "blue",
@@ -220,8 +228,7 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assert_stale(await stale.async_step_manage_account({"account": "second"}))
 
     async def test_discovery_note_distinguishes_missing_operation_from_unsaved_feature(self):
-        provider = self.connect()
-        provider.data["operations"] = ["mail_read"]
+        provider = self.connect(["mail_read"])
         flow = await self.edit_profile()
         menu = await flow.async_step_account({**self.grants, "features": ["mail", "calendars"]})
         settings = Settings.from_options(self.entry.options)
@@ -231,7 +238,7 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(menu["description_placeholders"]["note"], reconfigure)
         self.assertNotEqual(reconfigure, save)
 
-        provider.data["operations"].append("calendar_list")
+        self.set_operations(provider, ["mail_read", "calendar_list"])
         menu = await flow.async_step_account_menu()
         self.assertNotIn("discover", menu["menu_options"])
         self.assertEqual(menu["description_placeholders"]["note"], save)
@@ -241,10 +248,65 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         menu = await reopened.async_step_manage_account()
         self.assertIn("discover", menu["menu_options"])
         self.assertEqual(menu["description_placeholders"]["note"], "")
-        provider.data["operations"] = ["mail_read"]
+        self.set_operations(provider, ["mail_read"])
         menu = await reopened.async_step_account_menu()
         self.assertNotIn("discover", menu["menu_options"])
         self.assertEqual(menu["description_placeholders"]["note"], reconfigure)
+
+    async def test_partial_consent_requires_reconfigure_for_calendar_discovery(self):
+        provider = self.connect(["calendar_list", "calendar_read"])
+        provider.data["token"]["scope"] = " ".join(scopes("google", ["calendar_read"]))
+        self.entry.options["accounts"]["blue"].update(
+            features=["calendars"], calendars=["team"],
+        )
+        flow = await self.open_dialog()
+        menu = await flow.async_step_manage_account()
+        self.assertNotIn("discover", menu["menu_options"])
+        self.assertIn("publish", menu["menu_options"])
+        settings = Settings.from_options(self.entry.options)
+        self.assertEqual(
+            menu["description_placeholders"]["note"],
+            settings.message("setup_reconfigure_calendars", "en"),
+        )
+
+    async def test_contacts_only_cannot_publish_local_calendar_id(self):
+        self.entry.options["accounts"]["blue"].update(
+            provider="yandex", features=["calendars", "contacts"], calendars=["contacts"],
+        )
+        provider = self.connect(["contacts_read"])
+        self.assertTrue(bound(self.entry, provider))
+        flow = await self.open_dialog()
+        menu = await flow.async_step_manage_account()
+        self.assertNotIn("publish", menu["menu_options"])
+        self.assertNotIn("discover", menu["menu_options"])
+        self.assertEqual((await flow.async_step_publish())["step_id"], "account_menu")
+
+    async def test_lost_calendar_read_allows_only_removing_publications(self):
+        provider = self.connect(["calendar_list", "calendar_read"])
+        self.entry.options["accounts"]["blue"].update(
+            features=["calendars"], calendars=["team", "other"], published=["team"],
+        )
+        provider.data["token"]["scope"] = " ".join(scopes("google", ["calendar_list"]))
+        flow = await self.open_dialog()
+        menu = await flow.async_step_manage_account()
+        self.assertIn("discover", menu["menu_options"])
+        self.assertIn("publish", menu["menu_options"])
+        form = await flow.async_step_publish()
+        self.assertEqual(form["step_id"], "publish_calendars")
+        self.assertEqual(flow._labels, {"team": "team"})
+        self.assert_stale(await flow.async_step_publish_calendars({"published": ["other"]}))
+        self.assertEqual(flow._draft, self.entry.options)
+
+        flow = await self.open_dialog()
+        await flow.async_step_manage_account()
+        form = await flow.async_step_publish()
+        menu = await flow.async_step_publish_calendars(form["data_schema"]({"published": []}))
+        self.assertNotIn("publish", menu["menu_options"])
+        await flow.async_step_back()
+        self.save(await flow.async_step_save_and_close())
+        profile = self.entry.options["accounts"]["blue"]
+        self.assertEqual(profile["published"], [])
+        self.assertEqual(profile["calendars"], ["team", "other"])
 
     async def test_connected_editor_advanced_settings_grants_and_publication(self):
         stale = await self.edit_profile()

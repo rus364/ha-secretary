@@ -13,6 +13,7 @@ from custom_components.secretary.flow_helpers import (
     display_text,
     format_status_summary,
     format_telegram_summary,
+    granted_operations,
     parse_chat_id,
     parse_manual_calendars,
     provider_operations,
@@ -22,8 +23,55 @@ from custom_components.secretary.flow_helpers import (
     validate_operations,
 )
 from custom_components.secretary.planner import Problem
-from custom_components.secretary.providers import OPERATIONS
+from custom_components.secretary.providers import GOOGLE, OPERATIONS
 from custom_components.secretary.settings import FEATURES, Settings, TelegramBotConfig
+
+
+class GrantedOperationsTests(unittest.TestCase):
+    def test_google_full_and_partial_consent(self):
+        read = f"openid {GOOGLE}calendar.events.readonly"
+        data = {
+            "provider": "google",
+            "operations": ["calendar_list", "calendar_read"],
+            "token": {"scope": f"{read} {GOOGLE}calendar.calendarlist.readonly"},
+        }
+        self.assertEqual(granted_operations(data), {"calendar_list", "calendar_read"})
+        data["token"]["scope"] = read
+        self.assertEqual(granted_operations(data), {"calendar_read"})
+
+    def test_google_event_write_scope_includes_only_requested_operations(self):
+        data = {
+            "provider": "google",
+            "operations": ["calendar_list", "calendar_read", "calendar_write"],
+            "token": {"scope": f"openid {GOOGLE}calendar.events"},
+        }
+        self.assertEqual(granted_operations(data), {"calendar_read", "calendar_write"})
+        data["operations"] = ["calendar_read"]
+        self.assertEqual(granted_operations(data), {"calendar_read"})
+
+    def test_yandex_contacts_and_availability_grant_no_event_access(self):
+        data = {
+            "provider": "yandex",
+            "operations": ["contacts_read"],
+            "token": {"scope": "login:info login:email"},
+        }
+        self.assertEqual(granted_operations(data), set())
+        data["operations"] = ["free_busy"]
+        data["token"]["scope"] = "login:info calendar:free_busy.read"
+        self.assertEqual(granted_operations(data), {"free_busy"})
+
+    def test_missing_or_malformed_entry_grants_nothing(self):
+        data = {"provider": "google", "operations": ["calendar_read"]}
+        token = {"scope": f"openid {GOOGLE}calendar.events.readonly"}
+        for entry in (
+            None, data, {**data, "token": None}, {**data, "token": "invalid"},
+            {**data, "token": {}}, {**data, "token": {"scope": None}},
+            {**data, "token": {"scope": [token["scope"]]}},
+            {**data, "token": token, "provider": "unknown"},
+            {**data, "token": token, "operations": "calendar_read"},
+        ):
+            with self.subTest(entry=entry):
+                self.assertEqual(granted_operations(entry), set())
 
 
 class WizardTests(unittest.TestCase):
