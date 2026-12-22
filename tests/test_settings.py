@@ -330,12 +330,32 @@ class TelegramTest(unittest.TestCase):
         channels[self.other]["chat_id"] = self.channel["chat_id"]
         self.assertEqual(Settings.from_options(self.options).telegram_channels, {})
 
+    def test_optional_label_does_not_change_channel_identity(self):
+        for label, expected in (
+            ("Household approvals ", "Household approvals"),
+            (" padded ", "padded"),
+            (123, ""),
+            ("x" * 200, ""),
+            ("\x00", ""),
+            ("two\nlines", ""),
+            ("x" * 129, ""),
+            (None, ""),
+        ):
+            with self.subTest(label=label):
+                channels = {self.owner: {**self.channel, "label": label}}
+                settings = Settings.from_options({**self.options, "telegram_channels": channels})
+                binding = settings.telegram_for(self.owner)
+                self.assertIsNotNone(binding)
+                self.assertEqual(binding.owner_id, self.owner)
+                self.assertEqual(binding.chat_id, self.channel["chat_id"])
+                self.assertEqual(binding.nonce, self.channel["nonce"])
+                self.assertEqual(binding.label, expected)
+
     def test_bad_bindings_fail_closed(self):
         for key, invalid in (
             ("owner_id", ("", " padded ", None, self.other)),
             ("chat_id", (True, -1, 0, None, "1", 1.0)),
             ("nonce", ("", " padded", False, None)),
-            ("label", (" padded ", "two\nlines", "x" * 129, None)),
         ):
             for value in invalid:
                 with self.subTest(field=key, value=value):

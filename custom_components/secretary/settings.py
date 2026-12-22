@@ -183,10 +183,14 @@ class TelegramBinding:
             or not _identifier(data.get("owner_id"))
             or not _positive(data.get("chat_id"))
             or not _identifier(data.get("nonce"))
-            or not _short_text(data.get("label", ""))
         ):
             return None
-        return cls(data["owner_id"], data["chat_id"], data["nonce"], data.get("label", ""))
+        raw_label = data.get("label")
+        label = raw_label.strip() if isinstance(raw_label, str) else ""
+        return cls(
+            data["owner_id"], data["chat_id"], data["nonce"],
+            label if _short_text(label) else "",
+        )
 
 
 def _channels(value: object) -> dict[str, TelegramBinding]:
