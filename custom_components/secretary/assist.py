@@ -169,8 +169,8 @@ def _redact_emails(text: str) -> str:
         if end == cursor:
             continue
 
-        # A recognized closer helps distinguish an enclosed address from prose.
-        enclosed = False
+        # Check for a closer after the candidate domain and any trailing whitespace.
+        angle_enclosed = any_enclosed = False
         close = _DELIMITERS.get(text[start - 1]) if start else None
         if close:
             probe = end
@@ -180,7 +180,14 @@ def _redact_emails(text: str) -> str:
                 or text[probe] in _IDEOGRAPHIC_DOTS
             ):
                 probe += 1
-            enclosed = probe < length and text[probe] in _CLOSERS
+            ws_probe = probe
+            while ws_probe < length and text[ws_probe].isspace():
+                ws_probe += 1
+            angle_enclosed = (
+                text[start - 1] in _ANGLE_DELIMITERS
+                and ws_probe < length and text[ws_probe] == close
+            )
+            any_enclosed = ws_probe < length and text[ws_probe] in _CLOSERS
 
         dots = 0
         used_dot = False
@@ -203,9 +210,9 @@ def _redact_emails(text: str) -> str:
                 label_end += 1
             label = text[label_start:label_end]
             if not is_dot and not (
-                enclosed
+                angle_enclosed
                 or (text[prev_start:end].isascii() and label.isascii())
-                or (dots == 0 and text[start:at].isascii())
+                or (dots == 0 and (text[start:at].isascii() or any_enclosed))
             ):
                 break
             # An IPv4 address's last octet can look like an hour before a port.
