@@ -1465,6 +1465,83 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
     async def test_full_reload_expires_live_callback_waiting_on_proposal(self):
         await self.check_waiting_callback(False, "Меню устарело — отправьте /secretary")
 
+    async def reload_during_review(self, update, target, method):
+        """Revoke selection while the old registry is still checking an update."""
+        old = self.reviews
+        poller = self.hass.data[telegram._SERVICE].poller
+        deliver = await self.start_polling()
+        waiting, release = asyncio.Event(), asyncio.Event()
+        handled = asyncio.get_running_loop().create_future()
+        check = getattr(target, method)
+        route = "answer_stale" if "callback_query" in update else "receive"
+        dispatch = getattr(old, route)
+
+        async def hold():
+            waiting.set()
+            await release.wait()
+            return await check()
+
+        async def record(incoming):
+            result = await dispatch(incoming)
+            handled.set_result(result)
+            return result
+
+        async def reload(entry_id):
+            # The fast stale callback runs outside the lock. Keep polling paused
+            # until the old registry has returned the update for replay.
+            release.set()
+            self.assertIs(await asyncio.wait_for(handled, 2), False)
+            self.assertFalse(self.calls)
+            return await self.reload_service(entry_id)
+
+        self.hass.config_entries.async_reload.side_effect = reload
+        with patch.object(target, method, hold), patch.object(old, route, record):
+            try:
+                await deliver(update)
+                await asyncio.wait_for(waiting.wait(), 2)
+                channels = {self.owner.id: {**self.channel, "label": "New"}}
+                self.update_entry(self.entry, options={
+                    **self.entry.options, "telegram_channels": channels,
+                })
+                await asyncio.wait_for(self.flush_updates(), 2)
+            finally:
+                release.set()
+        self.assertIsNot(self.reviews, old)
+        self.assertIs(self.hass.data[telegram._SERVICE].poller, poller)
+        await asyncio.wait_for(asyncio.gather(*poller._workers), 2)
+        self.assertEqual(poller._pending, 0)
+
+    async def test_channel_reload_replays_command_during_expiry(self):
+        channel = self.reviews._channel
+        with patch.object(channel, "users", wraps=channel.users) as users:
+            await self.reload_during_review(self.message(COMMAND), self.reviews, "_expire")
+        users.assert_not_awaited()
+        self.assertEqual([method for method, _ in self.calls], ["sendMessage"])
+        self.assertIn(PREFIX + "pending", self.actions())
+
+    async def test_channel_reload_replays_command_during_user_lookup(self):
+        await self.reload_during_review(self.message(COMMAND), self.hass.auth, "async_get_users")
+        self.assertEqual([method for method, _ in self.calls], ["sendMessage"])
+        self.assertIn(PREFIX + "pending", self.actions())
+
+    async def test_channel_reload_replays_stale_callback_during_user_lookup(self):
+        self.hass.config.language = "ru"
+        tap = self.callback(PREFIX + "expired", mid=1)
+        await self.reload_during_review(tap, self.hass.auth, "async_get_users")
+        self.assertEqual(self.calls, [("answerCallbackQuery", {
+            "callback_query_id": tap["callback_query"]["id"],
+            "text": "Меню устарело — отправьте /secretary", "show_alert": True,
+        })])
+
+    async def test_inactive_selected_owner_consumes_updates_without_reply(self):
+        self.owner.is_active = False
+        command = api.parse_update(self.message(COMMAND))
+        stale = api.parse_update(self.callback(PREFIX + "expired", mid=1))
+        self.assertTrue(self.reviews._channel.selected(self.owner.id))
+        self.assertIs(await self.reviews.receive(command), True)
+        self.assertIs(await self.reviews.answer_stale(stale), True)
+        self.assertFalse(self.calls)
+
     async def test_failed_channel_reload_rebuffers_paused_commands(self):
         poller = self.hass.data[telegram._SERVICE].poller
         deliver = await self.start_polling()
@@ -1575,6 +1652,48 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         remove_index.assert_awaited_once()
         self.assertTrue(all(store.data is None for store in self.stores.values()))
 
+    async def test_service_removal_keeps_failed_owner_indexed_after_silent_failure(self):
+        paired, connection = await self.pair_owners()
+        second = next(owner for owner in paired if owner != self.owner.id)
+        await self.propose()
+        await self.propose(replace(self.proposal, account="green", **connection))
+        index = self.stores["owners"]
+        saved = await self.store.async_load()
+        self.store.drop = True
+        with (
+            patch.object(self.store, "async_remove", wraps=self.store.async_remove) as remove,
+            self.assertLogs(telegram.__name__, level="WARNING"),
+            self.assertRaisesRegex(RuntimeError, "could not remove all private approval stores"),
+        ):
+            await self.delete_entry(self.entry.entry_id)
+        self.assertEqual(remove.await_count, 2)
+        self.assertEqual(await self.store.async_load(), saved)
+        self.assertEqual(await index.async_load(), {"owners": [digest(self.owner.id)]})
+        self.assertIsNone(await self.stores[digest(second)].async_load())
+
+        self.store.drop = False
+        await async_remove_entry(self.hass, self.entry)
+        self.assertIsNone(await self.store.async_load())
+        self.assertIsNone(await index.async_load())
+
+    async def test_service_removal_reports_silent_index_deletion_failure(self):
+        await self.propose()
+        index = self.stores["owners"]
+        index.drop = True
+        with (
+            patch.object(index, "async_remove", wraps=index.async_remove) as remove,
+            self.assertLogs(telegram.__name__, level="WARNING"),
+            self.assertRaisesRegex(RuntimeError, "could not remove the approval store index"),
+        ):
+            await self.delete_entry(self.entry.entry_id)
+        self.assertEqual(remove.await_count, 2)
+        self.assertIsNone(await self.store.async_load())
+        self.assertEqual(await index.async_load(), {"owners": [digest(self.owner.id)]})
+
+        index.drop = False
+        await async_remove_entry(self.hass, self.entry)
+        self.assertIsNone(await index.async_load())
+
     async def test_service_removal_reports_persistent_index_failure(self):
         await self.propose()
         index = self.stores["owners"]
@@ -1603,7 +1722,10 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         index = self.stores["owners"]
         with (
             TemporaryDirectory() as root,
-            patch.object(index, "async_load", side_effect=OSError(self.owner.id)) as load,
+            patch.object(
+                index, "async_load", wraps=index.async_load,
+                side_effect=[OSError(self.owner.id), DEFAULT],
+            ) as load,
             self.assertLogs(telegram.__name__, level="WARNING") as logs,
         ):
             directory = Path(root, ".storage")
@@ -1618,7 +1740,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             self.hass.config.path = lambda name: str(Path(root, name))
             self.hass.async_add_executor_job = AsyncMock(side_effect=asyncio.to_thread)
             await async_remove_entry(self.hass, self.entry)
-        load.assert_awaited_once()
+        self.assertEqual(load.await_count, 2)  # Failed discovery, then verification.
         self.hass.async_add_executor_job.assert_awaited_once()
         self.assertNotIn(self.owner.id, str(logs.output))
         self.assertEqual(set(self.stores), {"owners", *keys})

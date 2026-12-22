@@ -582,12 +582,27 @@ async def _recover_owners(
     return keys
 
 
-async def _remove_store(store) -> None:
-    try:
-        await store.async_remove()
-    except Exception:
-        await asyncio.sleep(0)
-        await store.async_remove()
+async def _remove_verified(
+    hass: HomeAssistant, entry_id: str, suffix: str | None = None,
+) -> None:
+    """Verify deletion with a fresh Store before forgetting its key."""
+
+    def make_store():
+        if suffix is None:
+            return _store(hass, entry_id)
+        return _store(hass, entry_id, suffix)
+
+    for attempt in range(2):
+        try:
+            await make_store().async_remove()
+            if await make_store().async_load() is None:
+                return
+        except Exception:
+            if attempt == 1:
+                raise
+        if attempt == 0:
+            await asyncio.sleep(0)
+    raise RuntimeError("Approval store removal could not be verified")
 
 
 async def async_remove(
@@ -605,7 +620,7 @@ async def async_remove(
     failed: list[str] = []
     for key in sorted(keys):
         try:
-            await _remove_store(_store(hass, entry_id, key))
+            await _remove_verified(hass, entry_id, key)
         except Exception:
             failed.append(key)
             _LOGGER.warning("Secretary could not remove an approval store")
@@ -617,7 +632,7 @@ async def async_remove(
             _LOGGER.warning("Secretary could not update the approval index")
         raise RuntimeError("Secretary could not remove all private approval stores")
     try:
-        await _remove_store(index)
+        await _remove_verified(hass, entry_id)
     except Exception:
         _LOGGER.warning("Secretary could not remove the approval index")
         raise RuntimeError("Secretary could not remove the approval store index") from None

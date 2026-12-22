@@ -755,11 +755,12 @@ class Reviews:
     async def answer_stale(self, incoming: Incoming) -> bool:
         if not self._channel.selected(self._owner):
             return False
-        if (
-            incoming.callback_id is not None and incoming.chat_id == self._channel.chat_id
-            and await self._channel.users(self._owner)
-        ):
-            await self._channel.answer(incoming.callback_id, stale=True)
+        if incoming.callback_id is None or incoming.chat_id != self._channel.chat_id:
+            return True
+        users = await self._channel.users(self._owner)
+        if not users:
+            return self._channel.selected(self._owner)
+        await self._channel.answer(incoming.callback_id, stale=True)
         return True
 
     async def receive(self, incoming: Incoming) -> bool:
@@ -777,9 +778,11 @@ class Reviews:
                     return await self.answer_stale(incoming)
                 incoming = replace(incoming, value=logical)
             await self._expire()
+            if not self._channel.selected(self._owner):
+                return False
             users = await self._channel.users(self._owner)
             if not users:
-                return True
+                return self._channel.selected(self._owner)
             self._reply_to = incoming.message_id
             try:
                 await self._handle(incoming, users)

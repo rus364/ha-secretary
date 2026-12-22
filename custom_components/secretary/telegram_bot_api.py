@@ -384,6 +384,7 @@ class BotPoller:
         self._offset_at: float | None = None
         self._stop_future: asyncio.Future[None] | None = None
         self._draining = False
+        self._generation = 0
         self._poll_task: asyncio.Task | None = None
         self._queues: dict[int | None, deque[dict]] = {}
         self._workers: set[asyncio.Task] = set()
@@ -420,6 +421,7 @@ class BotPoller:
     ) -> None:
         self.dispatch = dispatch
         self.fast_stale = fast_stale
+        self._generation += 1
         self._ready.set()
 
     async def _stopping(self, _event) -> None:
@@ -524,7 +526,8 @@ class BotPoller:
             self._pending += 1
             if stale is not None:
                 worker = asyncio.create_task(
-                    self._stale_worker(update, stale), name="Secretary Telegram stale callback"
+                    self._stale_worker(update, stale, self._generation),
+                    name="Secretary Telegram stale callback",
                 )
             else:
                 chat = update_chat(update)
@@ -544,21 +547,26 @@ class BotPoller:
                     await self._ready.wait()
                     continue
                 update = queue.popleft()
+                generation = self._generation
                 if not await self._handle(update):
-                    self._retry(update, queue)
+                    self._retry(update, generation, queue)
         finally:
             del self._queues[chat]
 
-    async def _stale_worker(self, update: dict, stale: Awaitable[bool | None]) -> None:
+    async def _stale_worker(
+        self, update: dict, stale: Awaitable[bool | None], generation: int,
+    ) -> None:
         if not await self._handle(update, stale):
-            self._retry(update)
+            self._retry(update, generation)
 
-    def _retry(self, update: dict, queue: deque[dict] | None = None) -> None:
+    def _retry(
+        self, update: dict, generation: int, queue: deque[dict] | None = None,
+    ) -> None:
         """Replay only during registry replacement, never spin on a closed owner."""
         if self.stopping:
             if not self._draining:
                 self._buffer([update])
-        elif not self._ready.is_set():
+        elif not self._ready.is_set() or self._generation != generation:
             if queue is None:
                 # Fast stale checks have no chat worker of their own.
                 self._enqueue([update])
