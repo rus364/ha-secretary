@@ -228,11 +228,8 @@ async def async_prepare(
     adapter.current()
     if reviews is not get_reviews(hass, account=via.account):
         raise Problem("unavailable")
-    # The queue refreshes the proposal, which records unchecked guests for the owner.
-    return Preparation(
-        "pending", await reviews.propose(user_id, p, expected=registration),
-        unchecked=result.unchecked if result else (),
-    )
+    key = await reviews.propose(user_id, p, expected=registration)
+    return Preparation("pending", key, unchecked=reviews.unchecked_guests(key))
 
 
 async def async_status(hass, user_id: str, via: CalendarRef, request_id: str) -> str:

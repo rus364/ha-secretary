@@ -156,7 +156,7 @@ class Provider:
             assert set(item) == {"id"} and item["id"] in self.expected_guests
             self.busy_queries.append(item["id"])
             if self.busy_error:
-                errors = [{"domain": "global", "reason": self.busy_error}]
+                errors = [{"domain": "global", "reason": r} for r in self.busy_error.split()]
                 return 200, {**body, "calendars": {item["id"]: {"errors": errors, "busy": []}}}
             return 200, {
                 **body, "partial": self.partial,
@@ -1111,9 +1111,9 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(backend.writes)
 
     async def test_google_guest_with_hidden_availability_needs_an_informed_approval(self):
-        for reason in ("backendError", "rateLimitExceeded"):
+        for reason in ("backendError", "rateLimitExceeded", "notFound backendError"):
             self.blue.busy_error = reason
-            with self.assertRaisesRegex(Problem, "partial|rate_limited"):
+            with self.assertRaisesRegex(Problem, "partial|rate_limited|denied"):
                 await self.prepare(self.blue)
             await self.restart()
         self.blue.busy_error = "notFound"
@@ -1650,8 +1650,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         self.assertIn("Unavailable", self.sent[-1]["message"])
         for detail in ("Design", "Room", HOST, GUEST, "Lee", "Leslie Reed", START.isoformat()):
             self.assertNotIn(detail, self.sent[-1]["message"])
-        labels = {row.split(":", 1)[0] for row in self.sent[-1]["inline_keyboard"]}
-        self.assertFalse(labels.intersection({"Approve", "Edit content", "Check result"}))
+        self.assertFalse(self.buttons().keys() & {"Approve", "Edit content", "Check result"})
         self.decision("Reject")
         self.decision("Decide later")
 
@@ -2412,7 +2411,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         for screen in self.sent[first:]:
             for detail in ("blue", "Design", "Room", HOST, GUEST, "Lee"):
                 self.assertNotIn(detail, screen["message"])
-            labels = {row.split(":", 1)[0] for row in screen["inline_keyboard"]}
+            labels = {harness.plain(row.rsplit(":", 1)[0]) for row in screen["inline_keyboard"]}
             self.assertFalse(labels.intersection({"Approve", "Edit content"}))
 
         verify.side_effect = None

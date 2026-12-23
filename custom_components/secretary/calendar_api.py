@@ -42,6 +42,9 @@ class Snapshot:
     checked_at: datetime
 
 
+REFUSAL_REASONS = ("notFound", "forbidden", "accessDenied")
+
+
 def _id(value):
     if not isinstance(value, str) or not value.strip() or value != value.strip():
         raise Problem("partial")
@@ -59,7 +62,7 @@ def _complete(data):
         ]
         if any(reason in RATE_LIMIT_REASONS for reason in reasons):
             raise Problem("rate_limited")
-        if any(reason in ("notFound", "forbidden", "accessDenied") for reason in reasons):
+        if any(reason in REFUSAL_REASONS for reason in reasons):
             raise Problem("denied")
         raise Problem("partial")
     status = str(data.get("status", "")).lower()
@@ -423,11 +426,13 @@ async def busy(request, google, email, start, end, replacing=None):
         if page.get("groups") or page.get("nextPageToken") or page.get("has_more"):
             raise Problem("partial")
         result = page["calendars"][email]
-        try:
-            _complete(result)
-        except Problem as err:
-            # Only this person's entry was refused. The request itself succeeded.
-            raise Problem("hidden" if str(err) == "denied" else str(err)) from None
+        errors = result.get("errors")
+        if errors and all(
+            isinstance(e, dict) and e.get("reason") in REFUSAL_REASONS for e in errors
+        ):
+            # Only this person's entry was refused, and nothing else went wrong.
+            raise Problem("hidden")
+        _complete(result)
         if result.get("nextPageToken") or result.get("has_more"):
             raise Problem("partial")
         if "timeMin" in result or "timeMax" in result:

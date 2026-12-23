@@ -409,6 +409,19 @@ class CalDAVTest(harness.harness.ProviderChat, unittest.IsolatedAsyncioTestCase)
         await self.tap("Approve")
         self.assertEqual((self.status(), len(self.server.writes)), ("applied", 1))
 
+    async def test_availability_hidden_while_queueing_is_reported_to_the_requester(self):
+        self.server.busy[GUEST] = []
+        check = meetings.MeetingAdapter._check
+
+        async def later(adapter, proposal):
+            self.server.busy.pop(GUEST, None)
+            return await check(adapter, proposal)
+
+        with patch.object(meetings.MeetingAdapter, "_check", later):
+            prepared = await self.prepare(self.server)
+        self.assertEqual(prepared.unchecked, (GUEST,))
+        self.assertIn("Availability unknown", self.screen())
+
     async def test_availability_hidden_after_approval_stops_the_write(self):
         self.server.busy[GUEST] = []
         await self.prepare(self.server)

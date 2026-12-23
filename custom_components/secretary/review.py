@@ -570,6 +570,11 @@ class Reviews:
             await self._intake(proposer, proposal, registration)
             return registration
 
+    def unchecked_guests(self, key: str) -> tuple[str, ...]:
+        """The queue refreshes a proposal and records these guests for its owner."""
+        request = self._book.pending.get(key)
+        return request.proposal.meeting.unchecked if request else ()
+
     async def propose(self, proposer: str, proposal: Proposal, *, expected=None) -> str:
         """Persist a proposal from a trusted HA caller. Never execute at intake."""
         async with self._lock:
