@@ -110,7 +110,7 @@ def _card(text):
             if field != "EMAIL":
                 return None, None
             emails = None
-        parts = [part.strip() for part in parts]
+        parts = [" ".join(part.split()) for part in parts]
         if field == "EMAIL":
             if emails is not None:
                 emails.extend(parts)
@@ -129,8 +129,22 @@ def _orders(one, other):
     return [one, other, *((f"{one} {other}", f"{other} {one}") if one and other else ())]
 
 
-async def _changed(session, user, password, url, keys):
-    """Read a batch of cards. Cards deleted since the listing are absent from the result."""
+async def _changed(session, user, password, url, keys, check):
+    """Read cards, in smaller groups if a reply is too large. Omit just deleted cards."""
+    try:
+        await check()
+        return await _multiget(session, user, password, url, keys)
+    except Problem as err:
+        if str(err) != "partial" or len(keys) == 1:
+            raise
+    half = len(keys) // 2
+    return {
+        **await _changed(session, user, password, url, keys[:half], check),
+        **await _changed(session, user, password, url, keys[half:], check),
+    }
+
+
+async def _multiget(session, user, password, url, keys):
     links = "".join(f"<href>{escape(urlsplit(key).path)}</href>" for key in keys)
     book = await _dav(
         session, user, password, "REPORT", url,
@@ -146,7 +160,9 @@ async def _changed(session, user, password, url, keys):
         seen.add(key)
         if records:
             found[key] = _card(records[0].text)
-        elif "404" not in "".join(s.text or "" for s in item.iter("{DAV:}status")):
+        elif "404" not in (item.findtext("{DAV:}status") or ""):
+            # Only the response's own status means a deleted card. A 404 for the property
+            # leaves a card that could still match.
             raise Problem("contact_server")
     if seen != set(keys):
         raise Problem("contact_server")
@@ -171,9 +187,8 @@ async def _book(session, user, password, url, known, check):
     }
     stale = [key for key in tags if key not in cards]
     for start in range(0, len(stale), BATCH):
-        await check()
         batch = stale[start:start + BATCH]
-        for key, card in (await _changed(session, user, password, url, batch)).items():
+        for key, card in (await _changed(session, user, password, url, batch, check)).items():
             cards[key] = (tags[key], *card)
     return cards
 

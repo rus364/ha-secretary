@@ -130,13 +130,15 @@ class CardDAVTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_matches_either_name_order_and_both_scripts(self):
         listing, cards = self.book(
+            four=("d", "FN:Robin\\nLee\nEMAIL:four@example.invalid"),
             one=("a", "N:Kovalyov;Pyotr;;;\nFN:Ковалёв Пётр\nEMAIL:one@example.invalid"),
             two=("b", "FN:Ковалев Петр Ильич\nEMAIL:two@example.invalid"),
             three=("c", "EMAIL:three@example.invalid"),
         )
         cache = {}
-        self.responses.extend([*self.discovery(), listing, cards("one", "two", "three")])
+        self.responses.extend([*self.discovery(), listing, cards("four", "one", "two", "three")])
         for query, expected in (
+            ("Robin Lee", ["four"]),
             ("Пётр Ковалёв", ["one"]), ("ковалев петр", ["one"]), ("Pyotr Kovalyov", ["one"]),
             ("Kovalyov", ["one"]), ("Ковалёв Пётр Ильич", ["two"]), ("Ковал", []),
         ):
@@ -169,6 +171,21 @@ class CardDAVTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(await self.lookup("Person 4")), 1)
         self.assertEqual(len(self.calls), 7)
 
+    async def test_splits_a_batch_with_a_reply_that_is_too_large(self):
+        listing, cards = self.book(**{
+            f"n{i}": ("a", f"FN:Person {i}\nEMAIL:n{i}@example.invalid") for i in range(3)
+        })
+        large = b"x" * (yandex.LIMIT + 1)
+        self.responses.extend([
+            *self.discovery(), listing, large, cards("n0"), large, cards("n1"), cards("n2"),
+        ])
+        self.assertEqual(len(await self.lookup("Person 2")), 1)
+        # A single card over the limit cannot be split further.
+        listing, _ = self.book(n0=("a", ""))
+        self.responses.extend([*self.discovery(), listing, large])
+        with self.assertRaisesRegex(Problem, "partial"):
+            await self.lookup("Person 0")
+
     async def test_unreadable_name_can_be_anyone(self):
         for hidden in (
             "FN;ENCODING=b:TGVl", "N;ENCODING=QUOTED-PRINTABLE:Lee", 'FN;X="a:Lee', "FN:Lee\\",
@@ -199,6 +216,13 @@ class CardDAVTest(unittest.IsolatedAsyncioTestCase):
         ))
         self.responses.extend([*self.discovery(), listing, gone])
         self.assertEqual(len(await self.lookup("Lee")), 1)
+        # Without its data an existing card could still be the requested person.
+        hidden = gone.replace(b"<status>", b"<propstat><status>").replace(
+            b"</status>", b"</status></propstat>"
+        )
+        self.responses.extend([*self.discovery(), listing, hidden])
+        with self.assertRaisesRegex(Problem, "contact_server"):
+            await self.lookup("Lee")
         # Missing, unexpected or repeated cards make the answer incomplete.
         other = cards("one").replace(b"book/one", b"book/other")
         for reply in (cards("one"), other, cards("one", "one", "two")):
