@@ -147,7 +147,7 @@ An app password opens a single kind of data, and you can delete it at any time w
 
 For mail, first open [Yandex Mail settings](https://mail.yandex.ru/#setup/client) and turn on access over IMAP with app passwords.
 
-A new password can take up to three hours to start working. If the wizard rejects a password you just created, leave the field blank to go on, and add it later with **Reconfigure**. Without an app, at least one password has to work before the account can be saved.
+A new password can take up to three hours to start working. If the wizard rejects a password you just created, leave the field blank to skip that feature, and add the password later with **Reconfigure**. Without an app, at least one password has to work before the account can be saved.
 
 ## Several accounts and one app
 

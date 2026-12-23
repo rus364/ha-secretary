@@ -144,6 +144,8 @@ class CardDAVTest(unittest.IsolatedAsyncioTestCase):
         ):
             found = await self.lookup(query, cache=cache)
             self.assertEqual([key.rpartition("/")[2] for key, _, _ in found], expected, query)
+            if expected:
+                self.assertEqual(_match(query, found)[0], f"{expected[0]}@example.invalid")
             self.responses.extend([*self.discovery(), listing])
 
     async def test_cache_follows_changed_and_deleted_cards(self):
