@@ -640,6 +640,8 @@ class MeetingAdapter:
             raise Problem("no_access")
         user, guard = reviews.handler_guard(self.handler, p, key)
         async with self.runtime.meeting_lock, asyncio.timeout(60):
+            # End the provider work first, so the outcome can still be recorded.
+            deadline = asyncio.get_running_loop().time() + 55
             receipts = await receipt_store(self.hass, self.entry).async_load()
             if receipts is None:
                 receipts = {}
@@ -662,7 +664,7 @@ class MeetingAdapter:
                 dispatched = True
 
             try:
-                async with asyncio.timeout(55):
+                async with asyncio.timeout_at(deadline):
                     guard()
                     before = await self._check(p)
                     guard()

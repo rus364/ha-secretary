@@ -34,6 +34,8 @@ DAY = timedelta(days=1)
 # One mailbox answers on all of these domains, and treats dots and hyphens alike.
 DOMAINS = {f"yandex.{zone}" for zone in ("ru", "com", "by", "kz", "ua", "uz")} | {"ya.ru"}
 TIMES = {"DTSTART", "DTEND", "DURATION", "RRULE", "RDATE", "EXDATE", "RECURRENCE-ID"}
+# An update rewrites or adds these. Every other property comes back as it was sent.
+SERVER_OWNED = ("DTSTAMP", "CREATED", "LAST-MODIFIED", "SEQUENCE", "ORGANIZER", "CLASS", "URL")
 FREQUENCIES = {"DAILY", "WEEKLY", "MONTHLY", "YEARLY"}
 
 
@@ -615,19 +617,14 @@ class CalDAV:
         await self._put(eid, calendar, etag)
         return calendar
 
-    def _content(self, calendar):
-        """What a person can change in a series. Yandex rewrites other properties itself."""
-        return set(_exclusions(calendar)), {
-            self._key(event["RECURRENCE-ID"].dt) if "RECURRENCE-ID" in event else "": (
-                self._times(event),
-                # Yandex adds the calendar owner as the organizer.
-                [p for p in self._participants(event) if p["participation_type"] == "ATTENDEE"],
-                event["RRULE"].to_ical() if "RRULE" in event else b"",
-                str(event.get("TRANSP", "OPAQUE")).upper(),
-                *(str(event.get(name, "")).strip() for name in ("SUMMARY", "LOCATION", "DESCRIPTION")),
-            )
-            for event in calendar.walk("VEVENT")
-        }
+    @staticmethod
+    def _content(calendar):
+        """Everything a person can change in a series."""
+        events = [deepcopy(event) for event in calendar.walk("VEVENT")]
+        for event in events:
+            for name in SERVER_OWNED:
+                event.pop(name, None)
+        return sorted(event.to_ical() for event in events)
 
     async def _prepare(self, method, eid, original, body, etag):
         try:

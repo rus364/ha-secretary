@@ -164,6 +164,10 @@ class Server:
             return 412, "", None
         if "ORGANIZER" not in body:
             body = body.replace("END:VEVENT", f"ORGANIZER;CN=x:mailto:{USER}\r\nCLASS:PRIVATE\r\nEND:VEVENT")
+        # Every stored event gets its own link.
+        links = iter(range(self.version * 10, self.version * 10 + 9))
+        body = re.sub(r"URL:\S+\r\n", "", body)
+        body = re.sub("END:VEVENT", lambda m: f"URL:https://example.invalid/{next(links)}\r\nEND:VEVENT", body)
         self.put(name, self.exclude(name, body.replace("Europe/Kiev", "Europe/Kyiv")))
         if "lost" in self.fail:
             raise TimeoutError
@@ -464,6 +468,9 @@ class CalDAVTest(harness.harness.ProviderChat, unittest.IsolatedAsyncioTestCase)
 
     async def test_an_occurrence_freed_between_two_updates_is_left_alone(self):
         await self.edited_cancel("SUMMARY:Design\r\nTRANSP:TRANSPARENT")
+
+    async def test_an_occurrence_annotated_between_two_updates_is_left_alone(self):
+        await self.edited_cancel("SUMMARY:Design\r\nCOMMENT:Edited")
 
     async def test_another_exclusion_between_two_updates_is_kept(self):
         other = stamp(START + timedelta(days=2))
