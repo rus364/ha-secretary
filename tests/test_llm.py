@@ -381,6 +381,16 @@ class Scheduling(Calls):
         self.assertEqual(len(self.f.sent), 1)
         self.assertFalse(self.f.blue.writes)
 
+    async def test_paid_calendar_plan_names_the_free_route(self):
+        calendar = await self.calendar("green")
+        with patch.object(assist._Call, "run", side_effect=Problem("calendar_plan")):
+            for language, messages in (("en", ENGLISH), ("ru", RUSSIAN)):
+                self.hass.config.language = language
+                result = await self.call(
+                    "search", **calendar, kind="agenda", start=START, end=END, error=True,
+                )
+                self.assertEqual(result["message"], messages["calendar_plan"])
+
     async def test_yandex_create_reports_localized_organizer_error(self):
         calendar = await self.calendar("green")
         contact = await self.call(

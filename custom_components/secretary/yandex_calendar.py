@@ -100,9 +100,12 @@ def _editable(calendar):
 
     An update adds a new exclusion twice, keeps a single one and removes a repeated
     one, which brings a cancelled occurrence back. Other clients can leave such pairs.
+    A change to "this and future" events also cannot be split for one occurrence.
     """
     found = _exclusions(calendar)
-    if len(found) != len(set(found)):
+    if len(found) != len(set(found)) or any(
+        "RANGE" in event["RECURRENCE-ID"].params for event in _series(calendar)[1]
+    ):
         raise Problem("invalid_meeting")
 
 
@@ -207,6 +210,7 @@ class CalDAV:
 
     async def __call__(
         self, url, params=None, body=None, *, method=None, etag=None, uid=None,
+        guard=lambda: None,
     ):
         params = params or {}
         parts = [unquote(part) for part in url.removeprefix(YANDEX + "/").split("/")]
@@ -225,7 +229,8 @@ class CalDAV:
                 calendar, version = await self._load(eid)
                 event, recurring = await asyncio.to_thread(self._select, calendar, original)
                 _editable(calendar)
-                row = self._row(event, eid, version, recurring)
+                row = await self._claim([self._row(event, eid, version, recurring)])
+                row = row[0]
                 # A whole series is not one meeting. The caller refuses it.
                 return {**row, "repetition": {}} if recurring and not original else row
             case "GET", ["events", eid, "participants", *me]:
@@ -239,7 +244,7 @@ class CalDAV:
                     raise Problem("denied")
                 return mine[0]
             case ("PATCH" | "DELETE"), ["events", eid, *_]:
-                return await self._change(method, eid, original, body, etag)
+                return await self._change(method, eid, original, body, etag, guard)
         raise Problem("unsupported")
 
     async def _calendars(self):
@@ -299,7 +304,20 @@ class CalDAV:
             found.append((href.removesuffix(".ics"), item.findtext(f".//{DAV}getetag"), data))
         available = params.get("opacity") == "OPAQUE_ONLY"
         items = await asyncio.to_thread(self._expand, found, start, end, available)
-        return {"items": items, "unpaged": True}
+        return {"items": await self._claim(items), "unpaged": True}
+
+    async def _claim(self, rows):
+        """An event without participants belongs to the owner of its calendar."""
+        solo = [row for row in rows if row["relation_type"] is None]
+        if solo:
+            own = any(
+                c["calendar_id"] == self.calendar and c["relation_type"] == "OWNER"
+                for c in (await self._calendars())["items"]
+            )
+            for row in solo:
+                row["relation_type"] = "ORGANIZER" if own else "NONE"
+                row["organizer"] = {"email": self.user} if own else None
+        return rows
 
     def _expand(self, found, start, end, available):
         """Yandex returns whole series. Repeat rules can be slow, so use a worker thread."""
@@ -422,11 +440,10 @@ class CalDAV:
 
         people = self._participants(event)
         me = _mailbox(self.user)
-        # Only an event without any participants belongs to the calendar alone.
-        organizer = _email(event.get("ORGANIZER")) or (
-            self.user if "ORGANIZER" not in event and not people else None
-        )
-        if organizer and _mailbox(organizer) == me:
+        organizer = _email(event.get("ORGANIZER"))
+        if "ORGANIZER" not in event and not people:
+            relation = None  # _claim() looks up the calendar's owner.
+        elif organizer and _mailbox(organizer) == me:
             relation = "ORGANIZER"
         elif any(_mailbox(p["email"]) == me for p in people):
             relation = "ATTENDEE"
@@ -552,29 +569,48 @@ class CalDAV:
         await self._put(uid, calendar)
         return {"event_id": uid}
 
-    async def _change(self, method, eid, original, body, etag):
+    async def _change(self, method, eid, original, body, etag, guard):
         """Apply one approved change to the exact version that was reviewed."""
-        reply, calendar, delete = await self._prepare(method, eid, original, body, etag)
+        reply, calendar, delete = await self._prepare(method, eid, original, body, etag, guard)
         if delete:
-            # Yandex ignores If-Match here. The read above is the only version check.
+            # Yandex ignores If-Match here and drops STATUS:CANCELLED from an update.
+            # The read above is the only version check it allows.
             await self._send("DELETE", self._path(eid), headers={"If-Match": etag})
             return None
         await self._put(eid, calendar, etag)
         if not original:
             return reply
-        if method == "DELETE" and self._detached(calendar, original):
-            # The occurrence is detached but unchanged. Excluding it now stores one
-            # date. Excluding it directly would store two and lose them later.
-            _, etag = await self._load(eid)
-            _, calendar, _ = await self._prepare(method, eid, original, body, etag)
-            await self._put(eid, calendar, etag)
-        stored, _ = await self._load(eid)
+        try:
+            if method == "DELETE" and self._detached(calendar, original):
+                calendar = await self._exclude(eid, original, calendar, guard)
+            stored, _ = await self._load(eid)
+        except Problem as err:
+            # The first write is stored. No later refusal may count as "nothing was sent".
+            raise Problem(
+                "rate_limited" if str(err) == "rate_limited" else "unavailable"
+            ) from None
         if set(_exclusions(stored)) != set(_exclusions(calendar)):
             # Other occurrences came back or disappeared. Never report success.
             raise Problem("partial")
         return reply
 
-    async def _prepare(self, method, eid, original, body, etag):
+    async def _exclude(self, eid, original, written, guard):
+        """Exclude the occurrence that the first write detached without changing it.
+
+        Yandex then stores one date. Excluding it directly would store two and lose
+        them on a later update.
+        """
+        calendar, etag = await self._load(eid)
+        found, expected = (self._select(c, original)[0] for c in (calendar, written))
+        if not self._detached(calendar, original) or self._times(found) != self._times(expected):
+            # Someone changed the occurrence between the two writes.
+            raise Problem("stale")
+        await asyncio.to_thread(self._edit, calendar, "DELETE", eid, original, None)
+        guard()
+        await self._put(eid, calendar, etag)
+        return calendar
+
+    async def _prepare(self, method, eid, original, body, etag, guard):
         try:
             calendar, version = await self._load(eid)
             if not etag or version != etag:
@@ -583,9 +619,12 @@ class CalDAV:
             reply, delete = await asyncio.to_thread(
                 self._edit, calendar, method, eid, original, body
             )
-        except (Problem, KeyError, TypeError, ValueError):
-            # This change was not sent. The caller can record a definite negative result.
-            raise Problem("precondition_failed") from None
+            # The approval can expire during the read above.
+            guard()
+        except (Problem, KeyError, TypeError, ValueError) as err:
+            # This change was not sent. The caller can record a definite negative result
+            # and still see a rate limit in the cause.
+            raise Problem("precondition_failed") from (err if isinstance(err, Problem) else None)
         return reply, calendar, delete
 
     def _detached(self, calendar, original):

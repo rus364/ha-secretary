@@ -16,7 +16,7 @@ from custom_components.secretary.accounts import (
 from custom_components.secretary.calendars import _discover_token
 from custom_components.secretary.flow_helpers import provider_operations
 from custom_components.secretary.planner import DOMAIN, Problem
-from custom_components.secretary.providers import GOOGLE, VERIFY, digest, token_data
+from custom_components.secretary.providers import GOOGLE, VERIFY, digest, token_data, uses_caldav
 from custom_components.secretary.settings import Settings
 
 HAS_HA = find_spec("homeassistant") is not None
@@ -958,6 +958,35 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(data["contacts_password"], "n" * 16)
         self.assertNotIn("calendar_password", data)
         self.assertEqual(forms[-1]["description_placeholders"], {"granted": "CardDAV", "missing": "CalDAV"})
+        # Turning operations off skips the form, not the saved password.
+        app._request = AsyncMock(side_effect=[device, token, info])
+        flow = self.flow()
+        form = await flow._renew(entry)
+        values = {
+            key.schema: key.description["suggested_value"]
+            for key in form["data_schema"].schema if key.description
+        }
+        self.assertEqual(values["operations"], operations)
+        self.assertFalse(values["calendar_api"])
+        await flow.async_step_permissions({"operations": ["calendar_list"], "calendar_api": True})
+        await flow.async_step_yandex({"application": "test"})
+        flow._challenge.next_poll = 0
+        form = await flow.async_step_device({})
+        self.assertEqual(form["step_id"], "confirm")
+        self.assertEqual(
+            (flow._data["contacts_password"], flow._data["calendar_password"]), ("c" * 16, "k" * 16)
+        )
+        self.assertFalse(uses_caldav(flow._data))
+        # An account that used the paid API keeps it on renewal.
+        flow = self.flow()
+        paid = {k: v for k, v in entry.data.items() if not k.startswith("calendar_")}
+        with patch.object(entry, "data", paid):
+            form = await flow._renew(entry)
+        values = {
+            key.schema: key.description["suggested_value"]
+            for key in form["data_schema"].schema if key.description
+        }
+        self.assertTrue(values["calendar_api"])
         # A saved password belongs to one address. Never send it with another.
         forms, data = await renew({}, {}, email=uuid4().hex + "@example.invalid")
         self.assertNotIn("remove", forms[0]["data_schema"].schema)

@@ -667,7 +667,7 @@ class MeetingAdapter:
                             if access.caldav:
                                 reply = await calendars._caldav(
                                     self.hass, access, p.destination, url, params, body,
-                                    method=method, etag=etag, uid=api.insert_id(key),
+                                    method=method, etag=etag, uid=api.insert_id(key), guard=guard,
                                 )
                             else:
                                 reply = await calendars._transport(
@@ -681,7 +681,7 @@ class MeetingAdapter:
             except (Problem, TimeoutError) as err:
                 if not dispatched:
                     return Outcome.NOT_SUBMITTED
-                if str(err) == "rate_limited":
+                if "rate_limited" in (str(err), str(err.__cause__)):
                     calendars.rate_limited(self.runtime)
                 if str(err) == "precondition_failed":
                     receipts[key] = [self._signature(p), None]

@@ -100,7 +100,7 @@
       },
       "contacts": {
         "title": "Yandex contacts",
-        "description": "Yandex shares contacts through a separate app password.\n\n1. Open [App passwords](https://id.yandex.ru/security/app-passwords) for the account you just signed in to.\n2. Under **Create an app password**, choose **Contacts**, enter any name and continue.\n3. Copy the 16 letters here. Yandex shows them only once.\n\n{saved} [Guide with screenshots]({guide})",
+        "description": "Yandex shares contacts through a separate app password.\n\n1. Open [App passwords](https://id.yandex.ru/security/app-passwords) for the account you just signed in to.\n2. Under **Create an app password**, choose **Contacts**, enter any name and continue.\n3. Copy the 16 letters here. Yandex shows them only once.\n\nLeave the field blank to keep a saved password or to continue without one. [Guide with screenshots]({guide})",
         "data": {
           "app_password": "Contacts app password",
           "remove": "Remove the saved password"
@@ -112,7 +112,7 @@
       },
       "calendar_password": {
         "title": "Yandex calendar",
-        "description": "Yandex gives free calendar access through CalDAV and a separate app password. The password for contacts won’t work here.\n\n1. Open [App passwords](https://id.yandex.ru/security/app-passwords) for the account you just signed in to.\n2. Under **Create an app password**, choose **Calendar**, enter any name and continue.\n3. Copy the 16 letters here. Yandex shows them only once.\n\n{saved} [Guide with screenshots]({guide})",
+        "description": "Yandex gives free calendar access through CalDAV and a separate app password. The password for contacts won’t work here.\n\n1. Open [App passwords](https://id.yandex.ru/security/app-passwords) for the account you just signed in to.\n2. Under **Create an app password**, choose **Calendar**, enter any name and continue.\n3. Copy the 16 letters here. Yandex shows them only once.\n\nLeave the field blank to keep a saved password or to continue without one. [Guide with screenshots]({guide})",
         "data": {
           "app_password": "Calendar app password",
           "remove": "Remove the saved password"

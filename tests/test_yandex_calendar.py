@@ -13,7 +13,7 @@ from uuid import uuid4
 from xml.sax.saxutils import escape
 from zoneinfo import ZoneInfo
 
-from custom_components.secretary import calendars, meeting_api, meetings, people
+from custom_components.secretary import calendars, meeting_api, meetings, people, review
 from custom_components.secretary.calendar_api import YANDEX, CalendarRef
 from custom_components.secretary.planner import Problem
 from custom_components.secretary.providers import digest, permissions, scopes
@@ -69,6 +69,7 @@ class Server:
         self.fail = {}
         self.busy = {USER: []}
         self.shared = self.writable = True
+        self.owner = USER
         self.ref = CalendarRef("green", CAL)
         self.google, self.notify, self.original, self.key = False, "provider", "", "one"
 
@@ -122,7 +123,7 @@ class Server:
                 "<D:response><D:href>/calendars/x/</D:href><D:propstat><D:prop><D:resourcetype>"
                 "<D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status>"
                 "</D:propstat></D:response>",
-                self.collection(CAL, write=self.writable), self.collection("todos-1", kind="VTODO"),
+                self.collection(CAL, owner=self.owner, write=self.writable), self.collection("todos-1", kind="VTODO"),
                 self.collection("events-2", owner="other@yandex.ru", write=False) if self.shared else "",
             ))
             return 207, xml.format(items), None
@@ -192,7 +193,9 @@ class CalDAVTest(harness.harness.ProviderChat, unittest.IsolatedAsyncioTestCase)
 
     async def start(self, entry):
         if entry is not self.service and entry.data["provider"] == "yandex":
-            entry.data.update(calendar_password=self.password, calendar_user=digest(USER))
+            entry.data.update(
+                calendar_route="caldav", calendar_password=self.password, calendar_user=digest(USER),
+            )
             entry.data["token"]["scope"] = "login:email login:info"
         await harness.harness.TaskTest.start(self, entry)
         if entry is not self.service and entry.data["provider"] == "yandex":
@@ -293,6 +296,16 @@ class CalDAVTest(harness.harness.ProviderChat, unittest.IsolatedAsyncioTestCase)
         event, = (await self.agenda()).events
         self.assertEqual((event["title"], event["sources"][0]["organizer"]), ("", None))
 
+    async def test_an_event_without_participants_belongs_to_the_calendar_owner(self):
+        self.server.put("one", ics(CLASS="PRIVATE"))
+        event, = (await self.agenda()).events
+        self.assertEqual((event["title"], event["sources"][0]["access"]), ("Design", "ORGANIZER"))
+        self.server.owner = "other@yandex.ru"
+        event, = (await self.agenda()).events
+        self.assertEqual((event["title"], event["sources"][0]["organizer"]), ("", None))
+        with self.assertRaisesRegex(Problem, "denied"):
+            await self.select(self.server)
+
     async def test_free_busy_reports_unknown_people_as_denied(self):
         person = calendars.VerifiedPerson(self.writer.id, self.server.ref, GUEST)
         self.assertEqual((await self.slots(START, END, people=[person])).status, "denied")
@@ -385,6 +398,14 @@ class CalDAVTest(harness.harness.ProviderChat, unittest.IsolatedAsyncioTestCase)
         self.server.original = (START + timedelta(days=1)).isoformat()
         with self.assertRaisesRegex(Problem, "invalid_meeting"):
             await self.select(self.server)
+        future = stamp(START + timedelta(days=1))
+        self.server.put("one", ics(
+            {"RRULE": "FREQ=DAILY;COUNT=5"},
+            {"RECURRENCE-ID": f";RANGE=THISANDFUTURE:{future}", "DTSTART": future, "DTEND": None, "DURATION": "PT2H"},
+            ORGANIZER=f"mailto:{USER}",
+        ))
+        with self.assertRaisesRegex(Problem, "invalid_meeting"):
+            await self.select(self.server)
         self.assertFalse(self.server.writes)
 
     async def test_lost_exclusions_are_never_reported_as_success(self):
@@ -397,6 +418,76 @@ class CalDAVTest(harness.harness.ProviderChat, unittest.IsolatedAsyncioTestCase)
             await self.tap("Approve")
         self.assertIsNone(self.status())
         self.assertTrue(self.book.data["pending"][0]["uncertain"])
+
+    async def uncertain_cancel(self, before_second_read):
+        """Cancel one occurrence and interfere right after its first update."""
+        self.series()
+        prepared = await self.prepare(self.server, "cancel")
+        put = dav.CalDAV._put
+
+        async def interfere(client, *args):
+            await put(client, *args)
+            if len(self.server.writes) == 1:
+                before_second_read()
+
+        with patch.object(dav.CalDAV, "_put", interfere):
+            await self.tap("Approve")
+        self.assertEqual(len(self.server.writes), 1)
+        self.assertNotIn("EXDATE", self.server.text())
+        self.server.fail.clear()
+        # The series was changed. The check must not claim that nothing was sent.
+        await self.open_request(prepared.request_id)
+        await self.tap("Check result")
+        self.assertTrue(self.book.data["pending"][0]["uncertain"])
+
+    async def test_an_occurrence_moved_between_two_updates_is_not_excluded(self):
+        def move():
+            text = self.server.text()
+            row = "DTSTART:" + stamp(START + timedelta(days=1))
+            self.assertIn(row, text)
+            self.server.put("one", text.replace(row, "DTSTART:" + stamp(START + timedelta(days=1, minutes=5))))
+
+        await self.uncertain_cancel(move)
+
+    async def test_a_failed_read_after_the_first_update_stays_uncertain(self):
+        await self.uncertain_cancel(lambda: self.server.fail.update(GET=503))
+
+    async def test_a_refused_second_update_stays_uncertain(self):
+        await self.uncertain_cancel(lambda: self.server.fail.update(PUT=412))
+
+    async def test_an_approval_that_expires_during_the_last_read_sends_nothing(self):
+        prepare = dav.CalDAV._prepare
+        for action in ("reschedule", "cancel"):
+            with self.subTest(action=action):
+                self.server.put("one", ics(ORGANIZER=f"mailto:{USER}"))
+                await self.prepare(self.server, action)
+                expires = self.book.data["pending"][0]["expires"]
+                with patch.object(review, "_now", return_value=expires - 1) as now:
+
+                    async def late(*args):
+                        now.return_value = expires
+                        return await prepare(*args)
+
+                    with patch.object(dav.CalDAV, "_prepare", late):
+                        await self.tap("Approve")
+                    self.assertEqual(now.return_value, expires)
+                self.assertFalse(self.server.writes)
+
+    async def test_a_rate_limit_before_the_write_starts_the_cooldown(self):
+        self.server.put("one", ics(ORGANIZER=f"mailto:{USER}"))
+        prepared = await self.prepare(self.server, "cancel")
+        prepare = dav.CalDAV._prepare
+
+        async def limited(*args):
+            self.server.fail["GET"] = 429
+            return await prepare(*args)
+
+        with patch.object(dav.CalDAV, "_prepare", limited):
+            await self.tap("Approve")
+        entry = self.providers["green"]
+        with self.assertRaisesRegex(Problem, "rate_limited"):
+            calendars.check_cooldown(entry.runtime_data)
+        self.assertIsNone(self.receipts[entry.entry_id].data[prepared.request_id][1])
 
     async def test_a_detached_occurrence_can_be_cancelled(self):
         self.series()

@@ -73,7 +73,7 @@ def _labels(provider, operations, *, caldav=False):
 
 def _result(data, granted):
     provider, requested = data["provider"], data["operations"]
-    caldav = uses_caldav(data) or data.get("calendar_route") == "caldav"
+    caldav = data.get("calendar_route") == "caldav"
     report = {
         "granted": _labels(provider, granted, caldav=caldav),
         "missing": _labels(provider, set(requested) - set(granted), caldav=caldav),
@@ -293,9 +293,12 @@ class SignIn:
             schema = self.add_suggested_values_to_schema(schema, user_input)
         elif self._target and options:
             previous = self._previous.get("operations", [])
-            schema = self.add_suggested_values_to_schema(
-                schema, {"operations": [op for op in options if op in previous]}
-            )
+            schema = self.add_suggested_values_to_schema(schema, {
+                "operations": [op for op in options if op in previous],
+                # An account set up for the paid API keeps it until the owner switches.
+                "calendar_api": "calendar_list" in previous
+                and self._previous.get("calendar_route") != "caldav",
+            })
         return self.async_show_form(
             step_id="permissions",
             data_schema=schema,
@@ -489,6 +492,14 @@ class SignIn:
         self._data["token"] = token
         self._passwords = []
         if self._provider == "yandex" and self._email:
+            if self._target:
+                # A form is skipped when its operations are off. Keep what was saved.
+                for key in ("contacts", "calendar"):
+                    if self._previous.get(f"{key}_user") == digest(self._email):
+                        self._data.update({
+                            name: self._previous[name]
+                            for name in (f"{key}_password", f"{key}_user")
+                        })
             features = {OPERATIONS[key].feature for key in self._selected}
             if "contacts" in features:
                 self._passwords.append("contacts")
@@ -520,9 +531,7 @@ class SignIn:
         errors = {}
         if user_input is not None:
             password = "".join(user_input.get("app_password", "").split())
-            if not password and saved and not user_input.get("remove"):
-                self._data.update({secret: saved, owner: previous[owner]})
-            elif password:
+            if password:
                 if not re.fullmatch("[a-z]{16}", password):
                     errors["app_password"] = "app_password_format"
                 else:
@@ -534,6 +543,9 @@ class SignIn:
                         if not self._current():
                             return self.async_abort(reason="options_changed")
                         self._data.update({secret: password, owner: digest(self._email)})
+            elif user_input.get("remove"):
+                self._data.pop(secret, None)
+                self._data.pop(owner, None)
             if not errors:
                 self._passwords.remove(step)
                 return await self._next_password()
@@ -547,10 +559,7 @@ class SignIn:
         return self.async_show_form(
             step_id=step,
             data_schema=vol.Schema(fields),
-            description_placeholders={
-                "guide": f"{GUIDE}#yandex-app-passwords",
-                "saved": self._message("password_saved" if saved else "password_optional"),
-            },
+            description_placeholders={"guide": f"{GUIDE}#yandex-app-passwords"},
             errors=errors,
         )
 

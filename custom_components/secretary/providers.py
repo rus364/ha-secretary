@@ -108,8 +108,8 @@ def organizer_key(binding: str, email: str) -> str:
 
 
 def uses_caldav(data: Mapping[str, Any]) -> bool:
-    """A saved Calendar app password selects CalDAV over the paid Calendar API."""
-    return data.get("provider") == "yandex" and bool(data.get("calendar_password"))
+    """CalDAV needs its app password. One can also be kept while the paid API is in use."""
+    return data.get("calendar_route") == "caldav" and bool(data.get("calendar_password"))
 
 
 def permissions(data: Mapping[str, Any], email: str | None) -> list[str]:

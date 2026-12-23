@@ -40,6 +40,7 @@ _ERRORS = {
     "missing_event", "bad_interval", "stale", "denied", "rate_limited", "partial",
     "invalid_task", "stale_task", "unsupported_tasks", "mail_stale", "mail_content",
     "mail_filter", "too_long", "no_access", "uncertain", "yandex_organizer",
+    "calendar_plan",
 }
 
 
