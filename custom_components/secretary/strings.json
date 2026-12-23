@@ -21,7 +21,7 @@
       },
       "profile": {
         "title": "Account details",
-        "description": "Give this account a name you can use with Assist. You’ll choose operations next and sign in on the provider’s site.",
+        "description": "Give this account a name you can use with Assist. You’ll choose operations next and then connect the account.",
         "data": {
           "account": "Account name",
           "provider": "Provider",
@@ -220,7 +220,7 @@
       "pending": "Authorization pending. Wait before checking again.",
       "temporary": "No refresh token was issued. Reconnect when this session expires.",
       "contact_server": "Could not reach Yandex contacts. Try again later, or leave the field blank to continue.",
-      "invalid_app_password": "Yandex rejected this password. Check that you chose Contacts. A new password can take up to three hours to start working. To continue now, leave the field blank.",
+      "invalid_app_password": "Yandex rejected this password. Check that you chose Contacts. A new password can take up to three hours to start working. After several failures Yandex refuses even a correct password for a while, so wait before you try again. To continue now, leave the field blank.",
       "invalid_name": "Enter an account nickname with 1–128 printable characters.",
       "duplicate_account": "This name is in use. Choose another name or edit the existing profile.",
       "invalid_hint": "Use up to 128 printable characters for the profile hint.",
@@ -232,12 +232,12 @@
       "credential_exists": "Home Assistant already has this client ID for Secretary with another secret, or under a name without the right provider prefix. Delete it in Settings → Devices & services → ⋮ → Application credentials, then submit again. If an account still uses it, register a new application with the provider and enter its ID instead.",
       "credential_not_saved": "Home Assistant could not save the application. Check the values and try again.",
       "app_password_format": "An app password has 16 lowercase Latin letters. Copy it again from Yandex.",
-      "invalid_calendar_password": "Yandex rejected this password. Check that you chose Calendar. A new password can take up to three hours to start working. To continue now, leave the field blank.",
+      "invalid_calendar_password": "Yandex rejected this password. Check that you chose Calendar. A new password can take up to three hours to start working. After several failures Yandex refuses even a correct password for a while, so wait before you try again. To continue now, leave the field blank.",
       "calendar_server": "Could not reach Yandex Calendar. Try again later, or leave the field blank to continue.",
       "app_blocked": "Yandex accepted the sign-in but refused this app. Your organization probably forbids external apps. App passwords may still work, so continue with them here.",
       "invalid_login": "Enter the full address, for example name@yandex.ru.",
       "app_password_required": "Enter at least one app password. Without it, Secretary can’t check the account.",
-      "invalid_mail_password": "Yandex rejected this password. Check that you chose Email address and that IMAP with app passwords is on in Yandex Mail settings. A new password can take up to three hours to start working. To continue now, leave the field blank.",
+      "invalid_mail_password": "Yandex rejected this password. Check that you chose Email address and that IMAP with app passwords is on in Yandex Mail settings. A new password can take up to three hours to start working. After several failures Yandex refuses even a correct password for a while, so wait before you try again. To continue now, leave the field blank.",
       "mail_server": "Could not reach Yandex Mail. Try again later, or leave the field blank to continue."
     }
   },

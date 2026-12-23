@@ -90,7 +90,9 @@ There are two ways to connect Yandex.
 | Access to mail | The password opens the whole mailbox to mail programs | Only the permissions you allow |
 | Paid Yandex 360 Calendar API | No | Yes |
 
-For most people app passwords are enough. In the wizard choose **App passwords**, enter the full address of the account and continue with [the next section](#yandex-app-passwords). The steps below are only for **Your own Yandex app**.
+For most people app passwords are enough. In the wizard choose **App passwords** (1), enter the full address of the account and continue with [Yandex app passwords](#yandex-app-passwords). The steps below are only for **Your own Yandex app** (2).
+
+![Two ways to sign in to Yandex](images/setup/ha-yandex-method.png)
 
 The Yandex pages can open in Russian. The Russian names are in brackets.
 
@@ -201,7 +203,7 @@ Reading works now. Before Secretary can change anything, connect a [Telegram bot
 | Nothing was granted after a Google sign-in | The boxes on the permissions page were empty. Repeat and tick **Select all**. |
 | Google: an API has not been used or is disabled | Enable the API that the wizard lists, in the same project as the client. |
 | Yandex rejects the requested permissions | Compare the app's permissions with the list in the wizard and add the missing ones. |
-| Yandex rejects an app password | Check its type. It must match the step. A new one can take up to three hours. |
+| Yandex rejects an app password | Check its type. It must match the step. A new one can take up to three hours. After several wrong attempts Yandex refuses even correct passwords for a while. Wait before you try again. |
 | Yandex calendars say the plan doesn't include the API | Use **Reconfigure**, leave **Use the paid Yandex 360 Calendar API** off and enter a Calendar app password. |
 | The provider rejected the client ID or secret | Delete the app in **Application Credentials** and enter the values again. If an account already uses it, choose **Register another application**. |
 
