@@ -623,17 +623,19 @@ class SignIn:
                         if not self._current():
                             return self.async_abort(reason="options_changed")
                         self._data.update({secret: password, owner: digest(self._email)})
-            elif user_input.get("remove"):
-                self._data.pop(secret, None)
-                self._data.pop(owner, None)
+            remove = not password and user_input.get("remove")
             if (
                 not errors and uses_passwords(self._data) and self._passwords == [step]
                 and not any(
-                    self._data.get(f"{kind}_password") for kind in ("contacts", "calendar", "mail")
+                    self._data.get(f"{kind}_password")
+                    for kind in ("contacts", "calendar", "mail") if kind != key or not remove
                 )
             ):
                 # Nothing else proves that the address belongs to the owner.
                 errors["app_password"] = "app_password_required"
+            elif remove:
+                self._data.pop(secret, None)
+                self._data.pop(owner, None)
             if not errors:
                 self._passwords.remove(step)
                 return await self._next_password()

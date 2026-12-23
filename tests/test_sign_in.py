@@ -1323,6 +1323,18 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         renewed = renewal.async_update_reload_and_abort.call_args.kwargs["data"]
         self.assertEqual(renewed["binding"], data["binding"])
 
+        # A refused removal of the last password leaves the saved one in place.
+        renewal = self.flow()
+        await renewal._renew(entry)
+        await renewal.async_step_permissions({"operations": operations})
+        await renewal.async_step_contacts({"remove": True})
+        await renewal.async_step_calendar_password({"remove": True})
+        form = await renewal.async_step_mail_password({"remove": True})
+        self.assertEqual(form["errors"], {"app_password": "app_password_required"})
+        review = await renewal.async_step_mail_password({})
+        self.assertEqual(review["step_id"], "confirm")
+        self.assertEqual(renewal._data["mail_password"], "m" * 16)
+
     async def test_app_password_account_needs_one_verified_password(self):
         flow, checks = await self.passwords(["contacts_read", "mail_read"])
         await flow.async_step_yandex_passwords({"login": "name@yandex.ru"})
