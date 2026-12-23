@@ -382,8 +382,6 @@ class SignIn:
                 and not client_id.endswith(".apps.googleusercontent.com")
             ):
                 errors["client_id"] = f"invalid_client_id_{self._provider}"
-                # It can be a secret pasted into the wrong field. Never send it back.
-                client_id = ""
             if not secret or any(c.isspace() for c in secret):
                 errors["client_secret"] = "invalid_client_secret"
             if not errors:
@@ -410,7 +408,10 @@ class SignIn:
                 selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
             ),
         })
-        # Refill the ID only. The secret never goes back to the browser.
+        # Only a Google ID can be told from a secret pasted into the wrong field.
+        # Nothing else goes back to the browser.
+        if self._provider != "google" or "client_id" in errors:
+            client_id = ""
         return self.async_show_form(
             step_id=f"{self._provider}_app",
             data_schema=self.add_suggested_values_to_schema(schema, {"client_id": client_id}),

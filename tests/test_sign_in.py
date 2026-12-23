@@ -298,6 +298,13 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(secret, str(form))
             self.assertEqual(self.suggested(form, "client_id"), "" if "client_id" in errors else valid)
             save.assert_not_awaited()
+        # Yandex IDs and secrets look alike, so neither goes back.
+        flow._provider = "yandex"
+        form = await flow.async_step_yandex_app({"client_id": secret, "client_secret": "a b"})
+        self.assertEqual(form["errors"], {"client_secret": "invalid_client_secret"})
+        self.assertNotIn(secret, str(form))
+        self.assertFalse(self.suggested(form, "client_id"))
+        flow._provider = "google"
         # Home Assistant keeps a client ID it already has, here with another secret.
         self.credential.name = "google:home"
         self.credential.client_id = valid

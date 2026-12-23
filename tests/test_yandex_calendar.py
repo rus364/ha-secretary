@@ -547,19 +547,23 @@ class CalDAVTest(harness.harness.ProviderChat, unittest.IsolatedAsyncioTestCase)
                     self.assertEqual(now.return_value, expires)
                 self.assertFalse(self.server.writes)
 
-    async def test_a_user_deactivated_during_the_last_read_stops_the_write(self):
+    async def test_access_lost_during_the_last_read_stops_the_write(self):
         self.server.put("one", ics(ORGANIZER=f"mailto:{USER}"))
-        await self.prepare(self.server, "cancel")
         prepare = dav.CalDAV._prepare
+        runtime = self.providers["green"].runtime_data
+        for target, name, lost in ((self.owner, "is_active", False), (runtime, "granted", [])):
+            await self.prepare(self.server, "cancel")
+            kept = getattr(target, name)
 
-        async def late(*args):
-            self.owner.is_active = False
-            return await prepare(*args)
+            async def late(*args):
+                setattr(target, name, lost)
+                return await prepare(*args)
 
-        with patch.object(dav.CalDAV, "_prepare", late):
-            await self.tap("Approve")
-        self.owner.is_active = True
-        self.assertFalse(self.server.writes)
+            with self.subTest(name), patch.object(dav.CalDAV, "_prepare", late):
+                await self.tap("Approve")
+                self.assertFalse(self.server.writes)
+                self.assertEqual(getattr(target, name), lost)
+            setattr(target, name, kept)
 
     async def test_a_rate_limit_before_the_write_starts_the_cooldown(self):
         self.server.put("one", ics(ORGANIZER=f"mailto:{USER}"))
