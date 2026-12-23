@@ -118,7 +118,7 @@
       },
       "contacts": {
         "title": "Yandex contacts",
-        "description": "Yandex shares contacts through a separate app password.\n\n1. Open [App passwords](https://id.yandex.ru/security/app-passwords) of the account you are connecting.\n2. Under **Create an app password**, choose **Contacts**, enter any name and continue.\n3. Copy the 16 letters here. Yandex shows them only once.\n\nLeave the field blank to keep a saved password or to continue without one. [Guide with screenshots]({guide})",
+        "description": "Yandex shares contacts through a separate app password.\n\n1. Open [App passwords](https://id.yandex.ru/security/app-passwords) of the account you are connecting.\n2. Under **Create an app password**, choose **Contacts**, enter any name and continue.\n3. Copy the 16 letters here. Yandex shows them only once.\n\nIf you leave the field blank, Secretary keeps the password saved earlier or, if there is none, skips this feature. Without an app, at least one password has to work. [Guide with screenshots]({guide})",
         "data": {
           "app_password": "Contacts app password",
           "remove": "Remove the saved password"
@@ -130,7 +130,7 @@
       },
       "calendar_password": {
         "title": "Yandex calendar",
-        "description": "Yandex gives free calendar access through CalDAV and a separate app password. The password for contacts won’t work here.\n\n1. Open [App passwords](https://id.yandex.ru/security/app-passwords) of the account you are connecting.\n2. Under **Create an app password**, choose **Calendar**, enter any name and continue.\n3. Copy the 16 letters here. Yandex shows them only once.\n\nLeave the field blank to keep a saved password or to continue without one. [Guide with screenshots]({guide})",
+        "description": "Yandex gives free calendar access through CalDAV and a separate app password. The password for contacts won’t work here.\n\n1. Open [App passwords](https://id.yandex.ru/security/app-passwords) of the account you are connecting.\n2. Under **Create an app password**, choose **Calendar**, enter any name and continue.\n3. Copy the 16 letters here. Yandex shows them only once.\n\nIf you leave the field blank, Secretary keeps the password saved earlier or, if there is none, skips this feature. Without an app, at least one password has to work. [Guide with screenshots]({guide})",
         "data": {
           "app_password": "Calendar app password",
           "remove": "Remove the saved password"
@@ -142,7 +142,7 @@
       },
       "mail_password": {
         "title": "Yandex mail",
-        "description": "Yandex Mail needs its own app password. Turn on [IMAP](https://mail.yandex.ru/#setup/client) with app passwords first.\n\n1. Open [App passwords](https://id.yandex.ru/security/app-passwords) of the account you are connecting.\n2. Under **Create an app password**, choose **Email address**, enter any name and continue.\n3. Copy the 16 letters here. Yandex shows them only once.\n\nLeave the field blank to keep a saved password or to continue without one. [Guide with screenshots]({guide})",
+        "description": "Yandex Mail needs its own app password. Turn on [IMAP](https://mail.yandex.ru/#setup/client) with app passwords first.\n\n1. Open [App passwords](https://id.yandex.ru/security/app-passwords) of the account you are connecting.\n2. Under **Create an app password**, choose **Email address**, enter any name and continue.\n3. Copy the 16 letters here. Yandex shows them only once.\n\nIf you leave the field blank, Secretary keeps the password saved earlier or, if there is none, skips this feature. Without an app, at least one password has to work. [Guide with screenshots]({guide})",
         "data": {
           "app_password": "Mail app password",
           "remove": "Remove the saved password"
@@ -219,8 +219,8 @@
       "calendar_requires_read": "“Change calendar events” requires both “List calendars” and “Read calendar events”.",
       "pending": "Authorization pending. Wait before checking again.",
       "temporary": "No refresh token was issued. Reconnect when this session expires.",
-      "contact_server": "Could not reach Yandex contacts. Try again later, or leave the field blank to continue.",
-      "invalid_app_password": "Yandex rejected this password. Check that you chose Contacts. A new password can take up to three hours to start working. After several failures Yandex refuses even a correct password for a while, so wait before you try again. To skip this feature, leave the field blank. Without an app, at least one password has to work.",
+      "contact_server": "Could not reach Yandex contacts. Try again later. If you leave the field blank, Secretary keeps the password saved earlier or, if there is none, skips this feature. Without an app, at least one password has to work.",
+      "invalid_app_password": "Yandex rejected this password. Check that you chose Contacts. A new password can take up to three hours to start working. After several failures Yandex refuses even a correct password for a while, so wait before you try again. If you leave the field blank, Secretary keeps the password saved earlier or, if there is none, skips this feature. Without an app, at least one password has to work.",
       "invalid_name": "Enter an account nickname with 1–128 printable characters.",
       "duplicate_account": "This name is in use. Choose another name or edit the existing profile.",
       "invalid_hint": "Use up to 128 printable characters for the profile hint.",
@@ -232,13 +232,13 @@
       "credential_exists": "Home Assistant already has this client ID for Secretary with another secret, or under a name without the right provider prefix. Delete it in Settings → Devices & services → ⋮ → Application credentials, then submit again. If an account still uses it, register a new application with the provider and enter its ID instead.",
       "credential_not_saved": "Home Assistant could not save the application. Check the values and try again.",
       "app_password_format": "An app password has 16 lowercase Latin letters. Copy it again from Yandex.",
-      "invalid_calendar_password": "Yandex rejected this password. Check that you chose Calendar. A new password can take up to three hours to start working. After several failures Yandex refuses even a correct password for a while, so wait before you try again. To skip this feature, leave the field blank. Without an app, at least one password has to work.",
-      "calendar_server": "Could not reach Yandex Calendar. Try again later, or leave the field blank to continue.",
+      "invalid_calendar_password": "Yandex rejected this password. Check that you chose Calendar. A new password can take up to three hours to start working. After several failures Yandex refuses even a correct password for a while, so wait before you try again. If you leave the field blank, Secretary keeps the password saved earlier or, if there is none, skips this feature. Without an app, at least one password has to work.",
+      "calendar_server": "Could not reach Yandex Calendar. Try again later. If you leave the field blank, Secretary keeps the password saved earlier or, if there is none, skips this feature. Without an app, at least one password has to work.",
       "app_blocked": "Yandex accepted the sign-in but refused this app. Your organization probably forbids external apps. App passwords may still work, so continue with them here. Calendars will use CalDAV.",
       "invalid_login": "Enter the full address, for example name@yandex.ru.",
       "app_password_required": "Enter at least one app password. Without it, Secretary can’t check the account.",
-      "invalid_mail_password": "Yandex rejected this password. Check that you chose Email address and that IMAP with app passwords is on in Yandex Mail settings. A new password can take up to three hours to start working. After several failures Yandex refuses even a correct password for a while, so wait before you try again. To skip this feature, leave the field blank. Without an app, at least one password has to work.",
-      "mail_server": "Could not reach Yandex Mail. Try again later, or leave the field blank to continue."
+      "invalid_mail_password": "Yandex rejected this password. Check that you chose Email address and that IMAP with app passwords is on in Yandex Mail settings. A new password can take up to three hours to start working. After several failures Yandex refuses even a correct password for a while, so wait before you try again. If you leave the field blank, Secretary keeps the password saved earlier or, if there is none, skips this feature. Without an app, at least one password has to work.",
+      "mail_server": "Could not reach Yandex Mail. Try again later. If you leave the field blank, Secretary keeps the password saved earlier or, if there is none, skips this feature. Without an app, at least one password has to work."
     }
   },
   "options": {

@@ -54,7 +54,7 @@ Enter the full address of the account and a dedicated [app password](https://id.
 
 - An app password for mail opens the mailbox to any mail protocol. An application gets only the permissions you allow. Secretary still separates reading and sending, asks for approval before each message and never deletes mail.
 - Secretary keeps the address and the passwords in the account's HA entry. They never appear in diagnostics, entry titles or service options.
-- A password that Yandex rejects or that you leave blank turns off only its feature. **Configure** on the account checks all saved passwords. HA starts no repair for a rejected password. Enter a new one through **Reconfigure**.
+- A password that is missing or that Yandex rejects turns off only its feature. In **Reconfigure**, a blank field keeps the saved password. **Configure** on the account checks all saved passwords. HA starts no repair for a rejected password. Enter a new one through **Reconfigure**.
 - The entry keeps this mode and its address. To change either, delete the account and add it again. Addresses of one personal mailbox, such as `name@yandex.ru` and `name@ya.ru`, count as one account.
 - An organization can [forbid external OAuth services](https://yandex.ru/dev/api360/doc/ru/ref/OauthAccessRestrictionsService/OauthAccessRestrictionsService_Enable) for its employees. We saw this with a Yandex 360 account that uses SSO. Yandex issued a token with every requested permission, then answered `login.yandex.ru/info` with HTTP 403 and rejected the token for mail, while app passwords worked. When a new sign-in gets this answer, the wizard continues with app passwords. An existing account asks to reconnect.
 
