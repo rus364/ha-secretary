@@ -606,22 +606,28 @@ class CalDAV:
         them on a later update.
         """
         calendar, etag = await self._load(eid)
-        found, expected = (self._content(c, original) for c in (calendar, written))
-        if not self._detached(calendar, original) or found != expected:
-            # Someone changed the occurrence between the two writes.
+        if self._content(calendar) != self._content(written):
+            # Someone changed the series between the two writes.
             raise Problem("stale")
+        _editable(calendar)
         await asyncio.to_thread(self._edit, calendar, "DELETE", eid, original, None)
         guard()
         await self._put(eid, calendar, etag)
         return calendar
 
-    def _content(self, calendar, original):
-        """What a person can change in one occurrence. Yandex rewrites other properties."""
-        event = self._select(calendar, original)[0]
-        return (
-            self._times(event), self._participants(event),
-            *(str(event.get(name, "")).strip() for name in ("SUMMARY", "LOCATION", "DESCRIPTION")),
-        )
+    def _content(self, calendar):
+        """What a person can change in a series. Yandex rewrites other properties itself."""
+        return set(_exclusions(calendar)), {
+            self._key(event["RECURRENCE-ID"].dt) if "RECURRENCE-ID" in event else "": (
+                self._times(event),
+                # Yandex adds the calendar owner as the organizer.
+                [p for p in self._participants(event) if p["participation_type"] == "ATTENDEE"],
+                event["RRULE"].to_ical() if "RRULE" in event else b"",
+                str(event.get("TRANSP", "OPAQUE")).upper(),
+                *(str(event.get(name, "")).strip() for name in ("SUMMARY", "LOCATION", "DESCRIPTION")),
+            )
+            for event in calendar.walk("VEVENT")
+        }
 
     async def _prepare(self, method, eid, original, body, etag):
         try:

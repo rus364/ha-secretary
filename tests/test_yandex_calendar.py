@@ -419,7 +419,7 @@ class CalDAVTest(harness.harness.ProviderChat, unittest.IsolatedAsyncioTestCase)
         self.assertIsNone(self.status())
         self.assertTrue(self.book.data["pending"][0]["uncertain"])
 
-    async def uncertain_cancel(self, before_second_read):
+    async def uncertain_cancel(self, before_second_read, *, untouched=True):
         """Cancel one occurrence and interfere right after its first update."""
         self.series()
         prepared = await self.prepare(self.server, "cancel")
@@ -433,7 +433,8 @@ class CalDAVTest(harness.harness.ProviderChat, unittest.IsolatedAsyncioTestCase)
         with patch.object(dav.CalDAV, "_put", interfere):
             await self.tap("Approve")
         self.assertEqual(len(self.server.writes), 1)
-        self.assertNotIn("EXDATE", self.server.text())
+        if untouched:
+            self.assertNotIn("EXDATE", self.server.text())
         self.server.fail.clear()
         # The series was changed. The check must not claim that nothing was sent.
         await self.open_request(prepared.request_id)
@@ -449,14 +450,39 @@ class CalDAVTest(harness.harness.ProviderChat, unittest.IsolatedAsyncioTestCase)
 
         await self.uncertain_cancel(move)
 
-    async def test_an_occurrence_renamed_between_two_updates_is_not_excluded(self):
-        def rename():
+    async def edited_cancel(self, new):
+        def edit():
             series, occurrence = self.server.text().rsplit("BEGIN:VEVENT", 1)
             self.assertIn("RECURRENCE-ID", occurrence)
-            self.server.put("one", series + "BEGIN:VEVENT" + occurrence.replace("Design", "Renamed"))
+            self.server.put("one", series + "BEGIN:VEVENT" + occurrence.replace("SUMMARY:Design", new))
 
-        await self.uncertain_cancel(rename)
-        self.assertIn("Renamed", self.server.text())
+        await self.uncertain_cancel(edit)
+        self.assertIn(new, self.server.text())
+
+    async def test_an_occurrence_renamed_between_two_updates_is_left_alone(self):
+        await self.edited_cancel("SUMMARY:Renamed")
+
+    async def test_an_occurrence_freed_between_two_updates_is_left_alone(self):
+        await self.edited_cancel("SUMMARY:Design\r\nTRANSP:TRANSPARENT")
+
+    async def test_another_exclusion_between_two_updates_is_kept(self):
+        other = stamp(START + timedelta(days=2))
+
+        def exclude():
+            self.server.put("one", self.server.text().replace(
+                "RRULE", f"EXDATE:{other}\r\nEXDATE:{other}\r\nRRULE", 1
+            ))
+
+        await self.uncertain_cancel(exclude, untouched=False)
+        self.assertEqual(self.server.text().count(other), 2)
+
+    async def test_an_event_without_an_organizer_can_be_cancelled(self):
+        self.series()
+        self.server.put("one", ics(RRULE="FREQ=DAILY;COUNT=3"))
+        await self.prepare(self.server, "cancel")
+        await self.tap("Approve")
+        self.assertEqual(self.status(), "applied")
+        self.assertEqual(len((await self.agenda(START, START + timedelta(days=4))).events), 2)
 
     async def test_a_failed_read_after_the_first_update_stays_uncertain(self):
         await self.uncertain_cancel(lambda: self.server.fail.update(GET=503))
