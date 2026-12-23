@@ -342,8 +342,9 @@ class CalDAV:
                 ):
                     continue
                 first, last = self._times(event)
-                # A reminder without a duration takes no time.
-                if first != last:
+                # A reminder without a duration takes no time. Compare instants, because
+                # an hour that a clock change repeats has equal wall times at both ends.
+                if self._key(first) != self._key(last):
                     items.append(self._row(event, eid, etag, recurring))
         return items
 
@@ -596,8 +597,8 @@ class CalDAV:
             raise Problem(
                 "rate_limited" if str(err) == "rate_limited" else "unavailable"
             ) from None
-        if set(_exclusions(stored)) != set(_exclusions(calendar)):
-            # Other occurrences came back or disappeared. Never report success.
+        if sorted(_exclusions(stored)) != sorted(_exclusions(calendar)):
+            # Other occurrences changed, or a repeated exclusion would be lost later.
             raise Problem("partial")
         return reply
 

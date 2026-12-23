@@ -108,8 +108,8 @@ def organizer_key(binding: str, email: str) -> str:
 
 
 def uses_caldav(data: Mapping[str, Any]) -> bool:
-    """CalDAV needs its app password. One can also be kept while the paid API is in use."""
-    return data.get("calendar_route") == "caldav" and bool(data.get("calendar_password"))
+    """The saved choice decides. Without an app password CalDAV stays off."""
+    return data.get("calendar_route") == "caldav"
 
 
 def permissions(data: Mapping[str, Any], email: str | None) -> list[str]:
@@ -128,7 +128,9 @@ def permissions(data: Mapping[str, Any], email: str | None) -> list[str]:
             scopes = {op.yandex for op in OPERATIONS.values() if op.feature == "calendars"}
             granted.difference_update(scopes)
             # Local checks have no address. Provider calls always compare the verified one.
-            if EMAIL in granted and (email is None or data.get("calendar_user") == digest(email)):
+            if EMAIL in granted and data.get("calendar_password") and (
+                email is None or data.get("calendar_user") == digest(email)
+            ):
                 granted.update(scopes)
         if not email:
             granted.difference_update({"mail:imap_ro", "mail:smtp"})

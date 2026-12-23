@@ -98,7 +98,7 @@ Tick access to the email address and to the username (1). For mail, type each re
 
 ![Permissions of the app](images/setup/yandex-permissions.png)
 
-Calendars and contacts aren't in this list. They use [app passwords](#yandex-app-passwords).
+Calendars and contacts aren't in this list. They use [app passwords](#yandex-app-passwords). The only exception is the [paid Calendar API](accounts.md#yandex-calendars) for organizations: with that option on, the wizard also lists `calendar:` permissions, and you add them here too.
 
 ### 3. Copy the ID and secret
 

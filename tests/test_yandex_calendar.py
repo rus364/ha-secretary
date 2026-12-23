@@ -276,6 +276,17 @@ class CalDAVTest(harness.harness.ProviderChat, unittest.IsolatedAsyncioTestCase)
         self.assertEqual(spans["day"], (day, day + timedelta(days=1)))
         self.assertEqual(spans["local"], (START, START + timedelta(minutes=30)))
 
+    async def test_an_event_across_a_repeated_hour_takes_time(self):
+        zone = ZoneInfo("Europe/Berlin")
+        first = datetime(2027, 10, 31, 2, 30, tzinfo=zone)
+        self.server.put("one", ics(
+            DTSTART=f";TZID=Europe/Berlin:{first:%Y%m%dT%H%M%S}", DTEND=None, DURATION="PT1H",
+        ))
+        begin = first.astimezone(UTC)
+        event, = (await self.agenda(begin, begin + timedelta(hours=1))).events
+        self.assertEqual(event["end"].astimezone(UTC) - event["start"].astimezone(UTC), timedelta(hours=1))
+        self.assertFalse((await self.slots(begin, begin + timedelta(hours=1))).slots)
+
     async def test_unreadable_times_and_rules_never_look_free(self):
         for change in (
             {"DTSTART": ";TZID=Nowhere/Zone:20270101T100000"}, {"DTSTART": None},
@@ -572,6 +583,14 @@ class CalDAVTest(harness.harness.ProviderChat, unittest.IsolatedAsyncioTestCase)
             for section in ("agenda", "invitations"):
                 self.assertIn("app password", await adapter.browse(section, CAL))
 
+    async def test_a_repeated_exclusion_is_never_reported_as_success(self):
+        self.series()
+        await self.prepare(self.server, "cancel")
+        double = lambda name, body: re.sub(r"(EXDATE\S+\r\n)", r"\1\1", body)
+        with patch.object(self.server, "exclude", side_effect=double):
+            await self.tap("Approve")
+        self.assertTrue(self.book.data["pending"][0]["uncertain"])
+
     async def test_a_detached_occurrence_can_be_cancelled(self):
         self.series()
         moved = START + timedelta(days=1, hours=2)
@@ -685,6 +704,9 @@ class CalDAVTest(harness.harness.ProviderChat, unittest.IsolatedAsyncioTestCase)
         entry = self.providers["green"]
         self.assertTrue(set(permissions(entry.data, USER)) >= {"calendar_read", "calendar_write"})
         self.assertFalse(permissions(entry.data, "other@yandex.ru"))
+        # Without the password CalDAV stays off, even if the token covers the paid API.
+        broad = {"scope": " ".join(scopes("yandex", ["calendar_read", "calendar_list"]))}
+        self.assertFalse(permissions({**entry.data, "token": broad, "calendar_password": None}, USER))
         self.assertFalse(permissions({**entry.data, "token": {"scope": "login:info"}}, USER))
         entry.runtime_data._verify.return_value = "other@yandex.ru"
         self.assertEqual((await self.agenda()).status, "denied")

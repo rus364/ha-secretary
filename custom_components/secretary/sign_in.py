@@ -75,7 +75,7 @@ def _labels(provider, operations, *, caldav=False):
 
 def _result(data, granted):
     provider, requested = data["provider"], data["operations"]
-    caldav = data.get("calendar_route") == "caldav"
+    caldav = uses_caldav(data)
     report = {
         "granted": _labels(provider, granted, caldav=caldav),
         "missing": _labels(provider, set(requested) - set(granted), caldav=caldav),
