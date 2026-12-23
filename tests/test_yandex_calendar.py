@@ -472,6 +472,9 @@ class CalDAVTest(harness.harness.ProviderChat, unittest.IsolatedAsyncioTestCase)
     async def test_an_occurrence_annotated_between_two_updates_is_left_alone(self):
         await self.edited_cancel("SUMMARY:Design\r\nCOMMENT:Edited")
 
+    async def test_an_occurrence_published_between_two_updates_is_left_alone(self):
+        await self.edited_cancel("SUMMARY:Design\r\nCLASS:PUBLIC")
+
     async def test_another_exclusion_between_two_updates_is_kept(self):
         other = stamp(START + timedelta(days=2))
 

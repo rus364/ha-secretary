@@ -35,7 +35,7 @@ DAY = timedelta(days=1)
 DOMAINS = {f"yandex.{zone}" for zone in ("ru", "com", "by", "kz", "ua", "uz")} | {"ya.ru"}
 TIMES = {"DTSTART", "DTEND", "DURATION", "RRULE", "RDATE", "EXDATE", "RECURRENCE-ID"}
 # An update rewrites or adds these. Every other property comes back as it was sent.
-SERVER_OWNED = ("DTSTAMP", "CREATED", "LAST-MODIFIED", "SEQUENCE", "ORGANIZER", "CLASS", "URL")
+SERVER_OWNED = ("DTSTAMP", "CREATED", "LAST-MODIFIED", "SEQUENCE", "ORGANIZER", "URL")
 FREQUENCIES = {"DAILY", "WEEKLY", "MONTHLY", "YEARLY"}
 
 
@@ -624,6 +624,8 @@ class CalDAV:
         for event in events:
             for name in SERVER_OWNED:
                 event.pop(name, None)
+            if "CLASS" not in event:
+                event.add("CLASS", "PRIVATE")  # Yandex adds this default to an update.
         return sorted(event.to_ical() for event in events)
 
     async def _prepare(self, method, eid, original, body, etag):
