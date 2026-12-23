@@ -52,6 +52,8 @@ from .settings import FEATURES, PROVIDERS, Settings, _short_text
 from .yandex import verify_contacts
 from .yandex_calendar import verify_calendar
 
+# Saved applications have an auth domain or a credential ID as their key. Both name the integration.
+OTHER_APP = "other"
 GUIDE = "https://github.com/rus364/ha-secretary/blob/main/docs/setup.md"
 APIS = {
     "calendars": ("Calendar", "calendar-json.googleapis.com"),
@@ -111,7 +113,7 @@ class AccountStatusFlow(OptionsFlow):
 
 
 class SignIn:
-    """Shared steps for Add entry, Reconfigure and HA's reauth repair."""
+    """Shared steps for Add service, Reconfigure and HA's reauth repair."""
 
     _target = None
     _creating = False
@@ -345,7 +347,8 @@ class SignIn:
         if not user_input or "application" not in user_input:
             self._apps = {key: app.application_id for key, app in apps.items()}
             labels = {key: app.name for key, app in apps.items()}
-            schema = vol.Schema({vol.Required("application"): choices(labels)})
+            labels[OTHER_APP] = OTHER_APP
+            schema = vol.Schema({vol.Required("application"): choices(labels, key="application")})
             if len(apps) == 1:
                 schema = self.add_suggested_values_to_schema(
                     schema, {"application": next(iter(apps))}
@@ -355,6 +358,8 @@ class SignIn:
                 description_placeholders=self._app_info(),
             )
         key = user_input["application"]
+        if key == OTHER_APP:
+            return await self._register()
         app = apps.get(key)
         if not app or self._apps.get(key) != app.application_id:
             return self.async_abort(reason="app_missing")

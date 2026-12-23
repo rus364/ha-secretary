@@ -81,6 +81,11 @@ class Application(AbstractOAuth2Implementation):
         )
         return await implementation.async_generate_authorize_url(flow_id)
 
+    def holds(self, client_id: str, client_secret: str) -> bool:
+        """Compare without handing the saved values out."""
+        saved = self._credential
+        return (saved.client_id, saved.client_secret) == (client_id, client_secret)
+
     async def google_url(self, flow_id: str, scopes: list[str]) -> tuple[str, str]:
         url = await self.async_generate_authorize_url(flow_id)
         query = parse_qs(urlsplit(url).query)
@@ -221,18 +226,22 @@ async def register(
     hass, provider: str, client_id: str, client_secret: str
 ) -> tuple[str, Application]:
     """Save an app in Application Credentials, bound to the provider the user chose."""
-    key = f"{DOMAIN}_{provider}_{digest(client_id)}"
-    credential = ClientCredential(client_id, client_secret, f"{provider}:home")
     try:
-        await async_import_client_credential(hass, DOMAIN, credential, key)
-        app = (await applications(hass, provider)).get(key)
+        saved = len(await applications(hass, provider))
+        name = f"{provider}:home" + (f" {saved + 1}" if saved else "")
+        await async_import_client_credential(
+            hass, DOMAIN, ClientCredential(client_id, client_secret, name),
+            f"{DOMAIN}_{provider}_{digest(client_id)}",
+        )
+        apps = await applications(hass, provider)
     except Exception:
         # Validation errors can quote the submitted secret.
         raise Problem("credential_not_saved") from None
-    if app is None:
-        # Home Assistant silently keeps an existing credential with the same client ID.
-        raise Problem("credential_exists")
-    return key, app
+    for key, app in apps.items():
+        if app.holds(client_id, client_secret):
+            return key, app
+    # Home Assistant silently keeps an existing credential with the same client ID.
+    raise Problem("credential_exists")
 
 
 async def resolve(hass, data) -> Application:

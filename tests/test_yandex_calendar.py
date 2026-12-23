@@ -480,6 +480,10 @@ class CalDAVTest(harness.harness.ProviderChat, unittest.IsolatedAsyncioTestCase)
     async def test_an_occurrence_with_new_visibility_between_two_updates_is_left_alone(self):
         await self.edited_cancel("SUMMARY:Design\r\nCLASS:PUBLIC", drop="CLASS:PRIVATE\r\n")
 
+    def test_a_missing_visibility_is_not_private(self):
+        plain, private = (dav._parse(ics(CLASS=value)) for value in (None, "PRIVATE"))
+        self.assertNotEqual(dav.CalDAV._content(plain), dav.CalDAV._content(private))
+
     async def test_another_exclusion_between_two_updates_is_kept(self):
         other = stamp(START + timedelta(days=2))
 

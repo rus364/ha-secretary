@@ -295,7 +295,15 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(form["errors"], errors)
             save.assert_not_awaited()
+        # Home Assistant keeps a client ID it already has, here with another secret.
+        self.credential.name = "google:home"
+        self.credential.client_id = valid
+        self.apps["saved"] = credentials.Application(self.hass, "saved", self.credential)
+        form = await flow.async_step_google_app({"client_id": valid, "client_secret": secret})
+        self.assertEqual(form["errors"], {"base": "credential_exists"})
+        self.assertNotIn(self.credential.client_secret, str(form))
         # A client ID saved earlier under an unprefixed name is never relabelled.
+        self.credential.name = "unlabelled"
         form = await flow.async_step_google_app({"client_id": valid, "client_secret": secret})
         self.assertEqual(form["errors"], {"base": "credential_exists"})
         self.assertEqual(self.suggested(form, "client_id"), valid)
@@ -318,6 +326,28 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(form["errors"])
                 self.assertNotIn(self.credential.client_secret, str(form))
         self.assertEqual(self.suggested(form, "application"), "saved")
+
+    async def test_another_app_can_be_registered_next_to_a_saved_one(self):
+        flow, _ = await self.registration("yandex")
+        self.credential.name = "yandex:home"
+        self.apps["saved"] = credentials.Application(self.hass, "saved", self.credential)
+        await flow.async_step_permissions({"operations": ["mail_read"]})
+        form = await flow.async_step_yandex({"application": "other"})
+        self.assertEqual(form["step_id"], "yandex_app")
+        save = self.store()
+        values = {"client_id": uuid4().hex, "client_secret": uuid4().hex}
+        device = AsyncMock(return_value=SimpleNamespace(user_code="AB12", interval=5))
+        with patch.object(credentials.Application, "start_device", device):
+            await flow.async_step_yandex_app(values)
+            self.assertEqual(save.await_args.args[2].name, "yandex:home 2")
+            self.assertEqual(flow._data["application_id"], digest(values["client_id"]))
+            # Entering the values of a saved app again reuses it.
+            save.side_effect = None
+            await flow.async_step_yandex_app({
+                "client_id": self.credential.client_id,
+                "client_secret": self.credential.client_secret,
+            })
+        self.assertEqual(flow._data["auth_implementation"], "saved")
 
     async def test_select_all_requests_every_supported_operation(self):
         for provider in ("google", "yandex"):

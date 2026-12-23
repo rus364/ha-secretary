@@ -52,6 +52,9 @@ class TranslationTest(unittest.TestCase):
             google = config["step"]["google_app"]["description"]
             self.assertIn("\n   ```\n   {redirect}\n   ```\n", google)
             self.assertIn("Publish app", google)
+            # HA shows form errors as plain text.
+            for form in ("config", "options"):
+                self.assertNotRegex(" ".join(forms[form].get("error", {}).values()), r"\]\(|\*\*|`")
             operations = forms["selector"]["operation"]["options"]
             for error, required in (
                 ("mail_requires_read", "mail_read"),

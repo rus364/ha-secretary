@@ -17,8 +17,9 @@ def _mode(checkboxes: bool) -> selector.SelectSelectorMode:
 
 
 def choices(
-    labels: dict[str, str], *, multiple: bool = False, compact: bool = False
+    labels: dict[str, str], *, multiple: bool = False, compact: bool = False, key: str = ""
 ) -> selector.SelectSelector:
+    """Labels are data. A translation under the optional key replaces a fixed option's label."""
     counts = Counter(labels.values())
     return selector.SelectSelector(
         selector.SelectSelectorConfig(
@@ -31,6 +32,7 @@ def choices(
             ],
             multiple=multiple,
             mode=_mode(multiple and not compact),
+            **({"translation_key": key} if key else {}),
         )
     )
 

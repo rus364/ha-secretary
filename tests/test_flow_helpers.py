@@ -343,9 +343,9 @@ class TelegramDraftTests(unittest.TestCase):
         settings = Settings.from_options({**self.paired, "accounts": accounts})
         for language, dirty, connected, feature, owner, add, missing in (
             ("en", "Unsaved changes", "connected", "Contacts", "Approval owners",
-             "Add entry", "not configured"),
+             "Add service", "not configured"),
             ("ru-RU", "несохранённые", "подключён", "Контакты", "Владельцы",
-             "Добавить запись", "не настроен"),
+             "Добавить службу", "не настроен"),
         ):
             summary = format_status_summary(
                 settings, users, language, dirty=True, connected={"Blue": True}

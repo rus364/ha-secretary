@@ -200,7 +200,7 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         self.entry.options = {}
         flow = await self.open_dialog()
         self.assertNotIn("manage_account", self.menu["menu_options"])
-        self.assertIn("Add entry", self.menu["description_placeholders"]["summary"])
+        self.assertIn("Add service", self.menu["description_placeholders"]["summary"])
         guides = await flow.async_step_guides_menu()
         expected = ["guide_google", "guide_yandex", "guide_telegram", "guide_assist", "back"]
         self.assertEqual(guides["menu_options"], expected)

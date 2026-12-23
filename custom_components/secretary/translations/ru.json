@@ -4,7 +4,7 @@
     "step": {
       "user": {
         "title": "Настройка Secretary",
-        "description": "Выберите язык сообщений, голосовых ответов и меню Secretary. Язык форм зависит от вашего профиля Home Assistant.\n\nЗатем нажмите **«Добавить запись»**, чтобы подключить аккаунт. В записи службы Secretary нажмите **«Настроить»**, чтобы подключить бота Telegram, привязать чаты владельцев, изменить права доступа или открыть инструкции.",
+        "description": "Выберите язык сообщений, голосовых ответов и меню Secretary. Язык форм зависит от вашего профиля Home Assistant.\n\nЗатем нажмите **«Добавить службу»**, чтобы подключить аккаунт. В записи службы Secretary нажмите **«Настроить»**, чтобы подключить бота Telegram, привязать чаты владельцев, изменить права доступа или открыть инструкции.",
         "data": {
           "language": "Язык Secretary"
         },
@@ -64,7 +64,7 @@
       },
       "google": {
         "title": "Вход в Google через браузер",
-        "description": "Выберите приложение Google, зарегистрированное для Secretary, и отправьте форму. Откроется окно входа в Google. Google предупредит, что приложение не проверено. Выберите **Go to … (unsafe)** («Перейти на страницу…»), ведь разработчик — вы сами. На странице прав отметьте **Select all** («Выбрать все»), иначе Secretary останется без доступа.\n\nВ его проекте должны быть включены API — {apis}.\n\nЧтобы заменить приложение, удалите его в [учётных данных приложений](/config/application_credentials) и начните заново. [Подробная инструкция]({guide})",
+        "description": "Выберите приложение Google, зарегистрированное для Secretary, и отправьте форму. Откроется окно входа в Google. Google предупредит, что приложение не проверено. Выберите **Go to … (unsafe)** («Перейти на страницу…»), ведь разработчик — вы сами. На странице прав отметьте **Select all** («Выбрать все»), иначе Secretary останется без доступа.\n\nВ его проекте должны быть включены API — {apis}.\n\nЕсли нужен другой идентификатор, выберите **«Зарегистрировать другое приложение»**. [Подробная инструкция]({guide})",
         "data": {
           "application": "Приложение Google"
         },
@@ -86,7 +86,7 @@
       },
       "yandex": {
         "title": "Вход в Яндекс по коду устройства",
-        "description": "Выберите приложение Яндекса, зарегистрированное для Secretary, и отправьте форму, чтобы получить код входа. У приложения должны быть эти права.\n\n```\n{scopes}\n```\n\nЧтобы заменить приложение, удалите его в [учётных данных приложений](/config/application_credentials) и начните заново. [Подробная инструкция]({guide})",
+        "description": "Выберите приложение Яндекса, зарегистрированное для Secretary, и отправьте форму, чтобы получить код входа. У приложения должны быть эти права.\n\n```\n{scopes}\n```\n\nЕсли нужен другой идентификатор, выберите **«Зарегистрировать другое приложение»**. [Подробная инструкция]({guide})",
         "data": {
           "application": "Приложение Яндекса"
         },
@@ -163,7 +163,7 @@
       "single_instance_allowed": "Secretary уже настроен. Откройте существующую запись и нажмите «Настроить».",
       "already_configured": "Аккаунт уже подключён. Откройте повторную настройку существующей записи.",
       "already_in_progress": "Настройка уже начата. Сначала завершите её в другом окне.",
-      "app_missing": "Провайдер отклонил идентификатор или секрет либо сохранённое приложение изменилось. Удалите его в [учётных данных приложений](/config/application_credentials) и подключитесь снова с верными значениями.",
+      "app_missing": "Провайдер отклонил идентификатор или секрет либо сохранённое приложение изменилось. Удалите его в [учётных данных приложений](/config/application_credentials) и подключитесь снова с верными значениями. Home Assistant не удалит приложение, пока им пользуется аккаунт. Тогда при подключении выберите **«Зарегистрировать другое приложение»**.",
       "expired": "Срок действия сеанса или кода истёк. Начните вход заново.",
       "reauth_required": "Доступ истёк или был отозван. Проверьте приложение и войдите снова.",
       "identity_error": "Не удалось проверить исходный аккаунт. Войдите в тот же аккаунт и разрешите доступ к данным профиля.",
@@ -198,7 +198,7 @@
       "invalid_client_id_google": "Скопируйте идентификатор целиком. Он заканчивается на .apps.googleusercontent.com.",
       "invalid_client_id_yandex": "Скопируйте ClientID со страницы приложения без пробелов.",
       "invalid_client_secret": "Скопируйте секрет клиента без пробелов.",
-      "credential_exists": "В Home Assistant уже есть этот идентификатор для Secretary, но с именем без нужного префикса провайдера. Удалите его в [учётных данных приложений](/config/application_credentials) и отправьте форму ещё раз.",
+      "credential_exists": "В Home Assistant уже есть этот идентификатор для Secretary, но с другим секретом или с именем без нужного префикса провайдера. Удалите его в разделе «Настройки → Устройства и службы → ⋮ → Учётные данные приложений» и отправьте форму ещё раз. Если им ещё пользуется аккаунт, зарегистрируйте у провайдера новое приложение и введите его идентификатор.",
       "credential_not_saved": "Home Assistant не удалось сохранить приложение. Проверьте значения и повторите попытку.",
       "app_password_format": "Пароль приложения состоит из 16 строчных латинских букв. Скопируйте его из Яндекса ещё раз.",
       "invalid_calendar_password": "Яндекс не принял пароль. Проверьте, что выбран тип «Календарь». Новый пароль может заработать только через три часа. Чтобы продолжить сейчас, оставьте поле пустым.",
@@ -468,11 +468,11 @@
       },
       "guide_google": {
         "title": "Подключение Google",
-        "description": "**[Полная инструкция со скриншотами](https://github.com/rus364/ha-secretary/blob/main/docs/setup.md#google)** (на английском)\n\n1. В [Google Cloud](https://console.cloud.google.com/projectselector2/home/dashboard) создайте проект. Включите нужные API — [Calendar](https://console.cloud.google.com/apis/library/calendar-json.googleapis.com), [People](https://console.cloud.google.com/apis/library/people.googleapis.com) для контактов, [Gmail](https://console.cloud.google.com/apis/library/gmail.googleapis.com), [Tasks](https://console.cloud.google.com/apis/library/tasks.googleapis.com).\n2. В [Google Auth Platform](https://console.cloud.google.com/auth/overview) нажмите **Get started** и выберите аудиторию **External**. В разделе [Branding](https://console.cloud.google.com/auth/branding) укажите `https://home-assistant.io` во всех трёх ссылках и добавьте домен `home-assistant.io`. В разделе [Audience](https://console.cloud.google.com/auth/audience) нажмите **Publish app**. В режиме Testing входить могут только тестовые пользователи, а доступ истекает через 7 дней.\n3. [Создайте клиент](https://console.cloud.google.com/auth/clients/create) типа **Web application** с адресом перенаправления `https://my.home-assistant.io/redirect/oauth`. Если вы отключили интеграцию My Home Assistant, возьмите адрес из мастера подключения.\n4. В Secretary нажмите **«Добавить запись»** и выберите Google. Отметьте операции, введите идентификатор и секрет клиента. Secretary сохранит их в [учётных данных приложений](/config/application_credentials) под именем `google:home`. Если добавляете их там сами, начните имя с `google:`.\n5. Разрешите окно входа. Google предупредит, что приложение не проверено. Выберите **Go to … (unsafe)** («Перейти на страницу…»), ведь разработчик — вы сами. На странице прав отметьте **Select all** («Выбрать все»). Затем выберите календари и настройте доступ пользователей.\n\nОтправьте форму, чтобы вернуться к инструкциям."
+        "description": "**[Полная инструкция со скриншотами](https://github.com/rus364/ha-secretary/blob/main/docs/setup.md#google)** (на английском)\n\n1. В [Google Cloud](https://console.cloud.google.com/projectselector2/home/dashboard) создайте проект. Включите нужные API — [Calendar](https://console.cloud.google.com/apis/library/calendar-json.googleapis.com), [People](https://console.cloud.google.com/apis/library/people.googleapis.com) для контактов, [Gmail](https://console.cloud.google.com/apis/library/gmail.googleapis.com), [Tasks](https://console.cloud.google.com/apis/library/tasks.googleapis.com).\n2. В [Google Auth Platform](https://console.cloud.google.com/auth/overview) нажмите **Get started** и выберите аудиторию **External**. В разделе [Branding](https://console.cloud.google.com/auth/branding) укажите `https://home-assistant.io` во всех трёх ссылках и добавьте домен `home-assistant.io`. В разделе [Audience](https://console.cloud.google.com/auth/audience) нажмите **Publish app**. В режиме Testing входить могут только тестовые пользователи, а доступ истекает через 7 дней.\n3. [Создайте клиент](https://console.cloud.google.com/auth/clients/create) типа **Web application** с адресом перенаправления `https://my.home-assistant.io/redirect/oauth`. Если вы отключили интеграцию My Home Assistant, возьмите адрес из мастера подключения.\n4. В Secretary нажмите **«Добавить службу»** и выберите Google. Отметьте операции, введите идентификатор и секрет клиента. Secretary сохранит их в [учётных данных приложений](/config/application_credentials) под именем `google:home`. Если добавляете их там сами, начните имя с `google:`.\n5. Разрешите окно входа. Google предупредит, что приложение не проверено. Выберите **Go to … (unsafe)** («Перейти на страницу…»), ведь разработчик — вы сами. На странице прав отметьте **Select all** («Выбрать все»). Затем выберите календари и настройте доступ пользователей.\n\nОтправьте форму, чтобы вернуться к инструкциям."
       },
       "guide_yandex": {
         "title": "Подключение Яндекса",
-        "description": "**[Полная инструкция со скриншотами](https://github.com/rus364/ha-secretary/blob/main/docs/setup.md#yandex)** (на английском)\n\n1. [Создайте приложение для авторизации пользователей](https://oauth.yandex.ru/client/new/id/). Тип «Для доступа к API или отладки» не подойдёт. Название и иконка могут быть любыми. Выберите веб-сервисы и Redirect URI `https://oauth.yandex.ru/verification_code`.\n2. Добавьте `login:info` и нужные права. Для почты это `mail:imap_ro` и `mail:smtp`. Для почты, контактов и календаря добавьте и `login:email`.\n3. Для почты включите [IMAP](https://mail.yandex.ru/#setup/client). Для контактов и календаря создайте два [пароля приложений](https://id.yandex.ru/security/app-passwords) из 16 букв, по одному каждого типа. Они бесплатны. Никогда не вводите пароль аккаунта.\n4. В Secretary нажмите **«Добавить запись»** и выберите Яндекс. Отметьте операции, введите ClientID и Client secret. Secretary сохранит их в [учётных данных приложений](/config/application_credentials) под именем `yandex:home`. Если добавляете их там сами, начните имя с `yandex:`.\n5. Отсканируйте QR-код или [откройте Яндекс](https://oauth.yandex.ru/device), введите код и подтвердите вход. Вернитесь в Home Assistant, отправьте форму, введите пароли приложений и проверьте доступ.\n\nОтправьте форму, чтобы вернуться к инструкциям."
+        "description": "**[Полная инструкция со скриншотами](https://github.com/rus364/ha-secretary/blob/main/docs/setup.md#yandex)** (на английском)\n\n1. [Создайте приложение для авторизации пользователей](https://oauth.yandex.ru/client/new/id/). Тип «Для доступа к API или отладки» не подойдёт. Название и иконка могут быть любыми. Выберите веб-сервисы и Redirect URI `https://oauth.yandex.ru/verification_code`.\n2. Добавьте `login:info` и нужные права. Для почты это `mail:imap_ro` и `mail:smtp`. Для почты, контактов и календаря добавьте и `login:email`.\n3. Для почты включите [IMAP](https://mail.yandex.ru/#setup/client). Для контактов и календаря создайте два [пароля приложений](https://id.yandex.ru/security/app-passwords) из 16 букв, по одному каждого типа. Они бесплатны. Никогда не вводите пароль аккаунта.\n4. В Secretary нажмите **«Добавить службу»** и выберите Яндекс. Отметьте операции, введите ClientID и Client secret. Secretary сохранит их в [учётных данных приложений](/config/application_credentials) под именем `yandex:home`. Если добавляете их там сами, начните имя с `yandex:`.\n5. Отсканируйте QR-код или [откройте Яндекс](https://oauth.yandex.ru/device), введите код и подтвердите вход. Вернитесь в Home Assistant, отправьте форму, введите пароли приложений и проверьте доступ.\n\nОтправьте форму, чтобы вернуться к инструкциям."
       },
       "guide_telegram": {
         "title": "Telegram и подтверждения для всей семьи",
@@ -519,6 +519,11 @@
     }
   },
   "selector": {
+    "application": {
+      "options": {
+        "other": "Зарегистрировать другое приложение"
+      }
+    },
     "language": {
       "options": {
         "follow": "Как в Home Assistant",
