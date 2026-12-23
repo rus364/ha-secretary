@@ -7,6 +7,7 @@ import time
 from uuid import uuid4
 
 import voluptuous as vol
+from homeassistant.components.http import KEY_HASS_USER, current_request
 from homeassistant.config_entries import OptionsFlow
 from homeassistant.helpers import selector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
@@ -203,7 +204,10 @@ class SignIn:
             vol.Optional("hint"): selector.TextSelector(),
             vol.Optional("owner_id"): choices(users),
         })
-        owner = self.context.get("user_id")
+        # Core does not record who started a config flow, but the request is theirs.
+        request = current_request.get()
+        user = request.get(KEY_HASS_USER) if request is not None else None
+        owner = user.id if user is not None else None
         if owner not in users and len(users) == 1:
             owner = next(iter(users))
         suggested = {"owner_id": owner} if owner in users else {}

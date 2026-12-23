@@ -9,15 +9,15 @@ from .approvals import BUILTIN_ACTIONS
 from .settings import FEATURES
 
 
-def _mode(multiple: bool) -> selector.SelectSelectorMode:
+def _mode(checkboxes: bool) -> selector.SelectSelectorMode:
     """Checkboxes show every option at once. The dropdown closes after each pick."""
-    if multiple:
+    if checkboxes:
         return selector.SelectSelectorMode.LIST
     return selector.SelectSelectorMode.DROPDOWN
 
 
 def choices(
-    labels: dict[str, str], *, multiple: bool = False
+    labels: dict[str, str], *, multiple: bool = False, compact: bool = False
 ) -> selector.SelectSelector:
     counts = Counter(labels.values())
     return selector.SelectSelector(
@@ -30,7 +30,7 @@ def choices(
                 for value, label in labels.items()
             ],
             multiple=multiple,
-            mode=_mode(multiple),
+            mode=_mode(multiple and not compact),
         )
     )
 
@@ -58,8 +58,9 @@ async def active_users(hass) -> dict[str, str]:
 
 def calendar_labels(found) -> dict[str, str]:
     # The editor stores one ID per line. A single selection must never grant two IDs.
+    # choices() adds the ID only where two calendars would look the same.
     return {
-        info.id: f"{info.name} ({info.relation}, {info.id})"
+        info.id: f"{info.name} ({info.relation})"
         for info in found or () if info.id.splitlines() == [info.id]
     }
 
@@ -72,8 +73,9 @@ def _grant_keys(features):
 
 
 def grant_fields(users, features):
+    # Seven checkbox lists of every user would bury the suggested owner.
     return {
-        vol.Optional(f"{action}_{feature}"): choices(users, multiple=True)
+        vol.Optional(f"{action}_{feature}"): choices(users, multiple=True, compact=True)
         for action, feature in _grant_keys(features)
     }
 

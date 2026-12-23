@@ -15,6 +15,8 @@ from .settings import PROVIDERS, Account
 
 GOOGLE = "https://www.googleapis.com/auth/"
 VERIFY = "https://oauth.yandex.ru/device"
+# Yandex documents the first address and returns the second, which redirects to it.
+VERIFY_ALIASES = {VERIFY, "https://ya.ru/device"}
 DEVICE = "https://oauth.yandex.ru/device/code"
 CARD = "CardDAV"
 EMAIL = "login:email"
@@ -222,7 +224,7 @@ class DeviceChallenge:
     def start(
         cls, response: Mapping[str, Any], *, requested_scope: str
     ) -> DeviceChallenge:
-        if response.get("verification_url") != VERIFY:
+        if response.get("verification_url") not in VERIFY_ALIASES:
             raise Problem("mismatch")
         user_code = required_text(response.get("user_code"))
         if not re.fullmatch(r"[A-Za-z0-9-]{1,32}", user_code):

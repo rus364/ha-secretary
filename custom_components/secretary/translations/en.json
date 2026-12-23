@@ -57,12 +57,12 @@
         },
         "data_description": {
           "client_id": "Ends with .apps.googleusercontent.com.",
-          "client_secret": "Saved in Home Assistant’s Application Credentials. After you submit, a Google sign-in window opens."
+          "client_secret": "Saved in Home Assistant’s Application Credentials. A Google window opens next. Google will warn that it hasn’t verified your app. Choose “Go to … (unsafe)”, because you are its developer. On the permissions page, tick “Select all”, or Secretary gets no access."
         }
       },
       "google": {
         "title": "Google web sign-in",
-        "description": "Choose the Google application registered for Secretary and submit. A Google sign-in window opens. If Google warns that the app isn’t verified, choose **Advanced** and continue to your own app.\n\nThese APIs must be enabled in its project — {apis}.\n\nTo replace the application, delete it in [Application Credentials](/config/application_credentials) and start again. [Step-by-step guide]({guide})",
+        "description": "Choose the Google application registered for Secretary and submit. A Google sign-in window opens. Google will warn that it hasn’t verified your app. Choose **Go to … (unsafe)**, because you are its developer. On the permissions page, tick **Select all**, or Secretary gets no access.\n\nThese APIs must be enabled in its project — {apis}.\n\nTo replace the application, delete it in [Application Credentials](/config/application_credentials) and start again. [Step-by-step guide]({guide})",
         "data": {
           "application": "Google application"
         },
@@ -109,7 +109,7 @@
       },
       "confirm": {
         "title": "Review consent",
-        "description": "Granted — {granted}\n\nMissing — {missing}\n\nContinue with the granted permissions. New connections still need an access review. Renewals keep existing access settings. Choose Reconfigure later to request missing permissions."
+        "description": "**Granted**\n{granted}\n\n**Not granted**\n{missing}\n\nContinue with the granted permissions. New connections still need an access review. Renewals keep existing access settings. Choose Reconfigure later to request missing permissions."
       },
       "wizard_calendars": {
         "title": "Choose allowed calendars",
@@ -427,7 +427,7 @@
       },
       "status": {
         "title": "Account permissions",
-        "description": "Granted — {granted}\n\nMissing — {missing}\n\nYandex needs a verified default address to create invitations. To grant `login:email` for invitations, use Reconfigure and select both Change calendar events and Check availability. Creating solo events, reads, changes to existing events and result checks work without this scope.\n\nUse Reconfigure to renew consent or change permissions. Deleting this account entry clears user grants and stops sharing calendars and task lists. It permanently deletes local tasks, write receipts, visible reviews and decision history for this account.\n\nSecretary privately keeps full details of unresolved attempts to check results and prevent duplicates. Deleting the Secretary service also erases those records. [Recovery and retention](https://github.com/rus364/ha-secretary/blob/main/docs/telegram-approvals.md#recovery-and-retention)"
+        "description": "**Granted**\n{granted}\n\n**Not granted**\n{missing}\n\nYandex needs a verified default address to create invitations. To grant `login:email` for invitations, use Reconfigure and select both Change calendar events and Check availability. Creating solo events, reads, changes to existing events and result checks work without this scope.\n\nUse Reconfigure to renew consent or change permissions. Deleting this account entry clears user grants and stops sharing calendars and task lists. It permanently deletes local tasks, write receipts, visible reviews and decision history for this account.\n\nSecretary privately keeps full details of unresolved attempts to check results and prevent duplicates. Deleting the Secretary service also erases those records. [Recovery and retention](https://github.com/rus364/ha-secretary/blob/main/docs/telegram-approvals.md#recovery-and-retention)"
       },
       "guides_menu": {
         "title": "Setup guides",
@@ -450,7 +450,7 @@
       },
       "guide_google": {
         "title": "Google setup",
-        "description": "**[Full guide with screenshots](https://github.com/rus364/ha-secretary/blob/main/docs/setup.md#google)**\n\n1. In [Google Cloud](https://console.cloud.google.com/projectselector2/home/dashboard), create a project. Enable the APIs you need — [Calendar](https://console.cloud.google.com/apis/library/calendar-json.googleapis.com), [People](https://console.cloud.google.com/apis/library/people.googleapis.com) for contacts, [Gmail](https://console.cloud.google.com/apis/library/gmail.googleapis.com), [Tasks](https://console.cloud.google.com/apis/library/tasks.googleapis.com).\n2. In [Google Auth Platform](https://console.cloud.google.com/auth/overview), choose **Get started** and the **External** audience. On [Branding](https://console.cloud.google.com/auth/branding), enter `https://home-assistant.io` in all three links and add the domain `home-assistant.io`. On [Audience](https://console.cloud.google.com/auth/audience), choose **Publish app**. In Testing, only test users can sign in and access expires after 7 days.\n3. [Create a client](https://console.cloud.google.com/auth/clients/create) of the **Web application** type with the redirect URI `https://my.home-assistant.io/redirect/oauth`. If you disabled the My Home Assistant integration, use the address shown in the wizard.\n4. In Secretary, choose **Add entry**, then Google. Select the operations and enter the client ID and secret. Secretary saves them in [Application Credentials](/config/application_credentials) as `google:home`. If you add credentials there yourself, start the name with `google:`.\n5. Allow the sign-in window. If Google warns that the app isn’t verified, choose **Advanced** and continue to your own app. Then choose calendars and user access.\n\nSubmit to return to Setup guides."
+        "description": "**[Full guide with screenshots](https://github.com/rus364/ha-secretary/blob/main/docs/setup.md#google)**\n\n1. In [Google Cloud](https://console.cloud.google.com/projectselector2/home/dashboard), create a project. Enable the APIs you need — [Calendar](https://console.cloud.google.com/apis/library/calendar-json.googleapis.com), [People](https://console.cloud.google.com/apis/library/people.googleapis.com) for contacts, [Gmail](https://console.cloud.google.com/apis/library/gmail.googleapis.com), [Tasks](https://console.cloud.google.com/apis/library/tasks.googleapis.com).\n2. In [Google Auth Platform](https://console.cloud.google.com/auth/overview), choose **Get started** and the **External** audience. On [Branding](https://console.cloud.google.com/auth/branding), enter `https://home-assistant.io` in all three links and add the domain `home-assistant.io`. On [Audience](https://console.cloud.google.com/auth/audience), choose **Publish app**. In Testing, only test users can sign in and access expires after 7 days.\n3. [Create a client](https://console.cloud.google.com/auth/clients/create) of the **Web application** type with the redirect URI `https://my.home-assistant.io/redirect/oauth`. If you disabled the My Home Assistant integration, use the address shown in the wizard.\n4. In Secretary, choose **Add entry**, then Google. Select the operations and enter the client ID and secret. Secretary saves them in [Application Credentials](/config/application_credentials) as `google:home`. If you add credentials there yourself, start the name with `google:`.\n5. Allow the sign-in window. Google will warn that it hasn’t verified your app. Choose **Go to … (unsafe)**, because you are its developer. On the permissions page, tick **Select all**. Then choose calendars and user access.\n\nSubmit to return to Setup guides."
       },
       "guide_yandex": {
         "title": "Yandex setup",

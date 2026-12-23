@@ -78,6 +78,9 @@ class OAuthTest(unittest.TestCase):
                 requested_scope="login:info",
             )
         clock.return_value = 10
+        # The live service returns this alias of the documented address.
+        live = {**response, "verification_url": "https://ya.ru/device"}
+        DeviceChallenge.start(live, requested_scope="login:info")
         challenge = DeviceChallenge.start(response, requested_scope="login:info")
         for key in ("device_code", "user_code"):
             self.assertNotIn(response[key], repr(challenge))

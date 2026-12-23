@@ -341,7 +341,11 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         )
         self.hass.auth.async_get_users.return_value = [self.user, self.kiosk]
         flow = self.flow()
-        flow.context["user_id"] = self.user.id
+        # Two users exist, so the suggestion has to come from the signed-in one.
+        self.enterContext(patch(
+            "custom_components.secretary.sign_in.current_request",
+            Mock(get=Mock(return_value={"hass_user": self.user})),
+        ))
         profile = await flow.async_step_user()
         self.assertEqual(profile["step_id"], "profile")
         self.assertEqual(self.suggested(profile, "owner_id"), self.user.id)
@@ -381,7 +385,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         self.discover.assert_awaited_once_with(self.hass, "google", self.token["access_token"])
         self.assertEqual(calendars["step_id"], "wizard_calendars")
         self.assertEqual(calendars["description_placeholders"], {"account": "`Work`", "note": ""})
-        self.assertEqual(set(flow._calendar_labels), {"team"})
+        self.assertEqual(flow._calendar_labels, {"team": "Team (reader)"})
         bad = await flow.async_step_wizard_calendars({"calendars": ["other"]})
         self.assertEqual(bad["errors"]["calendars"], "invalid_calendar")
         access = await flow.async_step_wizard_calendars({"calendars": ["team"]})
