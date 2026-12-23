@@ -40,11 +40,13 @@
         "data": {
           "all_operations": "Select all operations",
           "operations": "Operations",
+          "calendar_api": "Use the paid Yandex 360 Calendar API",
           "local_tasks": "HA local list without sync"
         },
         "data_description": {
-          "all_operations": "Replaces the choice below with every operation. The Google Workspace directory and Yandex 360 Calendar only work for organization accounts.",
+          "all_operations": "Replaces the choice below with every operation. The Google Workspace directory only works for organization accounts.",
           "operations": "Select List calendars for discovery and Read calendar events for your agenda. With a local task list you can leave operations empty.",
+          "calendar_api": "Only for organizations whose Yandex 360 plan includes the Calendar API. Leave this off to use CalDAV, which is free for every account.",
           "local_tasks": "Keep a task list in Home Assistant. It won’t sync with Google or Yandex."
         }
       },
@@ -72,7 +74,7 @@
       },
       "yandex_app": {
         "title": "Register Secretary in Yandex",
-        "description": "Do this once. Yandex will give you an app ID and secret for the fields below. **[Illustrated step-by-step guide]({guide})**\n\n1. [Create an app for user sign-in](https://oauth.yandex.ru/client/new/id/) («Для авторизации пользователей»). An app for API access won’t work, and the type cannot be changed later. Enter any name and attach any icon, because the form requires both.\n2. Select the **Веб-сервисы** platform and enter `https://oauth.yandex.ru/verification_code` as the Redirect URI. The form requires it, but sign-in uses a code.\n3. On the permissions page, type each name from this list into **Название доступа** and pick the match.\n\n   ```\n   {scopes}\n   ```\n\n   `login:email` is your address. Mail, contacts and invitations need it.\n4. Save the app and copy its ClientID and Client secret here.\n\nCalendar permissions need an [eligible Yandex 360 account](https://yandex.ru/dev/yandex-360/calendar/ru/access). To read mail, also enable [IMAP](https://mail.yandex.ru/#setup/client).",
+        "description": "Do this once. Yandex will give you an app ID and secret for the fields below. **[Illustrated step-by-step guide]({guide})**\n\n1. [Create an app for user sign-in](https://oauth.yandex.ru/client/new/id/) («Для авторизации пользователей»). An app for API access won’t work, and the type cannot be changed later. Enter any name and attach any icon, because the form requires both.\n2. Select the **Веб-сервисы** platform and enter `https://oauth.yandex.ru/verification_code` as the Redirect URI. The form requires it, but sign-in uses a code.\n3. On the permissions page, type each name from this list into **Название доступа** and pick the match.\n\n   ```\n   {scopes}\n   ```\n\n   `login:email` is your address. Mail, contacts and calendars need it.\n4. Save the app and copy its ClientID and Client secret here.\n\nCalendars and contacts use separate app passwords, which come after sign-in. To read mail, also enable [IMAP](https://mail.yandex.ru/#setup/client).",
         "data": {
           "client_id": "ClientID",
           "client_secret": "Client secret"
@@ -97,14 +99,27 @@
         "description": "Scan the QR or [open Yandex](https://oauth.yandex.ru/device). Check the account, enter **{code}** and approve. Keep this temporary code private. Return here and submit to check. Wait at least {interval} seconds between checks.\n\n![Yandex](/api/secretary/device.png)"
       },
       "contacts": {
-        "title": "Optional Yandex contacts",
-        "description": "Create a [Contacts app password](https://id.yandex.ru/security/app-passwords) for this account only. Never enter your main password. Leave blank to skip CardDAV or remove its saved password when reconnecting.",
+        "title": "Yandex contacts",
+        "description": "Yandex shares contacts through a separate app password.\n\n1. Open [App passwords](https://id.yandex.ru/security/app-passwords) for the account you just signed in to.\n2. Under **Create an app password**, choose **Contacts**, enter any name and continue.\n3. Copy the 16 letters here. Yandex shows them only once.\n\n{saved} [Guide with screenshots]({guide})",
         "data": {
           "app_password": "Contacts app password",
-          "generated": "I generated a separate app password for Contacts"
+          "remove": "Remove the saved password"
         },
         "data_description": {
-          "app_password": "Use the 16 lowercase Latin letters generated for Contacts. Spaces are optional."
+          "app_password": "16 lowercase Latin letters, spaces are optional. Never enter your main password.",
+          "remove": "Turns off contact lookup for this account."
+        }
+      },
+      "calendar_password": {
+        "title": "Yandex calendar",
+        "description": "Yandex gives free calendar access through CalDAV and a separate app password. The password for contacts won’t work here.\n\n1. Open [App passwords](https://id.yandex.ru/security/app-passwords) for the account you just signed in to.\n2. Under **Create an app password**, choose **Calendar**, enter any name and continue.\n3. Copy the 16 letters here. Yandex shows them only once.\n\n{saved} [Guide with screenshots]({guide})",
+        "data": {
+          "app_password": "Calendar app password",
+          "remove": "Remove the saved password"
+        },
+        "data_description": {
+          "app_password": "16 lowercase Latin letters, spaces are optional. Never enter your main password.",
+          "remove": "Turns off calendars for this account."
         }
       },
       "confirm": {
@@ -173,8 +188,8 @@
       "calendar_requires_read": "“Change calendar events” requires both “List calendars” and “Read calendar events”.",
       "pending": "Authorization pending. Wait before checking again.",
       "temporary": "No refresh token was issued. Reconnect when this session expires.",
-      "contact_server": "Could not verify Contacts access. Try again later or leave blank to skip.",
-      "invalid_app_password": "Check the generated Contacts password or leave blank to skip.",
+      "contact_server": "Could not reach Yandex contacts. Try again later, or leave the field blank to continue.",
+      "invalid_app_password": "Yandex rejected this password. Check that you chose Contacts. A new password can take up to three hours to start working. To continue now, leave the field blank.",
       "invalid_name": "Enter an account nickname with 1–128 printable characters.",
       "duplicate_account": "This name is in use. Choose another name or edit the existing profile.",
       "invalid_hint": "Use up to 128 printable characters for the profile hint.",
@@ -184,7 +199,10 @@
       "invalid_client_id_yandex": "Copy the ClientID from the app’s page without spaces.",
       "invalid_client_secret": "Copy the client secret without spaces.",
       "credential_exists": "Home Assistant already has this client ID for Secretary under a name without the right provider prefix. Delete it in [Application Credentials](/config/application_credentials), then submit again.",
-      "credential_not_saved": "Home Assistant could not save the application. Check the values and try again."
+      "credential_not_saved": "Home Assistant could not save the application. Check the values and try again.",
+      "app_password_format": "An app password has 16 lowercase Latin letters. Copy it again from Yandex.",
+      "invalid_calendar_password": "Yandex rejected this password. Check that you chose Calendar. A new password can take up to three hours to start working. To continue now, leave the field blank.",
+      "calendar_server": "Could not reach Yandex Calendar. Try again later, or leave the field blank to continue."
     }
   },
   "options": {
@@ -427,7 +445,7 @@
       },
       "status": {
         "title": "Account permissions",
-        "description": "**Granted**\n{granted}\n\n**Not granted**\n{missing}\n\nYandex needs a verified default address to create invitations. To grant `login:email` for invitations, use Reconfigure and select both Change calendar events and Check availability. Creating solo events, reads, changes to existing events and result checks work without this scope.\n\nUse Reconfigure to renew consent or change permissions. Deleting this account entry clears user grants and stops sharing calendars and task lists. It permanently deletes local tasks, write receipts, visible reviews and decision history for this account.\n\nSecretary privately keeps full details of unresolved attempts to check results and prevent duplicates. Deleting the Secretary service also erases those records. [Recovery and retention](https://github.com/rus364/ha-secretary/blob/main/docs/telegram-approvals.md#recovery-and-retention)"
+        "description": "**Granted**\n{granted}\n\n**Not granted**\n{missing}\n\nYandex calendars show as CalDAV and need a Calendar app password. If CalDAV is not granted, use Reconfigure and enter a new password. With the paid Calendar API, invitations also need `login:email`: select both Change calendar events and Check availability.\n\nUse Reconfigure to renew consent or change permissions. Deleting this account entry clears user grants and stops sharing calendars and task lists. It permanently deletes local tasks, write receipts, visible reviews and decision history for this account.\n\nSecretary privately keeps full details of unresolved attempts to check results and prevent duplicates. Deleting the Secretary service also erases those records. [Recovery and retention](https://github.com/rus364/ha-secretary/blob/main/docs/telegram-approvals.md#recovery-and-retention)"
       },
       "guides_menu": {
         "title": "Setup guides",
@@ -454,7 +472,7 @@
       },
       "guide_yandex": {
         "title": "Yandex setup",
-        "description": "**[Full guide with screenshots](https://github.com/rus364/ha-secretary/blob/main/docs/setup.md#yandex)**\n\n1. [Create an app for user sign-in](https://oauth.yandex.ru/client/new/id/). The API access type won’t work. Any name and icon will do. Select web services and the Redirect URI `https://oauth.yandex.ru/verification_code`.\n2. Add `login:info` and the permissions you need. Mail uses `mail:imap_ro` and `mail:smtp`. Calendars use `calendar:calendars.read`, `calendar:events.read`, `calendar:free_busy.read` and `calendar:events.write`, and need an [eligible Yandex 360 account](https://yandex.ru/dev/yandex-360/calendar/ru/access). Mail, contacts and invitations also need `login:email`.\n3. For mail, enable [IMAP](https://mail.yandex.ru/#setup/client). For contacts, create a separate [app password](https://id.yandex.ru/security/app-passwords) of 16 letters. Never enter your account password.\n4. In Secretary, choose **Add entry**, then Yandex. Select the operations and enter the ClientID and secret. Secretary saves them in [Application Credentials](/config/application_credentials) as `yandex:home`. If you add credentials there yourself, start the name with `yandex:`.\n5. Scan the QR or [open Yandex](https://oauth.yandex.ru/device), enter the code and confirm the account. Return to Home Assistant, submit and review access.\n\nSubmit to return to Setup guides."
+        "description": "**[Full guide with screenshots](https://github.com/rus364/ha-secretary/blob/main/docs/setup.md#yandex)**\n\n1. [Create an app for user sign-in](https://oauth.yandex.ru/client/new/id/). The API access type won’t work. Any name and icon will do. Select web services and the Redirect URI `https://oauth.yandex.ru/verification_code`.\n2. Add `login:info` and the permissions you need. Mail uses `mail:imap_ro` and `mail:smtp`. Mail, contacts and calendars also need `login:email`.\n3. For mail, enable [IMAP](https://mail.yandex.ru/#setup/client). For contacts and calendars, create two [app passwords](https://id.yandex.ru/security/app-passwords) of 16 letters, one of each type. Both are free. Never enter your account password.\n4. In Secretary, choose **Add entry**, then Yandex. Select the operations and enter the ClientID and secret. Secretary saves them in [Application Credentials](/config/application_credentials) as `yandex:home`. If you add credentials there yourself, start the name with `yandex:`.\n5. Scan the QR or [open Yandex](https://oauth.yandex.ru/device), enter the code and confirm the account. Return to Home Assistant, submit, enter the app passwords and review access.\n\nSubmit to return to Setup guides."
       },
       "guide_telegram": {
         "title": "Telegram and household approvals",
@@ -480,7 +498,8 @@
       "pairing_pending": "No matching private message yet. Check the code, tap Start in Telegram and submit again.",
       "invalid_chat_id": "Enter a positive chat ID using digits 0–9 only, without spaces or signs.",
       "duplicate_chat": "This chat belongs to another owner. Use a different private chat or disconnect that owner first.",
-      "invalid_label": "Use up to 128 printable characters for the display name."
+      "invalid_label": "Use up to 128 printable characters for the display name.",
+      "calendar_plan": "This Yandex plan doesn’t include the Calendar API. Use Reconfigure on the account, leave the paid API option off and enter a Calendar app password."
     },
     "abort": {
       "options_changed": "Secretary settings changed. Your changes were not saved. Reopen Configure, review the current settings and try again.",

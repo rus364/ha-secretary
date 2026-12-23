@@ -14,6 +14,8 @@
   "iot_class": "cloud_polling",
   "requirements": [
     "defusedxml==0.7.1",
+    "icalendar==6.3.1",
+    "recurring-ical-events==3.10.3",
     "segno==1.6.6"
   ],
   "version": "0.1.0",

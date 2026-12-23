@@ -98,7 +98,8 @@ async def _pages(request, google, url, params, body=None, *, observe_page=None):
         _complete(page)
         items = _items(page)
         count += len(items)
-        if len(items) > PAGE_SIZE or count > MAX_ITEMS:
+        # CalDAV has no pages. Its complete reply still has the overall limit.
+        if (len(items) > PAGE_SIZE and not page.get("unpaged")) or count > MAX_ITEMS:
             raise Problem("partial")
         if "total" in page:
             if type(page["total"]) is not int or total not in (None, page["total"]):

@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from .planner import DOMAIN, Problem
 from .providers import (
@@ -14,6 +15,7 @@ from .providers import (
     available,
     organizer_key,
     permissions,
+    uses_caldav,
     validate_session,
 )
 from .settings import PROVIDERS, Settings
@@ -88,6 +90,7 @@ class ReadAccess:
     provider: str
     credential: str
     email: str | None = None
+    caldav: bool = False
 
 
 class Connection:
@@ -102,6 +105,7 @@ class Connection:
         self.retry_at = 0.0
         self.on_calendar_reset = None
         self.calendar_organizer = None
+        self.calendar_login = None
         self.status = "unchecked"
         self.granted = ()
         self._card_failed = False
@@ -192,12 +196,22 @@ class Connection:
             async_get_clientsession(hass), email, entry.data["contacts_password"]
         )
 
+    async def _check_calendar(self, hass, entry, email):
+        from homeassistant.helpers.aiohttp_client import async_get_clientsession
+
+        from .yandex_calendar import verify_calendar
+
+        await verify_calendar(
+            async_get_clientsession(hass), email, entry.data["calendar_password"],
+            ZoneInfo(hass.config.time_zone),
+        )
+
     async def check(
-        self, hass, entry, *, check_contacts=True
+        self, hass, entry, *, check_contacts=True, check_calendar=False
     ) -> tuple[list[str], str | None]:
         """Probe even an unexpired token. Never propagate provider response text."""
         async with self.lock:
-            organizer = None
+            organizer = login = None
             try:
                 email = await self._verify(hass, entry)
                 service = self._current(hass, entry)
@@ -216,6 +230,19 @@ class Connection:
                         self._current(hass, entry)
                     if self._card_failed:
                         allowed.remove("contacts_read")
+                if uses_caldav(entry.data):
+                    calendar = {k for k in allowed if OPERATIONS[k].feature == "calendars"}
+                    usable = bool(calendar and email)
+                    if usable and check_calendar:
+                        try:
+                            await self._check_calendar(hass, entry, email)
+                        except Problem:
+                            usable = False
+                        self._current(hass, entry)
+                    if usable:
+                        login = email
+                    else:
+                        allowed = [key for key in allowed if key not in calendar]
                 if "calendar_read" in self.granted and "calendar_read" not in allowed:
                     self.invalidate_events()
                 self.granted = tuple(allowed)
@@ -252,6 +279,17 @@ class Connection:
                 raise Problem("unavailable") from None
             finally:
                 self.calendar_organizer = organizer
+                self.calendar_login = login
+
+
+def calendar_credentials(entry) -> ReadAccess:
+    """Pick the route after a successful check. Only calendar transports may use this."""
+    provider = entry.data["provider"]
+    if not uses_caldav(entry.data):
+        return ReadAccess(provider, entry.data["token"]["access_token"])
+    if not (login := entry.runtime_data.calendar_login):
+        raise Problem("no_access")
+    return ReadAccess(provider, entry.data["calendar_password"], login, caldav=True)
 
 
 def connection(hass, name: str):
@@ -426,6 +464,8 @@ async def async_read_access(
     provider = entry.data["provider"]
     if provider == "yandex" and operation == "contacts_read":
         return ReadAccess(provider, entry.data["contacts_password"], email)
+    if OPERATIONS[operation].feature == "calendars":
+        return calendar_credentials(entry)
     return ReadAccess(
         provider,
         entry.data["token"]["access_token"],
@@ -455,7 +495,7 @@ async def _calendar_access(hass, name: str, *, publication: str | None) -> ReadA
         or operation not in allowed
     ):
         raise Problem("no_access")
-    return ReadAccess(profile.provider, entry.data["token"]["access_token"])
+    return calendar_credentials(entry)
 
 
 def summary(entry) -> dict[str, Any]:

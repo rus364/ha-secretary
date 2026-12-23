@@ -42,7 +42,7 @@ def _status(error):
     code = str(error)
     if code in ("denied", "no_access", "reauth_required", "expired", "identity_error"):
         return "denied"
-    if code in ("partial", "stale", "rate_limited"):
+    if code in ("partial", "stale", "rate_limited", "calendar_plan"):
         return code
     return "unavailable"
 
@@ -127,6 +127,8 @@ async def _transport(
                             for e in errors
                         ):
                             failure = "rate_limited"
+                elif status == 402 and not google:
+                    failure = "calendar_plan"
                 elif status == 429:
                     failure = "rate_limited"
                 elif status == 410:
@@ -142,6 +144,21 @@ async def _transport(
         # Client errors may contain a URL, a cursor or request data.
         pass
     raise Problem(failure)
+
+
+async def _caldav(hass, access, calendar, url, params, body, **write):
+    """The CalDAV counterpart of _transport, for one authorized call."""
+    from .yandex_calendar import CalDAV
+
+    client = CalDAV(
+        _session(hass), access.email, access.credential, calendar,
+        ZoneInfo(hass.config.time_zone),
+    )
+    try:
+        async with asyncio.timeout(40):
+            return await client(url, params, body, **write)
+    except TimeoutError:
+        raise Problem("unavailable") from None
 
 
 @dataclass(frozen=True)
@@ -276,6 +293,10 @@ class _Reader:
             # Token rotation discarded the base snapshot. Restart this range.
             raise Problem("reset_sync")
         self.requested = True
+        if access.caldav:
+            result = await _caldav(self.hass, access, self.calendar, url, params, body)
+            self.check()
+            return result
         if self.event_role is not None:
             # Events.get has no accessRole. Require the exact readable projection
             # established by CalendarList, even after waiting for another reader.
@@ -391,9 +412,15 @@ class _Reader:
         return snapshot
 
 
-async def _discover_token(hass, provider: str, token: str) -> list[CalendarInfo]:
+async def _discover_token(
+    hass, provider: str, token: str, *, caldav: tuple[str, str] | None = None,
+) -> list[CalendarInfo]:
     """List calendars during administrator sign-in, before a connection exists."""
     async def request(url, params=None, body=None):
+        if caldav:
+            email, password = caldav
+            access = accounts.ReadAccess(provider, password, email, caldav=True)
+            return await _caldav(hass, access, None, url, params, body)
         return await _transport(hass, provider, token, url, params, body)
 
     return await calendar_api.calendars(request, provider == "google", None, None)

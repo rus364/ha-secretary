@@ -93,7 +93,7 @@ class TranslationTest(unittest.TestCase):
                 self.assertEqual(placeholders(steps[key]["description"]), ["summary"])
             for key, terms in (
                 ("google", ("google:", "redirect/oauth", "7", "Testing", "Gmail")),
-                ("yandex", ("yandex:", "IMAP", "16", "360", "login:email")),
+                ("yandex", ("yandex:", "IMAP", "16", "login:email")),
                 ("telegram", ("@BotFather", "/start", "/secretary")),
                 ("assist", ("Assist", "HA")),
             ):

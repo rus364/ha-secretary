@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 import time
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import voluptuous as vol
 from homeassistant.components.http import KEY_HASS_USER, current_request
@@ -44,10 +45,12 @@ from .providers import (
     digest,
     permissions,
     scopes,
+    uses_caldav,
     validate_session,
 )
 from .settings import FEATURES, PROVIDERS, Settings, _short_text
 from .yandex import verify_contacts
+from .yandex_calendar import verify_calendar
 
 GUIDE = "https://github.com/rus364/ha-secretary/blob/main/docs/setup.md"
 APIS = {
@@ -58,20 +61,22 @@ APIS = {
 }
 
 
-def _labels(provider, operations):
+def _labels(provider, operations, *, caldav=False):
     """Only show known public protocol identifiers in scope summaries."""
-    return ", ".join(
-        getattr(op, provider).removeprefix(GOOGLE)
+    return ", ".join(dict.fromkeys(
+        "CalDAV" if caldav and op.feature == "calendars"
+        else getattr(op, provider).removeprefix(GOOGLE)
         for key, op in OPERATIONS.items()
         if key in operations and getattr(op, provider)
-    ) or "—"
+    )) or "—"
 
 
 def _result(data, granted):
     provider, requested = data["provider"], data["operations"]
+    caldav = uses_caldav(data) or data.get("calendar_route") == "caldav"
     report = {
-        "granted": _labels(provider, granted),
-        "missing": _labels(provider, set(requested) - set(granted)),
+        "granted": _labels(provider, granted, caldav=caldav),
+        "missing": _labels(provider, set(requested) - set(granted), caldav=caldav),
     }
     if provider == "yandex" and {"calendar_write", "free_busy"}.issubset(requested):
         # Report the additional identity scope for invitations.
@@ -89,7 +94,7 @@ class AccountStatusFlow(OptionsFlow):
         if not isinstance(runtime, Connection):
             return self.async_abort(reason="detached")
         try:
-            granted, _ = await runtime.check(self.hass, entry)
+            granted, _ = await runtime.check(self.hass, entry, check_calendar=True)
         except Problem as err:
             return self.async_abort(reason=str(err))
         self._report = _result(entry.data, granted)
@@ -110,6 +115,7 @@ class SignIn:
 
     _target = None
     _creating = False
+    _caldav = False
 
     def _snapshot(self):
         self._service = service_entry(self.hass)
@@ -262,7 +268,8 @@ class SignIn:
                     self._features = derive_features(
                         self._provider, selected, local_tasks=self._local_tasks
                     )
-                self._scopes = scopes(self._provider, selected)
+                self._caldav = self._provider == "yandex" and not user_input.get("calendar_api")
+                self._scopes = scopes(self._provider, selected, caldav=self._caldav)
             except Problem as err:
                 if str(err) not in (
                     "select_operations", "mail_requires_read", "tasks_requires_read",
@@ -277,6 +284,8 @@ class SignIn:
         if options:
             fields[vol.Optional("all_operations")] = selector.BooleanSelector()
             fields[vol.Optional("operations")] = translated("operation", options, multiple=True)
+        if self._provider == "yandex" and "calendar_list" in options:
+            fields[vol.Optional("calendar_api")] = selector.BooleanSelector()
         if self._creating:
             fields[vol.Optional("local_tasks")] = selector.BooleanSelector()
         schema = vol.Schema(fields)
@@ -406,6 +415,8 @@ class SignIn:
             "application_id": app.application_id,
             "operations": self._selected,
         }
+        if self._caldav:
+            self._data["calendar_route"] = "caldav"
         try:
             if self._provider == "google":
                 url, self._redirect = await app.google_url(self.flow_id, self._scopes)
@@ -476,48 +487,70 @@ class SignIn:
             self._abort_if_unique_id_configured()
         self._uid = uid
         self._data["token"] = token
-        if (
-            self._provider == "yandex"
-            and self._email
-            and "contacts_read" in self._selected
-        ):
-            return await self.async_step_contacts()
-        return await self.async_step_confirm()
+        self._passwords = []
+        if self._provider == "yandex" and self._email:
+            features = {OPERATIONS[key].feature for key in self._selected}
+            if "contacts" in features:
+                self._passwords.append("contacts")
+            if self._caldav and "calendars" in features:
+                self._passwords.append("calendar_password")
+        return await self._next_password()
+
+    async def _next_password(self):
+        if not self._passwords:
+            return await self.async_step_confirm()
+        return await getattr(self, f"async_step_{self._passwords[0]}")()
 
     async def async_step_contacts(self, user_input=None):
+        return await self._app_password(user_input, "contacts", "contacts", verify_contacts)
+
+    async def async_step_calendar_password(self, user_input=None):
+        async def verify(session, user, password):
+            await verify_calendar(session, user, password, ZoneInfo(self.hass.config.time_zone))
+
+        return await self._app_password(user_input, "calendar_password", "calendar", verify)
+
+    async def _app_password(self, user_input, step, key, verify):
+        """Ask for one Yandex app password, or keep the one saved for this address."""
         if not self._current():
             return self.async_abort(reason="options_changed")
+        secret, owner = f"{key}_password", f"{key}_user"
+        previous = self._previous if self._target else {}
+        saved = previous.get(secret) if previous.get(owner) == digest(self._email) else None
         errors = {}
         if user_input is not None:
-            password = user_input.get("app_password", "").replace(" ", "")
-            if not password:
-                return await self.async_step_confirm()
-            if not user_input.get("generated") or not re.fullmatch("[a-z]{16}", password):
-                errors["base"] = "invalid_app_password"
-            else:
-                try:
-                    await verify_contacts(
-                        async_get_clientsession(self.hass), self._email, password
-                    )
-                except Problem as err:
-                    errors["base"] = (
-                        "invalid_app_password" if str(err) == "invalid_app_password"
-                        else "contact_server"
-                    )
+            password = "".join(user_input.get("app_password", "").split())
+            if not password and saved and not user_input.get("remove"):
+                self._data.update({secret: saved, owner: previous[owner]})
+            elif password:
+                if not re.fullmatch("[a-z]{16}", password):
+                    errors["app_password"] = "app_password_format"
                 else:
-                    self._data["contacts_password"] = password
-                    self._data["contacts_user"] = digest(self._email)
-                    return await self.async_step_confirm()
-        return self.async_show_form(
-            step_id="contacts",
-            data_schema=vol.Schema(
-                {
-                    vol.Optional("app_password"): selector.TextSelector(
-                        selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
-                    ),
-                    vol.Optional("generated"): selector.BooleanSelector(),
-                }
+                    try:
+                        await verify(async_get_clientsession(self.hass), self._email, password)
+                    except Problem as err:
+                        errors["base"] = str(err)
+                    else:
+                        if not self._current():
+                            return self.async_abort(reason="options_changed")
+                        self._data.update({secret: password, owner: digest(self._email)})
+            if not errors:
+                self._passwords.remove(step)
+                return await self._next_password()
+        fields = {
+            vol.Optional("app_password"): selector.TextSelector(
+                selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
             ),
+        }
+        if saved:
+            fields[vol.Optional("remove")] = selector.BooleanSelector()
+        return self.async_show_form(
+            step_id=step,
+            data_schema=vol.Schema(fields),
+            description_placeholders={
+                "guide": f"{GUIDE}#yandex-app-passwords",
+                "saved": self._message("password_saved" if saved else "password_optional"),
+            },
             errors=errors,
         )
 
@@ -557,18 +590,24 @@ class SignIn:
                 return await self.async_step_wizard_access()
             self._calendar_note = self._message("setup_contacts_calendar")
         elif "calendar_list" in permissions(self._data, self._email):
+            note = "setup_calendars"
+            options = {}
+            if uses_caldav(self._data):
+                options["caldav"] = (self._email, self._data["calendar_password"])
             try:
                 found = await _discover_token(
-                    self.hass, self._provider, self._data["token"]["access_token"]
+                    self.hass, self._provider, self._data["token"]["access_token"], **options
                 )
-            except Exception:
+            except Exception as err:
                 # Discovery is optional. Never surface raw provider errors or tokens.
                 found = []
+                if isinstance(err, Problem) and str(err) == "calendar_plan":
+                    note = "calendar_plan"
             if not self._current():
                 return self.async_abort(reason="options_changed")
             self._calendar_labels = calendar_labels(found)
             if not self._calendar_labels:
-                self._calendar_note = self._message("setup_calendars")
+                self._calendar_note = self._message(note)
         elif not self._calendars:
             self._calendar_note = self._message("setup_allow")
         return await self.async_step_wizard_calendars()

@@ -300,8 +300,8 @@ class SecretaryOptionsFlow(OptionsFlow):
         try:
             found = await _discover(self.hass, self._account)
         except Exception as err:
-            if isinstance(err, Problem) and str(err) == "rate_limited":
-                reason = "rate_limited"
+            if isinstance(err, Problem) and str(err) in ("rate_limited", "calendar_plan"):
+                reason = str(err)
             found = []
         if abort := self._abort_if_changed():
             return abort

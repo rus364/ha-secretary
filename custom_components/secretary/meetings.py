@@ -15,7 +15,7 @@ from .calendar_api import CalendarRef, Occurrence
 from .planner import (
     DOMAIN, MAX_WINDOW, Problem, address, instant, literal_address, local, provider_datetime,
 )
-from .providers import EMAIL, digest, organizer_key, permissions
+from .providers import EMAIL, digest, organizer_key, permissions, uses_caldav
 from .settings import Account
 from .telegram import get_reviews, register_builtin
 
@@ -259,6 +259,7 @@ class MeetingAdapter:
         self.name = entry.data["profile"]
         self.profile = self.settings.accounts[self.name]
         self.google = self.profile.provider == "google"
+        self.caldav = uses_caldav(entry.data)
         self.handler = Handler(self.refresh, self.execute, self.reconcile, self.browse)
         self.unregister = register_builtin(
             hass, self.name, "calendars", self.handler, profile=self.profile
@@ -513,7 +514,7 @@ class MeetingAdapter:
             calendars.check_cooldown(self.runtime)
             if reviews is not get_reviews(self.hass, account=self.name) or not {self.owner, user} <= users:
                 raise Problem("no_access")
-            yield data["token"]["access_token"], info.relation
+            yield accounts.calendar_credentials(self.entry), info.relation
 
     async def _acknowledged(self, p, key, before, reply, role):
         """Validate the actual write response before retaining a recovery handle."""
@@ -555,6 +556,10 @@ class MeetingAdapter:
         zones = (p.time_zone, p.time_zone)
         if p.action in api.RESPONSES and p.meeting.previous_zones:
             zones = p.meeting.previous_zones
+        if self.caldav:
+            # Yandex renames zones, such as Europe/Kiev to Europe/Kyiv. The local
+            # times and offsets below must still agree.
+            zones = (event.time_zone, event.end_time_zone)
         return (
             event.revision != p.revision
             and event.title == p.title and event.location == p.content
@@ -609,10 +614,12 @@ class MeetingAdapter:
         return digest(json.dumps(snapshot, sort_keys=True))
 
     def _negative(self, p, receipt) -> bool:
-        # Only Google edits with If-Match have a definitive negative receipt.
+        # Google and CalDAV compare the reviewed version before an edit. Only
+        # their refusal is a definitive negative receipt.
         # The review ID survives a revised snapshot, whose digest can differ.
         return (
-            self.google and p.action in ("reschedule", "cancel", *api.RESPONSES)
+            (self.google or self.caldav)
+            and p.action in ("reschedule", "cancel", *api.RESPONSES)
             and isinstance(receipt, list) and len(receipt) == 2 and receipt[1] is None
             and isinstance(receipt[0], str) and re.fullmatch("[0-9a-f]{64}", receipt[0]) is not None
         )
@@ -653,13 +660,20 @@ class MeetingAdapter:
                     before = await self._check(p)
                     guard()
                     method, url, params, body = api.mutation(p, key, before)
-                    async with self._authorize(reviews, user, guard, p, before) as (token, role):
+                    async with self._authorize(reviews, user, guard, p, before) as (access, role):
                         dispatched = True
                         try:
-                            reply = await calendars._transport(
-                                self.hass, p.provider, token, url, params, body,
-                                event_method=method, etag=before.etag if before else None,
-                            )
+                            etag = before.etag if before else None
+                            if access.caldav:
+                                reply = await calendars._caldav(
+                                    self.hass, access, p.destination, url, params, body,
+                                    method=method, etag=etag, uid=api.insert_id(key),
+                                )
+                            else:
+                                reply = await calendars._transport(
+                                    self.hass, p.provider, access.credential, url, params,
+                                    body, event_method=method, etag=etag,
+                                )
                             if method != "DELETE":
                                 calendar_api._complete(reply)
                         finally:
@@ -704,7 +718,7 @@ class MeetingAdapter:
                 return Outcome.NOT_APPLIED
             if receipt and receipt[0] == self._signature(p):
                 eid = api.identifier(receipt[1])
-            elif self.google and p.action == "create":
+            elif (self.google or self.caldav) and p.action == "create":
                 eid = api.insert_id(key)
             else:
                 return Outcome.UNKNOWN

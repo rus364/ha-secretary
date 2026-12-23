@@ -24,7 +24,7 @@ Restart Home Assistant and refresh the browser. Open **Settings → Devices & se
 
 | Feature | Google | Yandex |
 | --- | --- | --- |
-| [Calendars](docs/calendars.md) | Calendar list and agenda | List and agenda on eligible Yandex 360 accounts |
+| [Calendars](docs/calendars.md) | Calendar list and agenda | List and agenda over CalDAV with a free Calendar app password |
 | Availability | Calendar and guest free/busy | Calendar and guest free/busy where permitted |
 | [Contacts](docs/meetings.md) | Personal contacts, optional Workspace directory | CardDAV with a Contacts app password, no directory |
 | [Calendar changes](docs/meetings.md) | Solo events, invitations, moves, cancellations and RSVPs. Requests guest updates on invitations. | Same actions. Provider controls notifications. |

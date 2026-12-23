@@ -167,7 +167,8 @@ async def _yandex(get, url, params, row, calendar):
         matches = [a for a in guests if _email_key(a) == self_key]
         if len(matches) != 1 or matches[0].get("decision") != mine.get("decision"):
             raise Problem("partial")
-    return None, relation == "ORGANIZER", guests, mine
+    etag = identifier(row["etag"]) if "etag" in row else None
+    return etag, relation == "ORGANIZER", guests, mine
 
 
 async def read_event(get, google, ref, eid, original, role):

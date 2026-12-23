@@ -675,7 +675,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         await flow.async_step_profile({
             "account": "Family", "provider": "yandex", "owner_id": self.user.id,
         })
-        form = await flow.async_step_permissions({"operations": operations})
+        form = await flow.async_step_permissions({"operations": operations, "calendar_api": True})
         self.assertEqual(form["step_id"], "yandex")
         self.assertEqual(form["description_placeholders"]["scopes"].split(), scopes.split())
         await flow.async_step_yandex({"application": "test"})
@@ -688,7 +688,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
             patch("custom_components.secretary.sign_in.async_get_clientsession"),
             patch("custom_components.secretary.sign_in.verify_contacts") as verify,
         ):
-            review = await flow.async_step_contacts({"app_password": "a" * 16, "generated": True})
+            review = await flow.async_step_contacts({"app_password": " ".join(["aaaa"] * 4)})
             verify.assert_awaited_once()
         self.assertEqual(review["step_id"], "confirm")
         return review
@@ -698,9 +698,9 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
             ["calendar_list", "contacts_read"], "calendar:calendars.read login:email login:info"
         )
         self.discover.return_value = [SimpleNamespace(id="team", name="Team", relation="reader")]
-        for invalid in ({"app_password": "a" * 16}, {"app_password": "a" * 15, "generated": True}):
-            form = await flow.async_step_contacts(invalid)
-            self.assertEqual(form["errors"]["base"], "invalid_app_password")
+        for invalid in ("a" * 15, "A" * 16, "main password 1!"):
+            form = await flow.async_step_contacts({"app_password": invalid})
+            self.assertEqual(form["errors"], {"app_password": "app_password_format"})
         review = await self.verify_yandex_contacts(flow)
         self.assertEqual(
             review["description_placeholders"]["granted"], "calendar:calendars.read, CardDAV"
@@ -810,7 +810,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
             "account": "Family", "provider": "yandex", "owner_id": self.user.id,
         })
         operations = ["calendar_list", "calendar_read", "calendar_write"]
-        form = await flow.async_step_permissions({"operations": operations})
+        form = await flow.async_step_permissions({"operations": operations, "calendar_api": True})
         self.assertEqual(form["step_id"], "yandex")
         expected = "calendar:calendars.read calendar:events.read calendar:events.write login:info"
         self.assertEqual(form["description_placeholders"]["scopes"].split(), expected.split())
@@ -851,7 +851,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         flow = self.flow()
         await flow.async_step_user()
         await flow.async_step_connect({"account": "blue"})
-        form = await flow.async_step_permissions({"operations": operations})
+        form = await flow.async_step_permissions({"operations": operations, "calendar_api": True})
         requested = " ".join(form["description_placeholders"]["scopes"].split())
         self.assertEqual(set(requested.split()), {*old.split(), "login:email"})
         await flow.async_step_yandex({"application": "test"})
@@ -870,7 +870,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         self.entries[entry.entry_id] = entry
         renewal = self.flow()
         await renewal._renew(entry)
-        await renewal.async_step_permissions({"operations": operations})
+        await renewal.async_step_permissions({"operations": operations, "calendar_api": True})
         del self.token["scope"]
         app._request = AsyncMock(side_effect=[device, self.token, info])
         await renewal.async_step_yandex({"application": "test"})
@@ -885,6 +885,83 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(renewed["token"]["scope"], requested)
         self.assertNotIn(info["default_email"], str(renewed))
         self.assertNotIn("contacts_password", renewed)
+
+    async def test_yandex_calendar_uses_a_separate_app_password_and_keeps_it(self):
+        app, device, info = self.yandex()
+        self.service.options["accounts"]["blue"].update(
+            features=["calendars", "contacts"], calendars=["team"],
+        )
+        operations = ["calendar_list", "calendar_read", "contacts_read"]
+        requested = "login:email login:info"
+        token = {**self.token, "scope": requested}
+        app._request = AsyncMock(side_effect=[device, token, info])
+        self.enterContext(patch("custom_components.secretary.sign_in.async_get_clientsession"))
+        contacts = self.enterContext(patch("custom_components.secretary.sign_in.verify_contacts"))
+        calendar = self.enterContext(patch("custom_components.secretary.sign_in.verify_calendar"))
+        self.hass.config.time_zone = "UTC"
+        flow = self.flow()
+        await flow.async_step_user()
+        await flow.async_step_connect({"account": "blue"})
+        form = await flow.async_step_permissions({"operations": operations})
+        self.assertEqual(form["description_placeholders"]["scopes"].split(), requested.split())
+        await flow.async_step_yandex({"application": "test"})
+        flow._challenge.next_poll = 0
+        flow.async_set_unique_id = AsyncMock()
+        flow._abort_if_unique_id_configured = Mock()
+        form = await flow.async_step_device({})
+        self.assertEqual(form["step_id"], "contacts")
+        self.assertNotIn("remove", form["data_schema"].schema)
+        form = await flow.async_step_contacts({"app_password": "c" * 16})
+        self.assertEqual(form["step_id"], "calendar_password")
+        calendar.side_effect = Problem("invalid_calendar_password")
+        form = await flow.async_step_calendar_password({"app_password": "d" * 16})
+        self.assertEqual(form["errors"], {"base": "invalid_calendar_password"})
+        self.assertNotIn("d" * 16, str(form))
+        calendar.side_effect = None
+        review = await flow.async_step_calendar_password({"app_password": "k" * 16})
+        self.assertEqual(review["step_id"], "confirm")
+        self.assertEqual(review["description_placeholders"], {"granted": "CalDAV, CardDAV", "missing": "—"})
+        self.discover.return_value = [SimpleNamespace(id="team", name="Team", relation="OWNER")]
+        saved = await self.finish(flow, manual_ids=["team"])
+        self.discover.assert_awaited_once_with(
+            self.hass, "yandex", token["access_token"], caldav=(info["default_email"], "k" * 16),
+        )
+        self.assertNotIn(info["default_email"], str(saved))
+        self.assertNotIn("k" * 16, str(self.service.options))
+
+        entry = SimpleNamespace(
+            entry_id=uuid4().hex, unique_id="yandex:" + digest(info["id"]),
+            state=ConfigEntryState.LOADED, data=saved["data"], runtime_data=Connection(),
+        )
+        self.entries[entry.entry_id] = entry
+
+        async def renew(*answers, email=info["default_email"]):
+            app._request = AsyncMock(side_effect=[device, token, {**info, "default_email": email}])
+            flow = self.flow()
+            await flow._renew(entry)
+            await flow.async_step_permissions({"operations": operations})
+            await flow.async_step_yandex({"application": "test"})
+            flow._challenge.next_poll = 0
+            forms = [await flow.async_step_device({})]
+            for step, answer in zip(("contacts", "calendar_password"), answers, strict=True):
+                forms.append(await getattr(flow, f"async_step_{step}")(answer))
+            return forms, flow._data
+
+        contacts.reset_mock()
+        calendar.reset_mock()
+        forms, data = await renew({}, {})
+        self.assertIn("remove", forms[0]["data_schema"].schema)
+        self.assertEqual((data["contacts_password"], data["calendar_password"]), ("c" * 16, "k" * 16))
+        contacts.assert_not_awaited()
+        calendar.assert_not_awaited()
+        forms, data = await renew({"app_password": "n" * 16}, {"remove": True})
+        self.assertEqual(data["contacts_password"], "n" * 16)
+        self.assertNotIn("calendar_password", data)
+        self.assertEqual(forms[-1]["description_placeholders"], {"granted": "CardDAV", "missing": "CalDAV"})
+        # A saved password belongs to one address. Never send it with another.
+        forms, data = await renew({}, {}, email=uuid4().hex + "@example.invalid")
+        self.assertNotIn("remove", forms[0]["data_schema"].schema)
+        self.assertNotIn("calendar_password", data)
 
     async def test_device_omission_grants_only_requested_oauth_scopes(self):
         _, device, info = self.yandex()

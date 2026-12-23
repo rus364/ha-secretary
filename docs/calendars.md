@@ -65,7 +65,7 @@ return openings.slots
 
 ## Protocol and lifecycle
 
-HA's Google integration uses gcal-sync 9.2.2 (Apache 2.0). Its CalendarEventSyncManager and Event model cover Google's iCalUID (ical_uuid), recurring_event_id and original_start_time. HA's public CalendarEntity is suitable for display across Google, CalDAV and local calendars. A local calendar would require copying events. A CalDAV subscription would introduce a separate connection and would not supply both providers' per-user availability APIs. The HA calendar read interface has no Secretary caller context and does not provide per-person free/busy or all source metadata. Secretary needs to authorize every page, bind short-lived credentials to fixed endpoints, limit ranges and apply the same coverage rules across both providers. The adapters therefore reuse HA's session, account checks and calendar platform with direct provider reads. They do not depend on another integration's private cache or add a library.
+HA's Google integration uses gcal-sync 9.2.2 (Apache 2.0). Its CalendarEventSyncManager and Event model cover Google's iCalUID (ical_uuid), recurring_event_id and original_start_time. HA's public CalendarEntity is suitable for display across Google, CalDAV and local calendars. A local calendar would require copying events. A CalDAV subscription would introduce a separate connection and would not supply both providers' per-user availability APIs. The HA calendar read interface has no Secretary caller context and does not provide per-person free/busy or all source metadata. Secretary needs to authorize every page, bind short-lived credentials to fixed endpoints, limit ranges and apply the same coverage rules across both providers. The adapters therefore reuse HA's session, account checks and calendar platform with direct provider reads. They do not depend on another integration's private cache. Only Yandex CalDAV adds libraries, `icalendar` in the version Core pins and `recurring-ical-events`, to parse events and expand series.
 
 The cache is in memory on each connection. It holds at most eight ranges of up to 2,000 events each. Reads older than 60 seconds require refresh. Each hit rechecks access. A slot check bypasses the freshness shortcut. Pagination stops after 20 pages of up to 100 items, repeated cursors or an error. A rate limit pauses calendar requests on that connection for 60 seconds, including single-event reads, participant pages and reviewed mutations. Google HTTP 403 responses count as quota errors only when every reported reason is `rateLimitExceeded` or `userRateLimitExceeded`. Both providers can also return HTTP 429. Incomplete pages never produce an opening. Google uses expanded instances and deleted records, keeps the final sync token only and rebuilds the range on HTTP 410. Yandex reloads the requested range using iteration keys. No credentials, calendar records or cursors are added to persisted settings.
 
@@ -87,7 +87,23 @@ Each Google event boundary must supply exactly one valid `date` or `dateTime`. B
 
 [Google Freebusy](https://developers.google.com/workspace/calendar/api/v3/reference/freebusy/query) must cover the full range and return the requested calendar with an explicit busy list and no errors.
 
-### Yandex
+### Yandex CalDAV
+
+An account with a saved Calendar app password uses `https://caldav.yandex.ru`. `yandex_calendar.py` turns the replies into the record shapes described under [Yandex 360 Calendar API](#yandex-360-calendar-api). Grants, coverage, approval, receipts and readback are shared.
+
+- Only collections in the account's own home that hold events are listed. The owner and the write privilege come from the server. Task lists are skipped.
+- Yandex ignores the request to expand a series, so Secretary expands it locally in a worker thread. Rules that repeat more often than daily, unknown zones and unreadable times make coverage partial. A floating time uses the HA timezone. An event without a duration takes no time and is omitted.
+- `event_id` is the resource name. An occurrence is identified by its original UTC instant or date. Cancelled events are omitted. For availability, events marked free and invitations this account declined are omitted too.
+- Yandex marks events as private by default. In a calendar shared by someone else, an event without this account as organizer or guest hides its title and organizer.
+- Availability of other people comes from the scheduling outbox. Yandex answers only for people whose calendar it can read. Anyone else makes the lookup `denied`, never free, so an invitation to them cannot be prepared.
+- A new event gets an ID derived from the approved request. A lost reply can be checked by reading that ID.
+- Each edit reads the resource again and compares its version with the reviewed one. `PUT` also sends `If-Match`. Yandex ignores that header on `DELETE`, so a change within the last moment before a deletion can go unnoticed. A mismatch proves that nothing was sent.
+- Cancelling one occurrence takes two updates. The first stores the occurrence separately without changing it, the second excludes it. Yandex stores a directly added exclusion twice and removes repeated exclusions on the next update, which would bring a cancelled occurrence back. Secretary refuses to change a series that already has repeated exclusions, and checks all exclusions after each change to a series. Edit such a series in Yandex Calendar.
+- Yandex can rename a zone, such as `Europe/Kiev` to `Europe/Kyiv`. Confirmation compares the instants and offsets.
+
+### Yandex 360 Calendar API
+
+The API is a paid option for organizations. HTTP 402 means that the plan does not include it.
 
 [GET /user-calendars](https://yandex.ru/dev/yandex-360/calendar/ru/api/user-calendars/get-user-calendars) returns each calendar's string `calendar_id`, `name`, `relation_type` (`OWNER` or `SHARED`) and `type` (`USER` or `EXTERNAL_FEED`). Discovery keeps both types and uses `relation_type` for the calendar relation. For `USER` calendars, Secretary reports `capabilities.can_create_events` and `capabilities.can_edit_events` independently. External feed subscriptions are always read-only.
 

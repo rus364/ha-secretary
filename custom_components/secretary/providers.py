@@ -74,14 +74,20 @@ def available(profile: Account) -> tuple[str, ...]:
     )
 
 
-def scopes(provider: str, selected: list[str]) -> list[str]:
-    """Request only the chosen operations and enough identity for their protocols."""
+def scopes(provider: str, selected: list[str], *, caldav: bool = False) -> list[str]:
+    """Request only the chosen operations and enough identity for their protocols.
+
+    CalDAV uses an app password, so it needs the verified address but no calendar scope.
+    """
     required = {"openid" if provider == "google" else "login:info"}
     for name in selected:
         op = OPERATIONS[name]
         scope = getattr(op, provider)
         if not scope:
             raise Problem("unsupported")
+        if caldav and provider == "yandex" and op.feature == "calendars":
+            required.add(EMAIL)
+            continue
         if provider == "yandex" and (
             (name == "calendar_write" and "free_busy" in selected)
             or op.feature in ("mail", "contacts")
@@ -101,6 +107,11 @@ def organizer_key(binding: str, email: str) -> str:
     return digest(binding + "\n" + address(email))
 
 
+def uses_caldav(data: Mapping[str, Any]) -> bool:
+    """A saved Calendar app password selects CalDAV over the paid Calendar API."""
+    return data.get("provider") == "yandex" and bool(data.get("calendar_password"))
+
+
 def permissions(data: Mapping[str, Any], email: str | None) -> list[str]:
     """Limit normalized provider grants to selected operations and verified contacts."""
     provider = data["provider"]
@@ -113,6 +124,12 @@ def permissions(data: Mapping[str, Any], email: str | None) -> list[str]:
         granted.discard(CARD)
         if email and data.get("contacts_password") and data.get("contacts_user") == digest(email):
             granted.add(CARD)
+        if uses_caldav(data):
+            scopes = {op.yandex for op in OPERATIONS.values() if op.feature == "calendars"}
+            granted.difference_update(scopes)
+            # Local checks have no address. Provider calls always compare the verified one.
+            if EMAIL in granted and (email is None or data.get("calendar_user") == digest(email)):
+                granted.update(scopes)
         if not email:
             granted.difference_update({"mail:imap_ro", "mail:smtp"})
     return [
