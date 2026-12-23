@@ -36,19 +36,33 @@
       },
       "permissions": {
         "title": "Features and operations",
-        "description": "Choose what {account} needs. For a new account, these operations enable the corresponding features. Select reading and making changes separately. Each change needs private Telegram approval. Meeting invitations need no mail permission.",
+        "description": "Choose what {account} needs. Tick the operations one by one or select them all. You can change this later with Reconfigure.\n\nReading and making changes are separate. Each change needs private Telegram approval. Meeting invitations need no mail permission.",
         "data": {
+          "all_operations": "Select all operations",
           "operations": "Operations",
           "local_tasks": "HA local list without sync"
         },
         "data_description": {
+          "all_operations": "Replaces the choice below with every operation. The Google Workspace directory and Yandex 360 Calendar only work for organization accounts.",
           "operations": "Select List calendars for discovery and Read calendar events for your agenda. With a local task list you can leave operations empty.",
           "local_tasks": "Keep a task list in Home Assistant. It won’t sync with Google or Yandex."
         }
       },
+      "google_app": {
+        "title": "Register Secretary in Google",
+        "description": "Do this once. Google will give you a client ID and secret for the fields below. **[Illustrated step-by-step guide]({guide})**\n\n1. [Create or select a project](https://console.cloud.google.com/projectselector2/home/dashboard). Open each link and choose **Enable** — {apis}.\n2. Open [Google Auth Platform](https://console.cloud.google.com/auth/overview), choose **Get started** and select the **External** audience. On [Branding](https://console.cloud.google.com/auth/branding), enter `https://home-assistant.io` in all three links and add the domain `home-assistant.io`. On [Audience](https://console.cloud.google.com/auth/audience), choose **Publish app**, or Google will ask you to sign in again every 7 days.\n3. [Create a client](https://console.cloud.google.com/auth/clients/create) of the **Web application** type. Under **Authorized redirect URIs**, choose **Add URI** and paste this address as is.\n\n   ```\n   {redirect}\n   ```\n\n   Google uses it to send you back to Home Assistant after sign-in. `my.home-assistant.io` is Home Assistant’s official redirect page. The first time, it asks for the address you use to open Home Assistant.\n4. Choose **Create** and copy the client ID and secret here. Google shows the secret only once.",
+        "data": {
+          "client_id": "Client ID",
+          "client_secret": "Client secret"
+        },
+        "data_description": {
+          "client_id": "Ends with .apps.googleusercontent.com.",
+          "client_secret": "Saved in Home Assistant’s Application Credentials. After you submit, a Google sign-in window opens."
+        }
+      },
       "google": {
         "title": "Google web sign-in",
-        "description": "1. In [Google Cloud](https://console.cloud.google.com/), create or select a project. Enable the APIs you need — {apis}. Configure the consent screen and [audience](https://console.cloud.google.com/auth/audience). In Testing, add your account as a test user.\n2. Create a [Web application OAuth client](https://console.cloud.google.com/auth/clients). With My Home Assistant, set the exact redirect URI to `https://my.home-assistant.io/redirect/oauth`. Otherwise append `/auth/external/callback` to the HA frontend URL.\n3. In another tab, [add Application Credentials](/config/application_credentials) for Secretary. Enter the client ID and secret and name the credential `google:home`. Return here and submit to refresh the list or sign in.\n\nRequested scopes — {scopes}",
+        "description": "Choose the Google application registered for Secretary and submit. A Google sign-in window opens. If Google warns that the app isn’t verified, choose **Advanced** and continue to your own app.\n\nThese APIs must be enabled in its project — {apis}.\n\nTo replace the application, delete it in [Application Credentials](/config/application_credentials) and start again. [Step-by-step guide]({guide})",
         "data": {
           "application": "Google application"
         },
@@ -56,9 +70,21 @@
           "application": "Only credentials with the exact lowercase prefix google: appear here."
         }
       },
+      "yandex_app": {
+        "title": "Register Secretary in Yandex",
+        "description": "Do this once. Yandex will give you an app ID and secret for the fields below. **[Illustrated step-by-step guide]({guide})**\n\n1. [Create an app for user sign-in](https://oauth.yandex.ru/client/new/id/) («Для авторизации пользователей»). An app for API access won’t work, and the type cannot be changed later. Enter any name and attach any icon, because the form requires both.\n2. Select the **Веб-сервисы** platform and enter `https://oauth.yandex.ru/verification_code` as the Redirect URI. The form requires it, but sign-in uses a code.\n3. On the permissions page, type each name from this list into **Название доступа** and pick the match.\n\n   ```\n   {scopes}\n   ```\n\n   `login:email` is your address. Mail, contacts and invitations need it.\n4. Save the app and copy its ClientID and Client secret here.\n\nCalendar permissions need an [eligible Yandex 360 account](https://yandex.ru/dev/yandex-360/calendar/ru/access). To read mail, also enable [IMAP](https://mail.yandex.ru/#setup/client).",
+        "data": {
+          "client_id": "ClientID",
+          "client_secret": "Client secret"
+        },
+        "data_description": {
+          "client_id": "Shown on the app’s page in Yandex OAuth.",
+          "client_secret": "Saved in Home Assistant’s Application Credentials. After you submit, you’ll get a code to confirm in Yandex."
+        }
+      },
       "yandex": {
         "title": "Yandex device sign-in",
-        "description": "1. Create a [Yandex OAuth app](https://oauth.yandex.ru/) for [device codes](https://yandex.ru/dev/id/doc/ru/codes/screen-code-oauth). No redirect URI is needed. Enable the permissions below. Check [Yandex 360 Calendar eligibility](https://yandex.ru/dev/yandex-360/calendar/ru/access).\n2. Secretary requests `login:email` for Mail, Contacts, or when both Change calendar events and Check availability are selected for invitations. This scope gives access to the default address. Solo calendar setup works without it. Enable [IMAP](https://mail.yandex.ru/#setup/client) for mail reading.\n3. In another tab, [add Application Credentials](/config/application_credentials) for Secretary. Enter the app ID and secret and name the credential `yandex:home`. Return and submit to refresh the list or request a code.\n\nRequested scopes — {scopes}",
+        "description": "Choose the Yandex application registered for Secretary and submit to get a sign-in code. The application needs these permissions.\n\n```\n{scopes}\n```\n\nTo replace the application, delete it in [Application Credentials](/config/application_credentials) and start again. [Step-by-step guide]({guide})",
         "data": {
           "application": "Yandex application"
         },
@@ -122,7 +148,7 @@
       "single_instance_allowed": "Secretary is already set up. Open the existing entry and select Configure.",
       "already_configured": "This account is connected. Use Reconfigure on the existing entry.",
       "already_in_progress": "Setup is already in progress. Finish the other setup dialog first.",
-      "app_missing": "Application Credentials are missing or changed. Check the provider prefix and reconnect.",
+      "app_missing": "The provider rejected the client ID or secret, or the saved application changed. Delete it in [Application Credentials](/config/application_credentials) and connect again with the correct values.",
       "expired": "This session or code expired. Start sign-in again.",
       "reauth_required": "Access expired or was revoked. Check the app and reconnect.",
       "identity_error": "Could not verify the original account. Reconnect with the same account and allow identity access.",
@@ -145,18 +171,20 @@
       "mail_requires_read": "To send mail, also select “Read mail”.",
       "tasks_requires_read": "To change tasks, also select “Read tasks”.",
       "calendar_requires_read": "“Change calendar events” requires both “List calendars” and “Read calendar events”.",
-      "add_credential": "Add a correctly named credential in another tab, then submit here.",
       "pending": "Authorization pending. Wait before checking again.",
       "temporary": "No refresh token was issued. Reconnect when this session expires.",
       "contact_server": "Could not verify Contacts access. Try again later or leave blank to skip.",
       "invalid_app_password": "Check the generated Contacts password or leave blank to skip.",
-      "missing_prefix_google": "Secretary found credentials without a valid provider prefix. Register the matching app with a name starting with google: (for example google:home), then submit again. Never relabel another provider’s app.",
-      "missing_prefix_yandex": "Secretary found credentials without a valid provider prefix. Register the matching app with a name starting with yandex: (for example yandex:home), then submit again. Never relabel another provider’s app.",
       "invalid_name": "Enter an account nickname with 1–128 printable characters.",
       "duplicate_account": "This name is in use. Choose another name or edit the existing profile.",
       "invalid_hint": "Use up to 128 printable characters for the profile hint.",
       "unknown_user": "A selected user is no longer available. Clear that selection or reopen Configure.",
-      "invalid_calendar": "Choose calendars from the discovered list."
+      "invalid_calendar": "Choose calendars from the discovered list.",
+      "invalid_client_id_google": "Copy the whole client ID. It ends with .apps.googleusercontent.com.",
+      "invalid_client_id_yandex": "Copy the ClientID from the app’s page without spaces.",
+      "invalid_client_secret": "Copy the client secret without spaces.",
+      "credential_exists": "Home Assistant already has this client ID for Secretary under a name without the right provider prefix. Delete it in [Application Credentials](/config/application_credentials), then submit again.",
+      "credential_not_saved": "Home Assistant could not save the application. Check the values and try again."
     }
   },
   "options": {
@@ -422,11 +450,11 @@
       },
       "guide_google": {
         "title": "Google setup",
-        "description": "1. Create a project in [Google Cloud Console](https://console.cloud.google.com/). In **APIs & Services → Library**, enable Calendar API for events, People API for contacts, Gmail API for mail and Tasks API for Google Tasks. Enable only what you need.\n2. Set up the OAuth consent screen under [Google Auth Platform](https://console.cloud.google.com/auth/branding). Choose an audience and add the requested scopes under Data Access. For personal Gmail choose External. Add your account as a test user. In Testing, access can expire after 7 days.\n3. Create a [Web application OAuth client](https://console.cloud.google.com/auth/clients). With My Home Assistant, register exactly `https://my.home-assistant.io/redirect/oauth` as the redirect URI. Otherwise append `/auth/external/callback` to your HA frontend URL, including its port. Use HTTPS except on localhost.\n4. In HA, open Settings → Devices & services → ⋮ → [Application credentials](/config/application_credentials). Add Secretary, name the credential `google:home` with the lowercase `google:` prefix and enter the client ID and secret.\n5. In Secretary, choose **Add entry**. Select Google and your operations, choose the credential, allow the sign-in popup and verify the Google account. Review consent, choose allowed calendars and assign user access.\n\nSubmit to return to Setup guides."
+        "description": "**[Full guide with screenshots](https://github.com/rus364/ha-secretary/blob/main/docs/setup.md#google)**\n\n1. In [Google Cloud](https://console.cloud.google.com/projectselector2/home/dashboard), create a project. Enable the APIs you need — [Calendar](https://console.cloud.google.com/apis/library/calendar-json.googleapis.com), [People](https://console.cloud.google.com/apis/library/people.googleapis.com) for contacts, [Gmail](https://console.cloud.google.com/apis/library/gmail.googleapis.com), [Tasks](https://console.cloud.google.com/apis/library/tasks.googleapis.com).\n2. In [Google Auth Platform](https://console.cloud.google.com/auth/overview), choose **Get started** and the **External** audience. On [Branding](https://console.cloud.google.com/auth/branding), enter `https://home-assistant.io` in all three links and add the domain `home-assistant.io`. On [Audience](https://console.cloud.google.com/auth/audience), choose **Publish app**. In Testing, only test users can sign in and access expires after 7 days.\n3. [Create a client](https://console.cloud.google.com/auth/clients/create) of the **Web application** type with the redirect URI `https://my.home-assistant.io/redirect/oauth`. If you disabled the My Home Assistant integration, use the address shown in the wizard.\n4. In Secretary, choose **Add entry**, then Google. Select the operations and enter the client ID and secret. Secretary saves them in [Application Credentials](/config/application_credentials) as `google:home`. If you add credentials there yourself, start the name with `google:`.\n5. Allow the sign-in window. If Google warns that the app isn’t verified, choose **Advanced** and continue to your own app. Then choose calendars and user access.\n\nSubmit to return to Setup guides."
       },
       "guide_yandex": {
         "title": "Yandex setup",
-        "description": "1. Register a [Yandex OAuth app](https://oauth.yandex.ru/) for [device-code authorization](https://yandex.ru/dev/id/doc/ru/codes/screen-code-oauth). No HA callback is needed. Enable `login:info`. Add `login:email` for Mail, Contacts, or when both Change calendar events and Check availability are selected for invitations. This scope gives access to the default address. Solo calendar setup works without it.\n2. For calendars, ask your Yandex 360 administrator to check [eligibility](https://yandex.ru/dev/yandex-360/calendar/ru/access). Select the required scopes from `calendar:calendars.read`, `calendar:events.read`, `calendar:free_busy.read` and `calendar:events.write`. Skip unavailable operations.\n3. For mail reading, enable [IMAP in Mail settings](https://mail.yandex.ru/#setup/client) and request `mail:imap_ro`. For sending, request `mail:smtp`. For Contacts, generate a separate [Contacts app password](https://id.yandex.ru/security/app-passwords) of 16 lowercase Latin letters. Never enter your account password.\n4. In HA, add [Application Credentials](/config/application_credentials) for Secretary with the name `yandex:home` and the app ID and secret. Keep the lowercase `yandex:` prefix.\n5. Choose **Add entry** in Secretary, select Yandex, operations and the credential. Tasks can use a local HA list. Scan the QR or [open Yandex](https://oauth.yandex.ru/device), enter the code and confirm the account. Return to HA, submit, enter the optional Contacts password and review access.\n\nSubmit to return to Setup guides."
+        "description": "**[Full guide with screenshots](https://github.com/rus364/ha-secretary/blob/main/docs/setup.md#yandex)**\n\n1. [Create an app for user sign-in](https://oauth.yandex.ru/client/new/id/). The API access type won’t work. Any name and icon will do. Select web services and the Redirect URI `https://oauth.yandex.ru/verification_code`.\n2. Add `login:info` and the permissions you need. Mail uses `mail:imap_ro` and `mail:smtp`. Calendars use `calendar:calendars.read`, `calendar:events.read`, `calendar:free_busy.read` and `calendar:events.write`, and need an [eligible Yandex 360 account](https://yandex.ru/dev/yandex-360/calendar/ru/access). Mail, contacts and invitations also need `login:email`.\n3. For mail, enable [IMAP](https://mail.yandex.ru/#setup/client). For contacts, create a separate [app password](https://id.yandex.ru/security/app-passwords) of 16 letters. Never enter your account password.\n4. In Secretary, choose **Add entry**, then Yandex. Select the operations and enter the ClientID and secret. Secretary saves them in [Application Credentials](/config/application_credentials) as `yandex:home`. If you add credentials there yourself, start the name with `yandex:`.\n5. Scan the QR or [open Yandex](https://oauth.yandex.ru/device), enter the code and confirm the account. Return to Home Assistant, submit and review access.\n\nSubmit to return to Setup guides."
       },
       "guide_telegram": {
         "title": "Telegram and household approvals",

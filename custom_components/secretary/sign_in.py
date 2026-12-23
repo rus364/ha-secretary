@@ -12,7 +12,7 @@ from homeassistant.helpers import selector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .accounts import Connection, bound, service_entry
-from .application_credentials import application_inventory, resolve
+from .application_credentials import applications, redirect_uri, register, resolve
 from .calendars import _discover_token
 from .flow_helpers import (
     apply_wizard_account,
@@ -48,6 +48,7 @@ from .providers import (
 from .settings import FEATURES, PROVIDERS, Settings, _short_text
 from .yandex import verify_contacts
 
+GUIDE = "https://github.com/rus364/ha-secretary/blob/main/docs/setup.md"
 APIS = {
     "calendars": ("Calendar", "calendar-json.googleapis.com"),
     "contacts": ("People", "people.googleapis.com"),
@@ -247,6 +248,8 @@ class SignIn:
         errors = {}
         if user_input is not None:
             selected = list(dict.fromkeys(user_input.get("operations", [])))
+            if user_input.get("all_operations"):
+                selected = list(options)
             if not self._creating and not set(selected).issubset(options):
                 return self.async_abort(reason="unsupported")
             try:
@@ -268,8 +271,8 @@ class SignIn:
                 return await self._application()
         fields = {}
         if options:
-            field = vol.Optional if self._creating or self._local_tasks else vol.Required
-            fields[field("operations")] = translated("operation", options, multiple=True)
+            fields[vol.Optional("all_operations")] = selector.BooleanSelector()
+            fields[vol.Optional("operations")] = translated("operation", options, multiple=True)
         if self._creating:
             fields[vol.Optional("local_tasks")] = selector.BooleanSelector()
         schema = vol.Schema(fields)
@@ -293,39 +296,104 @@ class SignIn:
     async def async_step_yandex(self, user_input=None):
         return await self._application(user_input)
 
+    async def async_step_google_app(self, user_input=None):
+        return await self._register(user_input)
+
+    async def async_step_yandex_app(self, user_input=None):
+        return await self._register(user_input)
+
+    def _app_info(self):
+        """What the provider's app needs for the selected operations."""
+        info = {"guide": f"{GUIDE}#{self._provider}"}
+        if self._provider == "google":
+            features = {OPERATIONS[key].feature for key in self._selected}
+            info["apis"] = ", ".join(
+                f"[{label}](https://console.cloud.google.com/apis/library/{api})"
+                for key, (label, api) in APIS.items()
+                if key in features
+            ) or "—"
+        else:
+            info["scopes"] = "\n".join(self._scopes)
+        return info
+
     async def _application(self, user_input=None):
+        """Pick a saved app. Without one, ask for its ID and secret instead."""
         try:
-            apps, has_unlabelled = await application_inventory(self.hass, self._provider)
+            apps = await applications(self.hass, self._provider)
         except Problem as err:
             return self.async_abort(reason=str(err))
         if not self._current():
             return self.async_abort(reason="options_changed")
-        if not apps or not user_input or "application" not in user_input:
-            fields = {}
-            if apps:
-                self._apps = {key: app.application_id for key, app in apps.items()}
-                fields[vol.Required("application")] = choices(
-                    {key: app.name for key, app in apps.items()}
+        if not apps:
+            return await self._register()
+        if not user_input or "application" not in user_input:
+            self._apps = {key: app.application_id for key, app in apps.items()}
+            labels = {key: app.name for key, app in apps.items()}
+            schema = vol.Schema({vol.Required("application"): choices(labels)})
+            if len(apps) == 1:
+                schema = self.add_suggested_values_to_schema(
+                    schema, {"application": next(iter(apps))}
                 )
-            info = {"scopes": " ".join(self._scopes)}
-            if self._provider == "google":
-                features = {OPERATIONS[key].feature for key in self._selected}
-                info["apis"] = ", ".join(
-                    f"[{label}](https://console.cloud.google.com/apis/library/{api})"
-                    for key, (label, api) in APIS.items()
-                    if key in features
-                ) or "—"
-            missing = f"missing_prefix_{self._provider}" if has_unlabelled else "add_credential"
             return self.async_show_form(
-                step_id=self._provider,
-                data_schema=vol.Schema(fields),
-                description_placeholders=info,
-                errors={} if apps else {"base": missing},
+                step_id=self._provider, data_schema=schema,
+                description_placeholders=self._app_info(),
             )
         key = user_input["application"]
         app = apps.get(key)
         if not app or self._apps.get(key) != app.application_id:
             return self.async_abort(reason="app_missing")
+        return await self._authorize(key, app)
+
+    async def _register(self, user_input=None):
+        if not self._current():
+            return self.async_abort(reason="options_changed")
+        errors = {}
+        client_id = ""
+        if user_input is not None:
+            client_id = user_input["client_id"].strip()
+            secret = user_input["client_secret"].strip()
+            if not client_id or any(c.isspace() for c in client_id) or (
+                self._provider == "google"
+                and not client_id.endswith(".apps.googleusercontent.com")
+            ):
+                errors["client_id"] = f"invalid_client_id_{self._provider}"
+            if not secret or any(c.isspace() for c in secret):
+                errors["client_secret"] = "invalid_client_secret"
+            if not errors:
+                try:
+                    key, app = await register(
+                        self.hass, self._provider, client_id, secret
+                    )
+                except Problem as err:
+                    errors["base"] = str(err)
+                else:
+                    if not self._current():
+                        return self.async_abort(reason="options_changed")
+                    return await self._authorize(key, app)
+        info = self._app_info()
+        if "scopes" in info:
+            # The registration text nests this block in a numbered list.
+            info["scopes"] = info["scopes"].replace("\n", "\n   ")
+        if self._provider == "google":
+            try:
+                info["redirect"] = redirect_uri(self.hass)
+            except Problem as err:
+                return self.async_abort(reason=str(err))
+        schema = vol.Schema({
+            vol.Required("client_id"): selector.TextSelector(),
+            vol.Required("client_secret"): selector.TextSelector(
+                selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
+            ),
+        })
+        # Refill the ID only. The secret never goes back to the browser.
+        return self.async_show_form(
+            step_id=f"{self._provider}_app",
+            data_schema=self.add_suggested_values_to_schema(schema, {"client_id": client_id}),
+            description_placeholders=info,
+            errors=errors,
+        )
+
+    async def _authorize(self, key, app):
         self._data = {
             "profile": self._name,
             "provider": self._provider,

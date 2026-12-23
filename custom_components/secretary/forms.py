@@ -9,6 +9,13 @@ from .approvals import BUILTIN_ACTIONS
 from .settings import FEATURES
 
 
+def _mode(multiple: bool) -> selector.SelectSelectorMode:
+    """Checkboxes show every option at once. The dropdown closes after each pick."""
+    if multiple:
+        return selector.SelectSelectorMode.LIST
+    return selector.SelectSelectorMode.DROPDOWN
+
+
 def choices(
     labels: dict[str, str], *, multiple: bool = False
 ) -> selector.SelectSelector:
@@ -23,7 +30,7 @@ def choices(
                 for value, label in labels.items()
             ],
             multiple=multiple,
-            mode=selector.SelectSelectorMode.DROPDOWN,
+            mode=_mode(multiple),
         )
     )
 
@@ -36,7 +43,7 @@ def translated(
             options=list(values),
             translation_key=key,
             multiple=multiple,
-            mode=selector.SelectSelectorMode.DROPDOWN,
+            mode=_mode(multiple),
         )
     )
 

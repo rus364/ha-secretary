@@ -9,11 +9,14 @@ from aiohttp import ClientTimeout
 from homeassistant.components.application_credentials import (
     AuthImplementation,
     AuthorizationServer,
+    ClientCredential,
+    async_import_client_credential,
 )
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.config_entry_oauth2_flow import (
     AbstractOAuth2Implementation,
     async_get_implementations,
+    async_get_redirect_uri,
 )
 
 from .planner import DOMAIN, Problem
@@ -192,26 +195,44 @@ async def async_get_auth_implementation(hass, auth_domain, credential):
     return Application(hass, auth_domain, credential)
 
 
-async def application_inventory(hass, provider: str) -> tuple[dict[str, Application], bool]:
-    """Identify unlabelled credentials without ever offering them for sign-in."""
+async def applications(hass, provider: str) -> dict[str, Application]:
+    """Offer only credentials whose prefix binds them to this provider."""
     try:
         implementations = await async_get_implementations(hass, DOMAIN)
     except Exception:
         raise Problem("app_missing") from None
-    matching = {
+    return {
         key: app
         for key, app in implementations.items()
         if isinstance(app, Application) and app.provider == provider
     }
-    return matching, any(
-        isinstance(app, Application) and app.provider is None
-        for app in implementations.values()
-    )
 
 
-async def applications(hass, provider: str) -> dict[str, Application]:
-    matching, _ = await application_inventory(hass, provider)
-    return matching
+def redirect_uri(hass) -> str:
+    """The address Home Assistant will send to Google, for registration there."""
+    try:
+        return async_get_redirect_uri(hass)
+    except RuntimeError:
+        # No frontend request to derive the address from. Sign-in needs one as well.
+        raise Problem("unavailable") from None
+
+
+async def register(
+    hass, provider: str, client_id: str, client_secret: str
+) -> tuple[str, Application]:
+    """Save an app in Application Credentials, bound to the provider the user chose."""
+    key = f"{DOMAIN}_{provider}_{digest(client_id)}"
+    credential = ClientCredential(client_id, client_secret, f"{provider}:home")
+    try:
+        await async_import_client_credential(hass, DOMAIN, credential, key)
+        app = (await applications(hass, provider)).get(key)
+    except Exception:
+        # Validation errors can quote the submitted secret.
+        raise Problem("credential_not_saved") from None
+    if app is None:
+        # Home Assistant silently keeps an existing credential with the same client ID.
+        raise Problem("credential_exists")
+    return key, app
 
 
 async def resolve(hass, data) -> Application:

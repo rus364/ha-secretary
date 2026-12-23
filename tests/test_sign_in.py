@@ -14,6 +14,7 @@ from custom_components.secretary.accounts import (
     async_read_access,
 )
 from custom_components.secretary.calendars import _discover_token
+from custom_components.secretary.flow_helpers import provider_operations
 from custom_components.secretary.planner import DOMAIN, Problem
 from custom_components.secretary.providers import GOOGLE, VERIFY, digest, token_data
 from custom_components.secretary.settings import Settings
@@ -215,31 +216,121 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         result = await flow.async_step_permissions({"operations": ["tasks_write"]})
         self.assertEqual(result["reason"], "unsupported")
 
-    async def test_provider_prefix_warning_and_generic_missing_app(self):
+    async def registration(self, provider="google", operations=("mail_read",)):
+        """A new account with no saved app, ready for the client ID and secret."""
         self.service.options = {}
-        self.credential.name = "unlabelled"
-        app = credentials.Application(self.hass, "unknown", self.credential)
-        for provider in ("google", "yandex"):
-            self.apps.clear()
-            flow = self.flow()
-            self.assertEqual((await flow.async_step_user())["step_id"], "profile")
-            await flow.async_step_profile({"account": "Work", "provider": provider})
-            form = await flow.async_step_permissions({"local_tasks": True})
-            self.assertEqual(form["errors"]["base"], "add_credential")
-            self.apps["unknown"] = app
-            form = await flow._application({})
-            self.assertEqual(form["errors"]["base"], "missing_prefix_" + provider)
-            self.assertNotIn("application", form["data_schema"].schema)
-            self.credential.name = provider + ":home"
-            matching = credentials.Application(self.hass, "valid", self.credential)
-            self.apps["valid"] = matching
-            self.assertEqual(
-                await credentials.application_inventory(self.hass, provider),
-                ({"valid": matching}, True),
+        self.apps.clear()
+        flow = self.flow()
+        await flow.async_step_user()
+        await flow.async_step_profile({"account": "Work", "provider": provider})
+        self.enterContext(patch.object(
+            credentials, "async_get_redirect_uri",
+            Mock(return_value="https://my.home-assistant.io/redirect/oauth"),
+        ))
+        return flow, await flow.async_step_permissions({"operations": list(operations)})
+
+    def store(self, *, keep=True):
+        """Mimic Home Assistant's import, which ignores a client ID it already has."""
+        async def save(hass, domain, credential, auth_domain):
+            if keep:
+                self.apps[auth_domain] = credentials.Application(hass, auth_domain, credential)
+        return self.enterContext(patch.object(
+            credentials, "async_import_client_credential", AsyncMock(side_effect=save)
+        ))
+
+    async def test_missing_app_is_registered_inside_the_wizard(self):
+        for provider, client_id, next_step in (
+            ("google", "1-a.apps.googleusercontent.com", "auth"),
+            ("yandex", uuid4().hex, "device"),
+        ):
+            with self.subTest(provider=provider):
+                flow, form = await self.registration(provider)
+                self.assertEqual(form["step_id"], provider + "_app")
+                self.assertFalse(form["errors"])
+                info = form["description_placeholders"]
+                if provider == "yandex":
+                    self.assertEqual(info["scopes"].split(), flow._scopes)
+                else:
+                    self.assertIn("gmail.googleapis.com", info["apis"])
+                self.assertTrue(info["guide"].endswith("docs/setup.md#" + provider))
+                self.assertEqual(
+                    info.get("redirect"),
+                    "https://my.home-assistant.io/redirect/oauth" if provider == "google" else None,
+                )
+                save = self.store()
+                secret = uuid4().hex
+                with patch.object(
+                    credentials.Application, "google_url",
+                    AsyncMock(return_value=("https://example.invalid", info.get("redirect"))),
+                ), patch.object(
+                    credentials.Application, "start_device",
+                    AsyncMock(return_value=SimpleNamespace(user_code="AB12", interval=5)),
+                ):
+                    result = await getattr(flow, f"async_step_{provider}_app")(
+                        {"client_id": f" {client_id} ", "client_secret": f"{secret}\n"}
+                    )
+                self.assertEqual(result["step_id"], next_step)
+                self.assertNotIn(secret, str(result))
+                domain, credential, key = save.await_args.args[1:]
+                self.assertEqual(domain, DOMAIN)
+                self.assertEqual(
+                    (credential.client_id, credential.client_secret, credential.name),
+                    (client_id, secret, provider + ":home"),
+                )
+                self.assertEqual(flow._data["auth_implementation"], key)
+                self.assertEqual(flow._data["application_id"], digest(client_id))
+                self.assertNotIn(secret, str(vars(flow)))
+
+    async def test_app_form_reports_bad_values_without_returning_the_secret(self):
+        flow, _ = await self.registration()
+        save = self.store(keep=False)
+        secret = uuid4().hex
+        valid = "1-a.apps.googleusercontent.com"
+        for client_id, value, errors in (
+            (secret, valid, {"client_id": "invalid_client_id_google"}),
+            (valid, "a b", {"client_secret": "invalid_client_secret"}),
+        ):
+            form = await flow.async_step_google_app(
+                {"client_id": client_id, "client_secret": value}
             )
-            form = await flow._application({})
-            self.assertFalse(form["errors"])
-            self.assertNotIn(self.credential.client_secret, str(form))
+            self.assertEqual(form["errors"], errors)
+            save.assert_not_awaited()
+        # A client ID saved earlier under an unprefixed name is never relabelled.
+        form = await flow.async_step_google_app({"client_id": valid, "client_secret": secret})
+        self.assertEqual(form["errors"], {"base": "credential_exists"})
+        self.assertEqual(self.suggested(form, "client_id"), valid)
+        self.assertNotIn(secret, str(form) + str(form["data_schema"].schema))
+        save.side_effect = ValueError(secret)
+        form = await flow.async_step_google_app({"client_id": valid, "client_secret": secret})
+        self.assertEqual(form["errors"], {"base": "credential_not_saved"})
+
+    async def test_saved_apps_are_offered_by_provider_prefix(self):
+        self.service.options = {}
+        for name, step in (
+            ("unlabelled", "google_app"), ("yandex:home", "google_app"), ("google:home", "google"),
+        ):
+            with self.subTest(name=name):
+                flow, _ = await self.registration()
+                self.credential.name = name
+                self.apps["saved"] = credentials.Application(self.hass, "saved", self.credential)
+                form = await flow.async_step_permissions({"operations": ["mail_read"]})
+                self.assertEqual(form["step_id"], step)
+                self.assertFalse(form["errors"])
+                self.assertNotIn(self.credential.client_secret, str(form))
+        self.assertEqual(self.suggested(form, "application"), "saved")
+
+    async def test_select_all_requests_every_supported_operation(self):
+        for provider in ("google", "yandex"):
+            flow, _ = await self.registration(provider)
+            await flow.async_step_permissions({"all_operations": True, "operations": ["mail_send"]})
+            self.assertEqual(flow._selected, list(provider_operations(provider)))
+        # An existing profile is limited to its own enabled features.
+        self.service.options = {"accounts": {"blue": {"provider": "google", "features": ["mail"]}}}
+        flow = self.flow()
+        await flow.async_step_user()
+        await flow.async_step_connect({"account": "blue"})
+        await flow.async_step_permissions({"all_operations": True})
+        self.assertEqual(flow._selected, ["mail_read", "mail_send"])
 
     async def new_google(
         self, *, operations=("mail_read", "calendar_list", "contacts_read"), local_tasks=True
@@ -582,7 +673,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         })
         form = await flow.async_step_permissions({"operations": operations})
         self.assertEqual(form["step_id"], "yandex")
-        self.assertEqual(form["description_placeholders"]["scopes"], scopes)
+        self.assertEqual(form["description_placeholders"]["scopes"].split(), scopes.split())
         await flow.async_step_yandex({"application": "test"})
         flow._challenge.next_poll = 0
         self.assertEqual((await flow.async_step_device({}))["step_id"], "contacts")
@@ -718,7 +809,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         form = await flow.async_step_permissions({"operations": operations})
         self.assertEqual(form["step_id"], "yandex")
         expected = "calendar:calendars.read calendar:events.read calendar:events.write login:info"
-        self.assertEqual(form["description_placeholders"]["scopes"], expected)
+        self.assertEqual(form["description_placeholders"]["scopes"].split(), expected.split())
 
         device_form = await flow.async_step_yandex({"application": "test"})
         self.assertEqual(device_form["step_id"], "device")
@@ -757,7 +848,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         await flow.async_step_user()
         await flow.async_step_connect({"account": "blue"})
         form = await flow.async_step_permissions({"operations": operations})
-        requested = form["description_placeholders"]["scopes"]
+        requested = " ".join(form["description_placeholders"]["scopes"].split())
         self.assertEqual(set(requested.split()), {*old.split(), "login:email"})
         await flow.async_step_yandex({"application": "test"})
         flow._challenge.next_poll = 0

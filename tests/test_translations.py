@@ -36,11 +36,22 @@ class TranslationTest(unittest.TestCase):
         for forms in (en, ru):
             config = forms["config"]
             steps = forms["options"]["step"]
-            self.assertIn("login:email", config["step"]["yandex"]["description"])
+            self.assertIn("login:email", config["step"]["yandex_app"]["description"])
             self.assertIn("login:email", steps["status"]["description"])
             for provider in PROVIDERS:
-                self.assertIn(provider + ":", config["error"]["missing_prefix_" + provider])
-                self.assertIn("{scopes}", config["step"][provider]["description"])
+                register = config["step"][provider + "_app"]
+                self.assertIn("]({guide})", register["description"])
+                self.assertIn("]({guide})", config["step"][provider]["description"])
+                self.assertEqual(set(register["data"]), {"client_id", "client_secret"})
+                self.assertIn("invalid_client_id_" + provider, config["error"])
+            # Nested in the list item, or HA's markdown restarts the numbering.
+            self.assertIn(
+                "\n   ```\n   {scopes}\n   ```\n", config["step"]["yandex_app"]["description"]
+            )
+            self.assertIn("```\n{scopes}\n```", config["step"]["yandex"]["description"])
+            google = config["step"]["google_app"]["description"]
+            self.assertIn("\n   ```\n   {redirect}\n   ```\n", google)
+            self.assertIn("Publish app", google)
             operations = forms["selector"]["operation"]["options"]
             for error, required in (
                 ("mail_requires_read", "mail_read"),
