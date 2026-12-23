@@ -64,7 +64,7 @@
       },
       "google": {
         "title": "Google web sign-in",
-        "description": "Choose the Google application registered for Secretary and submit. A Google sign-in window opens. Google will warn that it hasn’t verified your app. Choose **Go to … (unsafe)**, because you are its developer. On the permissions page, tick **Select all**, or Secretary gets no access.\n\nThese APIs must be enabled in its project — {apis}.\n\nTo use a new client ID, choose **Register another application**. [Step-by-step guide]({guide})",
+        "description": "Choose the Google application registered for Secretary and submit. A Google sign-in window opens. Google will warn that it hasn’t verified your app. Choose **Go to … (unsafe)**, because you are its developer. On the permissions page, tick **Select all**, or Secretary gets no access.\n\nThese APIs must be enabled in its project — {apis}. Its client must allow this redirect address.\n\n```\n{redirect}\n```\n\nTo use a new client ID, choose **Register another application**. [Step-by-step guide]({guide})",
         "data": {
           "application": "Google application"
         },

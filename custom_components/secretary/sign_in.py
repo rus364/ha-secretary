@@ -330,6 +330,7 @@ class SignIn:
                 for key, (label, api) in APIS.items()
                 if key in features
             ) or "—"
+            info["redirect"] = redirect_uri(self.hass)
         else:
             info["scopes"] = "\n".join(self._scopes)
         return info
@@ -345,6 +346,10 @@ class SignIn:
         if not apps:
             return await self._register()
         if not user_input or "application" not in user_input:
+            try:
+                info = self._app_info()
+            except Problem as err:
+                return self.async_abort(reason=str(err))
             self._apps = {key: app.application_id for key, app in apps.items()}
             labels = {key: app.name for key, app in apps.items()}
             labels[OTHER_APP] = OTHER_APP
@@ -354,8 +359,7 @@ class SignIn:
                     schema, {"application": next(iter(apps))}
                 )
             return self.async_show_form(
-                step_id=self._provider, data_schema=schema,
-                description_placeholders=self._app_info(),
+                step_id=self._provider, data_schema=schema, description_placeholders=info,
             )
         key = user_input["application"]
         if key == OTHER_APP:
@@ -378,6 +382,8 @@ class SignIn:
                 and not client_id.endswith(".apps.googleusercontent.com")
             ):
                 errors["client_id"] = f"invalid_client_id_{self._provider}"
+                # It can be a secret pasted into the wrong field. Never send it back.
+                client_id = ""
             if not secret or any(c.isspace() for c in secret):
                 errors["client_secret"] = "invalid_client_secret"
             if not errors:
@@ -391,15 +397,13 @@ class SignIn:
                     if not self._current():
                         return self.async_abort(reason="options_changed")
                     return await self._authorize(key, app)
-        info = self._app_info()
+        try:
+            info = self._app_info()
+        except Problem as err:
+            return self.async_abort(reason=str(err))
         if "scopes" in info:
             # The registration text nests this block in a numbered list.
             info["scopes"] = info["scopes"].replace("\n", "\n   ")
-        if self._provider == "google":
-            try:
-                info["redirect"] = redirect_uri(self.hass)
-            except Problem as err:
-                return self.async_abort(reason=str(err))
         schema = vol.Schema({
             vol.Required("client_id"): selector.TextSelector(),
             vol.Required("client_secret"): selector.TextSelector(
@@ -497,14 +501,15 @@ class SignIn:
         self._data["token"] = token
         self._passwords = []
         if self._target:
-            # A form is skipped when its operations are off or the address is withheld.
-            # Keep what was saved. Each use compares the address again.
-            for key in ("contacts", "calendar"):
-                owner = self._previous.get(f"{key}_user")
-                if owner and (not self._email or owner == digest(self._email)):
-                    self._data.update({
-                        name: self._previous[name] for name in (f"{key}_password", f"{key}_user")
-                    })
+            # Keep saved passwords until the owner replaces or removes them. Each stays
+            # bound to its address, and every use compares that with the verified one.
+            self._data.update({
+                name: self._previous[name]
+                for name in (
+                    "contacts_password", "contacts_user", "calendar_password", "calendar_user",
+                )
+                if name in self._previous
+            })
         if self._provider == "yandex" and self._email:
             features = {OPERATIONS[key].feature for key in self._selected}
             if "contacts" in features:
@@ -532,8 +537,7 @@ class SignIn:
         if not self._current():
             return self.async_abort(reason="options_changed")
         secret, owner = f"{key}_password", f"{key}_user"
-        previous = self._previous if self._target else {}
-        saved = previous.get(secret) if previous.get(owner) == digest(self._email) else None
+        saved = bool(self._target and self._previous.get(secret))
         errors = {}
         if user_input is not None:
             password = "".join(user_input.get("app_password", "").split())
@@ -574,7 +578,7 @@ class SignIn:
             return self.async_abort(reason="options_changed")
         if user_input is None:
             token = self._data["token"]
-            granted = permissions(self._data, self._email)
+            granted = permissions(self._data, self._email or "")
             return self.async_show_form(
                 step_id="confirm",
                 data_schema=vol.Schema({}),
@@ -604,7 +608,7 @@ class SignIn:
             if "contacts" not in self._features:
                 return await self.async_step_wizard_access()
             self._calendar_note = self._message("setup_contacts_calendar")
-        elif "calendar_list" in permissions(self._data, self._email):
+        elif "calendar_list" in permissions(self._data, self._email or ""):
             note = "setup_calendars"
             options = {}
             if uses_caldav(self._data):

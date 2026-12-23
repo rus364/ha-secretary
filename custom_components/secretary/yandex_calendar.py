@@ -39,6 +39,10 @@ SERVER_OWNED = ("DTSTAMP", "CREATED", "LAST-MODIFIED", "SEQUENCE", "ORGANIZER", 
 FREQUENCIES = {"DAILY", "WEEKLY", "MONTHLY", "YEARLY"}
 
 
+async def _unguarded():
+    """Direct callers without an approval, such as checks against a test account."""
+
+
 def _mailbox(email):
     local, _, domain = address(email).partition("@")
     return (local.replace(".", "-"), "yandex") if domain in DOMAINS else (local, domain)
@@ -212,7 +216,7 @@ class CalDAV:
 
     async def __call__(
         self, url, params=None, body=None, *, method=None, etag=None, uid=None,
-        guard=lambda: None,
+        guard=_unguarded,
     ):
         params = params or {}
         parts = [unquote(part) for part in url.removeprefix(YANDEX + "/").split("/")]
@@ -409,9 +413,13 @@ class CalDAV:
         if end is not None:
             return first, self._aware(end.dt)
         if "DURATION" in event:
+            length = event["DURATION"].dt
             if isinstance(first, datetime):
-                return first, (first.astimezone(UTC) + event["DURATION"].dt).astimezone(first.tzinfo)
-            return first, first + event["DURATION"].dt
+                # Days follow the calendar and hours are elapsed time.
+                last = self._aware(first + timedelta(days=length.days))
+                last = last.astimezone(UTC) + timedelta(seconds=length.seconds)
+                return first, last.astimezone(first.tzinfo)
+            return first, first + length
         return first, first if isinstance(first, datetime) else first + DAY
 
     def _participants(self, event):
@@ -569,7 +577,7 @@ class CalDAV:
         calendar.add_component(event)
         # The ID comes from the approved request. A lost reply can be checked by
         # reading it back, and a repeated upload cannot create a second event.
-        guard()
+        await guard()
         await self._put(uid, calendar)
         return {"event_id": uid}
 
@@ -579,7 +587,7 @@ class CalDAV:
         The caller's guard runs right before each write and marks it as sent.
         """
         reply, calendar, delete = await self._prepare(method, eid, original, body, etag)
-        guard()
+        await guard()
         if delete:
             # Yandex ignores If-Match here and drops STATUS:CANCELLED from an update.
             # The read above is the only version check it allows.
@@ -614,7 +622,7 @@ class CalDAV:
             raise Problem("stale")
         _editable(calendar)
         await asyncio.to_thread(self._edit, calendar, "DELETE", eid, original, None)
-        guard()
+        await guard()
         await self._put(eid, calendar, etag)
         return calendar
 

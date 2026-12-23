@@ -287,6 +287,15 @@ class CalDAVTest(harness.harness.ProviderChat, unittest.IsolatedAsyncioTestCase)
         self.assertEqual(event["end"].astimezone(UTC) - event["start"].astimezone(UTC), timedelta(hours=1))
         self.assertFalse((await self.slots(begin, begin + timedelta(hours=1))).slots)
 
+    async def test_a_day_long_duration_follows_the_calendar(self):
+        first = datetime(2027, 10, 30, 12, tzinfo=ZoneInfo("Europe/Berlin"))
+        for duration, last in (("P1D", "2027-10-31T12:00"), ("P1DT2H", "2027-10-31T14:00"), ("PT2H", "2027-10-30T14:00")):
+            event, = dav._parse(ics(
+                DTSTART=f";TZID=Europe/Berlin:{first:%Y%m%dT%H%M%S}", DTEND=None, DURATION=duration,
+            )).walk("VEVENT")
+            client = dav.CalDAV(self.server, USER, self.password, CAL, ZoneInfo("UTC"))
+            self.assertEqual(f"{client._times(event)[1]:%Y-%m-%dT%H:%M}", last)
+
     async def test_unreadable_times_and_rules_never_look_free(self):
         for change in (
             {"DTSTART": ";TZID=Nowhere/Zone:20270101T100000"}, {"DTSTART": None},
@@ -537,6 +546,20 @@ class CalDAVTest(harness.harness.ProviderChat, unittest.IsolatedAsyncioTestCase)
                         await self.tap("Approve")
                     self.assertEqual(now.return_value, expires)
                 self.assertFalse(self.server.writes)
+
+    async def test_a_user_deactivated_during_the_last_read_stops_the_write(self):
+        self.server.put("one", ics(ORGANIZER=f"mailto:{USER}"))
+        await self.prepare(self.server, "cancel")
+        prepare = dav.CalDAV._prepare
+
+        async def late(*args):
+            self.owner.is_active = False
+            return await prepare(*args)
+
+        with patch.object(dav.CalDAV, "_prepare", late):
+            await self.tap("Approve")
+        self.owner.is_active = True
+        self.assertFalse(self.server.writes)
 
     async def test_a_rate_limit_before_the_write_starts_the_cooldown(self):
         self.server.put("one", ics(ORGANIZER=f"mailto:{USER}"))

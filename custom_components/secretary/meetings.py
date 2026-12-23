@@ -504,10 +504,7 @@ class MeetingAdapter:
         # together, then the exact reservation and session without another await.
         projection = self.runtime.calendar_roles.get(via.calendar)
         async with self.runtime.calendar_lock:
-            users = {
-                u.id for u in await self.hass.auth.async_get_users()
-                if u.is_active and not u.system_generated
-            }
+            users = await self._active_users()
             guard()
             self._check_access(p, info, data, projection)
             self._check_organizer(p)
@@ -515,6 +512,12 @@ class MeetingAdapter:
             if reviews is not get_reviews(self.hass, account=self.name) or not {self.owner, user} <= users:
                 raise Problem("no_access")
             yield accounts.calendar_credentials(self.entry), info.relation
+
+    async def _active_users(self):
+        return {
+            u.id for u in await self.hass.auth.async_get_users()
+            if u.is_active and not u.system_generated
+        }
 
     async def _acknowledged(self, p, key, before, reply, role):
         """Validate the actual write response before retaining a recovery handle."""
@@ -662,10 +665,13 @@ class MeetingAdapter:
 
             dispatched = False
 
-            def submit():
+            async def submit():
                 """CalDAV still reads after it is called. Only its writes count as sent."""
                 nonlocal dispatched
+                active = await self._active_users()
                 guard()
+                if not {self.owner, user} <= active:
+                    raise Problem("no_access")
                 dispatched = True
 
             try:

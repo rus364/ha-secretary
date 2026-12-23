@@ -65,6 +65,10 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         )
         self.app = credentials.Application(self.hass, "test", self.credential)
         self.apps = {"test": self.app}
+        self.enterContext(patch.object(
+            credentials, "async_get_redirect_uri",
+            Mock(return_value="https://my.home-assistant.io/redirect/oauth"),
+        ))
         self.enterContext(
             patch.object(
                 credentials, "async_get_implementations", AsyncMock(return_value=self.apps)
@@ -223,10 +227,6 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         flow = self.flow()
         await flow.async_step_user()
         await flow.async_step_profile({"account": "Work", "provider": provider})
-        self.enterContext(patch.object(
-            credentials, "async_get_redirect_uri",
-            Mock(return_value="https://my.home-assistant.io/redirect/oauth"),
-        ))
         return flow, await flow.async_step_permissions({"operations": list(operations)})
 
     def store(self, *, keep=True):
@@ -294,6 +294,9 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
                 {"client_id": client_id, "client_secret": value}
             )
             self.assertEqual(form["errors"], errors)
+            # Someone can paste the secret into the ID field.
+            self.assertNotIn(secret, str(form))
+            self.assertEqual(self.suggested(form, "client_id"), "" if "client_id" in errors else valid)
             save.assert_not_awaited()
         # Home Assistant keeps a client ID it already has, here with another secret.
         self.credential.name = "google:home"
@@ -326,6 +329,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(form["errors"])
                 self.assertNotIn(self.credential.client_secret, str(form))
         self.assertEqual(self.suggested(form, "application"), "saved")
+        self.assertIn("/redirect/oauth", form["description_placeholders"]["redirect"])
 
     async def test_another_app_can_be_registered_next_to_a_saved_one(self):
         flow, _ = await self.registration("yandex")
@@ -1008,6 +1012,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
             flow._challenge.next_poll = 0
             form = await flow.async_step_device({})
             self.assertEqual(form["step_id"], "confirm")
+            self.assertNotIn("CardDAV", form["description_placeholders"]["granted"])
             self.assertEqual(
                 (flow._data["contacts_password"], flow._data["calendar_password"]), ("c" * 16, "k" * 16)
             )
@@ -1025,10 +1030,11 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
                 for key in form["data_schema"].schema if key.description
             }
             self.assertEqual(values["calendar_api"], expected)
-        # A saved password belongs to one address. Never send it with another.
+        # A saved password belongs to one address. It stays, but never works with another.
         forms, data = await renew({}, {}, email=uuid4().hex + "@example.invalid")
-        self.assertNotIn("remove", forms[0]["data_schema"].schema)
-        self.assertNotIn("calendar_password", data)
+        self.assertIn("remove", forms[0]["data_schema"].schema)
+        self.assertEqual(data["calendar_password"], "k" * 16)
+        self.assertEqual(forms[-1]["description_placeholders"]["missing"], "CalDAV, CardDAV")
 
     async def test_device_omission_grants_only_requested_oauth_scopes(self):
         _, device, info = self.yandex()
