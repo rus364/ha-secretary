@@ -296,8 +296,8 @@ class SignIn:
             schema = self.add_suggested_values_to_schema(schema, {
                 "operations": [op for op in options if op in previous],
                 # An account set up for the paid API keeps it until the owner switches.
-                "calendar_api": "calendar_list" in previous
-                and self._previous.get("calendar_route") != "caldav",
+                "calendar_api": self._previous.get("calendar_route") != "caldav"
+                and any(OPERATIONS[op].feature == "calendars" for op in previous),
             })
         return self.async_show_form(
             step_id="permissions",
@@ -491,15 +491,16 @@ class SignIn:
         self._uid = uid
         self._data["token"] = token
         self._passwords = []
+        if self._target:
+            # A form is skipped when its operations are off or the address is withheld.
+            # Keep what was saved. Each use compares the address again.
+            for key in ("contacts", "calendar"):
+                owner = self._previous.get(f"{key}_user")
+                if owner and (not self._email or owner == digest(self._email)):
+                    self._data.update({
+                        name: self._previous[name] for name in (f"{key}_password", f"{key}_user")
+                    })
         if self._provider == "yandex" and self._email:
-            if self._target:
-                # A form is skipped when its operations are off. Keep what was saved.
-                for key in ("contacts", "calendar"):
-                    if self._previous.get(f"{key}_user") == digest(self._email):
-                        self._data.update({
-                            name: self._previous[name]
-                            for name in (f"{key}_password", f"{key}_user")
-                        })
             features = {OPERATIONS[key].feature for key in self._selected}
             if "contacts" in features:
                 self._passwords.append("contacts")

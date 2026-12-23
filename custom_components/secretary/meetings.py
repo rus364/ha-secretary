@@ -654,6 +654,13 @@ class MeetingAdapter:
                 await self._save_receipts(receipts)
 
             dispatched = False
+
+            def submit():
+                """CalDAV still reads after it is called. Only its writes count as sent."""
+                nonlocal dispatched
+                guard()
+                dispatched = True
+
             try:
                 async with asyncio.timeout(55):
                     guard()
@@ -661,15 +668,15 @@ class MeetingAdapter:
                     guard()
                     method, url, params, body = api.mutation(p, key, before)
                     async with self._authorize(reviews, user, guard, p, before) as (access, role):
-                        dispatched = True
                         try:
                             etag = before.etag if before else None
                             if access.caldav:
                                 reply = await calendars._caldav(
                                     self.hass, access, p.destination, url, params, body,
-                                    method=method, etag=etag, uid=api.insert_id(key), guard=guard,
+                                    method=method, etag=etag, uid=api.insert_id(key), guard=submit,
                                 )
                             else:
+                                dispatched = True
                                 reply = await calendars._transport(
                                     self.hass, p.provider, access.credential, url, params,
                                     body, event_method=method, etag=etag,
@@ -679,10 +686,10 @@ class MeetingAdapter:
                         finally:
                             self.runtime.reset_calendars()
             except (Problem, TimeoutError) as err:
+                if str(err) == "rate_limited":
+                    calendars.rate_limited(self.runtime)
                 if not dispatched:
                     return Outcome.NOT_SUBMITTED
-                if "rate_limited" in (str(err), str(err.__cause__)):
-                    calendars.rate_limited(self.runtime)
                 if str(err) == "precondition_failed":
                     receipts[key] = [self._signature(p), None]
                     await self._save_receipts(receipts)
@@ -738,6 +745,8 @@ class MeetingAdapter:
                 self.hass, self.owner, [via], start, start + timedelta(days=7), refresh=True
             )
             self.current()
+            if result.status == "calendar_plan":
+                return self.settings.message(result.status, self.hass.config.language)
             if result.status != "ok":
                 raise Problem(result.status)
             rows = []

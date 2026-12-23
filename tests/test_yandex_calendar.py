@@ -449,6 +449,15 @@ class CalDAVTest(harness.harness.ProviderChat, unittest.IsolatedAsyncioTestCase)
 
         await self.uncertain_cancel(move)
 
+    async def test_an_occurrence_renamed_between_two_updates_is_not_excluded(self):
+        def rename():
+            series, occurrence = self.server.text().rsplit("BEGIN:VEVENT", 1)
+            self.assertIn("RECURRENCE-ID", occurrence)
+            self.server.put("one", series + "BEGIN:VEVENT" + occurrence.replace("Design", "Renamed"))
+
+        await self.uncertain_cancel(rename)
+        self.assertIn("Renamed", self.server.text())
+
     async def test_a_failed_read_after_the_first_update_stays_uncertain(self):
         await self.uncertain_cancel(lambda: self.server.fail.update(GET=503))
 
@@ -475,7 +484,7 @@ class CalDAVTest(harness.harness.ProviderChat, unittest.IsolatedAsyncioTestCase)
 
     async def test_a_rate_limit_before_the_write_starts_the_cooldown(self):
         self.server.put("one", ics(ORGANIZER=f"mailto:{USER}"))
-        prepared = await self.prepare(self.server, "cancel")
+        await self.prepare(self.server, "cancel")
         prepare = dav.CalDAV._prepare
 
         async def limited(*args):
@@ -487,7 +496,24 @@ class CalDAVTest(harness.harness.ProviderChat, unittest.IsolatedAsyncioTestCase)
         entry = self.providers["green"]
         with self.assertRaisesRegex(Problem, "rate_limited"):
             calendars.check_cooldown(entry.runtime_data)
-        self.assertIsNone(self.receipts[entry.entry_id].data[prepared.request_id][1])
+        self.assertFalse(self.server.writes)
+        self.assertFalse(self.book.data["pending"][0]["uncertain"])
+
+    async def test_a_timeout_in_the_last_read_is_not_uncertain(self):
+        for action in ("reschedule", "cancel"):
+            with self.subTest(action=action):
+                self.server.put("one", ics(ORGANIZER=f"mailto:{USER}"))
+                await self.prepare(self.server, action)
+                with patch.object(dav.CalDAV, "_prepare", side_effect=TimeoutError):
+                    await self.tap("Approve")
+                self.assertFalse(self.server.writes)
+                self.assertFalse(self.book.data["pending"][0]["uncertain"])
+
+    async def test_menu_explains_a_paid_plan(self):
+        adapter = self.providers["green"].runtime_data.meetings
+        with patch.object(calendars, "async_agenda", return_value=calendars.Result("calendar_plan")):
+            for section in ("agenda", "invitations"):
+                self.assertIn("app password", await adapter.browse(section, CAL))
 
     async def test_a_detached_occurrence_can_be_cancelled(self):
         self.series()
@@ -547,15 +573,30 @@ class CalDAVTest(harness.harness.ProviderChat, unittest.IsolatedAsyncioTestCase)
                     await self.tap("Approve")
                 self.assertFalse(self.server.writes)
                 self.assertIn("Changed", self.server.text())
-                receipts = self.receipts[self.providers["green"].entry_id].data
-                self.assertIsNone(receipts[prepared.request_id][1])
-                # The refusal is proof, so the check closes the attempt without a resend.
-                await self.open_request(prepared.request_id)
-                await self.tap("Check result")
                 self.assertFalse(self.book.data["pending"][0]["uncertain"])
                 await self.open_request(prepared.request_id)
                 await self.tap("Reject")
                 self.assertFalse(self.server.writes)
+
+    async def test_the_server_refuses_an_update_of_a_newer_version(self):
+        self.server.put("one", ics(ORGANIZER=f"mailto:{USER}"))
+        prepared = await self.prepare(self.server, "reschedule")
+        put = dav.CalDAV._put
+
+        async def late(client, *args):
+            self.server.put("one", ics(ORGANIZER=f"mailto:{USER}", SUMMARY="Changed"))
+            return await put(client, *args)
+
+        with patch.object(dav.CalDAV, "_put", late):
+            await self.tap("Approve")
+        self.assertIn("Changed", self.server.text())
+        receipts = self.receipts[self.providers["green"].entry_id].data
+        self.assertIsNone(receipts[prepared.request_id][1])
+        # The refusal is proof, so the check closes the attempt without a resend.
+        await self.open_request(prepared.request_id)
+        await self.tap("Check result")
+        self.assertFalse(self.book.data["pending"][0]["uncertain"])
+        self.assertEqual(len(self.server.writes), 1)
 
     async def test_a_lost_create_reply_is_found_by_its_own_id(self):
         prepared = await self.prepare_solo(self.server)

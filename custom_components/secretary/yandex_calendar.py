@@ -224,7 +224,7 @@ class CalDAV:
             case "GET", ["events"]:
                 return await self._events(params)
             case "POST", ["events"]:
-                return await self._create(body, uid)
+                return await self._create(body, uid, guard)
             case "GET", ["events", eid]:
                 calendar, version = await self._load(eid)
                 event, recurring = await asyncio.to_thread(self._select, calendar, original)
@@ -545,7 +545,7 @@ class CalDAV:
         headers["If-Match" if etag else "If-None-Match"] = etag or "*"
         await self._send("PUT", self._path(eid), calendar.to_ical().decode(), headers=headers)
 
-    async def _create(self, body, uid):
+    async def _create(self, body, uid, guard):
         event = Event()
         event.add("UID", uid)
         event.add("DTSTAMP", datetime.now(UTC))
@@ -566,12 +566,17 @@ class CalDAV:
         calendar.add_component(event)
         # The ID comes from the approved request. A lost reply can be checked by
         # reading it back, and a repeated upload cannot create a second event.
+        guard()
         await self._put(uid, calendar)
         return {"event_id": uid}
 
     async def _change(self, method, eid, original, body, etag, guard):
-        """Apply one approved change to the exact version that was reviewed."""
-        reply, calendar, delete = await self._prepare(method, eid, original, body, etag, guard)
+        """Apply one approved change to the exact version that was reviewed.
+
+        The caller's guard runs right before each write and marks it as sent.
+        """
+        reply, calendar, delete = await self._prepare(method, eid, original, body, etag)
+        guard()
         if delete:
             # Yandex ignores If-Match here and drops STATUS:CANCELLED from an update.
             # The read above is the only version check it allows.
@@ -601,8 +606,8 @@ class CalDAV:
         them on a later update.
         """
         calendar, etag = await self._load(eid)
-        found, expected = (self._select(c, original)[0] for c in (calendar, written))
-        if not self._detached(calendar, original) or self._times(found) != self._times(expected):
+        found, expected = (self._content(c, original) for c in (calendar, written))
+        if not self._detached(calendar, original) or found != expected:
             # Someone changed the occurrence between the two writes.
             raise Problem("stale")
         await asyncio.to_thread(self._edit, calendar, "DELETE", eid, original, None)
@@ -610,7 +615,15 @@ class CalDAV:
         await self._put(eid, calendar, etag)
         return calendar
 
-    async def _prepare(self, method, eid, original, body, etag, guard):
+    def _content(self, calendar, original):
+        """What a person can change in one occurrence. Yandex rewrites other properties."""
+        event = self._select(calendar, original)[0]
+        return (
+            self._times(event), self._participants(event),
+            *(str(event.get(name, "")).strip() for name in ("SUMMARY", "LOCATION", "DESCRIPTION")),
+        )
+
+    async def _prepare(self, method, eid, original, body, etag):
         try:
             calendar, version = await self._load(eid)
             if not etag or version != etag:
@@ -619,12 +632,8 @@ class CalDAV:
             reply, delete = await asyncio.to_thread(
                 self._edit, calendar, method, eid, original, body
             )
-            # The approval can expire during the read above.
-            guard()
-        except (Problem, KeyError, TypeError, ValueError) as err:
-            # This change was not sent. The caller can record a definite negative result
-            # and still see a rate limit in the cause.
-            raise Problem("precondition_failed") from (err if isinstance(err, Problem) else None)
+        except (KeyError, TypeError, ValueError):
+            raise Problem("partial") from None
         return reply, calendar, delete
 
     def _detached(self, calendar, original):
