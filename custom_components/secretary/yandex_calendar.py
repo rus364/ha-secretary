@@ -624,8 +624,6 @@ class CalDAV:
         for event in events:
             for name in SERVER_OWNED:
                 event.pop(name, None)
-            if "CLASS" not in event:
-                event.add("CLASS", "PRIVATE")  # Yandex adds this default to an update.
         return sorted(event.to_ical() for event in events)
 
     async def _prepare(self, method, eid, original, body, etag):

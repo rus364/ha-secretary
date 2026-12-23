@@ -642,7 +642,12 @@ class MeetingAdapter:
         async with self.runtime.meeting_lock, asyncio.timeout(60):
             # End the provider work first, so the outcome can still be recorded.
             deadline = asyncio.get_running_loop().time() + 55
-            receipts = await receipt_store(self.hass, self.entry).async_load()
+            try:
+                async with asyncio.timeout_at(deadline):
+                    receipts = await receipt_store(self.hass, self.entry).async_load()
+            except TimeoutError:
+                # Nothing was sent. The next attempt checks the receipt first again.
+                return Outcome.NOT_SUBMITTED
             if receipts is None:
                 receipts = {}
             if not isinstance(receipts, dict):

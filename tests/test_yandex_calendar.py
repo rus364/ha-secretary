@@ -155,7 +155,12 @@ class Server:
         name = rest.removeprefix(CAL + "/").removesuffix(".ics")
         if method == "GET":
             etag, text = self.store.get(name, (None, None))
-            return (200, text, etag) if etag else (404, "", None)
+            if not etag:
+                return 404, "", None
+            # Every event names its visibility here, even if the upload did not.
+            return 200, re.sub(
+                "(?s)BEGIN:VEVENT(?!((?!END:VEVENT).)*CLASS:)", "BEGIN:VEVENT\r\nCLASS:PRIVATE", text
+            ), etag
         self.writes.append((method, name, headers.get("If-Match")))
         if method == "DELETE":
             # The real server deletes even a newer version.
@@ -163,7 +168,7 @@ class Server:
         if headers.get("If-Match") and headers["If-Match"] != self.store.get(name, ("",))[0]:
             return 412, "", None
         if "ORGANIZER" not in body:
-            body = body.replace("END:VEVENT", f"ORGANIZER;CN=x:mailto:{USER}\r\nCLASS:PRIVATE\r\nEND:VEVENT")
+            body = body.replace("END:VEVENT", f"ORGANIZER;CN=x:mailto:{USER}\r\nEND:VEVENT")
         # Every stored event gets its own link.
         links = iter(range(self.version * 10, self.version * 10 + 9))
         body = re.sub(r"URL:\S+\r\n", "", body)
@@ -454,11 +459,11 @@ class CalDAVTest(harness.harness.ProviderChat, unittest.IsolatedAsyncioTestCase)
 
         await self.uncertain_cancel(move)
 
-    async def edited_cancel(self, new):
+    async def edited_cancel(self, new, drop="\0"):
         def edit():
             series, occurrence = self.server.text().rsplit("BEGIN:VEVENT", 1)
             self.assertIn("RECURRENCE-ID", occurrence)
-            self.server.put("one", series + "BEGIN:VEVENT" + occurrence.replace("SUMMARY:Design", new))
+            self.server.put("one", series + "BEGIN:VEVENT" + occurrence.replace(drop, "").replace("SUMMARY:Design", new))
 
         await self.uncertain_cancel(edit)
         self.assertIn(new, self.server.text())
@@ -472,8 +477,8 @@ class CalDAVTest(harness.harness.ProviderChat, unittest.IsolatedAsyncioTestCase)
     async def test_an_occurrence_annotated_between_two_updates_is_left_alone(self):
         await self.edited_cancel("SUMMARY:Design\r\nCOMMENT:Edited")
 
-    async def test_an_occurrence_published_between_two_updates_is_left_alone(self):
-        await self.edited_cancel("SUMMARY:Design\r\nCLASS:PUBLIC")
+    async def test_an_occurrence_with_new_visibility_between_two_updates_is_left_alone(self):
+        await self.edited_cancel("SUMMARY:Design\r\nCLASS:PUBLIC", drop="CLASS:PRIVATE\r\n")
 
     async def test_another_exclusion_between_two_updates_is_kept(self):
         other = stamp(START + timedelta(days=2))
@@ -544,6 +549,18 @@ class CalDAVTest(harness.harness.ProviderChat, unittest.IsolatedAsyncioTestCase)
                     await self.tap("Approve")
                 self.assertFalse(self.server.writes)
                 self.assertFalse(self.book.data["pending"][0]["uncertain"])
+
+    async def test_a_receipt_read_that_times_out_sends_nothing_and_can_be_retried(self):
+        self.server.put("one", ics(ORGANIZER=f"mailto:{USER}"))
+        prepared = await self.prepare(self.server, "cancel")
+        store = meetings.receipt_store(self.hass, self.providers["green"])
+        with patch.object(store, "async_load", side_effect=TimeoutError):
+            await self.tap("Approve")
+        self.assertFalse(self.server.writes)
+        self.assertFalse(self.book.data["pending"][0]["uncertain"])
+        await self.open_request(prepared.request_id)
+        await self.tap("Approve")
+        self.assertEqual(self.status(), "applied")
 
     async def test_menu_explains_a_paid_plan(self):
         adapter = self.providers["green"].runtime_data.meetings
