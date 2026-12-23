@@ -415,7 +415,8 @@ class CalDAV:
         if "DURATION" in event:
             length = event["DURATION"].dt
             if isinstance(first, datetime):
-                # Days follow the calendar and hours are elapsed time.
+                # Yandex replaces DURATION with DTEND, also in lists, so this is a fallback.
+                # Like Yandex, it counts PT24H as a calendar day. Shorter parts are elapsed.
                 last = self._aware(first + timedelta(days=length.days))
                 last = last.astimezone(UTC) + timedelta(seconds=length.seconds)
                 return first, last.astimezone(first.tzinfo)
