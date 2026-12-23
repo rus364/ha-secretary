@@ -41,7 +41,7 @@ class Result:
 
 def _status(error):
     code = str(error)
-    if code in ("denied", "no_access", "reauth_required", "expired", "identity_error", "hidden"):
+    if code in ("denied", "no_access", "reauth_required", "expired", "identity_error", "hidden", "app_blocked"):
         return "denied"
     if code in ("partial", "stale", "rate_limited", "calendar_plan"):
         return code

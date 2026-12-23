@@ -35,6 +35,7 @@ from .forms import (
     selected_grants,
     translated,
 )
+from .mail_yandex import verify_mail
 from .planner import DOMAIN, Problem
 from .providers import (
     EMAIL,
@@ -43,9 +44,11 @@ from .providers import (
     available,
     callback_code,
     digest,
+    password_session,
     permissions,
     scopes,
     uses_caldav,
+    uses_passwords,
     validate_session,
 )
 from .settings import FEATURES, PROVIDERS, Settings, _short_text
@@ -63,10 +66,11 @@ APIS = {
 }
 
 
-def _labels(provider, operations, *, caldav=False):
+def _labels(provider, operations, *, caldav=False, passwords=False):
     """Only show known public protocol identifiers in scope summaries."""
     return ", ".join(dict.fromkeys(
         "CalDAV" if caldav and op.feature == "calendars"
+        else ("SMTP" if op.write else "IMAP") if passwords and op.feature == "mail"
         else getattr(op, provider).removeprefix(GOOGLE)
         for key, op in OPERATIONS.items()
         if key in operations and getattr(op, provider)
@@ -75,12 +79,12 @@ def _labels(provider, operations, *, caldav=False):
 
 def _result(data, granted):
     provider, requested = data["provider"], data["operations"]
-    caldav = uses_caldav(data)
+    routes = {"caldav": uses_caldav(data), "passwords": uses_passwords(data)}
     report = {
-        "granted": _labels(provider, granted, caldav=caldav),
-        "missing": _labels(provider, set(requested) - set(granted), caldav=caldav),
+        "granted": _labels(provider, granted, **routes),
+        "missing": _labels(provider, set(requested) - set(granted), **routes),
     }
-    if provider == "yandex" and {"calendar_write", "free_busy"}.issubset(requested):
+    if provider == "yandex" and not uses_passwords(data) and {"calendar_write", "free_busy"}.issubset(requested):
         # Report the additional identity scope for invitations.
         key = "granted" if EMAIL in data["token"]["scope"].split() else "missing"
         report[key] = EMAIL if report[key] == "—" else f"{report[key]}, {EMAIL}"
@@ -96,7 +100,7 @@ class AccountStatusFlow(OptionsFlow):
         if not isinstance(runtime, Connection):
             return self.async_abort(reason="detached")
         try:
-            granted, _ = await runtime.check(self.hass, entry, check_calendar=True)
+            granted, _ = await runtime.check(self.hass, entry, check_passwords=True)
         except Problem as err:
             return self.async_abort(reason=str(err))
         self._report = _result(entry.data, granted)
@@ -118,6 +122,7 @@ class SignIn:
     _target = None
     _creating = False
     _caldav = False
+    _blocked = False
 
     def _snapshot(self):
         self._service = service_entry(self.hass)
@@ -281,12 +286,18 @@ class SignIn:
                 errors["base"] = str(err)
             else:
                 self._selected = selected
+                if selected and self._caldav:
+                    if not self._target:
+                        return await self.async_step_method()
+                    if uses_passwords(self._previous):
+                        return await self._start_passwords(self._previous["login"])
                 return await self._application()
         fields = {}
         if options:
             fields[vol.Optional("all_operations")] = selector.BooleanSelector()
             fields[vol.Optional("operations")] = translated("operation", options, multiple=True)
-        if self._provider == "yandex" and "calendar_list" in options:
+        passwords = bool(self._target) and uses_passwords(self._previous)
+        if self._provider == "yandex" and "calendar_list" in options and not passwords:
             fields[vol.Optional("calendar_api")] = selector.BooleanSelector()
         if self._creating:
             fields[vol.Optional("local_tasks")] = selector.BooleanSelector()
@@ -319,6 +330,45 @@ class SignIn:
 
     async def async_step_yandex_app(self, user_input=None):
         return await self._register(user_input)
+
+    async def async_step_method(self, user_input=None):
+        return self.async_show_menu(step_id="method", menu_options=["yandex_passwords", "yandex"])
+
+    async def async_step_yandex_passwords(self, user_input=None):
+        """Sign in without an app. Organizations often forbid external apps."""
+        if not self._current():
+            return self.async_abort(reason="options_changed")
+        errors = {"base": "app_blocked"} if self._blocked else {}
+        if user_input is not None:
+            errors = {}
+            try:
+                uid, _ = password_session(user_input["login"].strip())
+            except Problem:
+                errors["login"] = "invalid_login"
+            else:
+                await self.async_set_unique_id(uid)
+                self._abort_if_unique_id_configured()
+                return await self._start_passwords(user_input["login"].strip())
+        return self.async_show_form(
+            step_id="yandex_passwords",
+            data_schema=self.add_suggested_values_to_schema(
+                vol.Schema({vol.Required("login"): selector.TextSelector()}), user_input or {}
+            ),
+            description_placeholders={"guide": f"{GUIDE}#work-accounts"},
+            errors=errors,
+        )
+
+    async def _start_passwords(self, login):
+        self._uid, saved = password_session(login)
+        self._email = saved["login"]
+        self._data = {
+            "profile": self._name,
+            "provider": self._provider,
+            "service_id": self._service.entry_id,
+            "operations": self._selected,
+            **saved,
+        }
+        return await self._ask_passwords()
 
     def _app_info(self):
         """What the provider's app needs for the selected operations."""
@@ -432,9 +482,9 @@ class SignIn:
             self._data["calendar_route"] = "caldav"
         try:
             if self._provider == "google":
-                url, self._redirect = await app.google_url(self.flow_id, self._scopes)
+                self._url, self._redirect = await app.google_url(self.flow_id, self._scopes)
                 self._deadline = time.monotonic() + 600
-                return self.async_external_step(step_id="auth", url=url)
+                return await self.async_step_auth()
             self._challenge = await app.start_device(self._scopes)
         except Problem as err:
             return self.async_abort(reason=str(err))
@@ -444,7 +494,10 @@ class SignIn:
 
     async def async_step_auth(self, user_input=None):
         """The signed HA callback resumes this flow. Exchange only on the next step."""
-        self._callback = user_input or {}
+        if user_input is None:
+            # The frontend also reads the current step when the dialog is reopened.
+            return self.async_external_step(step_id="auth", url=self._url)
+        self._callback = user_input
         return self.async_external_step_done(next_step_id="exchange")
 
     async def async_step_exchange(self, user_input=None):
@@ -475,6 +528,9 @@ class SignIn:
                 token = await app.poll_device(self._challenge)
                 return await self._identify(app, token)
             except Problem as err:
+                if str(err) == "app_blocked" and not self._target and self._caldav:
+                    self._blocked = True
+                    return await self.async_step_yandex_passwords()
                 if str(err) != "pending":
                     return self.async_abort(reason=str(err))
                 errors["base"] = "pending"
@@ -500,6 +556,10 @@ class SignIn:
             self._abort_if_unique_id_configured()
         self._uid = uid
         self._data["token"] = token
+        return await self._ask_passwords()
+
+    async def _ask_passwords(self):
+        """Ask for one app password per selected feature that needs it."""
         self._passwords = []
         if self._target:
             # Keep saved passwords until the owner replaces or removes them. Each stays
@@ -508,6 +568,7 @@ class SignIn:
                 name: self._previous[name]
                 for name in (
                     "contacts_password", "contacts_user", "calendar_password", "calendar_user",
+                    "mail_password", "mail_user",
                 )
                 if name in self._previous
             })
@@ -517,6 +578,8 @@ class SignIn:
                 self._passwords.append("contacts")
             if self._caldav and "calendars" in features:
                 self._passwords.append("calendar_password")
+            if uses_passwords(self._data) and "mail" in features:
+                self._passwords.append("mail_password")
         return await self._next_password()
 
     async def _next_password(self):
@@ -532,6 +595,12 @@ class SignIn:
             await verify_calendar(session, user, password, ZoneInfo(self.hass.config.time_zone))
 
         return await self._app_password(user_input, "calendar_password", "calendar", verify)
+
+    async def async_step_mail_password(self, user_input=None):
+        async def verify(session, user, password):
+            await verify_mail(self.hass, user, password)
+
+        return await self._app_password(user_input, "mail_password", "mail", verify)
 
     async def _app_password(self, user_input, step, key, verify):
         """Ask for one Yandex app password, or keep the one saved for this address."""
@@ -557,6 +626,14 @@ class SignIn:
             elif user_input.get("remove"):
                 self._data.pop(secret, None)
                 self._data.pop(owner, None)
+            if (
+                not errors and uses_passwords(self._data) and self._passwords == [step]
+                and not any(
+                    self._data.get(f"{kind}_password") for kind in ("contacts", "calendar", "mail")
+                )
+            ):
+                # Nothing else proves that the address belongs to the owner.
+                errors["app_password"] = "app_password_required"
             if not errors:
                 self._passwords.remove(step)
                 return await self._next_password()
@@ -574,6 +651,11 @@ class SignIn:
             errors=errors,
         )
 
+    async def _check_session(self):
+        if not uses_passwords(self._data):
+            await resolve(self.hass, self._data)
+            validate_session(self._data["token"])
+
     async def async_step_confirm(self, user_input=None):
         if not self._current():
             return self.async_abort(reason="options_changed")
@@ -584,11 +666,13 @@ class SignIn:
                 step_id="confirm",
                 data_schema=vol.Schema({}),
                 description_placeholders=_result(self._data, granted),
-                errors={} if token.get("refresh_token") else {"base": "temporary"},
+                errors=(
+                    {} if uses_passwords(self._data) or token.get("refresh_token")
+                    else {"base": "temporary"}
+                ),
             )
         try:
-            await resolve(self.hass, self._data)
-            validate_session(self._data["token"])
+            await self._check_session()
         except Problem as err:
             return self.async_abort(reason=str(err))
         if self._target:
@@ -616,7 +700,7 @@ class SignIn:
                 options["caldav"] = (self._email, self._data["calendar_password"])
             try:
                 found = await _discover_token(
-                    self.hass, self._provider, self._data["token"]["access_token"], **options
+                    self.hass, self._provider, self._data["token"].get("access_token", ""), **options
                 )
             except Exception as err:
                 # Discovery is optional. Never surface raw provider errors or tokens.
@@ -680,8 +764,7 @@ class SignIn:
         if user_input is not None:
             # The picker and access forms may have stayed open past token expiry.
             try:
-                await resolve(self.hass, self._data)
-                validate_session(self._data["token"])
+                await self._check_session()
             except Problem as err:
                 return self.async_abort(reason=str(err))
         users = await active_users(self.hass)

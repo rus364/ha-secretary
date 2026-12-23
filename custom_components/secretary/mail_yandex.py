@@ -1,4 +1,4 @@
-"""Yandex Mail OAuth over direct TLS. All socket work runs in the HA executor."""
+"""Yandex Mail over direct TLS. All socket work runs in the HA executor."""
 
 from __future__ import annotations
 
@@ -139,20 +139,48 @@ def _message(data, location, uid):
     return Message(location, received, b"\\seen" not in flags, headers)
 
 
-def _oauth(user, token):
-    return f"user={user}\x01auth=Bearer {token}\x01\x01"
+def _sasl(user, secret, password):
+    """Mechanism and response for an app password or an OAuth token."""
+    if password:
+        return "PLAIN", f"\0{user}\0{secret}"
+    return "XOAUTH2", f"user={user}\x01auth=Bearer {secret}\x01\x01"
 
 
-def _read(check, user, token, section, query, receipt, location):
+def _open(box, sasl):
+    mechanism, response = sasl
+    return box.authenticate(mechanism, lambda challenge: b"" if challenge else response.encode())
+
+
+def _verify(user, password):
+    with _Mailbox(
+        "imap.yandex.ru", 993, ssl_context=ssl.create_default_context(), timeout=10
+    ) as box:
+        try:
+            _ok(_open(box, _sasl(user, password, True)))
+        except imaplib.IMAP4.abort:
+            raise
+        except imaplib.IMAP4.error:
+            raise Problem("invalid_mail_password") from None
+
+
+async def verify_mail(hass, user, password):
+    """Sign in without opening a folder. Only a refusal blames the password."""
+    try:
+        async with asyncio.timeout(20):
+            await hass.async_add_executor_job(_verify, user, password)
+    except Problem:
+        raise
+    except Exception:
+        raise Problem("mail_server") from None
+
+
+def _read(check, user, sasl, section, query, receipt, location):
     check()
     with _Mailbox(
         "imap.yandex.ru", 993, ssl_context=ssl.create_default_context(), timeout=10
     ) as box:
         check()
-        _ok(box.authenticate(
-            "XOAUTH2",
-            lambda challenge: b"" if challenge else _oauth(user, token).encode(),
-        ))
+        _ok(_open(box, sasl))
         folder = _folder(box, section, check)
         check()
         _ok(box.select(folder, readonly=True))
@@ -210,7 +238,8 @@ class _SMTP(smtplib.SMTP_SSL):
             raise _Blocked(code) from None
 
 
-def _submit(check, user, token, targets, raw):
+def _submit(check, user, sasl, targets, raw):
+    mechanism, response = sasl
     conn = None
     try:
         # Only the worker can attest that it stopped before DATA. Cancellation
@@ -224,8 +253,7 @@ def _submit(check, user, token, targets, raw):
             if conn.ehlo()[0] != 250:
                 return Outcome.NOT_SUBMITTED
             status, _ = conn.auth(
-                "XOAUTH2",
-                lambda challenge=None: _oauth(user, token) if challenge is None else "",
+                mechanism, lambda challenge=None: response if challenge is None else "",
             )
             if status != 235 or conn.mail(user)[0] != 250:
                 return Outcome.NOT_SUBMITTED
@@ -270,7 +298,7 @@ class YandexMail:
 
         try:
             result = await self.gate.hass.async_add_executor_job(
-                method, check, user, token, *args
+                method, check, user, _sasl(user, token, self.gate.password), *args
             )
             # A stopped worker returns no mail data. A later revocation must
             # not erase its evidence that it cannot submit the message.

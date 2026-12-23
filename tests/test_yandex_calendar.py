@@ -784,7 +784,7 @@ class CalDAVTest(harness.harness.ProviderChat, unittest.IsolatedAsyncioTestCase)
         self.assertEqual((await self.agenda()).status, "denied")
         runtime = self.providers["green"].runtime_data
         with patch("homeassistant.helpers.aiohttp_client.async_get_clientsession", return_value=self.server):
-            allowed, _ = await runtime.check(self.hass, self.providers["green"], check_calendar=True)
+            allowed, _ = await runtime.check(self.hass, self.providers["green"], check_passwords=True)
         self.assertFalse(allowed)
         self.assertIsNone(runtime.calendar_login)
         self.server.fail.update(REPORT=404)

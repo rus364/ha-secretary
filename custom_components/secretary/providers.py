@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 from typing import Any
 
-from .planner import Problem, address
+from .planner import Problem, address, literal_address
 from .settings import PROVIDERS, Account
 
 GOOGLE = "https://www.googleapis.com/auth/"
@@ -20,6 +20,8 @@ VERIFY_ALIASES = {VERIFY, "https://ya.ru/device"}
 DEVICE = "https://oauth.yandex.ru/device/code"
 CARD = "CardDAV"
 EMAIL = "login:email"
+# One mailbox answers on all of these domains, and treats dots and hyphens alike.
+YANDEX_DOMAINS = {f"yandex.{zone}" for zone in ("ru", "com", "by", "kz", "ua", "uz")} | {"ya.ru"}
 IDENTITY = {
     "google": "https://openidconnect.googleapis.com/v1/userinfo",
     "yandex": "https://login.yandex.ru/info?format=json",
@@ -107,6 +109,38 @@ def organizer_key(binding: str, email: str) -> str:
     return digest(binding + "\n" + address(email))
 
 
+def yandex_mailbox(email: str) -> tuple[str, str]:
+    """Comparison key for the addresses of one Yandex mailbox."""
+    local, _, domain = address(email).partition("@")
+    if domain in YANDEX_DOMAINS:
+        return local.replace(".", "-"), "yandex"
+    return local, domain
+
+
+def uses_passwords(data: Mapping[str, Any]) -> bool:
+    """A Yandex account signed in with app passwords has no OAuth token or application."""
+    return data.get("sign_in") == "passwords"
+
+
+def password_session(login: str) -> tuple[str, dict[str, Any]]:
+    """Identity and saved fields of a Yandex account without OAuth.
+
+    The scopes stand for the address the owner entered. Each feature still needs a
+    verified password, see permissions.
+    """
+    login = literal_address(login)
+    return "yandex:" + digest("login:" + "@".join(yandex_mailbox(login))), {
+        "sign_in": "passwords",
+        "calendar_route": "caldav",
+        "login": login,
+        "token": {"scope": f"{EMAIL} login:info"},
+    }
+
+
+def mail_credential(data: Mapping[str, Any]) -> str:
+    return data["mail_password"] if uses_passwords(data) else data["token"]["access_token"]
+
+
 def uses_caldav(data: Mapping[str, Any]) -> bool:
     """The saved choice decides. Without an app password CalDAV stays off."""
     return data.get("calendar_route") == "caldav"
@@ -132,6 +166,10 @@ def permissions(data: Mapping[str, Any], email: str | None) -> list[str]:
                 email is None or data.get("calendar_user") == digest(email)
             ):
                 granted.update(scopes)
+        if uses_passwords(data) and data.get("mail_password") and (
+            email and data.get("mail_user") == digest(email)
+        ):
+            granted.update({"mail:imap_ro", "mail:smtp"})
         if not email:
             granted.difference_update({"mail:imap_ro", "mail:smtp"})
     return [

@@ -1,13 +1,16 @@
 # Connect Google and Yandex, step by step
 
-This guide shows where to click in Google and Yandex when you add an account to Secretary. You register your own small app with the provider, and Home Assistant signs in through it. Nobody else gets access, and nothing here costs money.
+This guide shows where to click in Google and Yandex when you add an account to Secretary. Nobody else gets access, and nothing here costs money.
 
-You do the registration once per provider. After that, every further account of the same provider only needs a sign-in.
+- **Google** needs your own small app. You register it once, and then every further Google account only needs a sign-in, [including work accounts](#several-accounts-and-one-app).
+- **Yandex** needs only [app passwords](#yandex-app-passwords), with no app at all. This works for personal and work accounts.
 
 - [Before you start](#before-you-start)
 - [Google](#google)
 - [Yandex](#yandex)
 - [Yandex app passwords](#yandex-app-passwords)
+- [Several accounts and one app](#several-accounts-and-one-app)
+- [Work accounts](#work-accounts)
 - [Finish in Home Assistant](#finish-in-home-assistant)
 - [Change things later](#change-things-later)
 - [If something goes wrong](#if-something-goes-wrong)
@@ -18,7 +21,9 @@ In Home Assistant, open **Settings → Devices & services → Secretary** and ch
 
 ![Operations in the Secretary wizard](images/setup/ha-operations.png)
 
-The next step shows what to do and asks for a client ID and a secret (2). For Google it also shows the address you will need (1). Leave that window open and get both values from the provider in another tab.
+For Google, the next step shows what to do and asks for a client ID and a secret (2). It also shows the address you will need (1). Leave that window open and get both values from Google in another tab.
+
+For Yandex, the wizard first asks how to sign in. Choose **App passwords** and go to [Yandex app passwords](#yandex-app-passwords).
 
 ![The step that asks for the client ID and secret](images/setup/ha-google-app.png)
 
@@ -76,6 +81,17 @@ The first time, `my.home-assistant.io` asks where your Home Assistant is. Enter 
 
 ## Yandex
 
+There are two ways to connect Yandex.
+
+| | App passwords | Your own Yandex app |
+| --- | --- | --- |
+| What to prepare | Up to three passwords | An app, plus passwords for calendars and contacts |
+| Work account with single sign-on (SSO) | Works, unless the organization turned app passwords off | Works, unless the organization blocks external apps |
+| Access to mail | The password opens the whole mailbox to mail programs | Only the permissions you allow |
+| Paid Yandex 360 Calendar API | No | Yes |
+
+For most people app passwords are enough. In the wizard choose **App passwords**, enter the full address of the account and continue with [the next section](#yandex-app-passwords). The steps below are only for **Your own Yandex app**.
+
 The Yandex pages can open in Russian. The Russian names are in brackets.
 
 ### 1. Create the app
@@ -114,10 +130,10 @@ To read mail, also allow mail clients: open [Yandex Mail settings](https://mail.
 
 ## Yandex app passwords
 
-Yandex gives calendars and contacts to other apps only through separate passwords. Each one opens a single kind of data, and you can delete it at any time without changing your main password. You need one for each, **Contacts** and **Calendar**.
+An app password opens a single kind of data, and you can delete it at any time without changing your main password. The wizard asks for them one by one: **Contacts**, **Calendar** and, if you signed in without an app, **Email address** for mail. You need only those for the operations you selected.
 
-1. Open [App passwords](https://id.yandex.ru/security/app-passwords) in the same account you just signed in to.
-2. Under **Create an app password** («Создать пароль приложения»), choose **Contacts** (1) or **Calendar** (2), whichever the wizard asks for.
+1. Open [App passwords](https://id.yandex.ru/security/app-passwords) in the account you are connecting.
+2. Under **Create an app password** («Создать пароль приложения»), choose **Contacts** (1), **Calendar** (2) or **Email address** («Почта») (3), whichever the wizard asks for.
 
    ![Types of app passwords](images/setup/yandex-password-type.png)
 
@@ -127,7 +143,34 @@ Yandex gives calendars and contacts to other apps only through separate password
 
 4. Copy the 16 letters to the wizard. Yandex shows them only once.
 
+For mail, first open [Yandex Mail settings](https://mail.yandex.ru/#setup/client) and turn on access over IMAP with app passwords.
+
 A new password can take up to three hours to start working. If the wizard rejects a password you just created, leave the field blank to go on, and add it later with **Reconfigure**.
+
+## Several accounts and one app
+
+One Google app is enough for all your Google accounts: yours, your family's and work ones. The app belongs to the account where you registered it, but any other account can sign in through it. Each account gives its own consent and gets its own entry, calendars and access settings in Secretary.
+
+1. Choose **Add service** in Secretary and name the next account.
+2. The wizard offers the app you already registered. Submit.
+3. In the Google window choose the account you want to add now, not the owner of the app.
+
+**Do I need to add the accounts to the app?** Not after you [published it](#3-publish-the-app). While the app stays in **Testing**, only listed people can sign in: open [Audience](https://console.cloud.google.com/auth/audience) and add every address under **Test users**, including your own. Publishing is simpler, because in Testing each sign-in also ends after 7 days.
+
+**Internal** apps work only for accounts of the organization that owns the project. For a mix of personal and work accounts choose **External**.
+
+The same is true for your own Yandex app. It has no test users, so any Yandex account can sign in right away. App passwords don't use an app and are separate for each account.
+
+## Work accounts
+
+Google Workspace and Yandex 360 accounts connect the same way as personal ones, including accounts with single sign-on (SSO), for example through Keycloak. During sign-in the provider sends you to your company's page. Secretary never sees your company password.
+
+Your organization decides whether external access is allowed, so ask the administrator if you are not sure that connecting your work account is fine.
+
+- **Google Workspace.** Use the app from your personal project. The warning about an unverified app is the same. If Google says that the administrator blocked access, only the administrator can allow your client ID. Select **Search Workspace directory** to find colleagues by name.
+- **Yandex 360.** Choose **App passwords**. Your organization can forbid external apps for all employees. Then signing in through your own app seems to work, but Yandex refuses the data. The wizard notices this and offers app passwords instead. If the page with app passwords is missing or the passwords don't work, the administrator turned them off.
+- **Colleagues.** Secretary sees when they are busy if your organization shares this, usually without event details. Names are looked up in the Workspace directory or in the company address book of Yandex.
+- **Shared devices.** Give a speaker or a kiosk access to a work account only if everyone at home may hear its events and mail.
 
 ## Finish in Home Assistant
 
@@ -139,8 +182,9 @@ Reading works now. Before Secretary can change anything, connect a [Telegram bot
 
 ## Change things later
 
-- **Another account:** choose **Add service** again. The wizard offers the app you already registered, so you only sign in.
-- **Other operations, a new app password or an expired sign-in:** open the account's menu and choose **Reconfigure**. Sign in to the same account. Calendars, access and saved app passwords stay. For Yandex mail, add the missing permissions to your app first.
+- **Another account:** choose **Add service** again. The wizard offers the app you already registered, so you only sign in. [More about several accounts](#several-accounts-and-one-app)
+- **Another way to sign in to Yandex:** an account keeps the way it was added with. To switch between an app and app passwords, delete the account and its profile, then add it again. Copy its local tasks first.
+- **Other operations, a new app password or an expired sign-in:** open the account's menu and choose **Reconfigure**. Sign in to the same account. Calendars, access and saved app passwords stay. If Yandex mail uses your own app, add the missing permissions to the app first.
 - **Calendars, access and owner:** open **Configure** on the Secretary service, then **Manage accounts**.
 - **Another app or a new secret:** in the wizard, choose **Register another application**. Home Assistant keeps one secret per client ID and can't delete an app while an account uses it. To change a secret, register a new app with the provider, move each account to it with **Reconfigure**, then delete the old one in [Application Credentials](https://my.home-assistant.io/redirect/application_credentials/).
 - **Remove an account:** choose **Delete** in its menu. [What gets deleted](accounts.md#check-renew-and-remove)
@@ -150,7 +194,9 @@ Reading works now. Before Secretary can change anything, connect a [Telegram bot
 | What you see | What to do |
 | --- | --- |
 | Google: `redirect_uri_mismatch` | Add the exact address from the wizard to the client, without a slash at the end. A change can take a few minutes. |
-| Google: access blocked, or the app is being tested | [Publish the app](#3-publish-the-app). |
+| Google: access blocked, or the app is being tested | [Publish the app](#3-publish-the-app), or [add the account as a test user](#several-accounts-and-one-app). |
+| Google: your administrator or organization blocked access | Ask the administrator of the Workspace to allow your client ID. |
+| Yandex refused this app | The organization probably forbids external apps. Add the account with [app passwords](#work-accounts). |
 | Google asks to sign in again every week | The app is still in **Testing**. Publish it, then use **Reconfigure**. |
 | Nothing was granted after a Google sign-in | The boxes on the permissions page were empty. Repeat and tick **Select all**. |
 | Google: an API has not been used or is disabled | Enable the API that the wizard lists, in the same project as the client. |

@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from importlib.util import find_spec
 from types import SimpleNamespace
 import unittest
+from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 from custom_components.secretary.planner import Problem
@@ -55,7 +56,7 @@ class CardDAVTest(unittest.IsolatedAsyncioTestCase):
         for result, error in (
             (401, "invalid_app_password"), (503, "contact_server"),
             (302, "contact_server"), (TimeoutError(self.password), "contact_server"),
-            (b"bad xml", "contact_server"), (b"x" * 2_100_000, "partial"),
+            (b"bad xml", "contact_server"), (b"x" * (yandex.LIMIT + 1), "partial"),
             (multistatus("<status>HTTP/1.1 507 Insufficient Storage</status>"), "contact_server"),
         ):
             self.responses.append(result)
@@ -71,22 +72,132 @@ class CardDAVTest(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(Problem):
                 yandex.safe_path(yandex.DAV, href)
 
-    async def test_escape_query_and_preserve_all_card_addresses(self):
-        self.responses.extend([
+    def book(self, **cards):
+        """Listing and card replies of one book. A card is (etag, vCard lines)."""
+        def reply(rows):
+            return (
+                '<multistatus xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav">'
+                + "".join(f"<response>{row}</response>" for row in rows) + "</multistatus>"
+            ).encode()
+
+        listing = reply([
+            "<href>/home/book/</href><propstat><status>HTTP/1.1 404 Not Found</status></propstat>",
+            *(f"<href>/home/book/{key}</href><getetag>{tag}</getetag>"
+              for key, (tag, _) in cards.items()),
+        ])
+        return listing, lambda *keys: reply(
+            f"<href>/home/book/{key}</href><c:address-data>BEGIN:VCARD\n"
+            f"{cards[key][1]}\nEND:VCARD\n</c:address-data>"
+            for key in keys
+        )
+
+    def discovery(self, *books):
+        rows = "</response><response>".join(
+            f"<href>/home/{book}/</href><resourcetype><c:addressbook/></resourcetype>"
+            for book in books or ("book",)
+        )
+        return [
             PRINCIPAL,
             multistatus("<c:addressbook-home-set><href>/home/</href></c:addressbook-home-set>"),
-            multistatus("<href>/home/book/</href><resourcetype><c:addressbook/></resourcetype>"),
-            multistatus(
-                "<href>one.vcf</href><c:address-data>BEGIN:VCARD\n"
-                "FN:Lee\\, Robin\nNICKNAME:Lee,Robin\n"
-                "item1.EMAIL;TYPE=work:one@examp\n le.invalid\n"
-                "EMAIL:One@example.invalid\nEMAIL:two@example.invalid\nEND:VCARD\n</c:address-data>"
-            ),
-        ])
-        cards = await yandex.contacts(self, self.user, self.password, "A & <B>")
-        self.assertEqual(cards[0][1], ["Lee, Robin", "Lee", "Robin"])
-        self.assertEqual(cards[0][2], [
+            multistatus(rows),
+        ]
+
+    async def lookup(self, query, **kwargs):
+        return await yandex.contacts(self, self.user, self.password, query, **kwargs)
+
+    async def test_reads_cards_with_requests_yandex_supports(self):
+        listing, cards = self.book(one=("a", (
+            "FN:Lee\\, Robin\nNICKNAME:Lee,Robin\n"
+            "item1.EMAIL;TYPE=work:one@examp\n le.invalid\n"
+            "EMAIL:One@example.invalid\nEMAIL:two@example.invalid"
+        )))
+        self.responses.extend([*self.discovery(), listing, cards("one")])
+        (key, names, emails), = await self.lookup("robin  LEE")
+        self.assertEqual(key, "https://carddav.yandex.ru/home/book/one")
+        self.assertEqual(names, ["Lee, Robin", "Lee", "Robin", "Lee Robin", "Robin Lee"])
+        self.assertEqual(emails, [
             "one@example.invalid", "One@example.invalid", "two@example.invalid",
         ])
-        self.assertIn(b"A &amp; &lt;B&gt;", self.calls[-1][2])
-        self.assertIn(b"NICKNAME", self.calls[-1][2])
+        self.assertEqual(
+            [method for method, _, _ in self.calls], ["PROPFIND"] * 4 + ["REPORT"]
+        )
+        self.assertIn(b"addressbook-multiget", self.calls[-1][2])
+        self.assertIn(b"<href>/home/book/one</href>", self.calls[-1][2])
+        self.assertNotIn(b"LEE", self.calls[-1][2])
+
+    async def test_matches_either_name_order_and_both_scripts(self):
+        listing, cards = self.book(
+            one=("a", "N:Kovalyov;Pyotr;;;\nFN:Ковалёв Пётр\nEMAIL:one@example.invalid"),
+            two=("b", "FN:Ковалев Петр Ильич\nEMAIL:two@example.invalid"),
+            three=("c", "EMAIL:three@example.invalid"),
+        )
+        cache = {}
+        self.responses.extend([*self.discovery(), listing, cards("one", "two", "three")])
+        for query, expected in (
+            ("Пётр Ковалёв", ["one"]), ("ковалев петр", ["one"]), ("Pyotr Kovalyov", ["one"]),
+            ("Kovalyov", ["one"]), ("Ковалёв Пётр Ильич", ["two"]), ("Ковал", []),
+        ):
+            found = await self.lookup(query, cache=cache)
+            self.assertEqual([key.rpartition("/")[2] for key, _, _ in found], expected, query)
+            self.responses.extend([*self.discovery(), listing])
+
+    async def test_cache_follows_changed_and_deleted_cards(self):
+        cache = {}
+        listing, cards = self.book(
+            one=("a", "FN:Lee\nEMAIL:one@example.invalid"),
+            two=("b", "FN:Lee\nEMAIL:two@example.invalid"),
+        )
+        self.responses.extend([*self.discovery(), listing, cards("one", "two")])
+        self.assertEqual(len(await self.lookup("Lee", cache=cache)), 2)
+        listing, cards = self.book(two=("c", "FN:Lee\nEMAIL:new@example.invalid"))
+        self.responses.extend([*self.discovery(), listing, cards("two")])
+        self.assertEqual([row[2] for row in await self.lookup("Lee", cache=cache)], [["new@example.invalid"]])
+        self.assertNotIn(b"/one", self.calls[-1][2])
+        self.assertEqual([len(cards) for cards in cache.values()], [1])
+
+    async def test_reads_large_books_in_batches(self):
+        listing, cards = self.book(**{
+            f"n{i}": ("a", f"FN:Person {i}\nEMAIL:n{i}@example.invalid") for i in range(5)
+        })
+        self.responses.extend([
+            *self.discovery(), listing, cards("n0", "n1"), cards("n3", "n2"), cards("n4"),
+        ])
+        with patch.object(yandex, "BATCH", 2):
+            self.assertEqual(len(await self.lookup("Person 4")), 1)
+        self.assertEqual(len(self.calls), 7)
+
+    async def test_incomplete_or_unreadable_cards_never_hide_a_match(self):
+        listing, cards = self.book(
+            one=("a", "FN:Lee\nEMAIL:one@example.invalid"),
+            two=("b", "FN;ENCODING=b:TGVl\nNOTE:Morgan\nEMAIL:two@example.invalid"),
+        )
+        both = [*self.discovery(), listing, cards("one", "two")]
+        self.responses.extend(both)
+        self.assertEqual(len(await self.lookup("Lee")), 1)
+        self.responses.extend(both)
+        with self.assertRaisesRegex(Problem, "contact_server"):
+            await self.lookup("Morgan")
+        gone = cards("one").replace(b"</multistatus>", (
+            b"<response><href>/home/book/two</href>"
+            b"<status>HTTP/1.1 404 Not Found</status></response></multistatus>"
+        ))
+        self.responses.extend([*self.discovery(), listing, gone])
+        self.assertEqual(len(await self.lookup("Lee")), 1)
+        # Missing, unexpected or repeated cards make the answer incomplete.
+        other = cards("one").replace(b"book/one", b"book/other")
+        for reply in (cards("one"), other, cards("one", "one", "two")):
+            self.responses.extend([*self.discovery(), listing, reply])
+            with self.assertRaisesRegex(Problem, "contact_server"):
+                await self.lookup("Lee")
+
+    async def test_access_is_checked_before_every_request(self):
+        listing, cards = self.book(one=("a", "FN:Lee\nEMAIL:one@example.invalid"))
+        for allowed in range(5):
+            self.calls.clear()
+            self.responses[:] = [*self.discovery(), listing, cards("one")]
+            check = AsyncMock(side_effect=[None] * allowed + [Problem("no_access")])
+            cache = {}
+            with self.assertRaisesRegex(Problem, "no_access"):
+                await self.lookup("Lee", authorize=check, cache=cache)
+            self.assertEqual(len(self.calls), allowed)
+            self.assertFalse(cache)

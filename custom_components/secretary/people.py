@@ -5,12 +5,11 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 import json
-from unicodedata import normalize
 
 from . import accounts, calendars
 from .bounded import read_json
 from .calendar_api import CalendarRef, _complete, _items
-from .planner import Problem, literal_address
+from .planner import Problem, folded, literal_address
 from .providers import digest
 
 _PEOPLE = "https://people.googleapis.com/v1/people:"
@@ -36,7 +35,7 @@ class Person:
 def _fold(value):
     if not isinstance(value, str) or not value.isprintable():
         raise Problem("contact_server")
-    return " ".join(normalize("NFC", value).casefold().split())
+    return folded(value)
 
 
 def _match(query, rows):
@@ -176,7 +175,8 @@ async def async_resolve(
                 from .yandex import contacts
 
                 rows = await contacts(
-                    session, grant.email, grant.credential, query, authorize=current
+                    session, grant.email, grant.credential, query,
+                    authorize=current, cache=runtime.contact_cards,
                 )
             else:
                 raise Problem("no_access")

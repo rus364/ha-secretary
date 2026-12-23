@@ -9,7 +9,7 @@ from .mail_google import Gmail
 from .mail_model import mailbox
 from .mail_yandex import YandexMail
 from .planner import Problem
-from .providers import permissions
+from .providers import mail_credential, permissions, uses_passwords
 from .settings import Settings
 from .telegram import get_reviews
 
@@ -51,10 +51,15 @@ class Gate:
     def client(self):
         return Gmail(self) if self.profile.provider == "google" else YandexMail(self)
 
+    @property
+    def password(self) -> bool:
+        """Whether the credential is a Yandex app password instead of an OAuth token."""
+        return uses_passwords(self.entry.data)
+
     async def parse(self, function, *args):
         """Decode provider-controlled MIME in the executor, then recheck access."""
         result = await self.hass.async_add_executor_job(function, *args)
-        await self.check_token(self._token_data["access_token"])
+        await self.check_token(mail_credential(self.entry.data))
         return result
 
     def _local(self):
@@ -106,7 +111,7 @@ class Gate:
             required.add("mail_send")
         if (
             self._token_data is not data["token"]
-            or data["token"]["access_token"] != token
+            or mail_credential(data) != token
             or not required.issubset(self.runtime.granted)
             or not required.issubset(permissions(data, self.email))
         ):
@@ -151,7 +156,7 @@ class Gate:
         # Verify both operations immediately before taking the write credential
         # from this exact session. Also catches a changed Yandex default address.
         await self.authorize()
-        token = self.entry.data["token"]["access_token"]
+        token = mail_credential(self.entry.data)
         if self.profile.provider == "yandex" and self.email != source:
             raise Problem("mail_stale")
         self.write_pending = False

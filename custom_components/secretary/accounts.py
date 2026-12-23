@@ -13,14 +13,17 @@ from .providers import (
     EMAIL,
     OPERATIONS,
     available,
+    mail_credential,
     organizer_key,
+    password_session,
     permissions,
     uses_caldav,
+    uses_passwords,
     validate_session,
 )
 from .settings import PROVIDERS, Settings
 
-RENEW = {"expired", "reauth_required", "identity_error"}
+RENEW = {"expired", "reauth_required", "identity_error", "app_blocked"}
 
 
 def service_entry(hass):
@@ -109,6 +112,7 @@ class Connection:
         self.status = "unchecked"
         self.granted = ()
         self._card_failed = False
+        self.contact_cards = {}
         self._invalid = False
         self.meetings = None
         self.meeting_lock = asyncio.Lock()
@@ -170,6 +174,12 @@ class Connection:
         if self._invalid:
             raise Problem(self.status)
         data = entry.data
+        if uses_passwords(data):
+            # Without a session, each provider call proves the address with its password.
+            uid, saved = password_session(data.get("login"))
+            if uid != entry.unique_id:
+                raise Problem("identity_error")
+            return saved["login"]
         validate_session(data.get("token"))
         app = await resolve(hass, data)
         self._current(hass, entry)
@@ -206,8 +216,13 @@ class Connection:
             ZoneInfo(hass.config.time_zone),
         )
 
+    async def _check_mail(self, hass, entry, email):
+        from .mail_yandex import verify_mail
+
+        await verify_mail(hass, email, entry.data["mail_password"])
+
     async def check(
-        self, hass, entry, *, check_contacts=True, check_calendar=False
+        self, hass, entry, *, check_contacts=True, check_passwords=False
     ) -> tuple[list[str], str | None]:
         """Probe even an unexpired token. Never propagate provider response text."""
         async with self.lock:
@@ -233,7 +248,7 @@ class Connection:
                 if uses_caldav(entry.data):
                     calendar = {k for k in allowed if OPERATIONS[k].feature == "calendars"}
                     usable = bool(calendar and email)
-                    if usable and check_calendar:
+                    if usable and check_passwords:
                         try:
                             await self._check_calendar(hass, entry, email)
                         except Problem:
@@ -243,6 +258,12 @@ class Connection:
                         login = email
                     else:
                         allowed = [key for key in allowed if key not in calendar]
+                if check_passwords and uses_passwords(entry.data) and "mail_read" in allowed:
+                    try:
+                        await self._check_mail(hass, entry, email)
+                    except Problem:
+                        allowed = [k for k in allowed if OPERATIONS[k].feature != "mail"]
+                    self._current(hass, entry)
                 if "calendar_read" in self.granted and "calendar_read" not in allowed:
                     self.invalidate_events()
                 self.granted = tuple(allowed)
@@ -386,7 +407,10 @@ def operation_available(entry, operation: str, *, recovery=False, retry_carddav=
     # Yandex mail requires a verified address at read time. For local decisions
     # after restart only the selected scopes and cached authorization are known.
     if data["provider"] == "yandex" and operation in ("mail_read", "mail_send"):
-        if not {EMAIL, OPERATIONS[operation].yandex} <= set(token["scope"].split()):
+        if uses_passwords(data):
+            if not data.get("mail_password"):
+                return False
+        elif not {EMAIL, OPERATIONS[operation].yandex} <= set(token["scope"].split()):
             return False
     elif data["provider"] == "yandex" and operation == "contacts_read":
         if EMAIL not in token["scope"].split() or not data.get("contacts_password"):
@@ -466,11 +490,9 @@ async def async_read_access(
         return ReadAccess(provider, entry.data["contacts_password"], email)
     if OPERATIONS[operation].feature == "calendars":
         return calendar_credentials(entry)
-    return ReadAccess(
-        provider,
-        entry.data["token"]["access_token"],
-        email if operation == "mail_read" else None,
-    )
+    if operation == "mail_read":
+        return ReadAccess(provider, mail_credential(entry.data), email)
+    return ReadAccess(provider, entry.data["token"]["access_token"])
 
 
 async def _calendar_access(hass, name: str, *, publication: str | None) -> ReadAccess:

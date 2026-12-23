@@ -23,6 +23,7 @@ from recurring_ical_events import of
 from .bounded import read_bytes
 from .calendar_api import YANDEX
 from .planner import Problem, address, instant, provider_datetime
+from .providers import yandex_mailbox as _mailbox
 
 SERVER = "https://caldav.yandex.ru"
 DAV = "{DAV:}"
@@ -31,8 +32,6 @@ NAMESPACES = 'xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:caldav"'
 # Every resource repeats the zone's full history, so allow more than other replies.
 LIMIT = 8 * 1024 * 1024
 DAY = timedelta(days=1)
-# One mailbox answers on all of these domains, and treats dots and hyphens alike.
-DOMAINS = {f"yandex.{zone}" for zone in ("ru", "com", "by", "kz", "ua", "uz")} | {"ya.ru"}
 TIMES = {"DTSTART", "DTEND", "DURATION", "RRULE", "RDATE", "EXDATE", "RECURRENCE-ID"}
 # An update rewrites or adds these. Every other property comes back as it was sent.
 SERVER_OWNED = ("DTSTAMP", "CREATED", "LAST-MODIFIED", "SEQUENCE", "ORGANIZER", "URL")
@@ -41,11 +40,6 @@ FREQUENCIES = {"DAILY", "WEEKLY", "MONTHLY", "YEARLY"}
 
 async def _unguarded():
     """Direct callers without an approval, such as checks against a test account."""
-
-
-def _mailbox(email):
-    local, _, domain = address(email).partition("@")
-    return (local.replace(".", "-"), "yandex") if domain in DOMAINS else (local, domain)
 
 
 def _email(value):

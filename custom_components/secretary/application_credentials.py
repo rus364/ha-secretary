@@ -108,6 +108,9 @@ class Application(AbstractOAuth2Implementation):
                 allow_redirects=False,
                 **kwargs,
             ) as response:
+                if method == "GET" and response.status == 403 and self.provider == "yandex":
+                    # The token is valid, but an organization can forbid external apps.
+                    raise Problem("app_blocked")
                 if method == "GET" and response.status in (401, 403):
                     raise Problem("reauth_required")
                 if response.status >= 500 or response.status == 429:

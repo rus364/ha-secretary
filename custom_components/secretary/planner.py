@@ -3,6 +3,7 @@
 import re
 from datetime import UTC, date, datetime, time, timedelta
 from itertools import pairwise
+from unicodedata import normalize
 from zoneinfo import ZoneInfo
 
 DOMAIN = "secretary"
@@ -31,6 +32,12 @@ def literal_address(value: str) -> str:
 def address(value: str) -> str:
     """Case-insensitive comparison key for simple addresses, never a delivery target."""
     return literal_address(value).casefold()
+
+
+def folded(value: str) -> str:
+    """Comparison key for names. Russian text often spells the letter yo as ye."""
+    value = normalize("NFC", value).casefold().replace("\u0451", "\u0435")
+    return " ".join(value.split())
 
 
 def _boundaries(day, tz, hour):

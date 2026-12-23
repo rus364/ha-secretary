@@ -8,7 +8,7 @@ Use an isolated Home Assistant instance and test identities until provider accep
 
 1. Add **Secretary** once and choose its language. On the integration, use **Add service** to start the guided wizard. Pick a nickname, provider, optional owner and optional profile hint. The owner must be an active HA user to approve changes. A readable profile can omit an owner.
 2. Select provider operations one by one or all at once. **List calendars** enables discovery and **Read calendar events** enables agenda reads. **Check availability** supports guest lookups. Select write operations for the changes you plan to submit for approval.
-3. Register one application per provider as described below and enter its client ID and secret in the wizard. Secretary saves them in HA's Application Credentials as `google:home` or `yandex:home`. If you add credentials there yourself, start the name with the exact lowercase prefix `google:` or `yandex:` so Secretary sends the secret to the correct service.
+3. For Yandex, choose app passwords or your own application. App passwords skip this step and the next one. Otherwise register one application per provider as described below and enter its client ID and secret in the wizard. Secretary saves them in HA's Application Credentials as `google:home` or `yandex:home`. If you add credentials there yourself, start the name with the exact lowercase prefix `google:` or `yandex:` so Secretary sends the secret to the correct service.
 4. If an application is already saved, select it or choose **Register another application**. Sign in on the provider's site and review granted and missing operations.
 5. Select discovered calendars or enter allowed IDs manually when discovery is unavailable. An empty allowlist blocks calendar reads. Grant active HA users read and proposal access separately for each feature before saving. Use a different nickname and provider identity for each additional connection. Each provider identity can be connected once.
 
@@ -16,7 +16,7 @@ In the Secretary service's persistent **Configure** menu, open **Manage accounts
 
 For writes, pair the profile owner's private chat using the built-in Telegram bot. Calendar publication and task list sharing have their own controls and expose data to HA viewers. [Review setup](telegram-approvals.md#set-up-and-review) · [Calendar publication](calendars.md#configure-the-account) · [Task list sharing](tasks.md#optional-dashboard-sharing)
 
-A registration already used for the same provider can serve multiple accounts if the client type, callbacks, available permissions, consent audience and organization policy match. Register the credentials for Secretary in HA even if another integration uses the same client. A separate client limits the impact of provider-side revocation. Never reuse a Google client as a Yandex client or vice versa.
+A registration already used for the same provider can serve multiple accounts, [including work accounts](setup.md#several-accounts-and-one-app), if the client type, callbacks, available permissions, consent audience and organization policy match. Register the credentials for Secretary in HA even if another integration uses the same client. A separate client limits the impact of provider-side revocation. Never reuse a Google client as a Yandex client or vice versa.
 
 ## Google
 
@@ -48,6 +48,18 @@ Google's event and task write scopes include read access. Selecting both request
 
 ## Yandex
 
+### App passwords without an application
+
+Enter the full address of the account and a dedicated [app password](https://id.yandex.ru/security/app-passwords) for each selected feature: Calendar for CalDAV, Contacts for CardDAV and Email address for IMAP and SMTP. At least one password has to be verified before the account is saved. Secretary asks nothing from Yandex ID in this mode. Each password proves the address when it is used.
+
+- An app password for mail opens the mailbox to any mail protocol. An application gets only the permissions you allow. Secretary still separates reading and sending, asks for approval before each message and never deletes mail.
+- Secretary keeps the address and the passwords in the account's HA entry. They never appear in diagnostics, entry titles or service options.
+- A password that Yandex rejects or that you leave blank turns off only its feature. **Configure** on the account checks all saved passwords. HA starts no repair for a rejected password. Enter a new one through **Reconfigure**.
+- The entry keeps this mode and its address. To change either, delete the account and add it again. Addresses of one personal mailbox, such as `name@yandex.ru` and `name@ya.ru`, count as one account.
+- An organization can [forbid external OAuth services](https://yandex.ru/dev/api360/doc/ru/ref/OauthAccessRestrictionsService/OauthAccessRestrictionsService_Enable) for its employees. We saw this with a Yandex 360 account that uses SSO. Yandex issued a token with every requested permission, then answered `login.yandex.ru/info` with HTTP 403 and rejected the token for mail, while app passwords worked. When a new sign-in gets this answer, the wizard continues with app passwords. An existing account asks to reconnect.
+
+### Your own application
+
 Register an app in [Yandex OAuth](https://oauth.yandex.ru/) for [device-code authorization](https://yandex.ru/dev/id/doc/ru/codes/screen-code-oauth). Enable the requested Yandex ID and service permissions for the application. This flow has no HA redirect URI. Calendars and contacts use separate app passwords, which the wizard asks for after sign-in. No Yandex personal task API is offered. For a [separate HA local list](tasks.md), enable Tasks and local storage. Submit with no provider operations for identity-only sign-in.
 
 Scan the locally generated QR or [open the device page](https://oauth.yandex.ru/device) in a browser. The QR contains only that public URL. Enter the separate temporary code, verify the account, consent, return to HA and submit. Wait the displayed interval before retrying. Restart if the code expires. Closing the dialog stops checks. No polling service runs in the background.
@@ -71,7 +83,13 @@ Organizations whose Yandex 360 plan includes the [Calendar API](https://yandex.r
 
 For invitations through the paid API, allow `login:email` in the app and select both **Change calendar events** and **Check availability** when connecting or renewing. CalDAV connections always request this permission. Yandex ID must return a valid `default_email`. A confirmed guest address works without Contacts. If an older grant lacks the scope, use **Reconfigure** and sign in as the same account. For a solo setup on the paid API, select **List calendars**, **Read calendar events** and **Change calendar events**. These three operations work without `login:email`, including when changing existing solo events or checking results. [Calendar changes and invitations](meetings.md)
 
-Mail requires an account and application with the relevant OAuth mail permissions and XOAUTH2 support. Never enter a mail password. If Contacts is selected and a default email is returned, generate a dedicated Contacts password in Yandex ID. Enter only that generated password. Secretary accepts 16 lowercase Latin letters with optional spaces and checks the authenticated principal over TLS. This check cannot independently prove how a password was generated. Leave it empty to skip Contacts. On **Reconfigure**, an empty field keeps the saved password, and **Remove the saved password** deletes it. The Calendar password works the same way. If app passwords are disabled, skip Contacts. Each saved password works only with the address it was entered for. After the default address changes, enter new passwords or remove the old ones. If Contact verification is unavailable, retry later or skip Contacts. A timeout or server error does not mean the password was rejected.
+With an application, mail requires the relevant OAuth mail permissions and XOAUTH2 support, and the wizard never asks for a mail password. If Contacts is selected and a default email is returned, generate a dedicated Contacts password in Yandex ID. Enter only that generated password. Secretary accepts 16 lowercase Latin letters with optional spaces and checks the authenticated principal over TLS. This check cannot independently prove how a password was generated. Leave it empty to skip Contacts. On **Reconfigure**, an empty field keeps the saved password, and **Remove the saved password** deletes it. The Calendar password works the same way. If app passwords are disabled, skip Contacts. Each saved password works only with the address it was entered for. After the default address changes, enter new passwords or remove the old ones. If Contact verification is unavailable, retry later or skip Contacts. A timeout or server error does not mean the password was rejected.
+
+### Yandex contacts
+
+Yandex CardDAV rejects search requests (`addressbook-query`), so Secretary lists the cards of each address book and reads them with `addressbook-multiget`. It compares names in HA. The cards stay in memory on that connection until HA restarts or the entry reloads. The next lookup reads only new and changed ones. A lookup in a company book of several thousand people takes a few seconds the first time.
+
+A Yandex 360 account also has the company address book, so colleagues can be found by name. Give the full name, a nickname, or the first or last name if it is unique. The order of two names, letter case and the Russian ё and е make no difference. Only an exact match counts. If a card can't be read and may contain the requested name, the lookup stops.
 
 ## Check, renew and remove
 
@@ -84,7 +102,7 @@ Mail requires an account and application with the relevant OAuth mail permission
 
 ## Integration API
 
-The service entry has unique ID `secretary` and `runtime_data` of type `Settings`. Use `accounts.service_entry(hass)` to find it. Each connection has a provider-qualified hash of the verified subject, a fresh binding shared with its profile, an Application Credentials reference and its own `data["token"]`. Sessions refresh through HA's `OAuth2Session` under a per-entry lock. Ordinary service setup does not contact providers. Explicitly published calendars and task lists start polling after setup.
+The service entry has unique ID `secretary` and `runtime_data` of type `Settings`. Use `accounts.service_entry(hass)` to find it. Each connection has a provider-qualified hash of the verified subject, a fresh binding shared with its profile, an Application Credentials reference and its own `data["token"]`. A Yandex entry with `sign_in: "passwords"` has a hash of its address instead, no application and no OAuth session. Sessions refresh through HA's `OAuth2Session` under a per-entry lock. Ordinary service setup does not contact providers. Explicitly published calendars and task lists start polling after setup.
 
 The guided wizard saves the reviewed grants for a new connection. Deleting an account clears its read and proposal grants, calendar publication and task dashboard reader. The service listens for options changes and reloads through HA. Open `/secretary` again to review retained requests. Renewing access to the same identity through **Reconfigure** keeps its binding, grants and dashboard selections. Provider unload releases that connection's meeting, mail and task registrations and invalidates its cached calendar data. Setup registers the eligible adapters again once both entries are ready.
 

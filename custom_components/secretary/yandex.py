@@ -9,9 +9,13 @@ from aiohttp import BasicAuth, ClientTimeout
 from defusedxml.ElementTree import fromstring
 
 from .bounded import read_bytes
-from .planner import Problem
+from .planner import Problem, folded
 
 DAV = "https://carddav.yandex.ru/"
+CARDS = "urn:ietf:params:xml:ns:carddav"
+# A company address book has thousands of cards, so read them in batches.
+BATCH = 500
+LIMIT = 8 * 1024 * 1024
 
 
 def safe_path(base, href):
@@ -30,7 +34,7 @@ def safe_path(base, href):
     return target
 
 
-async def _dav(session, user, password, method, url, body, depth="0"):
+async def _dav(session, user, password, method, url, body, depth="0", *, missing=False):
     try:
         async with session.request(
             method, safe_path(DAV, url), data=body.encode(),
@@ -42,11 +46,12 @@ async def _dav(session, user, password, method, url, body, depth="0"):
                 raise Problem("invalid_app_password")
             if response.status != 207:
                 raise Problem("contact_server")
-            root = fromstring(await read_bytes(response), forbid_dtd=True)
+            root = fromstring(await read_bytes(response, LIMIT), forbid_dtd=True)
             if root.tag != "{DAV:}multistatus" or root.find(".//{DAV:}error") is not None:
                 raise Problem("contact_server")
+            allowed = ("200", "404") if missing else ("200",)
             for status in root.iter("{DAV:}status"):
-                if (status.text or "").split()[1:2] != ["200"]:
+                if "".join((status.text or "").split()[1:2]) not in allowed:
                     raise Problem("contact_server")
             return root
     except Problem:
@@ -83,7 +88,7 @@ def _card(text):
         field = head.partition(";")[0].split(".")[-1].upper()
         if field in ("BEGIN", "END"):
             raise Problem("contact_server")
-        if field not in ("FN", "NICKNAME", "EMAIL"):
+        if field not in ("FN", "N", "NICKNAME", "EMAIL"):
             continue
         if not sep or "ENCODING=" in head.upper() or head.count('"') % 2:
             raise Problem("contact_server")
@@ -95,23 +100,95 @@ def _card(text):
                 escaped = False
             elif char == "\\":
                 escaped = True
-            elif field == "NICKNAME" and char == ",":
+            elif char == {"NICKNAME": ",", "N": ";"}.get(field):
                 parts.append("")
             else:
                 parts[-1] += char
         if escaped:
             raise Problem("contact_server")
-        (emails if field == "EMAIL" else names).extend(p.strip() for p in parts)
-    return names, emails
+        parts = [part.strip() for part in parts]
+        if field == "EMAIL":
+            emails.extend(parts)
+        elif field == "N":
+            names.extend(_orders(*(parts + [""])[1::-1]))
+        else:
+            names.extend(parts)
+            if field == "FN" and len(words := parts[0].replace(",", " ").split()) == 2:
+                names.extend(_orders(*words))
+    return list(dict.fromkeys(filter(None, names))), emails
 
 
-async def contacts(session, user, password, query, *, authorize=None):
-    """Return one row per card. Contact URLs are used only as local identity evidence."""
+def _orders(one, other):
+    """People say either order. A company book can store "Family Given" in one script
+    and the separate parts in another."""
+    return [one, other, *((f"{one} {other}", f"{other} {one}") if one and other else ())]
+
+
+async def _changed(session, user, password, url, keys):
+    """Read a batch of cards. Cards deleted since the listing are absent from the result."""
+    links = "".join(f"<href>{escape(urlsplit(key).path)}</href>" for key in keys)
+    book = await _dav(
+        session, user, password, "REPORT", url,
+        f'<c:addressbook-multiget xmlns="DAV:" xmlns:c="{CARDS}">'
+        f"<prop><c:address-data/></prop>{links}</c:addressbook-multiget>", "1", missing=True,
+    )
+    found, seen = {}, set()
+    for item in book.findall("{DAV:}response"):
+        key = safe_path(url, item.findtext("{DAV:}href"))
+        records = [r for r in item.findall(f".//{{{CARDS}}}address-data") if r.text]
+        if key in seen or key not in keys or len(records) > 1:
+            raise Problem("contact_server")
+        seen.add(key)
+        if records:
+            text = records[0].text
+            try:
+                found[key] = (*_card(text), None)
+            except Problem:
+                # One unreadable card must not hide the rest of the address book.
+                found[key] = ([], [], folded(re.sub(r"\r?\n[ \t]", "", text)))
+        elif "404" not in "".join(s.text or "" for s in item.iter("{DAV:}status")):
+            raise Problem("contact_server")
+    if seen != set(keys):
+        raise Problem("contact_server")
+    return found
+
+
+async def _book(session, user, password, url, known, check):
+    """Yandex rejects addressbook-query, so list the cards and read the changed ones."""
+    await check()
+    listing = await _dav(
+        session, user, password, "PROPFIND", url,
+        '<propfind xmlns="DAV:"><prop><getetag/></prop></propfind>', "1", missing=True,
+    )
+    tags = {}
+    for item in listing.findall("{DAV:}response"):
+        key = safe_path(url, item.findtext("{DAV:}href"))
+        if key.rstrip("/") != url.rstrip("/"):
+            tags[key] = item.findtext(".//{DAV:}getetag")
+    cards = {
+        key: known[key] for key, tag in tags.items()
+        if tag and key in known and known[key][0] == tag
+    }
+    stale = [key for key in tags if key not in cards]
+    for start in range(0, len(stale), BATCH):
+        await check()
+        batch = stale[start:start + BATCH]
+        for key, card in (await _changed(session, user, password, url, batch)).items():
+            cards[key] = (tags[key], *card)
+    return cards
+
+
+async def contacts(session, user, password, query, *, authorize=None, cache=None):
+    """Return one row per card with this exact name. Card URLs are only identity evidence.
+
+    The cache keeps cards of one connection in memory between lookups.
+    """
     async def check():
         if authorize:
             await authorize()
 
-    async with asyncio.timeout(35):
+    cache = {} if cache is None else cache
+    async with asyncio.timeout(40):
         await check()
         principal = await _discover(session, user, password, DAV, "current-user-principal")
         await check()
@@ -124,28 +201,29 @@ async def contacts(session, user, password, query, *, authorize=None):
         books = [
             safe_path(home, item.findtext("{DAV:}href"))
             for item in xml.findall("{DAV:}response")
-            if item.find(".//{urn:ietf:params:xml:ns:carddav}addressbook") is not None
+            if item.find(f".//{{{CARDS}}}addressbook") is not None
         ]
         if not 1 <= len(books) <= 10:
             raise Problem("contact_server")
-        fields = "".join(
-            f'<c:prop-filter name="{field}"><c:text-match match-type="contains">'
-            f'{escape(query)}</c:text-match></c:prop-filter>'
-            for field in ("FN", "NICKNAME", "EMAIL")
-        )
-        found = []
-        for url in books:
-            await check()
-            book = await _dav(
-                session, user, password, "REPORT", url,
-                '<c:addressbook-query xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav">'
-                f'<prop><c:address-data/></prop><c:filter test="anyof">{fields}</c:filter>'
-                '</c:addressbook-query>', "1",
+        reads = [
+            asyncio.ensure_future(
+                _book(session, user, password, url, cache.get(url, {}), check)
             )
-            for item in book.findall("{DAV:}response"):
-                records = item.findall(".//{urn:ietf:params:xml:ns:carddav}address-data")
-                if len(records) != 1 or len(found) >= 100:
+            for url in books
+        ]
+        try:
+            loaded = await asyncio.gather(*reads)
+        finally:
+            for read in reads:
+                read.cancel()
+        cache.clear()
+        cache.update(zip(books, loaded, strict=True))
+        wanted = folded(query)
+        found = []
+        for cards in loaded:
+            for key, (_, names, emails, unread) in cards.items():
+                if unread is not None and wanted in unread:
                     raise Problem("contact_server")
-                key = safe_path(url, item.findtext("{DAV:}href"))
-                found.append((key, *_card(records[0].text)))
+                if any(folded(name) == wanted for name in names):
+                    found.append((key, names, emails))
         return found

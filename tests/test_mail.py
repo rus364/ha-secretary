@@ -38,7 +38,7 @@ from custom_components.secretary.mail_model import (
     operation_id,
 )
 from custom_components.secretary.planner import DOMAIN, Problem
-from custom_components.secretary.providers import GOOGLE, token_data
+from custom_components.secretary.providers import GOOGLE, digest, token_data
 from custom_components.secretary.telegram_ui import VIEW
 
 if __package__:
@@ -367,6 +367,47 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(Problem, "mail_content"):
                     await self.reply(hit, account)
         self.assertFalse(self.google.posts)
+
+    async def test_app_password_reads_and_sends_without_oauth(self):
+        await self.grant_read()
+        entry = await self.connect("red", "yandex")
+        password = "m" * 16
+        entry.data = {
+            **{key: value for key, value in entry.data.items() if key != "token"},
+            "sign_in": "passwords", "calendar_route": "caldav", "login": OWNER,
+            "token": {"scope": "login:email login:info"},
+            "mail_password": password, "mail_user": digest(OWNER),
+        }
+        box, smtp = Mailbox(), SMTP()
+        box.mechanism, smtp.login = "PLAIN", f"\0{OWNER}\0{password}"
+        self.enterContext(patch.object(mail_yandex, "_Mailbox", return_value=box))
+        self.enterContext(patch.object(mail_yandex, "_SMTP", return_value=smtp))
+        hit, = await self.search("red", sender=AUTHOR)
+        self.assertEqual(box.auth, smtp.login.encode())
+        await self.reply(hit, "red")
+        self.assertNotIn(password, self.t.text)
+        await self.t.tap("Approve")
+        self.assertEqual(message(smtp.messages[0])["To"], AUTHOR)
+        # Without this password, or with another address, mail stays off.
+        for lost in ({"mail_password": None}, {"mail_user": digest("other@example.invalid")}):
+            with patch.object(entry, "data", {**entry.data, **lost}):
+                with self.assertRaisesRegex(Problem, "no_access"):
+                    await self.search("red", sender=AUTHOR)
+
+    async def test_app_password_check_blames_the_password_only_for_a_refusal(self):
+        box = Mailbox()
+        box.mechanism = "PLAIN"
+        self.enterContext(patch.object(mail_yandex, "_Mailbox", return_value=box))
+        await mail_yandex.verify_mail(self.hass, OWNER, "m" * 16)
+        self.assertFalse(box.commands)
+        for error, code in (
+            (mail_yandex.imaplib.IMAP4.error("private detail"), "invalid_mail_password"),
+            (mail_yandex.imaplib.IMAP4.abort("private detail"), "mail_server"),
+            (OSError("private detail"), "mail_server"),
+        ):
+            with patch.object(box, "authenticate", side_effect=error):
+                with self.assertRaisesRegex(Problem, f"^{code}$"):
+                    await mail_yandex.verify_mail(self.hass, OWNER, "m" * 16)
 
     async def test_unicode_headers_and_exact_folded_subject_survive_review_and_reply(self):
         await self.grant_read()
@@ -2454,6 +2495,7 @@ class Mailbox:
         self.commands = []
         self.extra = {}
         self.headers = {**HEADERS, "Subject": "=?utf-8?b?0J7RgtGH0ZHRgg==?="}
+        self.mechanism = "XOAUTH2"
 
     def __enter__(self):
         self.thread = threading.get_ident()
@@ -2463,7 +2505,7 @@ class Mailbox:
         pass
 
     def authenticate(self, mechanism, respond):
-        if mechanism != "XOAUTH2" or respond(b"error"):
+        if mechanism != self.mechanism or respond(b"error"):
             raise AssertionError
         self.auth = respond(b"")
         return "OK", []
@@ -2536,12 +2578,16 @@ class SMTP:
         self.closed = 0
         self.targets = []
         self.messages = []
+        self.login = None
 
     def ehlo(self):
         return 250, b""
 
     def auth(self, mechanism, respond):
-        if mechanism != "XOAUTH2" or not respond().startswith("user=" + self.owner):
+        if self.login:
+            if (mechanism, respond()) != ("PLAIN", self.login):
+                raise AssertionError
+        elif mechanism != "XOAUTH2" or not respond().startswith("user=" + self.owner):
             raise AssertionError
         return 235, b""
 

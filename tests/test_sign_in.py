@@ -1,6 +1,7 @@
 """Synthetic HA flow and OAuth2Session checks. Never contact a provider."""
 
 from copy import deepcopy
+import json
 import time
 import unittest
 from importlib.util import find_spec
@@ -12,6 +13,8 @@ from custom_components.secretary.accounts import (
     Connection,
     async_check_proposal,
     async_read_access,
+    operation_available,
+    summary,
 )
 from custom_components.secretary.calendars import _discover_token
 from custom_components.secretary.flow_helpers import provider_operations
@@ -227,7 +230,8 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         flow = self.flow()
         await flow.async_step_user()
         await flow.async_step_profile({"account": "Work", "provider": provider})
-        return flow, await flow.async_step_permissions({"operations": list(operations)})
+        form = await flow.async_step_permissions({"operations": list(operations)})
+        return flow, form if provider == "google" else await flow.async_step_yandex()
 
     def store(self, *, keep=True):
         """Mimic Home Assistant's import, which ignores a client ID it already has."""
@@ -943,7 +947,9 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         flow = self.flow()
         await flow.async_step_user()
         await flow.async_step_connect({"account": "blue"})
-        form = await flow.async_step_permissions({"operations": operations})
+        menu = await flow.async_step_permissions({"operations": operations})
+        self.assertEqual(menu["menu_options"], ["yandex_passwords", "yandex"])
+        form = await flow.async_step_yandex()
         self.assertEqual(form["description_placeholders"]["scopes"].split(), requested.split())
         await flow.async_step_yandex({"application": "test"})
         flow._challenge.next_poll = 0
@@ -1068,6 +1074,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         await flow.async_step_user()
         await flow.async_step_connect({"account": "blue"})
         await flow.async_step_permissions({"operations": ["mail_read", "contacts_read"]})
+        await flow.async_step_yandex()
         await flow.async_step_yandex({"application": "test"})
         requested = session.request.call_args.kwargs["data"]["scope"]
         self.assertEqual(requested, "login:email login:info mail:imap_ro")
@@ -1108,6 +1115,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         await flow.async_step_user()
         await flow.async_step_connect({"account": "blue"})
         await flow.async_step_permissions({"operations": ["mail_read", "mail_send"]})
+        await flow.async_step_yandex()
         form = await flow.async_step_yandex({"application": "test"})
         self.assertEqual(form["step_id"], "device")
         self.assertEqual(form["description_placeholders"]["code"], device["user_code"])
@@ -1163,6 +1171,196 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         renewed = renewal.async_update_reload_and_abort.call_args.kwargs["data"]
         self.assertEqual(renewed["binding"], entry.data["binding"])
         self.assertEqual(renewed["operations"], ["mail_read"])
+
+    async def test_reopened_dialog_keeps_the_same_google_sign_in(self):
+        flow = self.flow()
+        await flow.async_step_user()
+        await flow.async_step_connect({"account": "blue"})
+        await flow.async_step_permissions({"operations": ["mail_read"]})
+        redirect = "https://my.home-assistant.io/redirect/oauth"
+        self.app.google_url = AsyncMock(return_value=("https://example.invalid/sign-in", redirect))
+        first = await flow.async_step_google({"application": "test"})
+        again = await flow.async_step_auth()
+        for step in (first, again):
+            self.assertEqual(
+                (step["type"], step["step_id"], step["url"]),
+                (FlowResultType.EXTERNAL_STEP, "auth", "https://example.invalid/sign-in"),
+            )
+        self.app.google_url.assert_awaited_once()
+        done = await flow.async_step_auth(
+            {"state": {"flow_id": flow.flow_id, "redirect_uri": redirect}, "code": uuid4().hex}
+        )
+        self.assertEqual(done["type"], FlowResultType.EXTERNAL_STEP_DONE)
+        self.app._request = AsyncMock(side_effect=[self.token, {"sub": self.subject}])
+        flow.async_set_unique_id = AsyncMock()
+        self.assertEqual((await flow.async_step_exchange())["step_id"], "confirm")
+
+    async def passwords(self, operations):
+        """Start a Yandex sign-in without an app. Return the flow and protocol checks."""
+        self.enterContext(patch("custom_components.secretary.sign_in.async_get_clientsession"))
+        checks = {
+            step: self.enterContext(patch(f"custom_components.secretary.sign_in.{name}"))
+            for step, name in (
+                ("contacts", "verify_contacts"), ("calendar_password", "verify_calendar"),
+                ("mail_password", "verify_mail"),
+            )
+        }
+        self.hass.config.time_zone = "UTC"
+        self.apps.clear()
+        self.service.options = {}
+        flow = self.flow()
+        flow.async_set_unique_id = AsyncMock()
+        flow._abort_if_unique_id_configured = Mock()
+        await flow.async_step_user()
+        await flow.async_step_profile({
+            "account": "Work", "provider": "yandex", "owner_id": self.user.id,
+        })
+        menu = await flow.async_step_permissions({"operations": operations})
+        self.assertEqual((menu["type"], menu["step_id"]), (FlowResultType.MENU, "method"))
+        self.assertEqual(menu["menu_options"], ["yandex_passwords", "yandex"])
+        # Core refuses a result whose step has no handler.
+        for step in (menu["step_id"], *menu["menu_options"], *checks):
+            self.assertTrue(hasattr(flow, f"async_step_{step}"), step)
+        return flow, checks
+
+    async def test_yandex_account_with_app_passwords_only(self):
+        operations = [
+            "calendar_list", "calendar_read", "calendar_write", "free_busy",
+            "contacts_read", "mail_read", "mail_send",
+        ]
+        login = "First.Last@company.example"
+        flow, checks = await self.passwords(operations)
+        form = await flow.async_step_yandex_passwords()
+        self.assertFalse(form["errors"])
+        for bad in ("name", "", "a b@company.example", "name@"):
+            form = await flow.async_step_yandex_passwords({"login": bad})
+            self.assertEqual(form["errors"], {"login": "invalid_login"})
+        form = await flow.async_step_yandex_passwords({"login": f" {login} "})
+        self.assertEqual(form["step_id"], "contacts")
+        uid = flow.async_set_unique_id.await_args.args[0]
+        self.assertTrue(uid.startswith("yandex:"))
+        self.assertNotIn("last", uid.lower())
+        form = await flow.async_step_contacts({"app_password": "c" * 16})
+        form = await flow.async_step_calendar_password({"app_password": "k" * 16})
+        self.assertEqual(form["step_id"], "mail_password")
+        checks["mail_password"].side_effect = Problem("invalid_mail_password")
+        form = await flow.async_step_mail_password({"app_password": "x" * 16})
+        self.assertEqual(form["errors"], {"base": "invalid_mail_password"})
+        checks["mail_password"].side_effect = None
+        review = await flow.async_step_mail_password({"app_password": "m" * 16})
+        self.assertEqual(review["step_id"], "confirm")
+        self.assertFalse(review["errors"])
+        self.assertEqual(
+            review["description_placeholders"],
+            {"granted": "CalDAV, CardDAV, IMAP, SMTP", "missing": "—"},
+        )
+        for step, password in (
+            ("contacts", "c"), ("calendar_password", "k"), ("mail_password", "m"),
+        ):
+            self.assertEqual(checks[step].await_args.args[1:3], (login, password * 16))
+        self.discover.return_value = [SimpleNamespace(id="team", name="Team", relation="OWNER")]
+        saved = await self.finish(flow, manual_ids=[])
+        self.discover.assert_awaited_once_with(
+            self.hass, "yandex", "", caldav=(login, "k" * 16),
+        )
+        data = saved["data"]
+        self.assertNotIn("auth_implementation", data)
+        self.assertNotIn("access_token", data["token"])
+        for private in (login, "c" * 16, "k" * 16, "m" * 16):
+            self.assertNotIn(private, saved["title"] + str(self.service.options))
+
+        entry = SimpleNamespace(
+            entry_id=uuid4().hex, unique_id=uid, state=ConfigEntryState.LOADED,
+            data=data, runtime_data=Connection(), async_start_reauth=Mock(),
+        )
+        self.entries[entry.entry_id] = entry
+        runtime = entry.runtime_data
+        for name in ("_check_card", "_check_calendar", "_check_mail"):
+            setattr(runtime, name, AsyncMock())
+        allowed, email = await runtime.check(self.hass, entry, check_passwords=True)
+        self.assertEqual((set(allowed), email), (set(operations), login))
+        self.assertEqual(runtime.status, "ready")
+        self.assertNotIn(login, json.dumps(summary(entry)))
+        for operation in operations:
+            self.assertTrue(operation_available(entry, operation), operation)
+        # Each password covers its own feature only.
+        runtime._check_mail.side_effect = Problem("invalid_mail_password")
+        allowed, _ = await runtime.check(self.hass, entry, check_passwords=True)
+        self.assertEqual(set(allowed), set(operations) - {"mail_read", "mail_send"})
+        self.assertEqual(runtime.status, "partial")
+        entry.async_start_reauth.assert_not_called()
+        # The saved address has to stay the one this entry was created for.
+        entry.data = {**data, "login": "other@company.example"}
+        with self.assertRaisesRegex(Problem, "identity_error"):
+            await runtime.check(self.hass, entry)
+        entry.data = data
+        entry.runtime_data = Connection()
+
+        # Renewal keeps the method, the address and passwords that stay blank.
+        for check in checks.values():
+            check.reset_mock()
+        renewal = self.flow()
+        form = await renewal._renew(entry)
+        self.assertNotIn("calendar_api", form["data_schema"].schema)
+        form = await renewal.async_step_permissions({"operations": operations})
+        self.assertEqual(form["step_id"], "contacts")
+        await renewal.async_step_contacts({"remove": True})
+        await renewal.async_step_calendar_password({"app_password": "n" * 16})
+        review = await renewal.async_step_mail_password({})
+        self.assertEqual(
+            review["description_placeholders"],
+            {"granted": "CalDAV, IMAP, SMTP", "missing": "CardDAV"},
+        )
+        self.assertEqual(renewal._data["login"], login)
+        self.assertEqual(
+            (renewal._data["calendar_password"], renewal._data["mail_password"]),
+            ("n" * 16, "m" * 16),
+        )
+        self.assertNotIn("contacts_password", renewal._data)
+        checks["mail_password"].assert_not_awaited()
+        renewal.async_update_reload_and_abort = Mock()
+        await renewal.async_step_confirm({})
+        renewed = renewal.async_update_reload_and_abort.call_args.kwargs["data"]
+        self.assertEqual(renewed["binding"], data["binding"])
+
+    async def test_app_password_account_needs_one_verified_password(self):
+        flow, checks = await self.passwords(["contacts_read", "mail_read"])
+        await flow.async_step_yandex_passwords({"login": "name@yandex.ru"})
+        same = flow.async_set_unique_id.await_args.args[0]
+        self.assertEqual((await flow.async_step_contacts({}))["step_id"], "mail_password")
+        form = await flow.async_step_mail_password({})
+        self.assertEqual(form["step_id"], "mail_password")
+        self.assertEqual(form["errors"], {"app_password": "app_password_required"})
+        review = await flow.async_step_mail_password({"app_password": "m" * 16})
+        self.assertEqual(
+            review["description_placeholders"], {"granted": "IMAP", "missing": "CardDAV"},
+        )
+        # Yandex aliases name one mailbox, so they cannot connect it twice.
+        await flow.async_step_yandex_passwords({"login": "Name@ya.ru"})
+        self.assertEqual(flow.async_set_unique_id.await_args.args[0], same)
+
+    async def test_blocked_app_continues_with_app_passwords(self):
+        app, device, info = self.yandex()
+        flow, _ = await self.passwords(["mail_read"])
+        self.apps["test"] = app
+        reply = MagicMock()
+        reply.__aenter__.return_value = SimpleNamespace(status=403)
+        app._request_token = AsyncMock(return_value={**self.token, "scope": "login:email"})
+        with (
+            patch.object(app, "start_device", AsyncMock(return_value=SimpleNamespace(
+                user_code="AB12", interval=5, poll=dict, token=lambda value: value,
+            ))),
+            patch.object(credentials, "async_get_clientsession") as session,
+        ):
+            session.return_value.request.return_value = reply
+            await flow.async_step_yandex()
+            await flow.async_step_yandex({"application": "test"})
+            form = await flow.async_step_device({})
+        self.assertEqual(form["step_id"], "yandex_passwords")
+        self.assertEqual(form["errors"], {"base": "app_blocked"})
+        form = await flow.async_step_yandex_passwords({"login": info["default_email"]})
+        self.assertEqual(form["step_id"], "mail_password")
+        self.assertNotIn("application_id", flow._data)
 
     async def test_wrong_provider_never_receives_token(self):
         entry = self.account()
