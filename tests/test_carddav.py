@@ -2,12 +2,15 @@
 
 from contextlib import asynccontextmanager
 from importlib.util import find_spec
+import json
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
+from custom_components.secretary.people import _match
 from custom_components.secretary.planner import Problem
+from custom_components.secretary.providers import digest
 
 AVAILABLE = find_spec("aiohttp") and find_spec("defusedxml")
 if AVAILABLE:
@@ -166,10 +169,23 @@ class CardDAVTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(await self.lookup("Person 4")), 1)
         self.assertEqual(len(self.calls), 7)
 
-    async def test_incomplete_or_unreadable_cards_never_hide_a_match(self):
+    async def test_unreadable_name_can_be_anyone(self):
+        for hidden in (
+            "FN;ENCODING=b:TGVl", "N;ENCODING=QUOTED-PRINTABLE:Lee", 'FN;X="a:Lee', "FN:Lee\\",
+            "BEGIN:VCARD",
+        ):
+            listing, cards = self.book(
+                one=("a", "FN:Lee\nEMAIL:one@example.invalid"),
+                two=("b", f"{hidden}\nEMAIL:two@example.invalid"),
+            )
+            self.responses[:] = [*self.discovery(), listing, cards("one", "two")]
+            with self.assertRaisesRegex(Problem, "contact_server"):
+                await self.lookup("Lee")
+
+    async def test_incomplete_cards_never_hide_a_match(self):
         listing, cards = self.book(
             one=("a", "FN:Lee\nEMAIL:one@example.invalid"),
-            two=("b", "FN;ENCODING=b:TGVl\nNOTE:Morgan\nEMAIL:two@example.invalid"),
+            two=("b", "FN:Morgan\nNOTE;ENCODING=b:TGVl\nEMAIL;ENCODING=b:dHdv"),
         )
         both = [*self.discovery(), listing, cards("one", "two")]
         self.responses.extend(both)
@@ -201,3 +217,12 @@ class CardDAVTest(unittest.IsolatedAsyncioTestCase):
                 await self.lookup("Lee", authorize=check, cache=cache)
             self.assertEqual(len(self.calls), allowed)
             self.assertFalse(cache)
+
+    def test_name_comparison_keeps_digests_of_saved_proposals(self):
+        names = ["Пётр", "Ковалёв Пётр"]
+        rows = [("people/1", names, ["one@example.invalid"])]
+        proof = digest(json.dumps(
+            ["people/1", ["ковалёв пётр", "пётр"], ["one@example.invalid"]]
+        ))
+        for query in ("Пётр", "Петр", "ковалев  пётр"):
+            self.assertEqual(_match(query, rows), ("one@example.invalid", proof))

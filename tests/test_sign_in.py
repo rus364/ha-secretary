@@ -1339,9 +1339,8 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         await flow.async_step_yandex_passwords({"login": "Name@ya.ru"})
         self.assertEqual(flow.async_set_unique_id.await_args.args[0], same)
 
-    async def test_blocked_app_continues_with_app_passwords(self):
-        app, device, info = self.yandex()
-        flow, _ = await self.passwords(["mail_read"])
+    async def blocked(self, flow, app):
+        """Yandex grants the token, then answers the profile request with 403."""
         self.apps["test"] = app
         reply = MagicMock()
         reply.__aenter__.return_value = SimpleNamespace(status=403)
@@ -1355,12 +1354,50 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
             session.return_value.request.return_value = reply
             await flow.async_step_yandex()
             await flow.async_step_yandex({"application": "test"})
-            form = await flow.async_step_device({})
-        self.assertEqual(form["step_id"], "yandex_passwords")
-        self.assertEqual(form["errors"], {"base": "app_blocked"})
-        form = await flow.async_step_yandex_passwords({"login": info["default_email"]})
-        self.assertEqual(form["step_id"], "mail_password")
-        self.assertNotIn("application_id", flow._data)
+            return await flow.async_step_device({})
+
+    async def test_blocked_app_continues_with_app_passwords(self):
+        app, _, info = self.yandex()
+        for values in (
+            {"operations": ["mail_read"]},
+            {"operations": ["mail_read", "calendar_list"], "calendar_api": True},
+        ):
+            flow, _ = await self.passwords(["mail_read"])
+            await flow.async_step_permissions(values)
+            form = await self.blocked(flow, app)
+            self.assertEqual(form["step_id"], "yandex_passwords")
+            self.assertEqual(form["errors"], {"base": "app_blocked"})
+            form = await flow.async_step_yandex_passwords({"login": info["default_email"]})
+            self.assertEqual(
+                form["step_id"], "calendar_password" if "calendar_api" in values else "mail_password"
+            )
+            self.assertNotIn("application_id", flow._data)
+
+    async def test_blocked_app_never_saves_an_unproven_address(self):
+        """A local task list alone asks for no password, so nothing could prove the address."""
+        app, _, _ = self.yandex()
+        flow, _ = await self.passwords(["mail_read"])
+        self.apps["test"] = app
+        await flow.async_step_permissions({"operations": [], "local_tasks": True})
+        result = await self.blocked(flow, app)
+        self.assertEqual((result["type"], result["reason"]), (FlowResultType.ABORT, "app_blocked"))
+
+    async def test_app_password_account_can_keep_only_local_tasks(self):
+        flow, _ = await self.passwords(["mail_read"])
+        await flow.async_step_permissions({"operations": ["mail_read"], "local_tasks": True})
+        await flow.async_step_yandex_passwords({"login": "name@company.example"})
+        await flow.async_step_mail_password({"app_password": "m" * 16})
+        saved = await self.finish(flow)
+        entry = SimpleNamespace(
+            entry_id=uuid4().hex, unique_id=flow.async_set_unique_id.await_args.args[0],
+            state=ConfigEntryState.LOADED, data=saved["data"], runtime_data=Connection(),
+        )
+        self.entries[entry.entry_id] = entry
+        renewal = self.flow()
+        await renewal._renew(entry)
+        review = await renewal.async_step_permissions({"operations": []})
+        self.assertEqual(review["step_id"], "confirm")
+        self.assertEqual(renewal._uid, entry.unique_id)
 
     async def test_wrong_provider_never_receives_token(self):
         entry = self.account()

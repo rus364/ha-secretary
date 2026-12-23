@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass
 import json
+from unicodedata import normalize
 
 from . import accounts, calendars
 from .bounded import read_json
@@ -35,7 +36,7 @@ class Person:
 def _fold(value):
     if not isinstance(value, str) or not value.isprintable():
         raise Problem("contact_server")
-    return folded(value)
+    return " ".join(normalize("NFC", value).casefold().split())
 
 
 def _match(query, rows):
@@ -43,8 +44,9 @@ def _match(query, rows):
     for key, names, emails in rows:
         if not isinstance(key, str) or not key.strip():
             raise Problem("contact_server")
+        # Saved proposals keep a digest of these labels, so their form must not change.
         labels = sorted({_fold(n) for n in names})
-        if _fold(query) not in labels:
+        if folded(query) not in map(folded, labels):
             continue
         values = sorted({literal_address(value) for value in emails})
         if len(values) != 1:

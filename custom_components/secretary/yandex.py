@@ -78,20 +78,22 @@ async def verify_contacts(session, user, password):
 
 
 def _card(text):
-    """Unfold vCard lines. Preserve card boundaries and every address."""
+    """Unfold vCard lines. Return names and every address, or None for an unreadable part.
+
+    One odd card must not break every lookup, so the caller decides whether it matters.
+    """
     lines = re.sub(r"\r?\n[ \t]", "", text or "").splitlines()
     if not lines or lines[0].upper() != "BEGIN:VCARD" or lines[-1].upper() != "END:VCARD":
-        raise Problem("contact_server")
+        return None, None
     names, emails = [], []
     for line in lines[1:-1]:
         head, sep, value = line.partition(":")
         field = head.partition(";")[0].split(".")[-1].upper()
         if field in ("BEGIN", "END"):
-            raise Problem("contact_server")
+            return None, None
         if field not in ("FN", "N", "NICKNAME", "EMAIL"):
             continue
-        if not sep or "ENCODING=" in head.upper() or head.count('"') % 2:
-            raise Problem("contact_server")
+        readable = sep and "ENCODING=" not in head.upper() and not head.count('"') % 2
         parts = [""]
         escaped = False
         for char in value:
@@ -104,11 +106,14 @@ def _card(text):
                 parts.append("")
             else:
                 parts[-1] += char
-        if escaped:
-            raise Problem("contact_server")
+        if escaped or not readable:
+            if field != "EMAIL":
+                return None, None
+            emails = None
         parts = [part.strip() for part in parts]
         if field == "EMAIL":
-            emails.extend(parts)
+            if emails is not None:
+                emails.extend(parts)
         elif field == "N":
             names.extend(_orders(*(parts + [""])[1::-1]))
         else:
@@ -140,12 +145,7 @@ async def _changed(session, user, password, url, keys):
             raise Problem("contact_server")
         seen.add(key)
         if records:
-            text = records[0].text
-            try:
-                found[key] = (*_card(text), None)
-            except Problem:
-                # One unreadable card must not hide the rest of the address book.
-                found[key] = ([], [], folded(re.sub(r"\r?\n[ \t]", "", text)))
+            found[key] = _card(records[0].text)
         elif "404" not in "".join(s.text or "" for s in item.iter("{DAV:}status")):
             raise Problem("contact_server")
     if seen != set(keys):
@@ -221,9 +221,12 @@ async def contacts(session, user, password, query, *, authorize=None, cache=None
         wanted = folded(query)
         found = []
         for cards in loaded:
-            for key, (_, names, emails, unread) in cards.items():
-                if unread is not None and wanted in unread:
+            for key, (_, names, emails) in cards.items():
+                # An unreadable name can be anyone, so a single match proves nothing.
+                if names is None:
                     raise Problem("contact_server")
                 if any(folded(name) == wanted for name in names):
+                    if emails is None:
+                        raise Problem("contact_server")
                     found.append((key, names, emails))
         return found

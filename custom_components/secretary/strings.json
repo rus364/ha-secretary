@@ -234,7 +234,7 @@
       "app_password_format": "An app password has 16 lowercase Latin letters. Copy it again from Yandex.",
       "invalid_calendar_password": "Yandex rejected this password. Check that you chose Calendar. A new password can take up to three hours to start working. After several failures Yandex refuses even a correct password for a while, so wait before you try again. To continue now, leave the field blank.",
       "calendar_server": "Could not reach Yandex Calendar. Try again later, or leave the field blank to continue.",
-      "app_blocked": "Yandex accepted the sign-in but refused this app. Your organization probably forbids external apps. App passwords may still work, so continue with them here.",
+      "app_blocked": "Yandex accepted the sign-in but refused this app. Your organization probably forbids external apps. App passwords may still work, so continue with them here. Calendars will use CalDAV.",
       "invalid_login": "Enter the full address, for example name@yandex.ru.",
       "app_password_required": "Enter at least one app password. Without it, Secretary can’t check the account.",
       "invalid_mail_password": "Yandex rejected this password. Check that you chose Email address and that IMAP with app passwords is on in Yandex Mail settings. A new password can take up to three hours to start working. After several failures Yandex refuses even a correct password for a while, so wait before you try again. To continue now, leave the field blank.",
@@ -551,7 +551,8 @@
       "pending": "Authorization pending. Wait before checking again.",
       "slow_down": "Authorization pending. Wait before checking again.",
       "checked": "Account checked.",
-      "closed": "Settings closed."
+      "closed": "Settings closed.",
+      "app_blocked": "Yandex refused this app. Your organization probably forbids external apps. Add the account again and choose app passwords."
     }
   },
   "selector": {

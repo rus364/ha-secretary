@@ -286,11 +286,10 @@ class SignIn:
                 errors["base"] = str(err)
             else:
                 self._selected = selected
-                if selected and self._caldav:
-                    if not self._target:
-                        return await self.async_step_method()
-                    if uses_passwords(self._previous):
-                        return await self._start_passwords(self._previous["login"])
+                if self._target and uses_passwords(self._previous):
+                    return await self._start_passwords(self._previous["login"])
+                if selected and self._caldav and not self._target:
+                    return await self.async_step_method()
                 return await self._application()
         fields = {}
         if options:
@@ -528,8 +527,9 @@ class SignIn:
                 token = await app.poll_device(self._challenge)
                 return await self._identify(app, token)
             except Problem as err:
-                if str(err) == "app_blocked" and not self._target and self._caldav:
-                    self._blocked = True
+                # Without a selected operation there is no password to prove the address.
+                if str(err) == "app_blocked" and not self._target and self._selected:
+                    self._blocked = self._caldav = True
                     return await self.async_step_yandex_passwords()
                 if str(err) != "pending":
                     return self.async_abort(reason=str(err))

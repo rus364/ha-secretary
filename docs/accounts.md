@@ -89,7 +89,7 @@ With an application, mail requires the relevant OAuth mail permissions and XOAUT
 
 Yandex CardDAV rejects search requests (`addressbook-query`), so Secretary lists the cards of each address book and reads them with `addressbook-multiget`. It compares names in HA. The cards stay in memory on that connection until HA restarts or the entry reloads. The next lookup reads only new and changed ones. A lookup in a company book of several thousand people takes a few seconds the first time.
 
-A Yandex 360 account also has the company address book, so colleagues can be found by name. Give the full name, a nickname, or the first or last name if it is unique. The order of two names, letter case and the Russian ё and е make no difference. Only an exact match counts. If a card can't be read and may contain the requested name, the lookup stops.
+A Yandex 360 account also has the company address book, so colleagues can be found by name. Give the full name, a nickname, or the first or last name if it is unique. The order of two names, letter case and the Russian ё and е make no difference. Only an exact match counts. If the name on any card can't be read, or the address on a matching card, the lookup stops rather than guess.
 
 ## Check, renew and remove
 
