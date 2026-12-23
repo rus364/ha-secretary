@@ -832,7 +832,7 @@ class _Call:
         hours = (args["first_hour"], args["last_hour"]) if "first_hour" in args else None
         return await calendars.async_common_slots(
             self.hass, self.user, refs, verified, args["start"], args["end"], args["minutes"],
-            hours=hours,
+            hours=hours, allow_unchecked=True,
         )
 
     async def availability(self):
@@ -849,6 +849,11 @@ class _Call:
         }
         if "calendars" in self.args:
             response["calendars"] = list(self.args["calendars"])
+        if result.unchecked:
+            response["unchecked"] = [
+                key for key, person in zip(self.args["people"], guests, strict=True)
+                if person.email in result.unchecked
+            ]
         return response
 
     async def prepare_meeting(self):
@@ -879,14 +884,15 @@ class _Call:
                 **_pick(args, "action notification title location start minutes time_zone"),
             ), *operations,
         )
+        unchecked = {"unchecked_guests": len(result.unchecked)} if result.unchecked else {}
         if result.status == "meeting_conflict":
             response = {"status": "meeting_conflict"}
             if args["action"] in ("create", "reschedule"):
                 response["alternatives"] = [list(pair) for pair in result.alternatives[:3]]
-            return response
+            return {**response, **unchecked}
         if result.status != "pending" or not result.request_id:
             raise Problem("unavailable")
-        return self.pending(result.request_id)
+        return {**self.pending(result.request_id), **unchecked}
 
     async def prepare_task(self):
         target = self.task_list()

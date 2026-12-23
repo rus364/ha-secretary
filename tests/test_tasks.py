@@ -29,12 +29,12 @@ from custom_components.secretary.telegram_ui import COMMAND, PREFIX, VIEW
 
 if __package__:
     from .test_telegram import (
-        MemoryStore, callback, message, mock_channels, private_chat, rendered_actions,
+        MemoryStore, callback, message, mock_channels, plain, private_chat, rendered_actions,
         telegram_options, user,
     )
 else:
     from test_telegram import (
-        MemoryStore, callback, message, mock_channels, private_chat, rendered_actions,
+        MemoryStore, callback, message, mock_channels, plain, private_chat, rendered_actions,
         telegram_options, user,
     )
 
@@ -152,7 +152,8 @@ class ProviderChat:
         )
 
     def buttons(self):
-        return dict(row.rsplit(":", 1) for row in self.sent[-1]["inline_keyboard"])
+        rows = (row.rsplit(":", 1) for row in self.sent[-1]["inline_keyboard"])
+        return {plain(label): data for label, data in rows}
 
     def actions(self):
         return rendered_actions(self.hass, self.chat, self.sent[-1]["message_id"], self.buttons())

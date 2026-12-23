@@ -36,11 +36,12 @@ class Result:
     checked_at: datetime | None = None
     events: tuple[dict, ...] = ()
     slots: tuple[tuple[str, str], ...] = ()
+    unchecked: tuple[str, ...] = ()  # Only with allow_unchecked. Never treat them as free.
 
 
 def _status(error):
     code = str(error)
-    if code in ("denied", "no_access", "reauth_required", "expired", "identity_error"):
+    if code in ("denied", "no_access", "reauth_required", "expired", "identity_error", "hidden"):
         return "denied"
     if code in ("partial", "stale", "rate_limited", "calendar_plan"):
         return code
@@ -444,7 +445,7 @@ async def async_calendar(hass, user_id: str, ref: CalendarRef) -> CalendarInfo:
 
 async def _read(
     hass, user_id, refs, start, end, *, managed=False, refresh=False, people=(),
-    minutes=None, hours=None, replacing=None,
+    minutes=None, hours=None, replacing=None, allow_unchecked=False,
 ):
     tz = ZoneInfo(hass.config.time_zone)
     start, end = window({"start": instant(start), "end": instant(end)}, start)
@@ -460,6 +461,7 @@ async def _read(
     checks = []
     events = []
     busy = []
+    unchecked = []
     try:
         for ref in refs:
             reader = _Reader(
@@ -478,12 +480,17 @@ async def _read(
             ref = person.via
             reader = _Reader(hass, ref.account, ref.calendar, "free_busy", user_id)
             readers.append(reader)
-            busy.extend(
-                await reader.run(
-                    calendar_api.busy, literal_address(person.email), start, end,
-                    replacing if replacing and replacing.ref == ref else None,
+            try:
+                busy.extend(
+                    await reader.run(
+                        calendar_api.busy, literal_address(person.email), start, end,
+                        replacing if replacing and replacing.ref == ref else None,
+                    )
                 )
-            )
+            except Problem as err:
+                if str(err) != "hidden" or not allow_unchecked:
+                    raise
+                unchecked.append(person.email)
         if not managed:
             await accounts.active_user(hass, user_id)
         for reader in readers:
@@ -510,7 +517,7 @@ async def _read(
         ))
     )
     slots = free(start, end, busy, minutes, hours)
-    return Result("ok", checked, slots=tuple((a, b) for a, b in slots))
+    return Result("ok", checked, slots=tuple((a, b) for a, b in slots), unchecked=tuple(unchecked))
 
 
 async def async_agenda(hass, user_id, refs, start, end, *, refresh=False) -> Result:
@@ -520,11 +527,16 @@ async def async_agenda(hass, user_id, refs, start, end, *, refresh=False) -> Res
 
 async def async_common_slots(
     hass, user_id, refs, people, start, end, minutes, *, hours=None, replacing=None,
+    allow_unchecked=False,
 ) -> Result:
-    """Refresh owner calendars and query each authorized person without event reads."""
+    """Refresh owner calendars and query each authorized person without event reads.
+
+    With allow_unchecked, people whose provider hides their availability are named in
+    the result instead of denying it. The openings then say nothing about them.
+    """
     if type(minutes) is not int or not 1 <= minutes <= 1440:
         raise Problem("bad_interval")
     return await _read(
         hass, user_id, refs, start, end, refresh=True, people=tuple(people),
-        minutes=minutes, hours=hours, replacing=replacing,
+        minutes=minutes, hours=hours, replacing=replacing, allow_unchecked=allow_unchecked,
     )

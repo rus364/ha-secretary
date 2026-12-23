@@ -191,7 +191,7 @@ The offsets on `start` and `end` define the search interval. You can supply both
   "checked_at":"2027-03-12T08:30:00+00:00"}
 ```
 
-Slots are continuous openings long enough for the meeting. Nothing is reserved. `checked_at` is the oldest contributing check. If `more` is true, narrow the range or increase the limit. Only `ok` with empty `slots` means no opening. Report incomplete coverage on `denied`, `partial`, `rate_limited`, `stale` or `unavailable`. Never infer free time from a gap in the agenda.
+Slots are continuous openings long enough for the meeting. Nothing is reserved. `checked_at` is the oldest contributing check. If `more` is true, narrow the range or increase the limit. `unchecked` lists the person handles whose provider hides their schedule. The slots ignore these people, so say that their availability is unknown. Only `ok` with empty `slots` means no opening. Report incomplete coverage on `denied`, `partial`, `rate_limited`, `stale` or `unavailable`. Never infer free time from a gap in the agenda.
 
 ## secretary__prepare
 
@@ -232,7 +232,7 @@ For an invitation, supply 1–5 distinct person handles from the selected calend
 {"status":"pending","request":"33333333333333333333333333333333"}
 ```
 
-Only the organizer can move or cancel a meeting. Copy the scope from [agenda](#agenda), `single` for a standalone event or `instance` for one occurrence. There is no whole-series operation. A move checks the existing guests' availability. If creation or rescheduling conflicts, the result is `meeting_conflict` with an `alternatives` array of up to three verified time ranges and no request key.
+Only the organizer can move or cancel a meeting. Copy the scope from [agenda](#agenda), `single` for a standalone event or `instance` for one occurrence. There is no whole-series operation. A move checks the existing guests' availability. `unchecked_guests` in a `pending` or `meeting_conflict` result counts the guests whose [availability is unknown](meetings.md#guests-with-unknown-availability). If creation or rescheduling conflicts, the result is `meeting_conflict` with an `alternatives` array of up to three verified time ranges and no request key.
 
 ```json
 {"action":"reschedule","account":"demo","calendar":"aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa",

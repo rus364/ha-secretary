@@ -68,6 +68,7 @@ class Server:
         self.writes = []
         self.fail = {}
         self.busy = {USER: []}
+        self.status = "3.8;No authority"
         self.shared = self.writable = True
         self.owner = USER
         self.ref = CalendarRef("green", CAL)
@@ -140,7 +141,7 @@ class Server:
             assert rest == "outbox/"
             person = re.search(r"ATTENDEE:mailto:(\S+)", body)[1]
             first, last = (re.search(name + r":(\S+)", body)[1] for name in ("DTSTART", "DTEND"))
-            reply = "<C:request-status>3.8;No authority</C:request-status>"
+            reply = f"<C:request-status>{self.status}</C:request-status>"
             if person in self.busy:
                 periods = "".join(f"FREEBUSY;FBTYPE=BUSY:{period}\r\n" for period in self.busy[person])
                 reply = (
@@ -227,6 +228,9 @@ class CalDAVTest(harness.harness.ProviderChat, unittest.IsolatedAsyncioTestCase)
         return await calendars.async_common_slots(
             self.hass, self.writer.id, [self.server.ref], people, start, end, minutes
         )
+
+    def screen(self):
+        return self.sent[-1]["message"]
 
     def status(self):
         history = self.book.data.get("history") or [{}]
@@ -363,7 +367,8 @@ class CalDAVTest(harness.harness.ProviderChat, unittest.IsolatedAsyncioTestCase)
         person = await people.async_resolve(
             self.hass, self.writer.id, self.server.ref, GUEST, source="email", confirmed_email=GUEST
         )
-        with self.assertRaisesRegex(Problem, "denied"):
+        self.server.status = "5.1;Service unavailable"
+        with self.assertRaisesRegex(Problem, "partial"):
             await self.prepare(self.server, person=person)
         self.server.busy[GUEST] = []
         prepared = await self.prepare(self.server, person=person)
@@ -372,6 +377,53 @@ class CalDAVTest(harness.harness.ProviderChat, unittest.IsolatedAsyncioTestCase)
         text = self.server.text(meeting_api.insert_id(prepared.request_id)).replace("\r\n ", "")
         self.assertIn(f"ORGANIZER:mailto:{USER}", text)
         self.assertRegex(text, f"ATTENDEE;.*PARTSTAT=NEEDS-ACTION.*:mailto:{GUEST}")
+
+    async def test_a_guest_with_hidden_availability_needs_an_informed_approval(self):
+        prepared = await self.prepare(self.server)
+        self.assertEqual((prepared.status, prepared.unchecked), ("pending", (GUEST,)))
+        self.assertIn(f"⚠️ Availability unknown, ask the guest · <code>\"{GUEST}\"</code>", self.screen())
+        self.assertNotIn("No conflict found", self.screen())
+        await self.tap("Approve")
+        self.assertEqual((self.status(), len(self.server.writes)), ("applied", 1))
+        # The owner's own calendar still has to be free, and the search stays honest.
+        conflict = await self.prepare(self.server)
+        self.assertEqual((conflict.status, conflict.unchecked), ("meeting_conflict", (GUEST,)))
+        person = calendars.VerifiedPerson(self.writer.id, self.server.ref, GUEST)
+        search = self.hass, self.writer.id, [self.server.ref], [person], START, END, 60
+        self.assertEqual((await calendars.async_common_slots(*search)).status, "denied")
+
+    async def test_availability_hidden_after_the_request_is_reviewed_again(self):
+        self.server.busy[GUEST] = []
+        prepared = await self.prepare(self.server)
+        self.assertEqual(prepared.unchecked, ())
+        self.assertIn("No conflict found", self.screen())
+        del self.server.busy[GUEST]
+        await self.tap("Approve")
+        self.assertFalse(self.server.writes)
+        self.assertIn("Availability unknown", self.screen())
+        await self.restart()
+        await self.open_request(prepared.request_id)
+        self.assertIn("Availability unknown", self.screen())
+        # A warned owner may approve even if the guest shares the schedule again.
+        self.server.busy[GUEST] = []
+        await self.tap("Approve")
+        self.assertEqual((self.status(), len(self.server.writes)), ("applied", 1))
+
+    async def test_availability_hidden_after_approval_stops_the_write(self):
+        self.server.busy[GUEST] = []
+        await self.prepare(self.server)
+        check, checks = meetings.MeetingAdapter._check, []
+
+        async def later(adapter, proposal):
+            checks.append(proposal)
+            if len(checks) == 2:
+                del self.server.busy[GUEST]
+            return await check(adapter, proposal)
+
+        with patch.object(meetings.MeetingAdapter, "_check", later):
+            await self.tap("Approve")
+        self.assertEqual(len(checks), 2)
+        self.assertFalse(self.server.writes)
 
     async def test_reschedule_keeps_other_properties_and_the_reviewed_version(self):
         self.server.put("one", ics(ORGANIZER=f"mailto:{USER}", DTEND=None, DURATION="PT1H"))

@@ -511,9 +511,13 @@ class CalDAV:
         recipient = _email(replies[0].findtext(f"{CAL}recipient/{DAV}href"))
         if not recipient or _mailbox(recipient) != _mailbox(person):
             raise Problem("partial")
-        if not (replies[0].findtext(CAL + "request-status") or "").startswith("2."):
+        status = (replies[0].findtext(CAL + "request-status") or "").partition(";")[0]
+        if status in ("3.7", "3.8", "5.3"):
+            # RFC 5546: unknown user, no authority or no scheduling support.
             # Yandex does not share this person's availability. Unknown is not free.
-            raise Problem("denied")
+            raise Problem("hidden")
+        if not status.startswith("2."):
+            raise Problem("partial")
         try:
             reply = Calendar.from_ical(replies[0].findtext(CAL + "calendar-data") or "")
             [found] = reply.walk("VFREEBUSY")

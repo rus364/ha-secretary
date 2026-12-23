@@ -216,6 +216,18 @@ class Scheduling(Calls):
             "title": "Project review", "location": "Room A",
         }
 
+    async def test_unknown_guest_availability_is_reported_and_never_free(self):
+        fields = await self.invitation()
+        self.f.blue.busy_error = "notFound"
+        selected = {key: fields[key] for key in ("account", "calendar", "people", "minutes")}
+        found = await self.call("availability", **selected, start=START, end=END)
+        self.assertEqual((found["slots"], found["unchecked"]), ([[START, END]], fields["people"]))
+        pending = await self.call("prepare", **fields)
+        self.assertEqual((pending["status"], pending["unchecked_guests"]), ("pending", 1))
+        await self.f.tap("Approve")
+        busy = await self.call("prepare", **fields)
+        self.assertEqual((busy["status"], busy["unchecked_guests"]), ("meeting_conflict", 1))
+
     async def test_name_opening_private_approval_one_verified_write_and_restart(self):
         fields = await self.invitation()
         pending = await self.call("prepare", **fields)
@@ -335,7 +347,8 @@ class Scheduling(Calls):
 
         for chat, decision in ((self.f.chat, "Approve"), (second_chat, "Reject")):
             screen = screens[chat]
-            buttons = dict(row.rsplit(":", 1) for row in screen["inline_keyboard"])
+            rows = (row.rsplit(":", 1) for row in screen["inline_keyboard"])
+            buttons = {schedule.harness.plain(label): data for label, data in rows}
             event = schedule.harness.callback(chat, buttons[decision], screen["message_id"])
             await self.hass.data[telegram._SERVICE].receive(event)
         await self.f.restart()

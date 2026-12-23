@@ -47,7 +47,15 @@ class Refreshed:
     unchanged: Callable[[], bool] | None
 
     def verifies(self, proposal: Proposal, registration: Registration | None) -> bool:
-        """Only release the exact meeting verified during this interaction."""
+        """Only release the exact meeting verified during this interaction.
+
+        Guests whose availability became unknown only add a warning. Callers show the
+        changed review again before it can be approved.
+        """
+        if proposal.meeting and self.proposal.meeting:
+            proposal = replace(proposal, meeting=replace(
+                proposal.meeting, unchecked=self.proposal.meeting.unchecked
+            ))
         return (
             self.registration is registration and self.proposal == proposal
             and not proposal.conflicts
@@ -655,6 +663,12 @@ class Reviews:
             if request.expires <= _now():
                 await self._expire()
                 return
+            if (
+                refreshed and refreshed.proposal != p and refreshed.verifies(p, registration)
+                and self._book.pending.get(request.id) is request
+            ):
+                await self._revise(request, refreshed)
+                return
             verified = refreshed is not None and refreshed.verifies(p, registration)
         screen = menu.detail(request, notice) if verified else menu.back(menu.label("unavailable"))
         verbs = ("reject", "defer")
@@ -673,7 +687,7 @@ class Reviews:
                 verbs = ("approve", "reject", "edit", "defer")
         buttons = {DECIDE + secrets.token_urlsafe(18): verb for verb in verbs}
         screen.rows[:0] = [
-            f"{menu.label(verb)}:{data}" for data, verb in buttons.items()
+            f"{menu.titled(verb)}:{data}" for data, verb in buttons.items()
         ]
         if message_id := await self._send(screen):
             self._cards[request.id] = Card(message_id, buttons, registration)

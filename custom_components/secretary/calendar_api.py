@@ -423,7 +423,11 @@ async def busy(request, google, email, start, end, replacing=None):
         if page.get("groups") or page.get("nextPageToken") or page.get("has_more"):
             raise Problem("partial")
         result = page["calendars"][email]
-        _complete(result)
+        try:
+            _complete(result)
+        except Problem as err:
+            # Only this person's entry was refused. The request itself succeeded.
+            raise Problem("hidden" if str(err) == "denied" else str(err)) from None
         if result.get("nextPageToken") or result.get("has_more"):
             raise Problem("partial")
         if "timeMin" in result or "timeMax" in result:

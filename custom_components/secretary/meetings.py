@@ -36,6 +36,7 @@ class Preparation:
     status: str
     request_id: str | None = None
     alternatives: tuple[tuple[str, str], ...] = ()
+    unchecked: tuple[str, ...] = ()
 
 
 def _adapter(hass, user, via):
@@ -220,11 +221,18 @@ async def async_prepare(
             alternatives = await adapter.availability(
                 user_id, p, before, verified, alternatives=True
             )
-            return Preparation("meeting_conflict", alternatives=alternatives.slots[:3])
+            return Preparation(
+                "meeting_conflict", alternatives=alternatives.slots[:3],
+                unchecked=alternatives.unchecked,
+            )
     adapter.current()
     if reviews is not get_reviews(hass, account=via.account):
         raise Problem("unavailable")
-    return Preparation("pending", await reviews.propose(user_id, p, expected=registration))
+    # The queue refreshes the proposal, which records unchecked guests for the owner.
+    return Preparation(
+        "pending", await reviews.propose(user_id, p, expected=registration),
+        unchecked=result.unchecked if result else (),
+    )
 
 
 async def async_status(hass, user_id: str, via: CalendarRef, request_id: str) -> str:
@@ -397,6 +405,9 @@ class MeetingAdapter:
             time_zone=p.time_zone if moving else None, title=p.title if not before else None,
             location=p.content if not before else None, proofs=p.meeting.proofs,
         )
+        current = replace(
+            current, meeting=replace(current.meeting, unchecked=p.meeting.unchecked)
+        )
         if self.bind_organizer(current) != p:
             raise Problem("stale")
         if "calendar_write" not in self.runtime.granted:
@@ -422,7 +433,7 @@ class MeetingAdapter:
         result = await calendars.async_common_slots(
             self.hass, user, [via], verified, start,
             (instant(end) + timedelta(days=7)).astimezone(tz) if alternatives else end,
-            minutes, replacing=replacing,
+            minutes, replacing=replacing, allow_unchecked=True,
         )
         self.current()
         if result.status != "ok":
@@ -457,6 +468,7 @@ class MeetingAdapter:
             raise Problem("no_access")
 
     async def _check(self, p):
+        """Return the current event and guests the owner has not been warned about."""
         info, verified = await self.verify_selection(self.owner, p)
         data = self.entry.data
         projection = self.runtime.calendar_roles.get(p.destination)
@@ -465,7 +477,8 @@ class MeetingAdapter:
         if result is not None and not result.slots:
             raise Problem("meeting_conflict")
         self._check_access(p, info, data, projection)
-        return before
+        unchecked = set(result.unchecked) if result else set()
+        return before, unchecked - set(p.meeting.unchecked)
 
     async def refresh(self, p):
         try:
@@ -474,9 +487,13 @@ class MeetingAdapter:
                 if not reviews:
                     raise Problem("no_access")
                 _, guard = reviews.handler_guard(self.handler, p, None)
-                await self._check(p)
+                _, unchecked = await self._check(p)
                 guard()
-                return p
+                if not unchecked:
+                    return p
+                # The queue shows the changed review again before any approval counts.
+                unchecked = tuple(sorted(unchecked.union(p.meeting.unchecked)))
+                return replace(p, meeting=replace(p.meeting, unchecked=unchecked))
         except (Problem, TimeoutError):
             return None
 
@@ -611,9 +628,10 @@ class MeetingAdapter:
         snapshot = asdict(p)
         # The meeting payload predates the shared adapter marker.
         del snapshot["builtin"]
-        # Single-zone receipts predate endpoint zone pairs. Keep their exact digest.
-        if not p.meeting.previous_zones:
-            del snapshot["meeting"]["previous_zones"]
+        # Older receipts predate these fields. Keep their exact digest.
+        for key in ("previous_zones", "unchecked"):
+            if not snapshot["meeting"][key]:
+                del snapshot["meeting"][key]
         return digest(json.dumps(snapshot, sort_keys=True))
 
     def _negative(self, p, receipt) -> bool:
@@ -668,7 +686,9 @@ class MeetingAdapter:
             try:
                 async with asyncio.timeout_at(deadline):
                     guard()
-                    before = await self._check(p)
+                    before, unchecked = await self._check(p)
+                    if unchecked:
+                        raise Problem("stale")
                     guard()
                     method, url, params, body = api.mutation(p, key, before)
                     async with self._authorize(reviews, user, guard, p, before) as (access, role, check):

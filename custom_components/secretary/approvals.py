@@ -101,6 +101,7 @@ class Meeting:
     previous_end: str = ""
     previous_zones: tuple[str, ...] = ()
     proofs: tuple[tuple[str, str, str, str], ...] = ()
+    unchecked: tuple[str, ...] = ()  # The provider hides these guests' availability.
 
     @property
     def contact_operations(self) -> set[str]:
@@ -186,7 +187,8 @@ class Proposal(ProfileScope):
         if values.get("meeting") is not None:
             details = dict(values["meeting"])
             details["proofs"] = tuple(tuple(row) for row in details["proofs"])
-            details["previous_zones"] = tuple(details.get("previous_zones", ()))
+            for key in ("previous_zones", "unchecked"):
+                details[key] = tuple(details.get(key, ()))
             values["meeting"] = Meeting(**details)
             if values["feature"] == "calendars":
                 values.setdefault("builtin", True)

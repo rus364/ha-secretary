@@ -56,6 +56,7 @@ class Provider:
         self.search_error = None
         self.contacts = [CONTACT]
         self.busy = False
+        self.busy_error = None
         self.expected_guests = {GUEST}
         self.busy_queries = []
         self.partial = False
@@ -154,6 +155,9 @@ class Provider:
             item, = body["items"]
             assert set(item) == {"id"} and item["id"] in self.expected_guests
             self.busy_queries.append(item["id"])
+            if self.busy_error:
+                errors = [{"domain": "global", "reason": self.busy_error}]
+                return 200, {**body, "calendars": {item["id"]: {"errors": errors, "busy": []}}}
             return 200, {
                 **body, "partial": self.partial,
                 "calendars": {item["id"]: {"busy": [
@@ -1106,6 +1110,25 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
                 await self.tap("Reject")
                 self.assertFalse(backend.writes)
 
+    async def test_google_guest_with_hidden_availability_needs_an_informed_approval(self):
+        for reason in ("backendError", "rateLimitExceeded"):
+            self.blue.busy_error = reason
+            with self.assertRaisesRegex(Problem, "partial|rate_limited"):
+                await self.prepare(self.blue)
+            await self.restart()
+        self.blue.busy_error = "notFound"
+        await self.prepare(self.blue)
+        self.assertIn("Availability unknown", self.sent[-1]["message"])
+        self.assertIn(GUEST, self.sent[-1]["message"])
+        saved = self.book.data["pending"][0]["proposal"]
+        self.assertEqual(saved["meeting"]["unchecked"], [GUEST])
+        # Requests saved by the previous version have no such field.
+        del saved["meeting"]["unchecked"]
+        self.assertEqual(Proposal.load(saved).meeting.unchecked, ())
+        await self.tap("Approve")
+        self.assertEqual(self.book.data["history"][0]["status"], "applied")
+        self.assertEqual(len(self.blue.writes), 1)
+
     async def test_old_single_zone_receipt_uses_original_digest(self):
         self.green.existing()
         result = await self.prepare(self.green, "reschedule")
@@ -1120,7 +1143,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         await self.tap("Approve")
         saved = self.book.data["pending"][0]["proposal"]
         self.assertTrue(saved.pop("builtin"))
-        del saved["meeting"]["previous_zones"]
+        del saved["meeting"]["previous_zones"], saved["meeting"]["unchecked"]
         receipt = self.receipts[entry.entry_id].data[result.request_id]
         self.assertEqual(receipt[0], digest(json.dumps(saved, sort_keys=True)))
         await self.restart()
@@ -1145,7 +1168,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(pending["uncertain"])
         saved = pending["proposal"]
         self.assertTrue(saved.pop("builtin"))
-        del saved["meeting"]["previous_zones"]
+        del saved["meeting"]["previous_zones"], saved["meeting"]["unchecked"]
         receipt = self.receipts[entry.entry_id].data[result.request_id]
         self.assertEqual(receipt, [digest(json.dumps(saved, sort_keys=True)), self.green.key])
         await self.restart()

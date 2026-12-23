@@ -19,6 +19,11 @@ NAV = PREFIX + "nav_"
 VIEW = PREFIX + "view_"
 DECIDE = PREFIX + "do_"
 PAGE = PREFIX + "page_"
+ICONS = {
+    "secretary": "🗓", "pending": "📥", "recent": "🕘",
+    "agenda": "📅", "invitations": "🤝", "drafts": "📝", "mail": "✉️", "tasks": "☑️",
+    "approve": "✅", "reject": "❌", "edit": "✏️", "defer": "⏳", "check": "🔎",
+}
 
 
 def quoted(value: object) -> str:
@@ -55,13 +60,17 @@ class Menu:
             key = f"telegram_{key}"
         return self.settings.message(key, self.language)
 
+    def titled(self, key: str) -> str:
+        """Icons help to find a section or a decision at a glance."""
+        return f"{ICONS[key]} {self.label(key)}"
+
     def button(self, key: str) -> str:
         data = COMMAND if key == "secretary" else PREFIX + key
-        return f"{self.label(key)}:{data}"
+        return f"{self.titled(key)}:{data}"
 
     def home(self, sections: Iterable[str]) -> Screen:
         return Screen(
-            self.label("secretary"),
+            f"<b>{self.titled('secretary')}</b>\n{self.label('home')}",
             [self.button(key) for key in ("pending", *sections, "recent")],
         )
 
@@ -78,7 +87,7 @@ class Menu:
         total: int,
     ) -> Screen:
         """Keep navigation available even for a single oversized target."""
-        heading = self.label(section)
+        heading = self.titled(section)
         if total > 1:
             heading += f" · {index + 1}/{total}"
         lines = [heading, quoted(account)]
@@ -120,7 +129,7 @@ class Menu:
 
     def pending(self, requests: list[Request], notice: str = "") -> Screen:
         lines = [self.label(notice)] if notice else []
-        lines.append(self.label("pending"))
+        lines.append(self.titled("pending"))
         if not requests:
             lines.append(self.label("empty"))
         rows = []
@@ -137,11 +146,11 @@ class Menu:
         rows.append(self.button("secretary"))
         screen = Screen("\n".join(lines), rows)
         if not screen.fits():
-            screen.text = self.label("pending")
+            screen.text = self.titled("pending")
         return screen
 
     def recent(self, decisions: list[Decision]) -> Screen:
-        lines = [self.label("recent")]
+        lines = [self.titled("recent")]
         if not decisions:
             lines.append(self.label("empty"))
         for d in decisions:
@@ -232,8 +241,12 @@ class Menu:
                 elif key == "content":
                     key = "meeting_location"
                 elif key == "conflicts" and not value:
+                    if p.meeting.unchecked:
+                        guests = quoted(", ".join(p.meeting.unchecked))
+                        lines.append(f"⚠️ {self.label('meeting_unchecked')} · {guests}")
                     value = self.label(
-                        "meeting_release" if p.action in ("cancel", "decline") else "meeting_clear"
+                        "meeting_release" if p.action in ("cancel", "decline")
+                        else "meeting_clear_known" if p.meeting.unchecked else "meeting_clear"
                     )
             if value or key in ("content", "meeting_location", "conflicts"):
                 lines.append(f"{self.label(key)} · {quoted(value)}")

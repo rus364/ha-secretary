@@ -70,6 +70,11 @@ def user():
     return NS(id=uuid4().hex, is_active=True, system_generated=False)
 
 
+def plain(label):
+    """A button label without its icon."""
+    return label if label[0].isalnum() else label.partition(" ")[2]
+
+
 def private_chat():
     return (uuid4().int >> 80) + 1
 
@@ -1170,7 +1175,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
 
     def buttons(self, mid=None):
         return {
-            button["text"]: button["callback_data"]
+            plain(button["text"]): button["callback_data"]
             for row in self.sent[mid or self.mid]["reply_markup"]["inline_keyboard"]
             for button in row
         }
@@ -1558,7 +1563,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(asyncio.gather(*current._workers), 2)
         self.assertEqual(current.offset, 5)
         self.assertFalse(manager.buffered)
-        self.assertEqual([screen["text"] for screen in self.sent.values()], ["Секретарь"] * 2)
+        self.assertEqual(["Секретарь" in screen["text"] for screen in self.sent.values()], [True] * 2)
         self.assertIn("Ожидают решения", self.buttons())
         self.assertEqual(self.answered, [
             {
@@ -4830,7 +4835,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         await self.emit(self.message("/start"))
         self.assertFalse(self.calls)
         await self.emit(self.message(COMMAND))
-        self.assertEqual(self.text, "Secretary")
+        self.assertTrue(self.text.startswith("<b>🗓 Secretary</b>\n"))
         self.assertIn("Pending requests", self.buttons())
         self.assertIn("Recent decisions", self.buttons())
         for section in SECTIONS:
@@ -4839,7 +4844,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             await self.tap("Secretary")
         await self.reload(language="ru")
         await self.emit(self.message(COMMAND))
-        self.assertEqual(self.text, "Секретарь")
+        self.assertTrue(self.text.startswith("<b>🗓 Секретарь</b>\n"))
         self.assertIn("Ожидают решения", self.buttons())
         self.assertIn("Недавние решения", self.buttons())
         for label in ("Расписание", "Приглашения", "Черновики", "Почта", "Задачи"):
