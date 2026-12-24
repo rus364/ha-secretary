@@ -487,6 +487,26 @@ class Scheduling(base.Calls):
                 await self.f.tap("Reject")
         self.assertFalse(self.f.blue.writes + self.f.green.writes)
 
+    async def test_invitation_skips_the_calendar_that_belongs_to_the_guest(self):
+        second = "second@example.invalid"
+        await self.f.restart()
+        self.f.providers["green"].runtime_data._verify.return_value = second
+        for address, own, other in ((schedule.HOST, "blue", "green"), (second, "green", "blue")):
+            with self.subTest(own=own):
+                getattr(self.f, other).expected_guests.add(address)
+                guest = await self.call(
+                    "search", kind="contact", source="email", query=address, confirmed_email=address,
+                )
+                fields = dict(
+                    action="create", title="Review", start=START, minutes=30, people=[guest["person"]],
+                )
+                pending = await self.call("prepare", **fields)
+                self.assertEqual(pending["status"], "pending")
+                self.assertEqual(self.f.book.data["pending"][0]["proposal"]["account"], other)
+                await self.f.tap("Reject")
+                denied = await self.call("prepare", **fields, account=own, error=True)
+                self.assertEqual(denied["status"], "clarify_person")
+
     async def test_people_in_two_accounts_have_common_and_individual_coverage(self):
         other = "second@example.invalid"
         await self.carddav_rows(("two", ["Alex"], [other]))

@@ -21,6 +21,7 @@ from .assist import (
 from .assist_args import InvalidArguments, normalize_arguments
 from .calendar_api import CalendarRef
 from .planner import Problem, instant, merge
+from .providers import organizer_key
 from .tasks import TaskList
 from .telegram import get_reviews
 
@@ -821,7 +822,7 @@ class _Scope:
         if not named:
             if not eligible:
                 raise Problem("no_access")
-            return await self.calendar_for(eligible, invite=bool(guests))
+            return await self.calendar_for(eligible, guests=guests)
         try:
             if named not in eligible:
                 error = Problem("no_access")
@@ -831,7 +832,7 @@ class _Scope:
                     "The selected account needs calendar proposal access and Check availability."
                 )
                 raise error
-            return await self.calendar_for([named], invite=True)
+            return await self.calendar_for([named], guests=guests)
         except Problem as err:
             if str(err) in ("no_access", "yandex_organizer") and any(
                 name != named and accounts.can_organize_invitation(
@@ -844,9 +845,21 @@ class _Scope:
                 ).strip()
             raise
 
-    async def calendar_for(self, names, *, invite=False):
+    async def calendar_for(self, names, *, guests=()):
         """Use the only writable or default calendar. Never guess between several."""
-        entries = {}
+        invite, entries = bool(guests), {}
+
+        def accepts(alias, item):
+            """Skip a calendar whose organizer is one of the guests."""
+            if not _writable(item) or not invite:
+                return _writable(item)
+            entry, target = entries[alias], self.owner("calendar", item["calendar"])[1].calendar
+            if entry.data["provider"] == "google":
+                return target.lower() not in {guest.email.lower() for guest in guests}
+            return entry.runtime_data.calendar_organizer not in {
+                organizer_key(entry.data["binding"], guest.email) for guest in guests
+            }
+
         if invite:
             for alias in names:
                 _, entry = accounts.connection(self.hass, self.name(alias))
@@ -866,7 +879,7 @@ class _Scope:
                     "kind": "calendars", "account": names[0], "limit": 1,
                     "offset": profile.calendars.index(profile.default_calendar),
                 }))["items"]
-                if _writable(default):
+                if accepts(names[0], default):
                     if invite and not accounts.can_organize_invitation(
                         entries[names[0]], allow_unverified=True
                     ):
@@ -879,10 +892,12 @@ class _Scope:
             } for alias in names
         })
         targets, defaults, unsure = {}, {}, set()
-        missing_organizer = False
+        missing_organizer = own_calendar = False
         for alias, page in done.items():
             profile = self.settings.accounts[self.name(alias)]
-            items = [item for item in page["items"] if _writable(item)]
+            writable = [item for item in page["items"] if _writable(item)]
+            items = [item for item in writable if accepts(alias, item)]
+            own_calendar = own_calendar or len(items) < len(writable)
             if items and invite and not accounts.can_organize_invitation(
                 entries[alias], allow_unverified=True
             ):
@@ -899,7 +914,9 @@ class _Scope:
             if items:
                 targets[alias] = items
         if not targets:
-            reason = "yandex_organizer" if missing_organizer else "denied"
+            reason = (
+                "yandex_organizer" if missing_organizer else "clarify_person" if own_calendar else "denied"
+            )
             raise next(iter(failed.values()), Problem(reason))
         if len(targets) > 1 or failed:
             choices = self.choices(targets)
