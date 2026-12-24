@@ -525,13 +525,19 @@ class _Scope:
         return await self.people(jobs)
 
     def contact_target(self, args, values):
-        """A literal address still belongs to one account."""
+        """Find a connection to issue a handle for a literal address."""
         if "calendar" in args:
             return values
-        names = self.selected(args, "calendars", "calendar_read")
-        if len(names) != 1:
-            raise Choose("choose_account", self.choices(names))
-        return {**values, "account": names[0], "calendar": self.position(names[0])}
+        if "account" in args:
+            alias = args["account"]
+        else:
+            names = self.aliases("calendars", "calendar_read") or self.aliases(
+                "calendars", "calendar_write", propose=True,
+            )
+            if not names:
+                raise Problem("no_access")
+            alias = names[0]
+        return {**values, "account": alias, "calendar": self.position(alias)}
 
     async def people(self, jobs):
         """Combine address books. One address in several books is still one person."""
@@ -794,12 +800,9 @@ class _Scope:
                 names = self.aliases("calendars", *operations, propose=True)
                 if guests:
                     sources = {guest.via.account for guest in guests if guest.source != "email"}
-                    literal_accounts = {guest.via.account for guest in guests if guest.source == "email"}
                     eligible = []
                     for name in names:
                         account = self.name(name)
-                        if literal_accounts - {account}:
-                            continue
                         owner = self.settings.owner_for(account)
                         if all(
                             self.settings.can_read(source, owner, "contacts")

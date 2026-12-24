@@ -167,6 +167,8 @@ def normalize_arguments(tool, args, tz, today):
         if name == "limit" and type(value) is int and value > 0:
             value = min(value, 3 if variant == "calendars" else NUMBERS["limit"][1])
         fields[name] = value
+    if variant == "contact" and "confirmed_email" in fields:
+        fields.setdefault("source", "email")
     zone = args.get("time_zone")
     zone = zone.strip() if type(zone) is str else zone
     local = 0

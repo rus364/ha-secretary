@@ -2,7 +2,7 @@
 
 import asyncio
 from dataclasses import replace
-from datetime import timedelta
+from datetime import date, timedelta
 from importlib.util import find_spec
 from itertools import combinations
 import json
@@ -10,6 +10,7 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from custom_components.secretary import accounts, assist, assist_args, review, telegram, watch
 from custom_components.secretary.approvals import Book, MAX_HISTORY
@@ -1771,7 +1772,7 @@ class Contracts(unittest.TestCase):
         for tool, fragments in (
             ("search", (
                 "first name or diminutive", "clarify_person", "clarify_address", "unknown_person",
-                "no_email", "can_propose=true", "can_invite=true",
+                "no_email", "can_propose=true", "can_invite=true", "after a separate confirmation",
             )),
             ("availability", ("duration when omitted", "multiple accounts")),
             ("prepare", (
@@ -1785,6 +1786,16 @@ class Contracts(unittest.TestCase):
             self.assertNotIn("—", description)
         self.assertNotIn("nominative", platform._DESCRIPTIONS["search"])
         self.assertNotIn("use 30", platform._DESCRIPTIONS["availability"])
+
+    def test_confirmed_email_defaults_contact_source_to_email(self):
+        fields = {"kind": "contact", "query": schedule.GUEST_DOMAIN, "confirmed_email": schedule.GUEST}
+        tz, today = ZoneInfo("UTC"), date(2027, 3, 15)
+        normalized = assist_args.normalize_arguments("search", fields, tz, today)
+        self.assertEqual(assist_args.validate("search", normalized), {**fields, "source": "email"})
+        for source in ("contacts", "directory"):
+            with self.subTest(source=source), self.assertRaisesRegex(Problem, "^invalid_arguments$"):
+                normalized = assist_args.normalize_arguments("search", {**fields, "source": source}, tz, today)
+                assist_args.validate("search", normalized)
 
     def test_handoff_requires_bounded_printable_text(self):
         args = {"operation": "handoff", "text": "Draft <test>\r\nType the address here."}

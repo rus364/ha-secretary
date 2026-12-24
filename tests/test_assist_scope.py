@@ -336,6 +336,13 @@ class Scheduling(base.Calls):
         self.assertEqual(self.f.book.data["pending"][0]["proposal"]["account"], "blue")
         denied = await self.call("prepare", **fields, account="green", people=[person], error=True)
         self.assertEqual(denied["status"], "no_access")
+        await self.f.tap("Reject")
+        literal = await self.call(
+            "search", kind="contact", source="email", query=schedule.GUEST,
+            confirmed_email=schedule.GUEST,
+        )
+        pending = await self.call("prepare", **fields, account="green", people=[literal["person"]])
+        self.assertEqual(pending["status"], "pending")
 
     async def test_invitation_excludes_owner_without_access_to_their_own_contacts(self):
         other = schedule.harness.user()
@@ -354,23 +361,36 @@ class Scheduling(base.Calls):
         self.assertEqual(pending["status"], "pending")
         self.assertEqual(self.f.book.data["pending"][0]["proposal"]["account"], "green")
 
-    async def test_invitation_requires_one_account_for_all_literal_addresses(self):
-        blue = (await self.call(
-            "search", kind="contact", account="blue", source="email",
+    async def test_invitation_accepts_literal_addresses_from_different_accounts(self):
+        first = await self.call(
+            "search", kind="contact", source="email",
             query=schedule.GUEST, confirmed_email=schedule.GUEST,
-        ))["person"]
+        )
+        self.assertEqual((first["status"], first["email"]), ("ok", schedule.GUEST))
         other = "second@example.invalid"
-        green = (await self.call(
+        second = await self.call(
             "search", kind="contact", account="green", source="email",
             query=other, confirmed_email=other,
-        ))["person"]
-        fields = dict(action="create", title="Review", start=START, minutes=30)
-        pending = await self.call("prepare", **fields, people=[blue])
-        self.assertEqual(pending["status"], "pending")
-        self.assertEqual(self.f.book.data["pending"][0]["proposal"]["account"], "blue")
-        await self.f.tap("Reject")
-        denied = await self.call("prepare", **fields, people=[blue, green], error=True)
-        self.assertEqual(denied["status"], "no_access")
+        )
+        for backend in (self.f.blue, self.f.green):
+            backend.expected_guests.add(other)
+        fields = dict(
+            action="create", title="Review", start=START, minutes=30,
+            people=[first["person"], second["person"]],
+        )
+        choice = await self.call("prepare", **fields)
+        self.assertEqual(choice["status"], "choose_account")
+        self.assertEqual([item["account"] for item in choice["choices"]], ["blue", "green"])
+        for account in ("blue", "green"):
+            with self.subTest(account=account):
+                pending = await self.call("prepare", **fields, account=account)
+                self.assertEqual(pending["status"], "pending")
+                proposal = self.f.book.data["pending"][0]["proposal"]
+                self.assertEqual(proposal["account"], account)
+                for email in (schedule.GUEST, other):
+                    self.assertIn(email, self.f.sent[-1]["message"])
+                await self.f.tap("Reject")
+        self.assertFalse(self.f.blue.writes + self.f.green.writes)
 
     async def test_people_in_two_accounts_have_common_and_individual_coverage(self):
         other = "second@example.invalid"
@@ -963,13 +983,15 @@ class Scheduling(base.Calls):
         failed = await self.call("availability", **args, error=True)
         self.assertEqual(failed["status"], "clarify_person")
 
-    async def test_literal_address_offers_the_accounts(self):
+    async def test_literal_address_uses_a_readable_account(self):
+        self.profile("blue")["feature_read"]["calendars"] = [self.f.owner.id]
+        await self.f.restart()
         address = {"source": "email", "query": schedule.GUEST, "confirmed_email": schedule.GUEST}
-        choice = await self.call("search", kind="contact", **address)
-        self.assertEqual(choice["status"], "choose_account")
-        self.assertEqual([c["account"] for c in choice["choices"]], ["blue", "green"])
-        found = await self.call("search", kind="contact", **address, account="blue")
+        found = await self.call("search", kind="contact", **address)
         self.assertEqual(found["email"], schedule.GUEST)
+        self.assertIn(found["person"], self.f.providers["green"].runtime_data.assist_choices)
+        denied = await self.call("search", kind="contact", **address, account="blue", error=True)
+        self.assertEqual(denied["status"], "no_access")
 
     async def test_both_books_of_one_account_failing_is_an_outage(self):
         with patch.object(people, "async_resolve", side_effect=Problem("contact_server")), \

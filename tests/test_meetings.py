@@ -520,6 +520,19 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
             self.assertFalse(backend.writes)
         self.assertFalse(self.sent)
 
+    async def test_literal_proof_requires_target_calendar_and_binding(self):
+        person = await self.resolve(GUEST, source="email", confirmed_email=GUEST)
+        binding = self.providers["green"].data["binding"]
+        for invalid in (replace(person, via=self.green.ref), replace(person, binding=binding)):
+            with self.assertRaisesRegex(Problem, "^no_access$"):
+                await self.prepare(self.green, person=invalid)
+        self.assertFalse(self.sent)
+        result = await self.prepare(self.green, person=replace(person, via=self.green.ref, binding=binding))
+        self.assertEqual(result.status, "pending")
+        proposal = Proposal.load(self.book.data["pending"][0]["proposal"])
+        self.assertEqual(proposal.meeting.proofs, (person.proof(),))
+        self.assertFalse(self.blue.writes + self.green.writes)
+
     async def test_contact_local_part_change_blocks_approval(self):
         person = await self.resolve("Lee")
         self.assertEqual(person.email, GUEST)

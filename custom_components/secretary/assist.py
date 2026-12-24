@@ -420,9 +420,7 @@ class _Call:
                 raise Problem("no_access")
             if person.source == "email":
                 if self.preparing:
-                    if account != via.account:
-                        raise Problem("select_again")
-                    person = replace(person, via=via)
+                    person = replace(person, via=via, binding=self.primary.entry.data["binding"])
             else:
                 operation = "directory_read" if person.source == "directory" else "contacts_read"
                 if (
