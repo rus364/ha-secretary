@@ -112,6 +112,7 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         self.entry.options = {**self.entry.options, **paired_options(self.user.id), "watch": {self.user.id: {}}}
         self.entry.runtime_data = Settings.from_options(self.entry.options)
         self.hass.config.time_zone = "UTC"
+        self.hass.states = SimpleNamespace(async_entity_ids=lambda domain: [])
         self.hass.auth.async_get_user = AsyncMock(return_value=self.user)
         self.hass.async_add_executor_job = AsyncMock(side_effect=lambda fn, *args: fn(*args))
         data = {}
@@ -130,11 +131,25 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("watch_wishes", (await flow.async_step_watch_menu())["menu_options"])
         token = current_request.set({KEY_HASS_USER: self.user})
         try:
-            self.assertIn("watch_wishes", (await flow.async_step_watch_menu())["menu_options"])
-            await flow.async_step_watch_wishes({"wishes": "Check the garden"})
+            menu = await flow.async_step_watch_menu()
+            self.assertIn("watch_wishes", menu["menu_options"])
+            self.assertNotIn("watch_undo", menu["menu_options"])
+            menu = await flow.async_step_watch_wishes({"wishes": "Check the garden"})
             page = await flow.async_step_watch_wishes()
             schema = probatio.to_field_list(page["data_schema"], custom_serializer=config_validation.custom_serializer)
             self.assertEqual(schema[0]["description"]["suggested_value"], "Check the garden")
+            self.assertIn("watch_undo", menu["menu_options"])
+            other_flow = await self.open_dialog()
+            await other_flow.async_step_watch_wishes({"wishes": "Check the porch"})
+            menu = await flow.async_step_watch_undo()
+            self.assertIn("watch_undo", menu["menu_options"])
+            self.assertEqual(data["wishes"], "Check the porch")
+            await flow.async_step_watch_undo()
+            self.assertEqual(data["wishes"], "Check the garden")
+            menu = await flow.async_step_watch_undo()
+            self.assertEqual(menu["step_id"], "watch_menu")
+            self.assertEqual(data["wishes"], "")
+            self.assertNotIn("watch_undo", menu["menu_options"])
             await flow.async_step_watch_tasks({"task": "new"})
             await flow.async_step_watch_task({"text": "Check the workshop", "schedule": "Every 2 Hours"})
             item = data["tasks"][1]
@@ -145,6 +160,12 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
             await flow.async_step_watch_tasks({"task": item["id"]})
             await flow.async_step_watch_task({"remove": True})
             self.assertEqual(len(data["tasks"]), 1)
+            menu = await flow.async_step_watch_menu()
+            self.assertIn("watch_undo", menu["menu_options"])
+            await flow.async_step_watch_undo()
+            self.assertEqual(data["tasks"][1], {**item, "paused": True, "next_run": None})
+            await flow.async_step_watch_undo()
+            self.assertEqual(data["tasks"][1], item)
         finally:
             current_request.reset(token)
         self.assertFalse(flow._dirty)

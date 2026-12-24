@@ -63,9 +63,20 @@ class ScheduleTest(unittest.TestCase):
         first = schedule.upcoming(compressed, overnight, home)
         self.assertEqual(first, overnight + timedelta(minutes=1))
         self.assertEqual(schedule.upcoming(compressed, first, home), first + timedelta(minutes=50))
-        for text in ("*/5 * * * *", "0,59 * * * *", "0 0 8 * * *", "0 3 31 FEB *"):
+        for text in ("*/5 * * * *", "0,59 * * * *", "0 0 8 * * *", "0 3 31 FEB *", "0 3 LW FEB */7"):
             with self.subTest(text=text), self.assertRaisesRegex(Problem, "^invalid_schedule$"):
                 schedule.parse(text)
+
+    @unittest.skipUnless(find_spec("cronsim"), "Requires cronsim")
+    def test_cron_minimum_gap_across_matching_dates(self):
+        for text in ("0,55 0,23 1,8,15,22,28 * *", "0,55 0,23 1,L DEC,JAN *"):
+            with self.subTest(text=text):
+                with self.assertRaisesRegex(Problem, "^invalid_schedule$") as err:
+                    schedule.parse(text)
+                self.assertIn("15 minutes", err.exception.hint)
+        for text in ("0,15 0,23 1,8,15,22,28 * *", "0,45 0,23 * * *", "0,55 0,23 * * MON", "0 8 * * *"):
+            with self.subTest(text=text):
+                self.assertEqual(schedule.parse(text), text)
 
 
 class NotebookTest(unittest.IsolatedAsyncioTestCase):
@@ -140,6 +151,32 @@ class NotebookTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(remaining["state"], {"checks": 1})
         with self.assertRaisesRegex(Problem, "^watch_no_undo$"):
             await self.book.async_edit("undo")
+
+    async def test_text_only_edit_preserves_the_next_interval_run(self):
+        added = await self.book.async_edit("add", text="Check the garden", schedule="every 30m")
+        task_id = added["task"]["id"]
+        next_run = datetime(2027, 3, 15, 12, tzinfo=UTC)
+        await self.book.async_update_checks(lambda state, tasks: {task_id: next_run})
+
+        changed = await self.book.async_edit(
+            "change", task=task_id, text="Check the workshop", schedule="Every 30 Minutes", paused=False,
+        )
+        self.assertEqual(changed["task"]["text"], "Check the workshop")
+        self.assertEqual(changed["task"]["next_run"], next_run.isoformat())
+        self.assertEqual((await self.book.async_read())["tasks"][1], changed["task"])
+
+    async def test_undo_wishes_preserves_a_completed_one_shot(self):
+        await self.book.async_edit("set_wishes", wishes="Check the garden")
+        added = await self.book.async_edit("add", text="Check the workshop", schedule="2099-03-15T18:00")
+        task = added["task"]
+        self.assertIsNotNone(task["next_run"])
+        change = await self.book.async_edit("set_wishes", wishes="Check the porch")
+        await self.book.async_update_checks(lambda state, tasks: {task["id"]: None})
+
+        await self.book.async_edit("undo", change_id=change["change_id"])
+        restored = await self.book.async_read()
+        self.assertEqual(restored["wishes"], "Check the garden")
+        self.assertEqual(restored["tasks"][1], {**task, "next_run": None})
 
     async def test_limits_pause_and_protection_of_builtin(self):
         with self.assertRaisesRegex(Problem, "^invalid_wishes$"):

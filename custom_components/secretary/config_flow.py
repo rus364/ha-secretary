@@ -97,6 +97,7 @@ class SecretaryOptionsFlow(OptionsFlow):
 
     _initial_options: Mapping[str, Any] | None = None
     _account: str
+    _watch_undo_id: str | None = None
 
     def _abort_if_changed(self) -> ConfigFlowResult | None:
         # Core replaces the options mapping on change, including grant revocation.
@@ -643,9 +644,34 @@ class SecretaryOptionsFlow(OptionsFlow):
         if abort := self._abort_if_changed():
             return abort
         items = ["watch_settings"]
-        if (await self._watch_caller())[0]:
-            items.extend(["watch_wishes", "watch_tasks"])
+        self._watch_undo_id = None
+        book, caller = await self._watch_caller()
+        if book:
+            try:
+                self._watch_undo_id = await book.async_latest_change_id(caller=caller, enabled_only=False)
+            except Problem as err:
+                if str(err) != "no_access":
+                    return self.async_abort(reason="watch_unavailable")
+            else:
+                items.extend(["watch_wishes", "watch_tasks"])
+                if self._watch_undo_id is not None:
+                    items.append("watch_undo")
+        if abort := self._abort_if_changed():
+            return abort
         return self.async_show_menu(step_id="watch_menu", menu_options=[*items, "back"])
+
+    async def async_step_watch_undo(self, user_input=None):
+        if abort := self._abort_if_changed():
+            return abort
+        change_id = self._watch_undo_id
+        book, caller = await self._watch_caller()
+        if book and change_id is not None:
+            try:
+                await book.async_edit("undo", caller=caller, enabled_only=False, change_id=change_id)
+            except Problem as err:
+                if str(err) not in ("no_access", "watch_no_undo"):
+                    return self.async_abort(reason="watch_unavailable")
+        return await self.async_step_watch_menu()
 
     async def async_step_watch_settings(self, user_input=None):
         users = await active_users(self.hass)

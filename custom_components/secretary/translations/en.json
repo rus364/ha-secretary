@@ -526,8 +526,12 @@
           "watch_settings": "Check settings",
           "watch_wishes": "Wishes",
           "watch_tasks": "Scheduled tasks",
+          "watch_undo": "Undo latest notebook edit",
           "back": "← Back"
         }
+      },
+      "watch_undo": {
+        "title": "Undo latest notebook edit"
       },
       "watch_settings": {
         "title": "Check settings",

@@ -138,6 +138,15 @@ class Notebook:
                 self._check(caller, enabled_only)
             return {key: deepcopy(data[key]) for key in ("wishes", "tasks", "state")}
 
+    async def async_latest_change_id(self, *, caller: str, enabled_only: bool = True) -> str | None:
+        """Read the ID of the latest undoable edit without creating a notebook."""
+        async with self.lock:
+            self._check(caller, enabled_only)
+            data, _ = await self._load()
+            self._check(caller, enabled_only)
+            history = data["history"]
+            return history[-1]["change_id"] if history else None
+
     async def async_edit(
         self, operation: str, *, caller: str | None = None, enabled_only: bool = True,
         change_id: str | None = None, **fields,
@@ -152,7 +161,14 @@ class Notebook:
             if operation == "undo":
                 if not history or change_id is not None and change_id != history[-1]["change_id"]:
                     raise Problem("watch_no_undo")
-                data.update(history.pop()["before"])
+                before = history.pop()["before"]
+                current_runs = {
+                    (task["id"], task["schedule"], task["paused"]): task["next_run"] for task in data["tasks"]
+                }
+                for task in before["tasks"]:
+                    key = (task["id"], task["schedule"], task["paused"])
+                    task["next_run"] = current_runs.get(key, task["next_run"])
+                data.update(before)
             else:
                 previous = {key: deepcopy(data[key]) for key in ("wishes", "tasks")}
                 result.update(await self._edit(data, operation, fields))
@@ -202,8 +218,9 @@ class Notebook:
         paused = fields.get("paused", task.get("paused", False))
         if spec is None or type(paused) is not bool:
             raise Problem("invalid_arguments")
-        if (text, spec, paused) != (task.get("text"), task.get("schedule"), task.get("paused")):
-            task.update(text=text, schedule=spec, paused=paused, next_run=await self._next_run(spec, paused))
+        if operation == "add" or (spec, paused) != (task["schedule"], task["paused"]):
+            task["next_run"] = await self._next_run(spec, paused)
+        task.update(text=text, schedule=spec, paused=paused)
         if operation == "add":
             tasks.append(task)
         return {"task": task}

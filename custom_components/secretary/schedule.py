@@ -1,7 +1,7 @@
 """Parse watch schedules and find their next run in the home time zone."""
 
-from datetime import UTC, datetime, timedelta, tzinfo
-from itertools import islice, pairwise
+from datetime import UTC, date, datetime, timedelta, tzinfo
+from itertools import pairwise
 import re
 
 from .planner import Problem
@@ -26,9 +26,24 @@ def _cron(text, after):
     from cronsim import CronSim, CronSimError
 
     try:
-        yield from CronSim(text, after)
+        return CronSim(text, after)
     except CronSimError:
         raise _invalid() from None
+
+
+def _matches_consecutive_days(cron) -> bool:
+    # These 28 years contain every combination of leap status and starting weekday.
+    # Include the following January 1 to check the final December 31 as well.
+    start = date(2028, 1, 1).toordinal()
+    end = date(2056, 1, 1).toordinal()
+    previous = False
+    for ordinal in range(start, end + 1):
+        day = date.fromordinal(ordinal)
+        matches = day.month in cron.months and cron.match_day(day)
+        if previous and matches:
+            return True
+        previous = matches
+    return False
 
 
 def interval(text: str) -> timedelta | None:
@@ -59,10 +74,15 @@ def parse(text: str) -> str:
     if len(fields := text.upper().split()) != 5:
         raise _invalid()
     text = " ".join(fields)
-    runs = list(islice(_cron(text, datetime(2028, 1, 1, tzinfo=UTC)), 200))
-    if not runs:
+    cron = _cron(text, datetime(2027, 12, 31, 23, 59, 59, tzinfo=UTC))
+    if next(cron, None) is None:
         raise _invalid("This cron expression never runs")
-    if any(right - left < MIN_GAP for left, right in pairwise(runs)):
+    minutes = sorted(hour * 60 + minute for hour in cron.hours for minute in cron.minutes)
+    minimum = MIN_GAP // timedelta(minutes=1)
+    midnight_gap = 24 * 60 - minutes[-1] + minutes[0]
+    if any(right - left < minimum for left, right in pairwise(minutes)) or (
+        midnight_gap < minimum and _matches_consecutive_days(cron)
+    ):
         raise _invalid("Runs must be at least 15 minutes apart")
     return text
 
