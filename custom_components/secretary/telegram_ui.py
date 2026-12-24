@@ -21,6 +21,7 @@ COMMAND = "/secretary"
 PREFIX = COMMAND + "_"
 CALLBACK = "sec:"
 WATCH_CALLBACK = CALLBACK + "w:"
+MESSAGE_LIMIT = 4096
 NAV = CALLBACK + "n"
 VIEW = PREFIX + "view_"
 DECIDE = CALLBACK + "d"
@@ -146,7 +147,7 @@ class Screen:
 
     def fits(self) -> bool:
         # Leave room for the bot's formatting. Never let a split detach approval.
-        return len(self.text.encode("utf-16-le")) <= 4096 * 2
+        return len(self.text.encode("utf-16-le")) <= MESSAGE_LIMIT * 2
 
 
 def split_button(button: str) -> tuple[str, str]:

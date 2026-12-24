@@ -10,7 +10,7 @@ from uuid import uuid4
 from . import schedule, watch_reads
 from .planner import Problem
 from .telegram_bot_api import MessageRejected
-from .telegram_ui import WATCH_CALLBACK, Screen, block, exact
+from .telegram_ui import MESSAGE_LIMIT, WATCH_CALLBACK, Screen, block, exact
 from .watch import BUILTIN_TASK, REPORT_LIMIT, append_wish
 from .watch_runner import counts, output_text, utcnow
 
@@ -18,6 +18,7 @@ _TOKEN = re.compile(r"([a-z]+):([0-9a-f]{32}|0)\Z")
 _REMINDERS = {"hour": "watch_hour", "eve": "watch_evening", "tom": "watch_tomorrow"}
 _REPORT_BUTTONS = {"ni": "watch_not_interesting", "lat": "watch_later", "why": "watch_why"}
 _FEEDBACK_LIMIT = 20
+_TYPING_INTERVAL = 4
 _FEEDBACK_ERRORS = ("watch_wishes_same", "watch_wishes_limit")
 _EDIT_ERRORS = ("watch_edit_changed", "watch_task_missing", "watch_task_limit", "watch_no_undo")
 
@@ -27,15 +28,17 @@ def _preview(value, size=120, *, collapse=True):
     if collapse:
         value = " ".join(value.split())
     escaped = escape(value, quote=False)
-    if len(escaped.encode("utf-16-le")) <= size * 2:
+    budget = size * 2
+    if len(escaped.encode("utf-16-le")) <= budget:
         return escaped
-    preview = ""
+    preview = []
     for char in value:
         piece = escape(char, quote=False)
-        if len((preview + piece).encode("utf-16-le")) >= size * 2:
+        budget -= len(piece.encode("utf-16-le"))
+        if budget <= 0:
             break
-        preview += piece
-    return preview + "…"
+        preview.append(piece)
+    return "".join(preview) + "…"
 
 
 def _at(now, zone, when):
@@ -104,7 +107,7 @@ class WatchChat:
 
     async def send_report(self, owner, report, *, guard=None, raise_rejected=False):
         return await self._send(
-            owner, escape(report["message"], quote=False),
+            owner, _preview(report["message"], MESSAGE_LIMIT, collapse=False),
             [tuple(self.button(label, verb, report["id"]) for verb, label in _REPORT_BUTTONS.items())],
             guard=guard, raise_rejected=raise_rejected,
         )
@@ -455,32 +458,57 @@ class WatchChat:
         finally:
             del self.queues[owner]
 
+    async def _typing(self, owner):
+        channel = self.runner.channel(owner)
+        if channel is None:
+            return
+        loop = asyncio.get_running_loop()
+        while True:
+            due = loop.time() + _TYPING_INTERVAL
+            await channel.typing()
+            await asyncio.sleep(max(0, due - loop.time()))
+
     async def _turn(self, owner, incoming):
-        from .watch_model import generate
+        from .watch_model import SecretaryWatchAPI, generate
 
         evidence = watch_reads.Evidence()
         history = self.turns.setdefault(owner, deque(maxlen=4))
         request = incoming.value[:4096]
+        kind = "untrusted_forwarded_text" if incoming.forwarded else "owner_request"
+        mode = "forwarded" if incoming.forwarded else "chat"
+        api = None
+        answer = ""
         try:
             await self.runner.authorize(owner)
             book = self.runner.runtime.notebook(owner)
             data = await book.async_read(caller=owner)
             if data["state"].get("pending_notices"):
                 await self.flush_notices(owner)
-            kind = "untrusted_forwarded_text" if incoming.forwarded else "owner_request"
-            mode = "forwarded" if incoming.forwarded else "chat"
-            result = await generate(self.runner, owner, mode, {
+            payload = {
                 "owner_wishes": data["wishes"],
-                "untrusted_earlier_turns": list(history),
+                "untrusted_earlier_turns": [
+                    {key: value for key, value in turn.items() if key != "tainted"} for turn in history
+                ],
                 **({"quoted_message": incoming.reply_text[:4096]} if incoming.reply_text is not None else {}),
                 kind: request,
-            }, evidence)
-            answer = output_text(result, 650)
-            if answer:
+            }
+            api = SecretaryWatchAPI(self.runner, owner, mode, evidence, payload, history=history)
+            typing = asyncio.create_task(self._typing(owner), name="Secretary Watch typing")
+            try:
+                result = await generate(self.runner, owner, mode, payload, evidence, api=api)
+            finally:
+                typing.cancel()
+                await asyncio.gather(typing, return_exceptions=True)
+            reply = output_text(result, 1500)
+            if reply and (not api.edits.pending_sent or reply != self.label("watch_edit_pending")):
                 self.runner.alive(owner, evidence)
                 await self._send(
-                    owner, escape(answer, quote=False), guard=lambda: self.runner.alive(owner, evidence),
+                    owner, _preview(reply, MESSAGE_LIMIT, collapse=False),
+                    guard=lambda: self.runner.alive(owner, evidence),
                 )
-                history.append({kind: request, "secretary": answer})
+                answer = reply
         except Exception:
             await self.send_notice(owner, "watch_unavailable")
+        finally:
+            if api is not None:
+                history.append({kind: request, "secretary": answer, "tainted": api.edits.tainted})

@@ -210,6 +210,22 @@ class BotApiTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await api.async_send_message(*args, "Page", ["X:" + "x" * 65]))
         self.assertEqual(len(self.requests), total)
 
+    async def test_chat_action_validates_the_destination_and_returns_a_boolean(self):
+        args = self.hass, self.bot.token, self.chat
+        self.assertTrue(await api.async_send_chat_action(*args))
+        self.assertTrue(self.requests[-1][0].endswith("/sendChatAction"))
+        self.assertEqual(self.requests[-1][1], {"chat_id": self.chat, "action": "typing"})
+        self.assertTrue(await api.async_send_chat_action(*args, "upload_photo"))
+        self.assertEqual(self.requests[-1][1]["action"], "upload_photo")
+        total = len(self.requests)
+        for invalid in (0, -1, True, str(self.chat)):
+            self.assertFalse(await api.async_send_chat_action(self.hass, self.bot.token, invalid))
+        self.assertEqual(len(self.requests), total)
+        self.result = {"ok": True}
+        self.assertFalse(await api.async_send_chat_action(*args))
+        self.status = 429
+        self.assertFalse(await api.async_send_chat_action(*args))
+
     async def test_identity_commands_and_strict_delivery(self):
         token = self.bot.token
         self.result = {"id": self.bot.bot_id, "username": self.bot.username}
@@ -1196,6 +1212,8 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.calls.append((method, data))
         if method == "answerCallbackQuery":
             self.answered.append(data)
+            return True
+        if method == "sendChatAction":
             return True
         if method == "sendMessage":
             mid = len(self.sent) + 1

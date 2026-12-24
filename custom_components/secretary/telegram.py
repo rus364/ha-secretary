@@ -384,6 +384,10 @@ class Telegram:
         active = self.active_snapshot(owner) if allow_closed else self.selected(owner)
         return users if owner in users and active else set()
 
+    async def typing(self) -> None:
+        if self.selected(self.owner):
+            await api.async_send_chat_action(self.hass, self.bot.token, self.chat_id, "typing")
+
     async def send(self, screen: Screen, message_id: int | None = None, *, raise_rejected=False) -> int | None:
         """Only arm buttons on an acknowledged message in this private chat."""
         if not screen.fits() or not self.selected(self.owner):

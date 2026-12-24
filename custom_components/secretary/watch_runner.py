@@ -43,7 +43,16 @@ def output_text(value, limit):
         char != "\n" and not char.isprintable() for char in value
     ):
         raise Problem("unavailable")
-    return value.strip()[:limit]
+    text = value.strip()
+    if len(text) <= limit:
+        return text
+    if limit <= 0:
+        return ""
+    end = limit - 1
+    if not text[end].isspace():
+        while end and not text[end - 1].isspace():
+            end -= 1
+    return text[:end or limit - 1].rstrip() + "…"
 
 
 @dataclass(frozen=True)
@@ -395,7 +404,8 @@ class WatchRunner:
                 return
             if result:
                 report, follow = self._result(owner, run, result, clock(), evidence)
-        except Exception:
+        except Exception as err:
+            _LOGGER.warning("Watch check failed (%s)", err if isinstance(err, Problem) else type(err).__name__)
             await self._failure(book, run, clock, evidence)
             return
         await self._finish(
@@ -415,8 +425,8 @@ class WatchRunner:
         return result
 
     def _result(self, owner, run, data, now, evidence):
-        message = output_text(data["message"], 350)
-        reason = output_text(data["reason"], 350)
+        message = output_text(data["message"], 1500)
+        reason = output_text(data["reason"], 600)
         follow = None
         if value := data.get("look_again"):
             due = datetime.fromisoformat(value)

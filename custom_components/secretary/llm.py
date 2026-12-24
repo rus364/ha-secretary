@@ -151,6 +151,7 @@ class WatchEditTurn:
         self.tainted = tainted
         self.evidence = evidence
         self.drafts = 0
+        self.pending_sent = False
 
     async def call(self, hass, context, tool, args):
         return await assist.async_call(hass, context, tool, args, **self.options(context, tool, args))
@@ -180,6 +181,7 @@ class WatchEditTurn:
             self.drafts -= 1
             raise
         await self.runner.chat.send_edit_draft(owner, key, preview, guard=guard)
+        self.pending_sent = True
         return {"status": "pending_confirmation"}
 
 

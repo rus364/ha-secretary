@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from html import escape, unescape
 from importlib.util import find_spec
 import json
 from tempfile import TemporaryDirectory
@@ -14,7 +15,8 @@ from uuid import uuid4
 from custom_components.secretary import assist, assist_scope, mail_google, watch
 from custom_components.secretary.planner import Problem
 from custom_components.secretary.telegram_bot_api import MessageRejected, _post as telegram_post
-from custom_components.secretary.watch_runner import counts
+from custom_components.secretary.telegram_ui import Screen
+from custom_components.secretary.watch_runner import counts, output_text
 
 if __package__:
     from . import test_mail as inbox, test_telegram as tg
@@ -52,6 +54,18 @@ if HAS_HA:
 
 NOW = datetime(2027, 3, 12, 8, tzinfo=UTC)
 REPORT = {"message": "The sample deadline is approaching.", "reason": "The sample task is due."}
+
+
+class WatchOutputTest(unittest.TestCase):
+    def test_output_text_keeps_whole_words_and_reserves_room_for_the_ellipsis(self):
+        self.assertEqual(output_text("  В рабочем календаре встреча.  ", 17), "В рабочем…")
+        self.assertEqual(output_text("One two three", 8), "One two…")
+        self.assertEqual(output_text("One\nTwo", 5), "One…")
+        self.assertEqual(output_text("word", 4), "word")
+        self.assertEqual(output_text("word", 3), "wo…")
+        self.assertEqual(output_text("word", 1), "…")
+        with self.assertRaisesRegex(Problem, "unavailable"):
+            output_text("A bad\x00value", 3)
 
 
 @unittest.skipUnless(HAS_HA, "Requires Home Assistant AI Task")
@@ -665,9 +679,16 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
 
     async def test_failures_do_not_consume_digests_and_warn_once(self):
         self.fill()
-        self.entity.respond.side_effect = Problem("unavailable")
-        for _ in range(2):
-            await self.check()
+        for error, diagnostic in (
+            (ValueError("Synthetic inbox content from https://sample.invalid/private"), "ValueError"),
+            (Problem("unavailable"), "unavailable"),
+        ):
+            self.entity.respond.side_effect = error
+            with self.assertLogs("custom_components.secretary.watch_runner", level="WARNING") as logs:
+                await self.check()
+            record, = logs.records
+            self.assertEqual(record.getMessage(), f"Watch check failed ({diagnostic})")
+            self.assertIsNone(record.exc_info)
         self.assertFalse(self.f.sent)
         self.assertNotIn("known", await self.state())
         await self.f.reload()
@@ -1032,8 +1053,9 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
                     await self.f.emit(self.f.message(tool))
                     await self.drain()
                     self.assertEqual([call.args[2] for call in calls.await_args_list], [tool, "watch"])
-                    self.assertIn("Use Save or Cancel", self.f.text)
                     card = self.draft_card()
+                    self.assertEqual(self.f.mid, card)
+                    self.assertNotIn("Use Save or Cancel", self.f.text)
                     self.assertIn("<pre>Keep sample alerts.</pre>", self.f.sent[card]["text"])
                     self.assertEqual((await self.book.async_read())["wishes"], "")
                     await self.tap("Cancel", card)
@@ -1069,16 +1091,19 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
                 result = await call(llm.ToolInput("secretary__watch", args))
                 self.assertFalse(result.error)
                 self.assertEqual(result.data["status"], "pending_confirmation")
-            return "Use the buttons to review the changes."
+            return ""
 
         self.entity.respond.side_effect = respond
         await self.f.emit(self.f.message("Read the sample email."))
         await self.drain()
         self.assertEqual(self.f.text, body)
+        self.assertTrue(self.runner.chat.turns[self.owner][-1]["tainted"])
         await self.f.emit(self.f.message("Set up a regular check."))
         await self.drain()
         cancel = self.draft_card()
         save = cancel - 1
+        self.assertEqual(self.f.mid, cancel)
+        self.assertTrue(self.runner.chat.turns[self.owner][-1]["tainted"])
         self.assertIn("<pre>Check samples &lt;daily&gt;\nKeep the original text.</pre>", self.f.sent[save]["text"])
         self.assertIn("<code>every 2h</code>", self.f.sent[save]["text"])
         self.assertIn("<pre>Silence sample alerts.</pre>", self.f.sent[cancel]["text"])
@@ -1181,6 +1206,91 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Undo", self.f.buttons())
         self.assertNotIn("edit_drafts", await self.state())
         self.assertEqual((await self.book.async_read())["wishes"], "Keep sample alerts.")
+
+    async def test_listing_watch_then_adding_a_task_applies_immediately(self):
+        title = "Summarize tomorrow's agenda."
+
+        async def respond(task, chat_log):
+            payload = json.loads(task.instructions.splitlines()[-1])
+            call = chat_log.llm_api.async_call_tool
+            if payload["owner_request"] == "What are you watching?":
+                listed = await call(llm.ToolInput("secretary__watch", {"operation": "list"}))
+                self.assertFalse(listed.error)
+                return "The general check is active."
+            self.assertEqual(payload["untrusted_earlier_turns"], [{
+                "owner_request": "What are you watching?", "secretary": "The general check is active.",
+            }])
+            added = await call(llm.ToolInput("secretary__watch", {
+                "operation": "add", "text": title, "schedule": "0 18 * * *",
+            }))
+            self.assertFalse(added.error)
+            self.assertEqual(added.data["status"], "ok")
+            return ""
+
+        self.entity.respond.side_effect = respond
+        await self.f.emit(self.f.message("What are you watching?"))
+        await self.drain()
+        self.assertEqual(self.f.text, "The general check is active.")
+        await self.f.emit(self.f.message(f"Every day at six in the evening, {title.lower()}"))
+        await self.drain()
+        data = await self.book.async_read()
+        self.assertEqual(data["tasks"][1]["text"], title)
+        self.assertEqual(data["tasks"][1]["schedule"], "0 18 * * *")
+        self.assertEqual(len(self.f.sent), 2)
+        self.assertEqual(set(self.f.buttons()), {"Undo"})
+        self.assertNotIn("edit_drafts", data["state"])
+        self.assertEqual([turn["tainted"] for turn in self.runner.chat.turns[self.owner]], [False, False])
+
+    async def test_long_report_and_reply_fit_after_escaping(self):
+        self.fill()
+        message = "🎄" + " &<> " * 360
+        self.entity.respond.return_value = {"message": message, "reason": "sample " * 110}
+        await self.check()
+        report, = (await self.state())["reports"]
+        self.assertGreater(len(report["message"]), 1400)
+        self.assertLessEqual(len(report["message"]), 1500)
+        self.assertEqual(report["reason"], ("sample " * 85).strip() + "…")
+        sent_report = self.f.text
+        self.assertIn("Why?", self.f.buttons())
+
+        self.entity.respond.return_value = message
+        await self.f.emit(self.f.message("Summarize the sample."))
+        await self.drain()
+        self.assertEqual(self.f.text, sent_report)
+        self.assertTrue(Screen(sent_report).fits())
+        self.assertTrue(sent_report.endswith("…"))
+        self.assertTrue(message.startswith(unescape(sent_report).removesuffix("…")))
+        self.assertEqual(escape(unescape(sent_report), quote=False), sent_report)
+
+    async def test_chat_typing_refreshes_after_failure_and_stops_with_reply(self):
+        retrying = asyncio.Event()
+        attempts = []
+
+        async def post(hass, token, method, data):
+            if method != "sendChatAction":
+                return await self.f.post(hass, token, method, data)
+            self.assertEqual(data, {"chat_id": self.f.chat, "action": "typing"})
+            attempts.append(asyncio.current_task())
+            if len(attempts) == 1:
+                raise Problem("unavailable")
+            retrying.set()
+            await asyncio.Event().wait()
+
+        async def respond(task, chat_log):
+            await retrying.wait()
+            return "The sample reply is ready."
+
+        self.entity.respond.side_effect = respond
+        with (
+            patch.object(tg.api, "_post", side_effect=post),
+            patch("custom_components.secretary.watch_chat._TYPING_INTERVAL", 0),
+        ):
+            await self.f.emit(self.f.message("Give me the sample reply."))
+            await self.drain()
+        self.assertEqual(self.f.text, "The sample reply is ready.")
+        self.assertEqual(len(attempts), 2)
+        self.assertIs(attempts[0], attempts[1])
+        self.assertTrue(attempts[1].cancelled())
 
     async def test_draft_validates_before_showing_buttons_and_limits_cards_per_turn(self):
         task = await self.standing("Check the workshop")

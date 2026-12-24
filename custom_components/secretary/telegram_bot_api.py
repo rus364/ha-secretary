@@ -132,6 +132,19 @@ async def async_send_message(
     return await _message(hass, token, chat_id, text, rows, force_reply=force_reply, raise_rejected=raise_rejected)
 
 
+async def async_send_chat_action(hass, token, chat_id, action="typing") -> bool:
+    """Send a best-effort chat indicator to a private destination."""
+    if not _positive(chat_id):
+        return False
+    try:
+        async with asyncio.timeout(4):
+            return await _post(hass, token, "sendChatAction", {
+                "chat_id": chat_id, "action": action,
+            }) is True
+    except (Problem, TimeoutError):
+        return False
+
+
 async def async_edit_message_text(hass, token, chat_id, message_id, text, rows) -> int | None:
     if message_id is None:
         return None
