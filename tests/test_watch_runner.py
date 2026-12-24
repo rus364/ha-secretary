@@ -630,9 +630,10 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         instructions = self.entity.respond.await_args.args[0].instructions
         for rule in (
             "offer both creating a solo event without invitations and typing the address here.",
-            "An email address the owner types in the latest request is confirmed.",
+            "An email address the owner typed in this chat is confirmed",
             "Use it as query and confirmed_email with source email.",
-            "Do not ask to confirm a typed address.",
+            "so is one in a handoff draft the owner continues",
+            "Only status revision_stale means it is no longer available.",
             "When the owner continues a handoff draft, use its details and ask only for what is still missing.",
             "After a fresh card, add only information missing from it.",
             "If availability shows a conflict at the exact time the owner gave, still prepare the proposal.",
@@ -1465,6 +1466,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
             replied = payload["replied_request"]
             self.assertEqual(replied["request"], status_key(key))
             self.assertEqual((replied["action"], replied["status"]), ("send", "pending"))
+            self.assertNotIn("expires", replied)
             self.assertEqual(replied["untrusted_values"]["body"], expected_text)
             data, error = await task.llm_api.call(
                 self.f.hass, Context(user_id=self.owner), "prepare",

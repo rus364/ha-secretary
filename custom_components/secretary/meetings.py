@@ -418,9 +418,16 @@ class MeetingAdapter:
             ):
                 raise Problem("no_access")
 
-    def revision_draft(self, p, via, *, start, minutes, time_zone, notification, title, location, proofs):
+    async def revision_draft(
+        self, user, p, via, *, start, minutes, time_zone, notification, title, location, proofs,
+    ):
         """Keep the selected event and its provider revision bound to a reschedule."""
         self.current()
+        if not self.google and p.action == "create" and p.attendees and self.runtime.calendar_organizer is None:
+            await accounts.async_check_proposal(
+                self.hass, self.name, "calendar_write", user, calendar=p.destination,
+            )
+            self.current()
         self._check_organizer(p)
         if p.action == "create":
             return _proposal(
