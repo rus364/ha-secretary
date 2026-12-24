@@ -1520,9 +1520,12 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
 
         verify_entered = asyncio.Event()
         release_verify = asyncio.Event()
+        verify_calls = 0
         real_verify = green_runtime._verify
 
         async def slow_verify(*args, **kwargs):
+            nonlocal verify_calls
+            verify_calls += 1
             verify_entered.set()
             await release_verify.wait()
             return await real_verify(*args, **kwargs)
@@ -1539,6 +1542,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
             self.assertIn("Initial Green", self.buttons())
 
             green_name = "Fresh Green"
+            inventory_before = self.green.calls.count(("GET", YANDEX + "/user-calendars"))
             green_runtime.checked_at = 0.0
             green_runtime.calendar_names_at -= meetings._NAME_CACHE_SECONDS + 1
             green_runtime._verify = slow_verify
@@ -1547,22 +1551,26 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
                     await self.open_menu()
                     await self.tap("Agenda")
                 self.assertTrue(verify_entered.is_set())
+                self.assertEqual(verify_calls, 1)
                 self.assertIn("Initial Green", self.buttons())
                 self.assertEqual(green_runtime.status, "ready")
                 self.assertIn("calendar_read", green_runtime.granted)
                 self.assertTrue(green_runtime.calendar_cache)
+                # Select the calendar while the first refresh is still in flight.
+                select_task = asyncio.create_task(self.tap("Initial Green"))
+                await asyncio.sleep(0.01)
+                self.assertEqual(verify_calls, 1)
                 release_verify.set()
-                reviews = telegram.get_reviews(self.hass, owner_id=self.owner.id)
-                pending = list(reviews._pages._refreshes.values())
-                if pending:
-                    await asyncio.gather(*pending)
+                await select_task
             finally:
                 green_runtime._verify = real_verify
+            self.assertEqual(
+                self.green.calls.count(("GET", YANDEX + "/user-calendars")) - inventory_before, 1
+            )
             self.assertEqual(green_runtime.status, "ready")
             self.assertIn("calendar_read", green_runtime.granted)
             self.assertTrue(green_runtime.calendar_cache)
-            await self.open_menu()
-            await self.tap("Agenda")
+            self.assertIn("green · Fresh Green", self.sent[-1]["message"])
             self.assertIn("Fresh Green", self.buttons())
 
     async def test_menu_reads_events_after_the_calendar_name(self):

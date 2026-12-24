@@ -283,6 +283,7 @@ class MeetingAdapter:
             self.refresh, self.execute, self.reconcile, self.browse,
             self.menu_names, self.refresh_menu_names,
         )
+        self._name_refresh: asyncio.Task | None = None
         self.unregister = register_builtin(
             hass, self.name, "calendars", self.handler, profile=self.profile
         )
@@ -786,6 +787,27 @@ class MeetingAdapter:
                 return Outcome.APPLIED
             return Outcome.UNKNOWN
 
+    async def _run_name_refresh(self, via):
+        try:
+            async with asyncio.timeout(_NAME_SECONDS):
+                return await calendars.async_calendar(self.hass, self.owner, via)
+        except (Problem, TimeoutError):
+            return None
+
+    def _clear_name_refresh(self, task):
+        if self._name_refresh is task:
+            self._name_refresh = None
+        if not task.cancelled():
+            task.exception()
+
+    def _start_name_refresh(self, via):
+        task = self._name_refresh
+        if task is None or task.done():
+            task = asyncio.create_task(self._run_name_refresh(via))
+            self._name_refresh = task
+            task.add_done_callback(self._clear_name_refresh)
+        return task
+
     async def place(self, via):
         """Use the inventory for display names. The agenda verifies event access."""
         names = self.runtime.calendar_names
@@ -793,15 +815,16 @@ class MeetingAdapter:
         if fresh and via.calendar in names:
             name = self.menu_name(via.calendar, names[via.calendar])
         else:
-            name = ""
-            try:
-                async with asyncio.timeout(_NAME_SECONDS):
-                    info = await calendars.async_calendar(self.hass, self.owner, via)
-            except (Problem, TimeoutError):
-                if via.calendar in names:
-                    name = self.menu_name(via.calendar, names[via.calendar])
-            else:
+            task = self._start_name_refresh(via)
+            await asyncio.wait({task}, timeout=_NAME_SECONDS)
+            names = self.runtime.calendar_names
+            info = task.result() if task.done() and not task.cancelled() else None
+            if info is not None and info.id == via.calendar:
                 name = self.menu_name(info.id, info.name)
+            elif via.calendar in names:
+                name = self.menu_name(via.calendar, names[via.calendar])
+            else:
+                name = ""
         return name or Menu(self.settings, self.hass.config.language).calendar_label(
             self.name, via.calendar,
         )
@@ -828,11 +851,8 @@ class MeetingAdapter:
         ):
             for cid in self.profile.calendars:
                 if self.settings.can_read(self.name, self.owner, "calendars", calendar=cid):
-                    with suppress(Problem, TimeoutError):
-                        async with asyncio.timeout(_NAME_SECONDS):
-                            await calendars.async_calendar(
-                                self.hass, self.owner, CalendarRef(self.name, cid)
-                            )
+                    task = self._start_name_refresh(CalendarRef(self.name, cid))
+                    await asyncio.shield(task)
                     break
 
     async def menu_actions(self, via, row):
