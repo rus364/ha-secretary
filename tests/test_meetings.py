@@ -372,6 +372,8 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
             ([dict(CONTACT, emailAddresses=[{"value": GUEST}, {"value": GUEST.lower()}])],
              "clarify_address"),
             ([CONTACT] * 30, "clarify_person"),
+            ([CONTACT] * 29 + [dict(CONTACT, emailAddresses=[{"value": " "}])], "clarify_person"),
+            ([CONTACT] * 29 + [dict(CONTACT, emailAddresses=[{"value": "broken"}])], "invalid_email"),
         ):
             self.blue.contacts = rows
             with self.assertRaisesRegex(Problem, error):

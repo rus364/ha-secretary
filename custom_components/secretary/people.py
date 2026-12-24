@@ -184,7 +184,8 @@ def _google_rows(page, directory, query):
             raise Problem("contact_server")
         matched = folded(query) in {folded(_fold(name)) for name in names}
         for email in emails:
-            literal_address(email)
+            if not isinstance(email, str) or email.strip():
+                literal_address(email)
         if names:
             display_names = [name["displayName"] for name in labels if "displayName" in name]
             (exact if matched else other)[_display_name(display_names or names)] = None
