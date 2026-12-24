@@ -220,9 +220,10 @@ class _Adapter:
             gate = Gate(self.hass, self.name, adapter=self)
             hits = await _hits(gate, Query(limit=_MENU_MAIL), section)
             language = self.hass.config.language
-            notes = (
-                Settings.from_options(gate.options).message("mail_more", language),
-            ) if hits else ()
+            # Messages with unusable headers are left out, so no hits is no empty folder.
+            notes = (Settings.from_options(gate.options).message(
+                "mail_more" if hits else "mail_none", language,
+            ),)
             return Listing(tuple(
                 Row(
                     hit.subject, hit.moment or hit.received, marked=hit.unread,

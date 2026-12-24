@@ -213,9 +213,13 @@ class TelegramScreenTest(unittest.TestCase):
             previous_deadline="2027-01-09",
         )
         text = shown(self.menu().detail(edit))
-        self.assertRegex(text, r"5 January.* · now .*2 January")
-        self.assertRegex(text, r"No date · now .*9 January")
-        self.assertNotIn(" · now ", shown(self.menu().detail(self.request())))
+        self.assertRegex(text, r"5 January.* · now: .*2 January")
+        self.assertRegex(text, r"No date · now: .*9 January")
+        self.assertNotIn(" · now: ", shown(self.menu().detail(self.request())))
+        edit = self.request(action="edit", scheduled="2027-01-05", previous_scheduled="")
+        self.assertRegex(shown(self.menu().detail(edit)), r"5 January.* · now: No date")
+        edit = self.request(action="edit", previous_title="")
+        self.assertIn("Now called: —", shown(self.menu().detail(edit)))
 
     def test_long_queues_and_histories_say_what_is_missing(self):
         requests = [self.request(title="<&" * 200, content=str(n)) for n in range(20)]

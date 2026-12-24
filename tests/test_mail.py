@@ -496,7 +496,8 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(mail, "_hits", return_value=[]):
             await self.t.tap("Secretary")
             await self.t.tap("Mail")
-        self.assertIn("Nothing here yet", self.t.text)
+        self.assertIn("nothing to list among", self.t.text)
+        self.assertNotIn("Nothing here yet", self.t.text)
 
     async def test_gmail_skips_unusable_headers_only_for_bounded_views(self):
         await self.grant_read()
@@ -1145,8 +1146,8 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
             t.store.data["pending"],
             [
                 {**row, "proposal": {
-                    **row["proposal"], "builtin": False, "meeting": None, "previous_title": "",
-                    "previous_scheduled": "", "previous_deadline": "",
+                    **row["proposal"], "builtin": False, "meeting": None, "previous_title": None,
+                    "previous_scheduled": None, "previous_deadline": None,
                 }}
                 for row in (other, sender)
             ],

@@ -435,6 +435,11 @@ class Menu:
         lines.append(f"{self.label('expires')} · {expires:%Y-%m-%d %H:%M} UTC")
         return self.back("\n".join(lines))
 
+    def task_day(self, value: str) -> str:
+        if not value:
+            return self.label("task_no_date")
+        return self.day(date.fromisoformat(value), weekday=True, relative=False)
+
     def card(self, request: Request, lines: list[str]) -> list[str]:
         """Lead with the change itself. Leave out identifiers and revisions."""
         p = request.proposal
@@ -455,22 +460,20 @@ class Menu:
         add("subject" if p.feature == "mail" else "name",
             exact(p.title) if p.title
             else self.label("no_subject" if p.feature == "mail" else "untitled"))
-        if p.previous_title:
-            add("previous_title", exact(p.previous_title))
+        if p.previous_title is not None:
+            add("previous_title", exact(p.previous_title) if p.previous_title else "—")
         if p.meeting:
             self.meeting(p, lines, add)
         elif p.feature == "tasks":
             store = self.label("task_" + p.source) if p.source in ("google", "local") else ""
             add("list_title", " · ".join(filter(None, (exact(p.list_title), store))))
             for key in ("scheduled", "deadline"):
-                days = [
-                    self.day(date.fromisoformat(value), weekday=True, relative=False)
-                    if value else ""
-                    for value in (getattr(p, key), getattr(p, "previous_" + key))
-                ]
-                if days[0] or p.action == "edit":
-                    now = f" · {self.label('previous_day')} {days[1]}" if days[1] else ""
-                    add(key, (days[0] or self.label("task_no_date")) + now)
+                value, previous = getattr(p, key), getattr(p, "previous_" + key)
+                if value or p.action == "edit":
+                    now = "" if previous is None else (
+                        f" · {self.label('previous_day')}: {self.task_day(previous)}"
+                    )
+                    add(key, self.task_day(value) + now)
             if p.content or p.action == "edit":
                 lines.append(f"{self.label('content')}: {'' if p.content else '—'}".rstrip())
                 if p.content:

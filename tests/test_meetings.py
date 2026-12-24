@@ -1150,7 +1150,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         saved = self.book.data["pending"][0]["proposal"]
         self.assertTrue(saved.pop("builtin"))
         for key in ("previous_title", "previous_scheduled", "previous_deadline"):
-            self.assertEqual(saved.pop(key), "")
+            self.assertIsNone(saved.pop(key))
         del saved["meeting"]["previous_zones"], saved["meeting"]["unchecked"]
         receipt = self.receipts[entry.entry_id].data[result.request_id]
         self.assertEqual(receipt[0], digest(json.dumps(saved, sort_keys=True)))
@@ -1177,7 +1177,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         saved = pending["proposal"]
         self.assertTrue(saved.pop("builtin"))
         for key in ("previous_title", "previous_scheduled", "previous_deadline"):
-            self.assertEqual(saved.pop(key), "")
+            self.assertIsNone(saved.pop(key))
         del saved["meeting"]["previous_zones"], saved["meeting"]["unchecked"]
         receipt = self.receipts[entry.entry_id].data[result.request_id]
         self.assertEqual(receipt, [digest(json.dumps(saved, sort_keys=True)), self.green.key])

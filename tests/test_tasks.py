@@ -383,8 +383,8 @@ class TaskTest(ProviderChat, unittest.IsolatedAsyncioTestCase):
             deadline="", scheduled="2026-03-01", title="Updated",
         )
         self.assertIn("Now called: <code>", self.sent[-1]["message"])
-        for value in ("Window", "Deadline: No date · now Wednesday, 4 February 2026",
-                      "Sunday, 1 March 2026 · now Monday, 2 February 2026", "Inbox"):
+        for value in ("Window", "Deadline: No date · now: Wednesday, 4 February 2026",
+                      "Sunday, 1 March 2026 · now: Monday, 2 February 2026", "Inbox"):
             self.assertIn(value, self.sent[-1]["message"])
         self.assertFalse(self.google.writes)
         await asyncio.gather(self.tap("Approve"), self.tap("Approve"))

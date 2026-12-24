@@ -133,10 +133,10 @@ class Proposal(ProfileScope):
     list_title: str = ""
     scheduled: str = ""
     deadline: str = ""
-    # What an edited task has until then in the fields that change.
-    previous_title: str = ""
-    previous_scheduled: str = ""
-    previous_deadline: str = ""
+    # What an edited task has until then. None for a field that stays the same.
+    previous_title: str | None = None
+    previous_scheduled: str | None = None
+    previous_deadline: str | None = None
     meeting: Meeting | None = None
     builtin: bool | None = False  # None only for legacy tasks with unknown ownership.
 
@@ -168,10 +168,11 @@ class Proposal(ProfileScope):
                     self.list_title,
                     self.scheduled,
                     self.deadline,
-                    self.previous_title,
-                    self.previous_scheduled,
-                    self.previous_deadline,
                 )
+            )
+            or any(
+                s is not None and not isinstance(s, str)
+                for s in (self.previous_title, self.previous_scheduled, self.previous_deadline)
             )
             or any(
                 not isinstance(items, tuple)
