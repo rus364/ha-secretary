@@ -148,21 +148,34 @@ class ContactReview:
         except (Problem, TypeError, KeyError, AttributeError):
             raise ValueError("Invalid contact review") from None
 
-    def retry_key(self):
-        """Provider selection slots are local to a revision."""
+    def retry_key(self, *, create=False):
+        """Compare what a write submits. Provider selection slots are local to a revision."""
         if self.change is None:
             return None
         patch = asdict(self.change)
         for key in ENTRY_EDITS.values():
             _, field = key.split("_", 1)
-            for entry in patch[key]:
-                entry.pop("slot")
-                try:
-                    entry["value"] = entry_value(field, entry["value"])
-                except Problem:
-                    # Removal can target a provider value that is not a simple address.
-                    pass
+            entries = [{
+                "value": _spelling(field, entry.value), "types": entry.types,
+            } for entry in getattr(self.change, key)]
+            if create:
+                # Repeated entries are sent once.
+                unique = {}
+                for entry in entries:
+                    unique.setdefault(entry_identity(field, entry["value"]), entry)
+                entries = list(unique.values())
+            patch[key] = entries
+        if create:
+            patch.update({name: patch[name] or None for name in SINGLE})
         return patch
+
+
+def _spelling(field, value):
+    try:
+        return entry_value(field, value)
+    except Problem:
+        # Removal can target a provider value that is not a simple address.
+        return value
 
 
 def _author_key(name, value):
@@ -213,8 +226,10 @@ def revise_contact(review, changes):
         action, field = key.split("_", 1)
         other = ("remove_" if action == "add" else "add_") + field
         identity = entry_identity(field, value)
+        # Replacing an address can change only its spelling, so an addition cancels an exact removal.
+        same = _spelling if action == "add" else entry_identity
         entries = values.get(other, getattr(patch, other))
-        kept = tuple(entry for entry in entries if entry_identity(field, entry.value) != identity)
+        kept = tuple(entry for entry in entries if same(field, entry.value) != same(field, value))
         if kept != entries:
             values[other] = kept
         else:

@@ -498,7 +498,7 @@ class GoogleContact:
         for field in sorted(self.person.keys() - _DELETE_METADATA - {"memberships"}):
             for row in self._deletion_rows(field):
                 if field in _DELETE_OMIT:
-                    if row and any(value for key, value in row.items() if key not in _DELETE_METADATA):
+                    if row is None or any(value for key, value in row.items() if key not in _DELETE_METADATA):
                         omitted += 1
                 elif row is not None:
                     details.extend(_deletion_values(field, row))

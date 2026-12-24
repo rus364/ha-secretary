@@ -209,8 +209,13 @@ class ContactApprovalsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCas
         self.assertTrue(self.reviews._book.pending[key].uncertain)
         self.assertEqual(self.people.writes[0][1]["emailAddresses"], [{"value": "alex@example.invalid"}])
         await self.restart()
-        with self.assertRaisesRegex(Problem, "uncertain"):
-            await self.propose("create", ContactChange(add_emails=(ContactValue("alex@example.invalid"),)))
+        email = ContactValue("alex@example.invalid")
+        for change in (
+            ContactChange(add_emails=(email,)),
+            ContactChange(add_emails=(email, email), nickname=""),
+        ):
+            with self.subTest(change=change), self.assertRaisesRegex(Problem, "uncertain"):
+                await self.propose("create", change)
         self.assertEqual(len(self.people.writes), 1)
 
     async def test_draft_entry_edits_compare_normalized_addresses(self):
@@ -227,6 +232,19 @@ class ContactApprovalsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCas
                 self.assertFalse(change.remove_emails)
         await self.tap("Approve")
         self.assertNotIn("emailAddresses", self.people.writes[0][1])
+
+    async def test_draft_can_replace_only_the_case_of_an_address(self):
+        old = self.people.card["emailAddresses"][0]["value"]
+        key = await self.propose("edit", ContactChange(remove_emails=(ContactValue(old),)))
+        new = old.replace(old[0], old[0].swapcase(), 1)
+        await run(self.hass, NS(user_id=self.writer.id), "prepare", {
+            "action": "revise", "request": status_key(key), "add_email": new,
+        })
+        change = self.reviews._book.pending[key].proposal.contact.change
+        self.assertEqual([entry.value for entry in change.remove_emails], [old])
+        self.assertEqual([entry.value for entry in change.add_emails], [new])
+        await self.tap("Approve")
+        self.assertIn(new, [row["value"] for row in self.people.writes[0][1]["emailAddresses"]])
 
     @unittest.skipUnless(find_spec("aiohttp") and find_spec("defusedxml"), "Requires CardDAV dependencies")
     async def test_review_revise_retries_a_failed_carddav_probe(self):
@@ -449,6 +467,7 @@ class ContactApprovalsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCas
         self.people.card["locales"].append({
             "value": "hidden-profile-locale", "metadata": {"source": {"type": "PROFILE", "id": "profile1"}},
         })
+        self.people.card["ageRanges"].append("hidden-malformed")
         self.people.card["etag"] = "hidden-metadata"
         await self.propose("delete")
         message = self.sent[-1]["message"]
@@ -456,7 +475,7 @@ class ContactApprovalsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCas
             "Photo", "Cover photo", "Address: <code>Synthetic Street", "Birthday: <code>1990-05-17",
             "Website: <code>https://example.invalid/robin", "Favorite trail</code>: <code>Ridge",
             "Group: <code>Hiking", "Group: Unreadable",
-            "Other card data: <code>synthetic-id · account</code>", "Fields not shown: 3.",
+            "Other card data: <code>synthetic-id · account</code>", "Fields not shown: 4.",
         ):
             self.assertIn(value, message)
         for value in ("fixture.png", "cover.png", "contactGroups", "myContacts", "hidden-", "metadata"):

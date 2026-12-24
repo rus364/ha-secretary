@@ -365,7 +365,7 @@ class Proposal(ProfileScope):
         elif self.feature == "tasks":
             payloads.append(["v1", "tasks", *write, self.scheduled, self.deadline])
         elif self.contact:
-            payloads.append(["v1", "contacts", *write, self.contact.retry_key()])
+            payloads.append(["v1", "contacts", *write, self.contact.retry_key(create=self.action == "create")])
         elif self.feature == "mail":
             revision = self.revision if self.builtin else ""
             payloads.append(["v1", "mail:exact", *write, revision])
@@ -473,7 +473,8 @@ class Proposal(ProfileScope):
         elif self.feature == "contacts":
             if (
                 self.contact is None or other.contact is None
-                or self.contact.retry_key() != other.contact.retry_key()
+                or self.contact.retry_key(create=self.action == "create")
+                != other.contact.retry_key(create=other.action == "create")
             ):
                 return False
             candidate = replace(self, contact=other.contact)
