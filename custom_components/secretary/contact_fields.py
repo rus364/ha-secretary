@@ -18,6 +18,7 @@ MULTIPLE = ("emails", "phones")
 MAX_ENTRIES = 100
 
 # Positions in vCard N: family, given, additional, prefix, suffix.
+NAMES = ("display_name", "given_name", "family_name", "nickname")
 NAME_PARTS = ("family_name", "given_name", "middle_name", "honorific_prefix", "honorific_suffix")
 _GIVEN_FIRST = (3, 1, 2, 0, 4)
 _NAME_ORDERS = (_GIVEN_FIRST, (3, 0, 1, 2, 4), (3, 0, 2, 1, 4))

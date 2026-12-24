@@ -38,7 +38,7 @@ _ERRORS = {
     "watch_no_undo", "watch_task_limit", "watch_task_missing", "watch_edit_limit",
     "watch_handoff_limit",
     "revision_stale", "meeting_other_owner", "meeting_fixed_account",
-    "invalid_contact", "stale_contact", "contact_read_only", "contact_card_format",
+    "invalid_contact", "contact_name", "stale_contact", "contact_read_only", "contact_card_format",
 }
 
 
@@ -720,7 +720,7 @@ class _Call:
             return "contact_directory"
         if reason := self.contact_account_reason():
             return reason
-        return "contact_read_only" if editable == "no" else None
+        return {"yes": None, "unknown": "contact_rights_unknown"}.get(editable, "contact_read_only")
 
     def label(self, name):
         return self.settings.message(name, getattr(self.hass.config, "language", "en"))
@@ -759,18 +759,17 @@ class _Call:
         rows = {}
         for match, key, card, editable in await asyncio.gather(*map(read, first)):
             reason = self.contact_reason(source, editable)
-            unknown = reason is None and editable == "unknown"
             directory = _personal_fields(match.name, match.emails, card) if source == "directory" else None
             rows[match.fingerprint] = {
                 "contact": self.remember("contact", _ContactSelection(
                     key, source, match.name, match.emails, directory,
                 )),
-                "exact": match.exact, "editable": "unknown" if unknown else reason is None,
+                "exact": match.exact, "editable": "unknown" if reason == "contact_rights_unknown" else reason is None,
                 "untrusted_name": _preview(match.name),
                 **({"emails": list(match.emails)} if match.exact else {}),
                 **({"untrusted_invalid_emails": list(map(_preview, match.invalid_emails))}
                    if match.invalid_emails else {}),
-                **({"reason": self.label(reason or "contact_rights_unknown")} if reason or unknown else {}),
+                **({"reason": self.label(reason)} if reason else {}),
                 **({
                     "untrusted_" + field: (
                         [entry.value for entry in card.phones] if field == "phones"
@@ -807,12 +806,10 @@ class _Call:
         await self.users()
         if not self.can_edit_contacts():
             raise Problem("no_access")
-        books = await self.checked(contact_data.async_contact_books(
-            self.hass, self.user, self.account,
-        ), "contacts_read")
-        # A book with unknown rights is worth a try only when no other book is known to accept changes.
-        return tuple(book for book in books if book.editable == "yes") or tuple(
-            book for book in books if book.editable == "unknown"
+        return tuple(
+            book for book in await self.checked(contact_data.async_contact_books(
+                self.hass, self.user, self.account,
+            ), "contacts_read") if book.editable == "yes"
         )
 
     def hidden(self, row):

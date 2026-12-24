@@ -702,7 +702,7 @@ class YandexContactsTest(_ProviderCase, unittest.IsolatedAsyncioTestCase):
     def card(body=_SAMPLE, etag='"revision-1"'):
         return (200, body.encode(), {"ETag": etag})
 
-    async def test_unknown_privileges_send_conditional_update_and_replace_only_one_cache_entry(self):
+    async def test_unknown_privileges_stay_read_only_and_update_sends_a_condition_and_replace_only_one_cache_entry(self):
         self.discovery()
         self.responses.append(self.card())
         card = await self.read()
@@ -728,11 +728,15 @@ class YandexContactsTest(_ProviderCase, unittest.IsolatedAsyncioTestCase):
             ))
             try:
                 await asyncio.wait_for(started.wait(), 2)
-                self.discovery()
-                self.responses.append(self.card())
                 change = ContactChange(add_emails=(ContactValue("new@example.invalid", types=("work",)),))
                 edited = VCard(_SAMPLE).edit(change)
-                self.responses.extend([204, self.card(edited, '"revision-2"')])
+                self.discovery()
+                self.responses.append(self.card())
+                with self.assertRaisesRegex(Problem, "contact_read_only"):
+                    await self.update(change, card.revision)
+                self.assertEqual(self.calls[-1][0], "GET")
+                self.discovery("write-content")
+                self.responses.extend([self.card(), 204, self.card(edited, '"revision-2"')])
                 result = await self.update(change, card.revision)
                 self.assertEqual(result.state, "applied")
                 self.assertEqual(result.adjusted, ())
@@ -791,15 +795,10 @@ class YandexContactsTest(_ProviderCase, unittest.IsolatedAsyncioTestCase):
 
                 self.discovery(*privileges)
                 self.responses.append(self.card())
-                if delete == "no":
+                if delete != "yes":
                     with self.assertRaisesRegex(Problem, "contact_read_only"):
                         await self.remove(card.revision)
                     self.assertEqual(self.calls[-1][0], "GET")
-                elif delete == "unknown":
-                    self.responses.append(403)
-                    with self.assertRaisesRegex(Problem, "contact_read_only"):
-                        await self.remove(card.revision)
-                    self.assertEqual(self.calls[-1][0], "DELETE")
                 else:
                     self.responses.extend([204, 404])
                     self.assertEqual((await self.remove(card.revision)).state, "applied")
@@ -821,7 +820,7 @@ class YandexContactsTest(_ProviderCase, unittest.IsolatedAsyncioTestCase):
         for status, error in ((412, "stale_contact"), (403, "contact_read_only"),
                               (405, "contact_read_only")):
             with self.subTest(status=status):
-                self.discovery()
+                self.discovery("write")
                 self.responses.extend([self.card(), status])
                 with self.assertRaisesRegex(Problem, error):
                     await self.update(ContactChange(nickname="River"), '"revision-1"')

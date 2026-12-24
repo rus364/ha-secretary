@@ -7,7 +7,7 @@ import re
 from unicodedata import normalize
 
 from . import meeting_api, schedule, watch
-from .contact_fields import MAX_ENTRIES, SINGLE, entry_value, note_text, text
+from .contact_fields import MAX_ENTRIES, NAMES, SINGLE, entry_value, note_text, text
 from .contact_review import EDIT_FIELDS, ENTRY_EDITS
 from .mail_model import mailbox
 from .planner import Problem, literal_address, window
@@ -446,6 +446,9 @@ def validate(tool: str, args: dict) -> dict:
     if variant in ("create_contact", "edit_contact"):
         _require(args.keys() & set(CONTACT_FIELDS),
                  "Supply contact fields such as display_name, add_emails or add_phones")
+    if variant == "create_contact":
+        _require(any(args.get(name) for name in NAMES),
+                 "Supply display_name or given_name. For a company use its name as display_name")
     if variant == "revise":
         _require(args.keys() & _REVISABLE.union(CONTACT_ARRAYS), "Supply at least one field to change")
         if args.get("time_zone"):

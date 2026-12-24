@@ -5,8 +5,8 @@ import json
 import re
 
 from .contact_fields import (
-    MAX_ENTRIES, MULTIPLE, NAME_PARTS, SINGLE, ContactChange, ContactKey, ContactReceipt, ContactValue,
-    entry_identity, entry_value, note_text, text,
+    MAX_ENTRIES, MULTIPLE, NAME_PARTS, NAMES, SINGLE, ContactChange, ContactKey, ContactReceipt,
+    ContactValue, entry_identity, entry_value, note_text, text,
 )
 from .planner import Problem
 from .providers import digest
@@ -222,7 +222,7 @@ def visible_values(change, known):
     return values
 
 
-def revise_contact(review, changes):
+def revise_contact(review, changes, *, create=False):
     patch = review.change
     values = {name: value for name, value in changes.items() if name in SINGLE}
     entries_by_field = {
@@ -235,9 +235,13 @@ def revise_contact(review, changes):
         for value in entries:
             _revise_entry(patch, values, entries_by_field, key, other, action, field, value)
     try:
-        return replace(review, change=replace(patch, **values))
+        review = replace(review, change=replace(patch, **values))
     except ValueError:
         raise Problem("too_long") from None
+    # Contacts are found by name, so a new one without a name could not be changed later.
+    if create and not any(getattr(review.change, name) for name in NAMES):
+        raise Problem("contact_name")
+    return review
 
 
 def _revise_entry(patch, values, updates, key, other, action, field, value):

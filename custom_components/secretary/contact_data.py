@@ -326,7 +326,7 @@ async def async_preview_contact(hass, user_id, account, target, resource, review
     if resource is None:
         destination = await access.destination(target)
         book = access._google_book() if destination is None else access._yandex_book(destination)
-        if book.editable == "no":
+        if book.editable != "yes":
             raise Problem("contact_read_only")
         data = contact_google.GoogleContact({}) if destination is None else VCard.new("preview")
         revision = "new"
@@ -345,7 +345,7 @@ async def async_preview_contact(hass, user_id, account, target, resource, review
                 ), "absent"
             raise Problem("stale_contact")
         capability = snapshot.card.deletable if review.change is None else snapshot.card.editable
-        if capability == "no":
+        if capability != "yes":
             raise Problem("contact_read_only")
         data, revision = snapshot.data, snapshot.card.revision
 
@@ -430,7 +430,7 @@ async def async_create_contact(
                 sent_fields=contact_google.strict_fingerprints(body),
             )
         else:
-            if destination.editable("create") == "no":
+            if destination.editable("create") != "yes":
                 raise Problem("contact_read_only")
             uid = str(uuid4())
             card = VCard.new(uid)
@@ -468,7 +468,7 @@ async def _change_contact(hass, user_id, account, key, revision, change, authori
         if before is None or before.card.revision != revision:
             raise Problem("stale_contact")
         capability = before.card.deletable if change is None else before.card.editable
-        if capability == "no":
+        if capability != "yes":
             raise Problem("contact_read_only")
         if reviewed and change is not None:
             change = change.on_card(before.card, same_revision=True)

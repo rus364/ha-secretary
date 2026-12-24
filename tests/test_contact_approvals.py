@@ -255,6 +255,11 @@ class ContactApprovalsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCas
         with self.assertRaisesRegex(Problem, "uncertain"):
             await self.propose("edit", ContactChange(remove_emails=(ContactValue(contact.emails[0].value),)))
 
+    async def test_removal_card_shows_the_stored_label_of_the_address(self):
+        self.people.card["emailAddresses"][0].update(type="work", formattedType="Work", displayName="Preferred")
+        await self.propose("edit", ContactChange(remove_emails=(ContactValue("robin@example.invalid"),)))
+        self.assertIn("Preferred · Work", self.sent[-1]["message"])
+
     async def test_pending_creates_are_one_request_only_when_their_cards_show_the_same_contact(self):
         name = {"given_name": "Robin", "family_name": "Fox"}
         first = await self.propose("create", ContactChange(**name))

@@ -191,6 +191,10 @@ class ContactCalls(base.Calls):
         unknown = await self.call("prepare", **fields, account="other", error=True)
         self.assertEqual(unknown["status"], "unknown_account")
         self.assertNotIn("hidden", json.dumps(unknown))
+        nameless = await self.call(
+            "prepare", action="create_contact", company="Review team", phone="+15550100002", error=True,
+        )
+        self.assertIn("display_name", nameless["hint"])
         bad = await self.call("prepare", **fields, remove_email=ADDRESS, error=True)
         self.assertIn("add_emails", bad["hint"])
         pending = await self.call("prepare", **fields, account="second")
@@ -198,6 +202,10 @@ class ContactCalls(base.Calls):
         self.assertEqual(len(f.sent), 1)
         self.assertIn(ADDRESS, f.sent[-1]["message"])
         self.assertFalse(f.people.writes)
+        cleared = await self.call(
+            "prepare", action="revise", request=pending["request"], display_name="", error=True,
+        )
+        self.assertEqual(cleared["status"], "contact_name")
         withdrawn = await self.call("prepare", action="withdraw", request=pending["request"])
         self.assertEqual(withdrawn["status"], "rejected")
         self.assertIn("withdrawn", withdrawn["message"])
@@ -246,19 +254,27 @@ class ContactCalls(base.Calls):
         pending = await self.call("prepare", action="edit_contact", contact=row["contact"], add_emails=ADDRESS)
         self.assertEqual(pending["status"], "pending")
         self.assertIn(ADDRESS, self.f.sent[-1]["message"])
-        silent = [yandex.Book(root + name, name, None) for name in ("one/", "two/")]
+        silent = yandex.Book(root + "one/", "Silent", None)
+        own = yandex.Book(root, "Personal", frozenset({"write"}))
+        shared = yandex.Book(root + "two/", "Shared", frozenset({"write"}))
         fields = {"action": "create_contact", "name": "Alex", "email": ADDRESS}
-        yandex.address_books.return_value = silent
+        yandex.address_books.return_value = [silent]
+        denied = await self.call("prepare", **fields, error=True)
+        self.assertEqual(denied["status"], "contact_read_only")
+        yandex.address_books.return_value = [silent, own, shared]
         choose = await self.call("prepare", **fields)
         self.assertEqual(choose["status"], "choose_address_book")
-        self.assertEqual([row["editable"] for row in choose["choices"]], ["unknown", "unknown"])
-        yandex.address_books.return_value = [*silent, yandex.Book(root, "Personal", frozenset({"write"}))]
+        self.assertEqual([row["untrusted_name"] for row in choose["choices"]], ["Personal", "Shared"])
+        yandex.address_books.return_value = [silent, own]
         self.assertEqual((await self.call("prepare", **fields))["status"], "pending")
         self.assertIn("Personal", self.f.sent[-1]["message"])
-        # A failed check of the address book is repeated when the change is prepared.
+        # A failed check of the address book is repeated when the change is prepared, also after a reload.
         runtime = self.f.provider.runtime_data
         runtime._check_card.side_effect = Problem("contact_server")
         await runtime.check(self.hass, self.f.provider)
+        self.assertTrue(runtime._card_failed)
+        await self.f.stop(self.f.service)
+        await self.f.start(self.f.service)
         self.assertTrue(runtime._card_failed)
         runtime._check_card.side_effect = None
         again = await self.call("prepare", action="create_contact", name="Robin", email=ADDRESS)

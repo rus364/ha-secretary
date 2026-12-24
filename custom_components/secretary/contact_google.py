@@ -359,9 +359,12 @@ class GoogleContact:
 
     @staticmethod
     def _entries(rows):
+        def label(row):
+            parts = row.get("displayName"), row.get("formattedType", row.get("type"))
+            return " · ".join(part for part in parts if part)
+
         return tuple(
-            ContactValue(row["value"], row.get("formattedType", row.get("type", "")),
-                         (row["type"],) if row.get("type") else (), i)
+            ContactValue(row["value"], label(row), (row["type"],) if row.get("type") else (), i)
             for i, row in enumerate(rows)
         )
 

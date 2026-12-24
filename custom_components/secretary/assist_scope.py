@@ -1101,7 +1101,7 @@ class _Scope:
             _, entry = accounts.connection(self.hass, p.account)
             await entry.runtime_data.tasks.can_propose(request.proposer, p.source)
         elif p.contact:
-            draft = replace(p, contact=revise_contact(p.contact, changes))
+            draft = replace(p, contact=revise_contact(p.contact, changes, create=p.action == "create"))
             if not draft.dispatchable():
                 raise Problem("invalid_contact")
         else:
@@ -1305,8 +1305,7 @@ class _Scope:
             return alias, books[0]
         raise Choose("choose_address_book", [
             {"account": alias, "address_book": self.remember(alias, "address_book", book),
-             "untrusted_name": _preview(book.name), "position": position,
-             **({"editable": "unknown"} if book.editable == "unknown" else {})}
+             "untrusted_name": _preview(book.name), "position": position}
             for position, book in enumerate(books, 1)
         ])
 

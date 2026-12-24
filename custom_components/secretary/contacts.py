@@ -188,5 +188,6 @@ class ContactAdapter:
 
 
 def setup_provider(hass, service, entry, profile: Account):
-    if accounts.operation_available(entry, "contacts_write", recovery=True):
+    # A later search can repair a failed CardDAV check. Every proposal and write checks access again.
+    if accounts.operation_available(entry, "contacts_write", recovery=True, retry_carddav=True):
         entry.runtime_data.contacts = ContactAdapter(hass, service, entry, profile)

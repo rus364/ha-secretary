@@ -1444,7 +1444,9 @@ class Reviews:
             return replace(p, content=body(text))
         if p.contact:
             value = "" if text == "/clear" else text
-            return replace(p, contact=revise_contact(p.contact, {field.removeprefix("edit_"): value}))
+            return replace(p, contact=revise_contact(
+                p.contact, {field.removeprefix("edit_"): value}, create=p.action == "create",
+            ))
         draft = replace(p, title=text) if field == "edit_title" else replace(p, content=text)
         if not text.strip() and field == "edit_notes":
             raise Problem("menu_empty_reply")
@@ -1467,7 +1469,7 @@ class Reviews:
             key = str(err)
             if key not in (
                 "edit_bad_title", "edit_bad_time", "edit_guest_duplicate", "edit_guest_limit",
-                "edit_guest_self", "invalid_email", "invalid_task", "invalid_contact", "mail_content",
+                "edit_guest_self", "invalid_email", "invalid_task", "invalid_contact", "contact_name", "mail_content",
                 "menu_empty_reply", "too_long", "yandex_organizer",
             ):
                 key = "unavailable"
