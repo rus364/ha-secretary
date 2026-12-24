@@ -13,11 +13,12 @@ from . import accounts, calendar_api, calendars, meeting_api as api, people
 from .approvals import Handler, Meeting, Outcome, Proposal
 from .calendar_api import CalendarRef, Occurrence
 from .planner import (
-    DOMAIN, MAX_WINDOW, Problem, address, instant, literal_address, local, provider_datetime,
+    DOMAIN, MAX_WINDOW, Problem, address, instant, literal_address, provider_datetime,
 )
 from .providers import EMAIL, digest, organizer_key, permissions, uses_caldav
 from .settings import Account
 from .telegram import get_reviews, register_builtin
+from .telegram_ui import Listing, Row
 
 
 @dataclass(frozen=True, repr=False)
@@ -761,6 +762,13 @@ class MeetingAdapter:
                 return Outcome.APPLIED
             return Outcome.UNKNOWN
 
+    async def place(self, via):
+        """Prefer the calendar's name. Its ID can be a random string."""
+        try:
+            return (await calendars.async_calendar(self.hass, self.owner, via)).name
+        except Problem:
+            return via.calendar
+
     async def browse(self, section, calendar):
         self.current()
         if section not in ("agenda", "invitations") or not calendar:
@@ -774,7 +782,9 @@ class MeetingAdapter:
             )
             self.current()
             if result.status == "calendar_plan":
-                return self.settings.message(result.status, self.hass.config.language)
+                return Listing(notes=(
+                    self.settings.message(result.status, self.hass.config.language),
+                ))
             if result.status != "ok":
                 raise Problem(result.status)
             rows = []
@@ -782,6 +792,9 @@ class MeetingAdapter:
                 for row in event["sources"]:
                     if section == "invitations" and not row["invitation"]:
                         continue
-                    title = row["title"] or self.settings.message("untitled", self.hass.config.language)
-                    rows.append(f"{local(row['start'], tz).isoformat()} · {title}")
-            return " · ".join(rows)
+                    edges = [
+                        value.astimezone(tz) if isinstance(value, datetime) else value
+                        for value in (row["start"], row["end"])
+                    ]
+                    rows.append(Row(row["title"], *edges))
+            return Listing(tuple(rows), place=await self.place(via))

@@ -15,6 +15,7 @@ from .providers import permissions
 from .settings import Account, Settings
 from .task_data import Task, day, identifier
 from .telegram import get_reviews, register_builtin
+from .telegram_ui import Listing, Row
 
 _LOCAL_TASK_LIMIT = 10_000
 
@@ -53,6 +54,10 @@ def _window(offset, limit):
 
 def _short(text: str, size: int) -> str:
     return text if len(text) <= size else text[:size - 1] + "…"
+
+
+# How many tasks of one source the bot shows.
+_MENU_TASKS = 20
 
 
 def _order(task: Task):
@@ -479,11 +484,11 @@ class TaskAdapter:
         if section != "tasks" or calendar is not None:
             raise Problem("no_access")
         reviews = self.reviews()
-        lines = []
+        entries, notes = [], []
         if self.profile.provider == "yandex":
-            lines.append(self.label("task_yandex"))
+            notes.append(self.label("task_yandex"))
         for source in self.sources:
-            lines.append(self.label("task_" + source))
+            store = self.label("task_" + source)
             try:
                 async with asyncio.timeout(30):
                     targets = await self.lists(self.owner, source)
@@ -491,29 +496,24 @@ class TaskAdapter:
                     for target in targets[:10]:
                         for task in await self.items(self.owner, target):
                             rows.append((target, task))
+                    # Keep the most urgent tasks, then show them list by list.
                     rows.sort(key=lambda pair: _order(pair[1]))
-                    for target, task in rows[:6]:
-                        status = "✓" if task.done else "○"
-                        dates = " ".join(
-                            f"{self.label(key)} {value}"
-                            for key, value in (
-                                ("scheduled", task.scheduled), ("deadline", task.deadline)
-                            ) if value
+                    shown = rows[:_MENU_TASKS]
+                    for target in dict.fromkeys(target for target, _ in shown):
+                        entries.extend(
+                            Row(
+                                task.title, day(task.due),
+                                group=f"{target.label} · {store}",
+                                marked=task.done, deadline=bool(task.deadline),
+                            ) for place, task in shown if place == target
                         )
-                        lines.append(
-                            f"{status} {_short(target.label, 32)} "
-                            f"({_short(target.list_id, 48)}) · "
-                            f"{_short(task.title, 60)} {dates}".rstrip()
-                        )
-                    if not rows:
-                        lines.append(self.label("empty"))
-                    if len(rows) > 6 or len(targets) > 10:
-                        lines.append(self.label("task_more"))
+                    if len(rows) > _MENU_TASKS or len(targets) > 10:
+                        notes.append(self.label("task_more"))
             except (Problem, TimeoutError):
-                lines.append(self.label("telegram_unavailable"))
+                notes.append(f"{store}: {self.label('telegram_unavailable')}")
         if self.reviews() is not reviews:
             raise Problem("no_access")
-        return " · ".join(lines)
+        return Listing(tuple(entries), notes=tuple(notes))
 
 
 def setup_provider(hass, service, entry, profile):

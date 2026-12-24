@@ -303,7 +303,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
                 with self.assertRaisesRegex(Problem, "mail_stale"):
                     await self.reply(hit, account, recipient=BILLING.lower())
                 await self.reply(hit, account, recipient=address)
-                self.assertIn("To: " + BILLING, self.t.text)
+                self.assertIn(f"To: <code>{BILLING}</code>", self.t.text)
                 await self.t.tap("Approve")
         self.assertIn(f'from:"{BILLING}"', self.google.calls[0][2]["params"]["q"])
         self.assertIn(f'"{BILLING}"', box.commands[0])
@@ -767,8 +767,8 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Private draft", self.t.text)
         await self.prepare(cc=[COPY], bcc=[BLIND])
         self.assertIn("Отправить письмо", self.t.text)
-        for group in ("Кому: " + AUTHOR, "Копия: " + COPY, "Скрытая копия: " + BLIND):
-            self.assertIn(f'<code>"{group}"</code>', self.t.text)
+        for label, address in (("Кому", AUTHOR), ("Копия", COPY), ("Скрытая копия", BLIND)):
+            self.assertIn(f"{label}: <code>{address}</code>\n", self.t.text)
         await self.t.tap("Отклонить")
         self.assertFalse(self.google.posts)
 
@@ -1660,8 +1660,8 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
                 key = await self.prepare(
                     account, to=["Billing@EXAMPLE.invalid"], cc=[cc], bcc=[blind]
                 )
-                for field in (owner, "To: " + BILLING, "Cc: " + cc, "Bcc: " + blind):
-                    self.assertIn(field, self.t.text)
+                for label, address in (("From", owner), ("To", BILLING), ("Cc", cc), ("Bcc", blind)):
+                    self.assertIn(f"{label}: <code>{address}</code>\n", self.t.text)
                 source(owner.lower())
                 await self.t.tap("Approve")
                 self.assertIn("Unavailable", self.t.text)
@@ -1823,7 +1823,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         await t.tap("Edit content")
         code = re.search(r"<code>(sec-[^<]+)</code>", t.text)[1]
         await t.emit(t.message(code + " First\r\nSecond"))
-        self.assertIn(r'"First\nSecond"', t.text)
+        self.assertIn("<pre>First\nSecond</pre>", t.text)
         self.assertEqual(
             Proposal.load(t.store.data["pending"][0]["proposal"]),
             replace(before, content="First\nSecond"),
@@ -1837,8 +1837,9 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
     async def test_draft_exact_envelope_edit_one_use_and_restart(self):
         t = self.t
         key = await self.prepare(cc=[COPY], bcc=[BLIND])
-        for value in (OWNER, "To: " + AUTHOR, "Cc: " + COPY, "Bcc: " + BLIND,
-                      "Private subject", r"Line 1\nLine 2"):
+        for label, address in (("From", OWNER), ("To", AUTHOR), ("Cc", COPY), ("Bcc", BLIND)):
+            self.assertIn(f"{label}: <code>{address}</code>\n", t.text)
+        for value in ("Private subject", "<pre>Line 1\nLine 2</pre>"):
             self.assertIn(value, t.text)
         old = t.callback(t.buttons()["Approve"])
         stored = Proposal.load(t.store.data["pending"][0]["proposal"])

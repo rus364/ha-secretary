@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from enum import Enum
 import json
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from . import task_data
@@ -25,6 +25,9 @@ from .meeting_api import ACTIONS as MEETING_ACTIONS
 from .planner import Problem, address
 from .providers import digest
 from .settings import PROVIDERS, Settings, _identifier
+
+if TYPE_CHECKING:
+    from .telegram_ui import Listing
 
 MAX_PENDING = 20
 MAX_HISTORY = 20
@@ -439,7 +442,7 @@ class Handler:
     refresh: Callable[[Proposal], Awaitable[Proposal | None]]
     execute: Callable[[str, Proposal], Awaitable[Outcome]]
     reconcile: Callable[[str, Proposal], Awaitable[Outcome]]
-    browse: Callable[[str, str | None], Awaitable[str]] | None = None
+    browse: Callable[[str, str | None], Awaitable[str | Listing]] | None = None
 
 
 @dataclass(frozen=True, eq=False)

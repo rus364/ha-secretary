@@ -380,7 +380,7 @@ class TaskTest(ProviderChat, unittest.IsolatedAsyncioTestCase):
             target, action="edit", task_id=hit.task_id, revision=hit.revision,
             deadline="", scheduled="2026-03-01", title="Updated",
         )
-        for value in ("Window", "No date", "2026-03-01", "Inbox", "a/b?"):
+        for value in ("Window", "Deadline: No date", "Sunday, 1 March 2026", "Inbox"):
             self.assertIn(value, self.sent[-1]["message"])
         self.assertFalse(self.google.writes)
         await asyncio.gather(self.tap("Approve"), self.tap("Approve"))
@@ -427,7 +427,7 @@ class TaskTest(ProviderChat, unittest.IsolatedAsyncioTestCase):
             message(self.chat, code + " Revised")
         )
         self.assertFalse(self.google.writes)
-        for value in ("Revised", "2026-03-03", "2026-03-01"):
+        for value in ("Revised", "Deadline: Tuesday, 3 March 2026\n", "Scheduled day: Sunday, 1 March 2026\n"):
             self.assertIn(value, self.sent[-1]["message"])
         await self.tap("Approve")
         created, = await self.search(target)
@@ -850,7 +850,7 @@ class TaskTest(ProviderChat, unittest.IsolatedAsyncioTestCase):
         self.service.options["language"] = "ru"
         await self.start(self.service)
         home = self.providers["home"].runtime_data.tasks
-        self.assertIn("Яндекса", await home.browse("tasks", None))
+        self.assertIn("Яндекса", (await home.browse("tasks", None)).notes[0])
         self.assertIn("без синхронизации", (await self.lists("home", "local"))[0].label)
         await self.propose(target, action="create", title="Test", deadline="2026-02-10")
         self.assertIn("Создать задачу", self.sent[-1]["message"])

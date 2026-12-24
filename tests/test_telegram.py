@@ -4736,7 +4736,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             for index, calendar in enumerate(calendars, 1):
                 if index > 1:
                     await self.tap(forward)
-                self.assertIn(f"{title} · {index}/11", self.text)
+                self.assertIn(f"{title}</b> · {index}/11", self.text)
                 self.assertIn(f"&lt;{calendar}&gt;" + "x" * 400, self.text)
                 self.assertLessEqual(len(self.text.encode("utf-16-le")), 4096 * 2)
                 for token in self.buttons().values():

@@ -5,11 +5,12 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
-from datetime import timedelta
+from datetime import UTC, timedelta
 import logging
 from pathlib import Path
 import re
 from typing import TYPE_CHECKING
+from zoneinfo import ZoneInfo
 
 from . import accounts, task_data, telegram_bot_api as api
 from .approvals import BUILTIN_ACTIONS, SECTIONS, Book, Handler, Proposal, Registration
@@ -329,7 +330,8 @@ class Telegram:
 
     @property
     def menu(self) -> Menu:
-        return Menu(self.settings, self.hass.config.language)
+        zone = getattr(self.hass.config, "time_zone", None)
+        return Menu(self.settings, self.hass.config.language, ZoneInfo(zone) if zone else UTC)
 
     def registration(self, account: str, feature: str) -> Registration | None:
         profile = self.settings.accounts.get(account)

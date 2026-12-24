@@ -467,7 +467,8 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
             ), "pending")
             self.assertFalse(backend.writes)
             for text in (
-                "Create meeting and invite", GUEST, "Room", "Duration in minutes", "Notifications", "UTC",
+                "Create meeting and invite", GUEST, "Room", "Duration in minutes", "Notifications",
+                f"Start: {START:%A, %-d %B %Y}, 12:00\n", f"End: {END:%A, %-d %B %Y}, 13:00\n",
             ):
                 self.assertIn(text, self.sent[-1]["message"])
             self.assertNotIn("Task storage", self.sent[-1]["message"])
@@ -613,14 +614,14 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
                 await self.restart()
                 await self.open_menu()
                 await self.tap(self.service.runtime_data.message("recent", lang))
-                rendered = self.sent[-1]["message"]
+                entries = self.sent[-1]["message"].split("\n\n")
                 for status_args, outcome, label in decisions:
                     self.assertEqual(await meetings.async_status(*status_args), outcome)
                     outcome_label = self.service.runtime_data.message(outcome, lang)
-                    self.assertIn(
-                        f'{outcome_label} · <code>"{backend.ref.account}"</code> · <code>"{label}"</code>',
-                        rendered,
-                    )
+                    self.assertTrue(any(
+                        entry.startswith(f"{label} — {outcome_label}\n")
+                        and entry.endswith(f" · {backend.ref.account}") for entry in entries
+                    ))
 
     async def test_solo_event_rejects_blank_title_and_invalid_location(self):
         for fields in (
@@ -935,19 +936,24 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
             result = await meetings.async_prepare(
                 self.hass, self.writer.id, target, action="cancel", notification=backend.notify
             )
-            for language, labels in (
-                ("en", ("Start", "End", "Duration in minutes")),
-                ("ru", ("Начало", "Окончание", "Длительность в минутах")),
+            for language, expected in (
+                ("en", (
+                    "Start: Thursday, 15 January 2026, 09:00 (America/New_York, UTC-05:00)",
+                    "End: Thursday, 15 January 2026, 09:00 (America/Chicago, UTC-06:00)",
+                    "Duration in minutes: 60",
+                )),
+                ("ru", (
+                    "Начало: четверг, 15 января 2026, 09:00 (America/New_York, UTC-05:00)",
+                    "Окончание: четверг, 15 января 2026, 09:00 (America/Chicago, UTC-06:00)",
+                    "Длительность в минутах: 60",
+                )),
             ):
                 self.service.options["language"] = language
                 await self.restart()
                 await self.open_request(result.request_id)
                 lines = self.sent[-1]["message"].splitlines()
-                for label, value in zip(labels, (
-                    "09:00:00-05:00 [America/New_York]",
-                    "09:00:00-06:00 [America/Chicago]", "60",
-                )):
-                    self.assertTrue(any(line.startswith(label) and value in line for line in lines))
+                for line in expected:
+                    self.assertIn(line, lines)
             await self.tap("Подтвердить")
             self.assertEqual(self.book.data["history"][0]["status"], "applied")
             self.assertEqual([write[0] for write in backend.writes], ["DELETE"])
@@ -976,8 +982,8 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
             await self.restart()
             await self.open_request(result.request_id)
             for value in (
-                "09:00:00-05:00 [America/New_York]", "09:00:00-06:00 [America/Chicago]",
-                "15:30:00+01:00", "16:15:00+01:00", "Europe/Paris", backend.original,
+                "09:00 (America/New_York, UTC-05:00) → ", "09:00 (America/Chicago, UTC-06:00)",
+                "15:30 (Europe/Paris, UTC+01:00)", "16:15 (Europe/Paris, UTC+01:00)",
             ):
                 self.assertIn(value, self.sent[-1]["message"])
             await self.tap("Approve")
@@ -1221,7 +1227,10 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
                     backend.row.update(meeting_api.times(backend.google, START, end, "UTC"))
                     result = await self.prepare(backend, action)
                     self.assertEqual(result.status, "pending")
-                    for text in (START.isoformat(), end.isoformat(), "2880", "Only this occurrence", *extra):
+                    for text in (
+                        f"Start: {START:%A, %-d %B %Y}, 12:00\n",
+                        f"End: {end:%A, %-d %B %Y}, 12:00\n", "2880", "Only this occurrence", *extra,
+                    ):
                         self.assertIn(text, self.sent[-1]["message"])
                     await self.tap("Reject")
                     self.assertEqual(self.book.data["history"][0]["status"], "rejected")
@@ -1298,7 +1307,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         end = START + timedelta(days=63, seconds=15)
         self.blue.row.update(meeting_api.times(True, START, end, "UTC"))
         await self.prepare(self.blue, "cancel")
-        self.assertIn(end.isoformat(), self.sent[-1]["message"])
+        self.assertIn(f"End: {end:%A, %-d %B %Y}, 12:00:15\n", self.sent[-1]["message"])
         self.assertIn("Duration in seconds", self.sent[-1]["message"])
         self.assertIn("5443215", self.sent[-1]["message"])
         respond = self.blue.respond
@@ -1355,7 +1364,10 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
                 backend.on_write = lambda: backend.guests[0].update(email=HOST)
             adapter = self.providers[backend.ref.account].runtime_data.meetings
             for section in ("agenda", "invitations"):
-                self.assertIn("Design", await adapter.browse(section, backend.ref.calendar))
+                listing = await adapter.browse(section, backend.ref.calendar)
+                row, = listing.rows
+                self.assertEqual((row.title, row.start, row.end), ("Design", START, END))
+                self.assertTrue(listing.place)
             result = await self.prepare(backend, "accept")
             await self.tap("Approve")
             self.assertEqual(await meetings.async_status(

@@ -395,7 +395,7 @@ class CalDAVTest(harness.harness.ProviderChat, unittest.IsolatedAsyncioTestCase)
     async def test_a_guest_with_hidden_availability_needs_an_informed_approval(self):
         prepared = await self.prepare(self.server)
         self.assertEqual((prepared.status, prepared.unchecked), ("pending", (GUEST,)))
-        self.assertIn(f"⚠️ Availability unknown, ask the guest · <code>\"{GUEST}\"</code>", self.screen())
+        self.assertIn(f"⚠️ Availability unknown, ask the guest: <code>{GUEST}</code>", self.screen())
         self.assertNotIn("No conflict found", self.screen())
         await self.tap("Approve")
         self.assertEqual((self.status(), len(self.server.writes)), ("applied", 1))
@@ -687,7 +687,7 @@ class CalDAVTest(harness.harness.ProviderChat, unittest.IsolatedAsyncioTestCase)
         adapter = self.providers["green"].runtime_data.meetings
         with patch.object(calendars, "async_agenda", return_value=calendars.Result("calendar_plan")):
             for section in ("agenda", "invitations"):
-                self.assertIn("app password", await adapter.browse(section, CAL))
+                self.assertIn("app password", (await adapter.browse(section, CAL)).notes[0])
 
     async def test_a_repeated_exclusion_is_never_reported_as_success(self):
         self.series()

@@ -21,8 +21,9 @@ from .mail_model import (
     wire_message,
 )
 from .planner import Problem
-from .settings import Account, Settings
+from .settings import Account
 from .telegram import get_reviews, register_builtin
+from .telegram_ui import Listing, Row
 
 
 @asynccontextmanager
@@ -216,13 +217,13 @@ class _Adapter:
         async with _bounded():
             gate = Gate(self.hass, self.name, adapter=self)
             hits = await _hits(gate, Query(limit=5), section)
-            settings = Settings.from_options(gate.options)
-            unread = settings.message("mail_unread", self.hass.config.language)
-            return "\n".join(
-                f"{hit.received} · {unread + ' · ' if hit.unread else ''}"
-                f"{hit.sender} · {hit.subject[:80]}"
-                for hit in hits
-            )
+            return Listing(tuple(
+                Row(
+                    hit.subject, hit.received, marked=hit.unread,
+                    # Every draft has the same sender, the owner.
+                    sender=hit.sender_name or hit.sender if section == "mail" else "",
+                ) for hit in hits
+            ))
 
 
 def setup(hass, entry, profile: Account):
