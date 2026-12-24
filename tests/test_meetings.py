@@ -2295,16 +2295,29 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.book.data["history"][0]["status"], "expired")
         self.assertFalse(self.green.writes)
 
-    async def test_reopen_busy_creation_invalidates_old_approval_until_fresh_review(self):
+    async def test_busy_creation_can_be_edited_and_requires_fresh_approval(self):
         result = await self.prepare(self.blue)
         old = self.decision("Approve")
-        self.blue.busy = True
+        self.blue.existing()
+        await self.tap("Edit")
+        self.assertIn("Time and duration", self.buttons())
         await self.open_request(result.request_id)
-        self.assert_redacted()
-        self.blue.busy = False
-        await self.click(*old)
+        text = self.sent[-1]["message"]
+        self.assertTrue(text.startswith("Time is busy. Choose another opening."), text)
+        self.assertIn(GUEST, text)
+        self.assertEqual(set(self.buttons()), {"Edit", "Reject", "Decide later", "Pending requests", "Secretary"})
+        await self.assert_stale_alert(*old)
+        await self.tap("Edit")
+        await self.tap("Time and duration")
+        await self.reply(f"{START:%H:%M} 30")
+        self.assertNotIn("Approve", self.buttons())
+        self.assertEqual(self.book.data["pending"][0]["proposal"]["start"], START.isoformat())
+        await self.tap("Edit")
+        await self.tap("Time and duration")
+        await self.reply(f"{END:%H:%M} 30")
+        self.assertEqual(self.book.data["pending"][0]["proposal"]["start"], END.isoformat())
+        self.assertIn("Approve", self.buttons())
         self.assertFalse(self.blue.writes)
-        await self.open_request(result.request_id)
         await self.tap("Approve")
         self.assertEqual(len(self.blue.writes), 1)
 

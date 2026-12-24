@@ -492,7 +492,10 @@ class WatchChat:
     def enqueue(self, owner, incoming):
         if not self.accepts(incoming):
             return
-        turn = incoming, utcnow().astimezone(self.runner.zone).isoformat()
+        now = utcnow()
+        sent = incoming.date
+        at = datetime.fromtimestamp(sent, UTC) if sent is not None and sent <= now.timestamp() else now
+        turn = incoming, at.astimezone(self.runner.zone).isoformat()
         if owner in self.queues:
             if len(self.queues[owner]) < 8:
                 self.queues[owner].append(turn)
@@ -542,7 +545,7 @@ class WatchChat:
             zone = self.runner.zone
             payload = {
                 "owner_wishes": data["wishes"],
-                "home_time": utcnow().astimezone(zone).isoformat(),
+                "home_time": at,
                 "home_time_zone": zone.key,
                 "untrusted_earlier_turns": [
                     {key: value for key, value in turn.items() if key != "tainted"} for turn in history

@@ -293,6 +293,35 @@ class TelegramScreenTest(unittest.TestCase):
                 existing = replace(request, proposal=replace(request.proposal, action="cancel"))
                 self.assertIn(f"{organizer}: {exact(host)}", menu.detail(existing).text)
 
+    def test_verified_conflict_card_keeps_localized_edit_error_when_compact(self):
+        host, guest = "host@example.invalid", "guest@example.invalid"
+        meeting = Meeting(scope="single", original="", notification="all", organizer=host)
+        request = self.request(
+            feature="calendars", source=host, destination=host, title="Planning", meeting=meeting,
+            attendees=(guest,), start=at(0, 10).isoformat(), end=at(0, 11).isoformat(),
+            time_zone=HOME.key,
+        )
+        for language in ("en", "ru"):
+            menu = self.menu(language)
+            conflict, error = menu.label("meeting_conflict"), menu.label("edit_bad_time")
+            for unchecked, key in (((), "meeting_clear"), ((guest,), "meeting_clear_known")):
+                with self.subTest(language=language, unchecked=unchecked):
+                    draft = replace(request, proposal=replace(
+                        request.proposal, meeting=replace(meeting, unchecked=unchecked),
+                    ))
+                    clear = menu.label(key)
+                    self.assertIn(clear, menu.detail(draft).text)
+                    screen = menu.detail(draft, "edit_bad_time", conflict=True)
+                    self.assertTrue(screen.text.startswith(f"{conflict}\n{error}\n"))
+                    self.assertNotIn(clear, screen.text)
+                    self.assertIn(guest, screen.text)
+                    with patch.object(telegram_ui, "MESSAGE_LIMIT", 250):
+                        self.assertFalse(screen.fits())
+                        compact = menu.detail(draft, "edit_bad_time", conflict=True)
+                        self.assertTrue(compact.fits())
+                        self.assertEqual(compact.text, f"{conflict}\n{error}")
+                        self.assertEqual(menu.detail(draft, "meeting_conflict", conflict=True).text, conflict)
+
     def test_pending_requests_show_their_time_and_hide_unknown_ones(self):
         text = shown(self.menu().pending([self.request()]))
         self.assertIn("Bread\nExpires: tomorrow, 31 December, 09:00", text)

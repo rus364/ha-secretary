@@ -218,6 +218,7 @@ class Incoming:
     reply_text: str | None = None
     forwarded: bool = False
     reply_from_bot: bool = False
+    date: int | None = None
 
 
 def _forwarded(message: dict) -> bool:
@@ -246,9 +247,11 @@ def parse_update(update: dict, *, allow_text: bool = False, bot_id: int | None =
         message = update["message"]
         value = message.get("text")
         if isinstance(value, str):
+            stamp = message.get("date")
+            date = stamp if _positive(stamp) else None
             forwarded = _forwarded(message)
             if not forwarded and value.strip() == COMMAND:
-                return Incoming(chat, COMMAND)
+                return Incoming(chat, COMMAND, date=date)
             reply = message.get("reply_to_message")
             if isinstance(reply, dict) and _positive(reply.get("message_id")):
                 quoted = reply.get("text")
@@ -261,9 +264,10 @@ def parse_update(update: dict, *, allow_text: bool = False, bot_id: int | None =
                         isinstance(author, dict) and author.get("is_bot") is True
                         and _positive(author.get("id")) and author["id"] == bot_id
                     ),
+                    date=date,
                 )
             if allow_text and value.strip() and (forwarded or not value.lstrip().startswith(("/", "sec-code "))):
-                return Incoming(chat, value, forwarded=forwarded)
+                return Incoming(chat, value, forwarded=forwarded, date=date)
     return None
 
 
