@@ -28,7 +28,7 @@ from .approvals import (
 )
 from .mail_model import MAIL_REPLY, MAIL_SEND, body, draft_values, subject
 from .messages import ENGLISH, RUSSIAN
-from .planner import Problem
+from .planner import EditFormatError, Problem
 from .providers import digest
 from .settings import Settings
 from .telegram_menu import Page, Pages, Submission
@@ -158,7 +158,7 @@ class Reviews:
         self._screens: dict[int, dict[str, str]] = {}
         self._inflight: frozenset[str] = frozenset()
         self._cards: dict[str, Card] = {}
-        self._delivered_cards: dict[int, str] = {}
+        self._delivered_cards: dict[int, tuple[str, str | None]] = {}
         self._pages = Pages(channel, self._send, self._retire_buttons, self._menu_action)
         self._text_prompt: Prompt | None = None
         self._prompt_messages: deque[int] = deque(maxlen=32)
@@ -306,14 +306,15 @@ class Reviews:
                 if not request.uncertain and self._tool_visible(request, caller, users)
             )
 
-    async def replied_request(self, caller, message_id) -> tuple[str, Request | None] | None:
+    async def replied_request(self, caller, message_id) -> tuple[str, Request | None, str | None] | None:
         async with self._lock:
-            if key := self._delivered_cards.get(message_id):
+            if target := self._delivered_cards.get(message_id):
+                key, field = target
                 users = await self._channel.users(self._owner)
                 request = self._book.pending.get(key)
                 if request and self._tool_visible(request, caller, users):
-                    return ("uncertain" if request.uncertain else "pending"), request
-                return "revision_stale", None
+                    return ("uncertain", request, None) if request.uncertain else ("pending", request, field)
+                return "revision_stale", None, None
         return None
 
     async def find_pending(self, caller, key, *, recovery=False):
@@ -885,10 +886,13 @@ class Reviews:
         ]
         if message_id := await self._send(screen):
             self._cards[request.id] = Card(message_id, buttons, registration)
-            self._delivered_cards.pop(message_id, None)
-            self._delivered_cards[message_id] = request.id
-            if len(self._delivered_cards) > 128:
-                del self._delivered_cards[next(iter(self._delivered_cards))]
+            self._remember_reply(message_id, request.id)
+
+    def _remember_reply(self, message_id: int, request_id: str, field: str | None = None) -> None:
+        self._delivered_cards.pop(message_id, None)
+        self._delivered_cards[message_id] = request_id, field
+        if len(self._delivered_cards) > 128:
+            del self._delivered_cards[next(iter(self._delivered_cards))]
 
     async def _pending(self, notice: str = "") -> None:
         users = await self._channel.users(self._owner)
@@ -998,7 +1002,10 @@ class Reviews:
             if incoming.chat_id == self._channel.chat_id and runner and runner.chat.enabled(self._owner):
                 runner.chat.enqueue(self._owner, incoming)
             return True
-        converse = False
+
+        async def converse():
+            runner.chat.enqueue(self._owner, incoming)
+
         async with self._lock:
             if not self._channel.selected(self._owner):
                 # A Store write may have failed while this callback waited for the lock.
@@ -1023,22 +1030,26 @@ class Reviews:
             try:
                 if incoming.reply_to is not None:
                     watch_enabled = runner and runner.chat.enabled(self._owner)
-                    prompt_reply = incoming.reply_to in self._prompt_messages or (
-                        incoming.reply_from_bot and incoming.reply_text in _PROMPT_TEXTS
+                    target = self._delivered_cards.get(incoming.reply_to)
+                    prompt_reply = (
+                        incoming.reply_to in self._prompt_messages
+                        or watch_enabled and target is not None and target[1] is not None
+                        or incoming.reply_from_bot and incoming.reply_text in _PROMPT_TEXTS
                     )
                     if watch_enabled and (incoming.forwarded or not prompt_reply):
-                        converse = True
+                        submit = converse
                     elif prompt_reply and not incoming.forwarded:
-                        submit = await self._receive_reply(incoming, users)
+                        submit = await self._receive_reply(
+                            incoming, users,
+                            converse=converse if watch_enabled and runner.chat.accepts(incoming) else None,
+                        )
                 elif incoming.callback_id is not None or incoming.value == COMMAND:
                     self._text_prompt = None
                     submit = await self._handle(incoming, users)
             finally:
                 self._reply_to = None
-        # Intake owns the queue lock. A menu capability is consumed before intake starts.
-        if converse:
-            runner.chat.enqueue(self._owner, incoming)
-        elif submit is not None:
+        # Chat and menu submissions can both acquire the queue lock.
+        if submit is not None:
             await submit()
         return True
 
@@ -1195,10 +1206,15 @@ class Reviews:
     async def _send_prompt(self, label, account, feature, registration, **details):
         prompt = Screen(self._channel.menu.label(label), force_reply=True)
         if message_id := await self._send(prompt):
-            self._text_prompt = Prompt(message_id, account, feature, registration, **details)
+            active = self._text_prompt = Prompt(message_id, account, feature, registration, **details)
             self._prompt_messages.append(message_id)
+            if active.request is not None:
+                field = active.field.removeprefix("edit_") or (
+                    "body" if feature == "mail" and active.request.proposal.builtin else "content"
+                )
+                self._remember_reply(message_id, active.request.id, field)
 
-    async def _receive_reply(self, incoming, users) -> Submission | None:
+    async def _receive_reply(self, incoming, users, *, converse: Submission | None = None) -> Submission | None:
         prompt = self._text_prompt
         if prompt is not None and prompt.message_id == incoming.reply_to:
             self._text_prompt = None
@@ -1217,10 +1233,14 @@ class Reviews:
                     and self._visible(request, users, recovery=False)
                 ):
                     if prompt.field:
-                        await self._edit_field(request, prompt.field, incoming.value)
-                    else:
-                        await self._edit(request, incoming.value)
+                        return await self._edit_field(request, prompt.field, incoming.value, converse=converse)
+                    await self._edit(request, incoming.value)
                     return None
+        if converse is not None and (target := self._delivered_cards.get(incoming.reply_to)):
+            key, field = target
+            request = self._book.pending.get(key)
+            if field and request and not request.uncertain and self._visible(request, users, recovery=False):
+                return converse
         await self._menu_error(Problem("menu_stale_reply"))
         return None
 
@@ -1283,7 +1303,9 @@ class Reviews:
         task_data.validate_fields(draft.title, draft.content, draft.scheduled, draft.deadline)
         return draft
 
-    async def _edit_field(self, request: Request, field: str, text: str) -> None:
+    async def _edit_field(
+        self, request: Request, field: str, text: str, *, converse: Submission | None = None,
+    ) -> Submission | None:
         p = request.proposal
         registration = self._registration(p)
         if not registration or field not in _edit_fields(p):
@@ -1292,6 +1314,8 @@ class Reviews:
         try:
             draft = self._field_draft(p, field, text)
         except Problem as err:
+            if converse is not None and isinstance(err, EditFormatError):
+                return converse
             key = str(err)
             if key not in (
                 "edit_bad_title", "edit_bad_time", "edit_guest_duplicate", "edit_guest_limit",

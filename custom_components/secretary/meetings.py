@@ -16,7 +16,7 @@ from .approvals import PREVIOUS, Handler, Meeting, Outcome, Proposal
 from .calendar_api import CalendarRef, Occurrence
 from .mail_model import mailbox
 from .planner import (
-    DOMAIN, MAX_WINDOW, Problem, address, instant, literal_address, local, provider_datetime,
+    DOMAIN, MAX_WINDOW, EditFormatError, Problem, address, instant, literal_address, local, provider_datetime,
 )
 from .providers import digest, organizer_key, permissions, uses_caldav
 from .settings import Account
@@ -121,7 +121,7 @@ def _edited_interval(p, text):
         text.strip(),
     )
     if not match:
-        raise Problem("edit_bad_time")
+        raise EditFormatError("edit_bad_time")
     day, clock, end_clock, minutes, duration = match.groups()
     tz = api.zone(p.time_zone)
     start = provider_datetime(p.start).astimezone(tz)
@@ -479,7 +479,10 @@ class MeetingAdapter:
         elif field == "clear_location":
             location = ""
         elif field == "add_guest":
-            email = mailbox(text.strip())
+            try:
+                email = mailbox(text.strip())
+            except Problem as err:
+                raise EditFormatError("invalid_email") from err
             if address(email) in map(address, p.attendees):
                 raise Problem("edit_guest_duplicate")
             if len(p.attendees) >= 25:

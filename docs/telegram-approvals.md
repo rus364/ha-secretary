@@ -11,9 +11,11 @@
 
 Secretary updates its menu and review message in place when Telegram accepts the edit. If editing fails, Secretary can send a fresh message in the same private chat. Old buttons show a localized stale alert when used in an active paired chat. Send `/secretary` to reopen the menu. **Secretary language** controls menus and alerts, and the HA frontend profile controls setup form labels.
 
-With **Watch** enabled, an ordinary message starts a private conversation. Replies to review prompts still edit the proposal. Secretary can prepare account changes during a conversation and sends each proposal through the usual approval queue. Watch checks and conversation turns run independently of approvals. [Watch reports and controls](watch.md)
+With **Watch** enabled, an ordinary message starts a private conversation. Secretary can prepare account changes during a conversation and sends each proposal through the usual approval queue. Watch checks and conversation turns run independently of approvals. [Watch reports and controls](watch.md)
 
 When [Telegram conversation](watch.md#reports-and-conversation) is enabled, reply to a pending card with the correction. Try “Move it to eleven” or paste the full new mail body. Secretary checks the revision and sends one fresh card for the same request and expiry. Use its **Approve** button. The old buttons expire. You can also name a pending request in chat or Assist. Say “Withdraw that request” to reject it. After a restart, name the request so Secretary can find it in the pending list.
+
+Current **Edit** prompts apply supported formats directly, and Telegram conversation handles plain-language time and guest replies and replies to older prompts for pending requests.
 
 ## Recovery and retention
 

@@ -513,14 +513,18 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         await self.tap("Reject", approval)
         self.assertFalse(gmail.posts)
 
-    async def test_bare_address_continues_a_meeting_handoff_after_midnight(self):
+    async def calendar_provider(self, *, contacts=False):
         backend = schedule.Provider(True)
         backend.name = "Personal"
         self.f.unregister["calendars"]()
         self.f.profile["calendars"] = [backend.ref.calendar]
         self.f.profile["feature_propose"]["calendars"].append(self.owner)
-        await self.f.reload()
         operations = ["calendar_list", "calendar_read", "calendar_write", "free_busy"]
+        if contacts:
+            self.f.profile["features"].append("contacts")
+            self.f.profile["feature_read"]["contacts"] = [self.owner]
+            operations.append("contacts_read")
+        await self.f.reload()
         entry = harness.entry(domain=self.f.entry.domain, unique_id=self.f.profile["identity"], data={
             "service_id": self.f.entry.entry_id, "profile": backend.ref.account, "provider": "google",
             "binding": self.f.profile["binding"], "operations": operations,
@@ -532,7 +536,10 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         entry.state.value = "loaded"
         entry.runtime_data._verify = AsyncMock(return_value=None)
         self.enterContext(patch.object(calendars, "_session", return_value=backend))
+        return backend
 
+    async def test_bare_address_continues_a_meeting_handoff_after_midnight(self):
+        backend = await self.calendar_provider()
         address = schedule.GUEST
         draft = "Schedule Sample planning tomorrow at 11:00 for 30 minutes in Personal. Type the guest's email."
         start = schedule.START.replace(hour=8)
@@ -1353,6 +1360,122 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.f.reviews._book.pending[key].proposal.content, "A newer draft")
         self.assertFalse(self.f.writes)
 
+    async def prepare_prompt_meeting(self, backend):
+        target = await schedule.meetings.async_select(self.f.hass, self.owner, backend.ref, scope="single")
+        prepared = await schedule.meetings.async_prepare(
+            self.f.hass, self.owner, target, action="create", notification="all",
+            title="Sample meeting", start=schedule.START.replace(hour=8), minutes=30, time_zone="UTC",
+        )
+        self.assertEqual(prepared.status, "pending")
+        return prepared.request_id
+
+    async def edit_prompt(self, label):
+        await self.tap("Edit")
+        await self.tap(label)
+        return self.f.mid
+
+    async def test_strict_and_literal_edit_prompt_replies_skip_the_model(self):
+        backend = await self.calendar_provider()
+        key = await self.prepare_prompt_meeting(backend)
+        for field, reply, attr, expected in (
+            ("Time and duration", "45", "end", schedule.START.replace(hour=8, minute=45).isoformat()),
+            ("Add guest", schedule.GUEST, "attendees", (schedule.GUEST,)),
+            ("Title", "Move it to the study", "title", "Move it to the study"),
+            ("Location", "  Ask to book a room  ", "content", "  Ask to book a room  "),
+        ):
+            with self.subTest(field=field):
+                await self.f.emit(self.f.reply(await self.edit_prompt(field), reply, quote=True))
+                self.assertEqual(getattr(self.f.reviews._book.pending[key].proposal, attr), expected)
+                self.assertIn("Details changed. Review again.", self.f.text)
+
+        original = self.f.reviews._book.pending[key]
+        backend.existing()
+        for field, reply, error in (
+            ("Time and duration", "12:00 30", "Time is busy."),
+            ("Time and duration", "0", "Enter 1 to 1440 minutes"),
+            ("Add guest", schedule.GUEST, "already on the guest list"),
+        ):
+            with self.subTest(reply=reply):
+                await self.f.emit(self.f.reply(await self.edit_prompt(field), reply, quote=True))
+                self.assertIn(error, self.f.text)
+                self.assertIn("Approve", self.f.buttons())
+                self.assertIs(self.f.reviews._book.pending[key], original)
+
+        await self.configure(enabled=False)
+        await self.f.open_request(key)
+        for field, reply, error in (
+            ("Time and duration", "at 11 for an hour", "Enter 1 to 1440 minutes"),
+            ("Add guest", "add Leslie Reed", "Check the email address"),
+        ):
+            with self.subTest(field=field):
+                await self.f.emit(self.f.reply(await self.edit_prompt(field), reply, quote=True))
+                self.assertIn(error, self.f.text)
+                self.assertEqual(self.f.reviews._book.pending[key], original)
+        self.generate.assert_not_awaited()
+        self.assertFalse(backend.writes)
+
+    async def test_plain_language_edit_replies_revise_the_prompt_request(self):
+        backend = await self.calendar_provider(contacts=True)
+        key = await self.prepare_prompt_meeting(backend)
+        original = self.f.reviews._book.pending[key]
+        enqueue = self.runner.chat.enqueue
+
+        def enqueue_unlocked(*args):
+            self.assertFalse(self.f.reviews._lock.locked())
+            enqueue(*args)
+
+        self.enterContext(patch.object(self.runner.chat, "enqueue", side_effect=enqueue_unlocked))
+        active_time_prompt = await self.edit_prompt("Time and duration")
+
+        async def respond(task, chat_log):
+            payload = json.loads(task.instructions.splitlines()[-1])
+            self.assertEqual(payload["owner_request"], reply)
+            self.assertEqual(payload["prompt_field"], field)
+            linked = payload["replied_request"]
+            self.assertEqual(linked["request"], tg.status_key(key))
+            self.assertEqual(linked["action"], "create")
+            self.assertEqual(linked["untrusted_values"]["start"], current_start)
+            call = chat_log.llm_api.async_call_tool
+            if field == "add_guest":
+                contact = await call(llm.ToolInput("secretary__search", {
+                    "kind": "contact", "query": "Leslie Reed",
+                }))
+                self.assertFalse(contact.error, contact.data)
+                changes["people"] = [contact.data["untrusted_data"]["person"]]
+            result = await call(llm.ToolInput("secretary__prepare", {
+                "action": "revise", "request": linked["request"], **changes,
+            }))
+            self.assertFalse(result.error, result.data)
+            self.assertTrue(result.data["revised"])
+            return ""
+
+        self.entity.respond.side_effect = respond
+        first_start = schedule.START.replace(hour=11).isoformat()
+        second_start = schedule.START.replace(hour=10).isoformat()
+        for field, reply, changes in (
+            ("time", "at 11 for an hour", {"start": first_start, "minutes": 60}),
+            ("time", "at 10", {"start": second_start}),
+            ("add_guest", "add Leslie Reed", {}),
+        ):
+            with self.subTest(reply=reply):
+                prompt = await self.edit_prompt("Add guest") if field == "add_guest" else active_time_prompt
+                current_start = self.f.reviews._book.pending[key].proposal.start
+                before = len(self.f.sent)
+                await self.f.emit(self.f.reply(prompt, reply, quote=True))
+                await self.drain()
+                self.assertEqual(len(self.f.sent), before + 1)
+                self.assertIn("Details changed. Review again.", self.f.text)
+                self.assertEqual(list(self.f.reviews._book.pending), [key])
+                saved = self.f.reviews._book.pending[key]
+                self.assertEqual(saved.expires, original.expires)
+                self.assertEqual(saved.proposal.start, changes.get("start", current_start))
+                self.assertEqual(saved.proposal.end, (
+                    datetime.fromisoformat(saved.proposal.start) + timedelta(hours=1)
+                ).isoformat())
+        self.assertEqual(saved.proposal.attendees, (schedule.GUEST,))
+        self.assertEqual(self.generate.await_count, 3)
+        self.assertFalse(backend.writes)
+
     async def test_forwarded_reply_cannot_use_model_writes_or_edit_a_proposal(self):
         key = await self.f.propose()
         await self.tap("Edit content")
@@ -1379,6 +1502,8 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["untrusted_forwarded_text"], incoming["message"]["text"])
         self.assertEqual(payload["quoted_message"], quoted)
         self.assertNotIn("owner_request", payload)
+        self.assertNotIn("replied_request", payload)
+        self.assertNotIn("prompt_field", payload)
         self.assertFalse(self.f.writes)
         pending, = (await self.f.store.async_load())["pending"]
         self.assertEqual(pending["id"], key)

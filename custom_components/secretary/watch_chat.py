@@ -485,8 +485,12 @@ class WatchChat:
         finally:
             self.feedback.remove(owner)
 
+    @staticmethod
+    def accepts(incoming):
+        return bool(incoming.value.strip()) and (incoming.forwarded or not incoming.value.lstrip().startswith("/"))
+
     def enqueue(self, owner, incoming):
-        if not incoming.value.strip() or not incoming.forwarded and incoming.value.lstrip().startswith("/"):
+        if not self.accepts(incoming):
             return
         turn = incoming, utcnow().astimezone(self.runner.zone).isoformat()
         if owner in self.queues:
@@ -548,9 +552,10 @@ class WatchChat:
             }
             snapshot = None
             if not incoming.forwarded and incoming.reply_to is not None:
-                linked, snapshot = await replied_review(self.runner.hass, Context(user_id=owner), incoming.reply_to)
-                if linked is not None:
-                    payload["replied_request"] = linked
+                review_context, snapshot = await replied_review(
+                    self.runner.hass, Context(user_id=owner), incoming.reply_to,
+                )
+                payload.update(review_context)
             api = SecretaryWatchAPI(
                 self.runner, owner, mode, evidence, payload, history=history, replied_request=snapshot,
             )

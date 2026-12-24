@@ -68,22 +68,25 @@ async def run(
 
 
 async def replied_review(hass, context, message_id):
-    """Resolve an old or current delivered card to the current private draft."""
+    """Resolve a delivered card or edit prompt to the current private draft."""
     reviews = get_reviews(hass, owner_id=context.user_id)
     if reviews is None:
-        return None, None
+        return {}, None
     tz = ZoneInfo(hass.config.time_zone)
     scope = _Scope(hass, context, tz, _SOURCE_SECONDS)
     if scope.service is None:
-        return None, None
+        return {}, None
     linked = await reviews.replied_request(context.user_id, message_id)
     if linked is None:
-        return None, None
-    status, request = linked
+        return {}, None
+    status, request, field = linked
     if request is None or current_service(hass) is not scope.service:
-        return {"status": "revision_stale"}, None
+        return {"replied_request": {"status": "revision_stale"}}, None
     scope.settings = scope.service.runtime_data
-    return scope.describe_review(request, status), request
+    payload = {"replied_request": scope.describe_review(request, status)}
+    if field is not None:
+        payload["prompt_field"] = field
+    return payload, request
 
 
 async def _watch(hass, context, args, tz, watch_edit, watch_handoff):

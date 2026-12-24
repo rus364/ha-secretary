@@ -61,6 +61,8 @@ _INSTRUCTIONS = {
         "To change a card use prepare with action revise and the replied_request handle, or list pending "
         "requests with status if the handle is missing. Replace a complete corrected mail body as written, "
         "keep the reply brief or empty after a fresh card, and ask one question if the change is unclear. "
+        "Use prompt_field to interpret a reply to an edit prompt. For add_guest, keep existing guests "
+        "unless the owner asks to remove them. "
         "Use the existing request for a correction and tell the owner to tap Approve if they say yes or send. "
         "Use prepare for account changes "
         "which require private Telegram approval. Use watch for explicit notebook edits. "
