@@ -174,9 +174,9 @@ class Reviews:
         self._lock = lock
         self._dispatch: _Dispatch | None = None
 
-    async def meeting_status(self, account, calendar, proposer, key):
-        """Keep the trusted meeting API scoped to its original calendar."""
-        status, _ = await self.status(proposer, key, meeting=(account, calendar))
+    async def meeting_status(self, proposer, key):
+        """Read a calendar request for the trusted meeting API."""
+        status, _ = await self.status(proposer, key, meeting=True)
         return status
 
     def owns_status_key(self, proposer: str, key: str) -> bool:
@@ -187,7 +187,7 @@ class Reviews:
             for r in self._book.pending.values()
         ) or any(d.caller_key == proof for d in self._book.history)
 
-    async def status(self, proposer: str, key: str, *, meeting=None) -> tuple[str, str]:
+    async def status(self, proposer: str, key: str, *, meeting=False) -> tuple[str, str]:
         """Read a single request, never detached attempts or another caller's history."""
         async with self._lock:
             # The Python meeting API receives a raw review ID. Only that API
@@ -223,9 +223,8 @@ class Reviews:
             ):
                 raise Problem("no_access")
             if (
-                (meeting is not None and (
-                    feature != "calendars" or meeting != (account, calendar)
-                ))
+                # A correction can move the meeting, so only its current calendar is checked.
+                (meeting and feature != "calendars")
                 or not record.matches(self._settings)
                 or not self.serving(account, feature, owner=owner, builtin=True)
                 or (

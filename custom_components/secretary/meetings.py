@@ -272,7 +272,7 @@ async def async_status(hass, user_id: str, via: CalendarRef, request_id: str) ->
     reviews = get_reviews(hass, account=via.account)
     if not reviews or not isinstance(request_id, str) or len(request_id) != 32:
         raise Problem("no_access")
-    status = await reviews.meeting_status(via.account, via.calendar, user_id, request_id)
+    status = await reviews.meeting_status(user_id, request_id)
     adapter.current()
     if reviews is not get_reviews(hass, account=via.account):
         raise Problem("no_access")
