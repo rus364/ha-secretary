@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 from datetime import datetime, timedelta
+import json
 import re
 import time
 from zoneinfo import ZoneInfo
@@ -45,6 +46,7 @@ _OUTAGES = (
 )
 _NOT_FOUND = ("unknown_person", "clarify_person", "clarify_address")
 _PENDING_LIMIT = 5
+_CONTACT_BYTES = 8000
 _PUBLIC_MAIL = frozenset("""
     163.com aol.com gmail.com gmx.com googlemail.com hotmail.com icloud.com live.com
     mail.com mail.ru me.com msn.com outlook.com pm.me proton.me protonmail.com qq.com
@@ -347,7 +349,7 @@ class _Scope:
                 continue
             if not operations or (all if propose else any)(
                 accounts.operation_available(
-                    entry, op, recovery=True, retry_carddav=op == "contacts_read",
+                    entry, op, recovery=True, retry_carddav=op in ("contacts_read", "contacts_write"),
                 ) for op in operations
             ):
                 found.append(alias)
@@ -776,6 +778,10 @@ class _Scope:
         matches = unique
         names = exact_names | similar_names
         suggestions = {"suggestions": list(names)[:people.SUGGESTIONS]} if names else {}
+        cards.sort(key=lambda row: not row["exact"])
+        while len(cards) > 1 and len(json.dumps(cards, ensure_ascii=False).encode()) > _CONTACT_BYTES:
+            cards.pop()
+            incomplete = True
         extras = {
             **({"contacts": cards} if cards else {}), **self.failures(failed),
             **({"contact_partial": True} if incomplete else {}),
@@ -1062,7 +1068,7 @@ class _Scope:
         p = request.proposal
         if action == "withdraw":
             await reviews.withdraw(self.user, request, registration)
-            return {"status": "rejected", "request": key}, p.feature
+            return {"status": "rejected", "request": key, "withdrawn": True}, p.feature
         fields = REVISION_FIELDS.get(request_action(p), {})
         changes = {name: value for name, value in values.items() if name not in ("request", "action")}
         if p.meeting and p.action != "create" and changes.keys() & {"calendar", "account"}:

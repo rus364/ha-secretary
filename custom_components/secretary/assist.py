@@ -25,6 +25,7 @@ from .telegram import all_reviews, get_reviews
 
 _CHOICE_SECONDS = 900
 _CALL_SECONDS = 90
+_CONTACT_TEXT = 1500
 _MAX_CHOICES = 512
 _ERRORS = {
     "invalid_arguments", "select_again", "choose_calendar", "clarify_person",
@@ -676,10 +677,11 @@ class _Call:
                 choices = getattr(err, "choices", ())
                 suggestions = {"suggestions": list(map(_preview, getattr(err, "names", ())))}
             rows = await self.contact_rows(cards, source, binding)
+            incomplete = getattr(err, "incomplete", False) or len(cards) > len(rows)
             return {
                 "status": str(err), **suggestions, "contacts": list(rows.values()),
                 **({"no_email": True} if getattr(err, "no_email", False) else {}),
-                **({"contact_partial": True} if getattr(err, "incomplete", False) else {}),
+                **({"contact_partial": True} if incomplete else {}),
                 "choices": [
                     {
                         **_pick(rows.get(fingerprint, {}), "contact editable reason"),
@@ -728,8 +730,8 @@ class _Call:
         # index with the rights of each book, so only details need another request.
         details = self.args.get("details", False)
         writable = source == "contacts" and self.can_edit_contacts()
-        rows = {}
-        for match in cards:
+
+        async def read(match):
             key = ContactKey(binding, match.resource)
             card, editable = None, match.editable
             if match.google is not None:
@@ -746,6 +748,12 @@ class _Call:
                     editable = "no"
             if card is not None:
                 editable = card.editable
+            return match, key, card, editable
+
+        # A common first name can match dozens of cards. The user then gives a fuller name.
+        first = sorted(cards, key=lambda match: not match.emails)[:people.SUGGESTIONS]
+        rows = {}
+        for match, key, card, editable in await asyncio.gather(*map(read, first)):
             reason = self.contact_reason(source, editable)
             unknown = reason is None and editable == "unknown"
             directory = _personal_fields(match.name, match.emails, card) if source == "directory" else None
@@ -761,11 +769,14 @@ class _Call:
                 **({"reason": self.label(reason or "contact_rights_unknown")} if reason or unknown else {}),
                 **({
                     "untrusted_" + field: (
-                        [entry.value for entry in card.phones] if field == "phones" else getattr(card, field)
+                        [entry.value for entry in card.phones] if field == "phones"
+                        else getattr(card, field)[:_CONTACT_TEXT]
                     )
                     for field in ("phones", "organization", "job_title", "note")
                     if field not in card.unreadable
                 } if details and card else {}),
+                **({"note_truncated": True} if details and card and "note" not in card.unreadable
+                   and len(card.note) > _CONTACT_TEXT else {}),
             }
         return rows
 
@@ -1161,6 +1172,8 @@ def _response(settings, language, data, feature=None, *, error=False):
         label = "watch_ok"
     if status == "ok" and feature == "pending_reviews":
         label = "pending_status"
+    if data.get("withdrawn"):
+        label = "withdrawn"
     if status == "pending" and data.get("revised"):
         label = "revision_saved_without_card" if data.get("card_delivered") is False else "changed"
     data["message"] = settings.message(label, language)

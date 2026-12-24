@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 from custom_components.secretary import calendars, watch_reads
+from custom_components.secretary.planner import Problem
 from custom_components.secretary.providers import scopes
 
 if __package__:
@@ -146,6 +147,21 @@ class ContactCalls(base.Calls):
         pending = await self.call("prepare", action="edit_contact", contact=card["contact"], email=ADDRESS)
         self.assertEqual(pending["status"], "pending")
 
+    async def test_common_name_and_long_notes_keep_a_usable_answer(self):
+        card = self.f.people.card
+        card["biographies"][0]["value"] = "あ" * 4096
+        row, = (await self.find(details=True))["contacts"]
+        self.assertEqual((len(row["untrusted_note"]), row["note_truncated"]), (1500, True))
+        self.personal = [
+            {**deepcopy(card), "resourceName": f"people/c{number}"} for number in range(12)
+        ]
+        result = await self.find()
+        self.assertEqual((result["status"], result["contact_partial"]), ("clarify_person", True))
+        self.assertEqual(len(result["contacts"]), 5)
+        result = await self.find(details=True)
+        self.assertTrue(result["contact_partial"])
+        self.assertTrue(result["contacts"])
+
     async def test_create_chooses_only_eligible_accounts(self):
         f = self.f
         for name, allowed in (("second", True), ("hidden", False)):
@@ -178,6 +194,7 @@ class ContactCalls(base.Calls):
         self.assertFalse(f.people.writes)
         withdrawn = await self.call("prepare", action="withdraw", request=pending["request"])
         self.assertEqual(withdrawn["status"], "rejected")
+        self.assertIn("withdrawn", withdrawn["message"])
 
     @unittest.skipUnless(find_spec("aiohttp") and find_spec("defusedxml"), "Requires CardDAV dependencies")
     async def test_carddav_details_and_separate_edit_and_delete_privileges(self):
@@ -211,6 +228,12 @@ class ContactCalls(base.Calls):
         self.assertEqual(row["untrusted_organization"], "Review team")
         self.assertEqual(row["untrusted_job_title"], "Coordinator")
         self.assertEqual(row["untrusted_note"], "Sample")
+        with patch.object(yandex, "_book", AsyncMock(return_value={
+            target.resource: (revision, ["Robin Fox", "Robin"], None),
+        })):
+            odd = await self.find(details=True)
+        self.assertEqual((odd["status"], odd["contacts"][0]["emails"]), ("invalid_email", []))
+        self.assertEqual(odd["contacts"][0]["untrusted_job_title"], "Coordinator")
         denied = await self.call("prepare", action="delete_contact", contact=row["contact"])
         self.assertEqual(denied["status"], "contact_read_only")
         self.assertEqual(denied["create_contact"]["untrusted_values"]["organization"], "Review team")
@@ -226,6 +249,14 @@ class ContactCalls(base.Calls):
         yandex.address_books.return_value = [*silent, yandex.Book(root, "Personal", frozenset({"write"}))]
         self.assertEqual((await self.call("prepare", **fields))["status"], "pending")
         self.assertIn("Personal", self.f.sent[-1]["message"])
+        # A failed check of the address book is repeated when the change is prepared.
+        runtime = self.f.provider.runtime_data
+        runtime._check_card.side_effect = Problem("contact_server")
+        await runtime.check(self.hass, self.f.provider)
+        self.assertTrue(runtime._card_failed)
+        runtime._check_card.side_effect = None
+        again = await self.call("prepare", action="create_contact", name="Robin", email=ADDRESS)
+        self.assertEqual(again["status"], "pending")
 
     async def test_voice_and_telegram_use_the_same_approval_flow(self):
         if not HAS_HA:

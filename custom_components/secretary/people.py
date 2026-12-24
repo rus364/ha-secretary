@@ -174,6 +174,8 @@ def _match(query, rows, *, selected_email=None, selected_fingerprint=None):
         labels = sorted({_fold(n) for n in names})
         if folded(query) not in map(folded, labels):
             continue
+        if emails is None:
+            raise Problem("invalid_email")
         values = sorted({
             literal_address(value) for value in emails if not isinstance(value, str) or value.strip()
         })

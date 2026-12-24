@@ -366,7 +366,8 @@ async def contacts(
                     editable = book.editable() if strong_etag(tag) else "no"
                     candidates.append((key, names, emails, editable))
                 if any(folded(name) == wanted for name in names):
-                    if emails is None:
+                    # The caller of a card search still gets the card, but cannot invite it.
+                    if emails is None and candidates is None:
                         raise Problem("contact_server")
                     found.append((key, names, emails))
         return found

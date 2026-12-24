@@ -39,7 +39,7 @@ _DESCRIPTIONS = {
         "handle for scheduling. Search again when the user chooses a name without a handle. "
         "For an invitation with no_email, offer a solo event without invitations. "
         "contacts lists cards with a contact handle and editable flag, including cards without "
-        "email and similar names. exact marks a name match. details=true includes phones, organization, job title and note. "
+        "email and similar names. exact marks a name match. contact_partial means more cards match, so ask for a fuller name. details=true includes phones, organization, job title and note. "
         "mail gives a sampled count per account. Use details=true when the user asks who wrote "
         "or what about. Filters: sender address, topic, unread, since and before as UTC dates. "
         "If the user asks what a selected message says and its mail row has text=true, "
