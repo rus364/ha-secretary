@@ -193,9 +193,9 @@ class Reviews:
         self._lock = lock
         self._dispatch: _Dispatch | None = None
 
-    async def meeting_status(self, account, calendar, proposer, key):
-        """Keep the trusted meeting API scoped to its original calendar."""
-        status, _ = await self.status(proposer, key, meeting=(account, calendar))
+    async def meeting_status(self, proposer, key):
+        """Read a calendar request for the trusted meeting API."""
+        status, _ = await self.status(proposer, key, meeting=True)
         return status
 
     def owns_status_key(self, proposer: str, key: str) -> bool:
@@ -206,7 +206,7 @@ class Reviews:
             for r in self._book.pending.values()
         ) or any(d.caller_key == proof for d in self._book.history)
 
-    async def status(self, proposer: str, key: str, *, meeting=None) -> tuple[str, str]:
+    async def status(self, proposer: str, key: str, *, meeting=False) -> tuple[str, str]:
         """Read a single request, never detached attempts or another caller's history."""
         async with self._lock:
             # The Python meeting API receives a raw review ID. Only that API
@@ -242,9 +242,8 @@ class Reviews:
             ):
                 raise Problem("no_access")
             if (
-                (meeting is not None and (
-                    feature != "calendars" or meeting != (account, calendar)
-                ))
+                # A correction can move the meeting, so only its current calendar is checked.
+                (meeting and feature != "calendars")
                 or not record.matches(self._settings)
                 or not self.serving(account, feature, owner=owner, builtin=True)
                 or (
@@ -991,7 +990,9 @@ class Reviews:
             runner = self._watch_runner()
             if runner and runner.chat.enabled(self._owner):
                 verbs = tuple(verb for verb in verbs if verb not in ("edit", "edit_fields"))
-                hinted = replace(screen, text=f"{screen.text}\n\n{menu.label('review_reply_hint')}")
+                voice = runner.config(self._owner).voice != "off"
+                hint = menu.label("review_reply_voice_hint" if voice else "review_reply_hint")
+                hinted = replace(screen, text=f"{screen.text}\n\n{hint}")
                 if hinted.fits():
                     screen = hinted
         return await self._send_card(request, registration, screen, verbs)
@@ -1113,15 +1114,32 @@ class Reviews:
             runner.launch(runner.chat.callback, self._owner, incoming)
             return True
         if (
-            incoming.callback_id is None and incoming.reply_to is None
-            and (incoming.forwarded or incoming.value != COMMAND)
+            incoming.voice is not None or (
+                incoming.callback_id is None and incoming.reply_to is None
+                and (incoming.forwarded or incoming.value != COMMAND)
+            )
         ):
             if not self._channel.selected(self._owner):
                 return self._channel.closed
             if incoming.chat_id == self._channel.chat_id and runner and runner.chat.enabled(self._owner):
                 runner.chat.enqueue(self._owner, incoming)
             return True
+        if (
+            incoming.reply_to is not None and not incoming.forwarded and self._channel.selected(self._owner)
+            and incoming.chat_id == self._channel.chat_id and runner and runner.chat.awaits_voice(self._owner)
+        ):
+            # The earlier voice message comes first.
+            runner.chat.enqueue(self._owner, incoming, reply=True)
+            return True
 
+        return await self._receive_interaction(incoming, runner) is not False
+
+    async def queued_reply_needs_assistant(self, incoming: Incoming) -> bool:
+        """Handle an owner reply from the chat queue or continue the current Watch turn."""
+        return await self._receive_interaction(incoming, self._watch_runner(), queued=True) is None
+
+    async def _receive_interaction(self, incoming, runner, *, queued=False) -> bool | None:
+        """Return None when Watch should continue a queued turn inline."""
         async def converse():
             runner.chat.enqueue(self._owner, incoming)
 
@@ -1144,12 +1162,14 @@ class Reviews:
             users = await self._channel.users(self._owner)
             if not users:
                 return self._channel.closed or self._channel.selected(self._owner)
-            self._reply_to = incoming.message_id
+            self._reply_to = None if queued else incoming.message_id
             submit = None
             try:
                 if incoming.reply_to is not None:
                     watch_enabled = runner and runner.chat.enabled(self._owner)
-                    if watch_enabled and not incoming.forwarded and is_bot_command(incoming.value):
+                    if queued and not watch_enabled:
+                        return True
+                    if watch_enabled and not queued and not incoming.forwarded and is_bot_command(incoming.value):
                         return True
                     target = self._delivered_cards.get(incoming.reply_to)
                     prompt_reply = (
@@ -1170,6 +1190,8 @@ class Reviews:
             finally:
                 self._reply_to = None
         # Chat and menu submissions can both acquire the queue lock.
+        if queued and submit is converse:
+            return None
         if submit is not None:
             await submit()
         return True

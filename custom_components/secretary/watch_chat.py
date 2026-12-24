@@ -2,12 +2,13 @@
 
 import asyncio
 from collections import deque
+from dataclasses import replace
 from datetime import UTC, datetime, time, timedelta
 from html import escape
 import re
 from uuid import uuid4
 
-from . import accounts, schedule, watch_reads
+from . import accounts, schedule, voice, watch_reads
 from .planner import Problem
 from .telegram_bot_api import MessageRejected
 from .telegram_ui import MESSAGE_LIMIT, WATCH_CALLBACK, Screen, block, exact, is_bot_command
@@ -75,6 +76,7 @@ class WatchChat:
         self.label = runner.label
         self.turns = {}
         self.queues = {}
+        self.current = {}
         self.feedback = set()
         self.delivering = set()
 
@@ -88,7 +90,9 @@ class WatchChat:
     def button(self, key, verb, target="0"):
         return f"{self.label(key)}:{WATCH_CALLBACK}{verb}:{target}"
 
-    async def _send(self, owner, text, rows=None, *, enabled_only=True, guard=None, raise_rejected=False):
+    async def _send(
+        self, owner, text, rows=None, *, enabled_only=True, guard=None, raise_rejected=False, reply_to=None,
+    ):
         try:
             await self.runner.authorize(owner, enabled_only=enabled_only)
             channel = self.runner.channel(owner)
@@ -96,7 +100,8 @@ class WatchChat:
                 return
             if guard:
                 guard()
-            return await channel.send(Screen(text, rows or []), raise_rejected=raise_rejected)
+            options = {"reply_to": reply_to} if reply_to is not None else {}
+            return await channel.send(Screen(text, rows or []), raise_rejected=raise_rejected, **options)
         except MessageRejected:
             raise
         except Problem:
@@ -487,15 +492,22 @@ class WatchChat:
 
     @staticmethod
     def accepts(incoming):
-        return bool(incoming.value.strip()) and (incoming.forwarded or not is_bot_command(incoming.value))
+        return incoming.voice is not None or bool(incoming.value.strip()) and (
+            incoming.forwarded or not is_bot_command(incoming.value)
+        )
 
-    def enqueue(self, owner, incoming):
+    def awaits_voice(self, owner):
+        """Tell whether an earlier voice message is still in the queue."""
+        turns = (self.current.get(owner), *(turn[0] for turn in self.queues.get(owner, ())))
+        return self.enabled(owner) and any(turn and turn.voice is not None for turn in turns)
+
+    def enqueue(self, owner, incoming, *, reply=False):
         if not self.accepts(incoming):
             return
         now = utcnow()
         sent = incoming.date
         at = datetime.fromtimestamp(sent, UTC) if sent is not None and sent <= now.timestamp() else now
-        turn = incoming, at.astimezone(self.runner.zone).isoformat()
+        turn = incoming, at.astimezone(self.runner.zone).isoformat(), reply
         if owner in self.queues:
             if len(self.queues[owner]) < 8:
                 self.queues[owner].append(turn)
@@ -509,9 +521,12 @@ class WatchChat:
         try:
             queue = self.queues[owner]
             while queue and self.enabled(owner):
-                await self._turn(owner, *queue.popleft())
+                turn = queue.popleft()
+                self.current[owner] = turn[0]
+                await self._turn(owner, *turn)
         finally:
             del self.queues[owner]
+            self.current.pop(owner, None)
 
     async def _typing(self, owner):
         channel = self.runner.channel(owner)
@@ -523,7 +538,39 @@ class WatchChat:
             await channel.typing()
             await asyncio.sleep(max(0, due - loop.time()))
 
-    async def _turn(self, owner, incoming, at):
+    async def _voice_request(self, owner, incoming):
+        channel = self.runner.channel(owner)
+        if channel is None:
+            return None
+        config = self.runner.config(owner)
+        language = self.runner.runtime.settings.language
+        if language == "follow":
+            language = self.runner.hass.config.language
+
+        async def authorize():
+            await self.runner.authorize(owner)
+            if self.runner.channel(owner) is not channel:
+                raise Problem("no_access")
+
+        try:
+            text = await voice.async_transcribe(
+                self.runner.hass, channel.bot.token, incoming.voice,
+                setting=config.voice, language=language, authorize=authorize,
+            )
+        except voice.VoiceError as err:
+            await authorize()
+            await self.send_notice(owner, str(err), reply_to=incoming.message_id)
+            return None
+        await authorize()
+        preview = _preview(text, MESSAGE_LIMIT - 128, collapse=False)
+        if await self._send(
+            owner, f"{self.label('watch_voice_recognized')}\n{preview}", reply_to=incoming.message_id,
+        ) is None:
+            return None
+        await authorize()
+        return text
+
+    async def _turn(self, owner, incoming, at, reply=False):
         from homeassistant.core import Context
 
         from .assist_scope import replied_review
@@ -531,13 +578,27 @@ class WatchChat:
 
         evidence = watch_reads.Evidence()
         history = self.turns.setdefault(owner, deque(maxlen=4))
-        request = incoming.value[:4096]
         kind = "untrusted_forwarded_text" if incoming.forwarded else "owner_request"
         mode = "forwarded" if incoming.forwarded else "chat"
         api = None
+        typing = None
         answer = ""
         try:
             await self.runner.authorize(owner)
+            if incoming.voice is not None:
+                typing = asyncio.create_task(self._typing(owner), name="Secretary Watch typing")
+                request = await self._voice_request(owner, incoming)
+                if request is None:
+                    return
+                incoming = replace(incoming, value=request)
+                reply = incoming.reply_to is not None and not incoming.forwarded
+            if reply:
+                from .telegram import get_reviews
+
+                reviews = get_reviews(self.runner.hass, owner_id=owner)
+                if reviews is not None and not await reviews.queued_reply_needs_assistant(incoming):
+                    return
+            request = incoming.value if incoming.voice is not None else incoming.value[:4096]
             book = self.runner.runtime.notebook(owner)
             data = await book.async_read(caller=owner)
             if data["state"].get("pending_notices"):
@@ -567,12 +628,9 @@ class WatchChat:
             api = SecretaryWatchAPI(
                 self.runner, owner, mode, evidence, payload, history=history, replied_request=snapshot,
             )
-            typing = asyncio.create_task(self._typing(owner), name="Secretary Watch typing")
-            try:
-                result = await generate(self.runner, owner, mode, payload, evidence, api=api)
-            finally:
-                typing.cancel()
-                await asyncio.gather(typing, return_exceptions=True)
+            if typing is None:
+                typing = asyncio.create_task(self._typing(owner), name="Secretary Watch typing")
+            result = await generate(self.runner, owner, mode, payload, evidence, api=api)
             if isinstance(result, str):
                 for key in api.review_keys:
                     result = result.replace(key, "")
@@ -587,6 +645,9 @@ class WatchChat:
         except Exception:
             await self.send_notice(owner, "watch_unavailable")
         finally:
+            if typing is not None:
+                typing.cancel()
+                await asyncio.gather(typing, return_exceptions=True)
             if api is not None:
                 tainted = api.edits.direct_taint or (api.edits.inherited_taint and bool(answer))
                 turn = {kind: request, "secretary": answer, "tainted": tainted, "at": at}

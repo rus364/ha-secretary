@@ -11,7 +11,7 @@ import re
 import secrets
 from time import monotonic
 
-from .bounded import read_json
+from .bounded import read_bytes, read_json
 from .planner import DOMAIN, Problem
 from .settings import TelegramBotConfig, _positive
 from .telegram_ui import CALLBACK, COMMAND, PREFIX, is_bot_command, split_button
@@ -24,6 +24,9 @@ _PROBE_PAGES = 10
 _OFFSET_TTL = 5 * 24 * 60 * 60
 _MAX_BUFFERED = _UPDATE_LIMIT * _PROBE_PAGES
 _USERNAME = re.compile(r"[a-zA-Z0-9_]+")
+_FILE_PATH = re.compile(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]*(?:/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*)*")
+VOICE_BYTE_LIMIT = 20 * 1024 * 1024
+_VOICE_DOWNLOAD_TIMEOUT = 30
 
 
 class MessageRejected(Problem):
@@ -87,8 +90,13 @@ async def async_set_my_commands(hass, token: str, commands: list[dict]) -> bool:
     return await _post(hass, token, "setMyCommands", {"commands": commands}) is True
 
 
-async def _message(hass, token, chat_id, text, rows, message_id=None, *, force_reply=False, raise_rejected=False):
-    if not _positive(chat_id) or (message_id is not None and not _positive(message_id)):
+async def _message(
+    hass, token, chat_id, text, rows, message_id=None, *, force_reply=False, raise_rejected=False, reply_to=None,
+):
+    if (
+        not _positive(chat_id) or (message_id is not None and not _positive(message_id))
+        or (reply_to is not None and not _positive(reply_to))
+    ):
         return None
     keyboard = []
     for row in rows:
@@ -108,6 +116,8 @@ async def _message(hass, token, chat_id, text, rows, message_id=None, *, force_r
     if message_id is not None:
         method = "editMessageText"
         payload["message_id"] = message_id
+    elif reply_to is not None:
+        payload["reply_parameters"] = {"message_id": reply_to}
     try:
         result = await _post(hass, token, method, payload)
     except Problem as err:
@@ -126,10 +136,13 @@ async def _message(hass, token, chat_id, text, rows, message_id=None, *, force_r
 
 
 async def async_send_message(
-    hass, token, chat_id, text, rows, *, force_reply=False, raise_rejected=False,
+    hass, token, chat_id, text, rows, *, force_reply=False, raise_rejected=False, reply_to=None,
 ) -> int | None:
     """Return the confirmed message ID, optionally surfacing a definite rejection."""
-    return await _message(hass, token, chat_id, text, rows, force_reply=force_reply, raise_rejected=raise_rejected)
+    return await _message(
+        hass, token, chat_id, text, rows,
+        force_reply=force_reply, raise_rejected=raise_rejected, reply_to=reply_to,
+    )
 
 
 async def async_send_chat_action(hass, token, chat_id, action="typing") -> bool:
@@ -218,7 +231,58 @@ class Incoming:
     reply_text: str | None = None
     forwarded: bool = False
     reply_from_bot: bool = False
+    voice: Voice | None = None
     date: int | None = None
+
+
+@dataclass(frozen=True, repr=False)
+class Voice:
+    file_id: str
+    duration: int
+    file_size: int | None
+
+    @classmethod
+    def parse(cls, data: object) -> Voice | None:
+        if not isinstance(data, dict):
+            return None
+        file_id, duration, size = data.get("file_id"), data.get("duration"), data.get("file_size")
+        if (
+            isinstance(file_id, str) and file_id.strip()
+            and type(duration) is int and duration >= 0
+            and ("file_size" not in data or type(size) is int and size >= 0)
+        ):
+            return cls(file_id, duration, size)
+        return None
+
+
+async def async_download_voice(hass, token, voice: Voice) -> bytes:
+    """Download an in-memory file without exposing the token or the path in errors."""
+    error = "unavailable"
+    try:
+        async with asyncio.timeout(_VOICE_DOWNLOAD_TIMEOUT):
+            result = await _post(hass, token, "getFile", {"file_id": voice.file_id})
+            path = result.get("file_path") if isinstance(result, dict) else None
+            if not isinstance(path, str) or len(path) > 1024 or ".." in path or not _FILE_PATH.fullmatch(path):
+                raise Problem("unavailable")
+            size = result.get("file_size")
+            if type(size) is int and size > VOICE_BYTE_LIMIT:
+                raise Problem("too_large")
+            async with _session(hass).get(
+                f"https://api.telegram.org/file/bot{token}/{path}",
+                timeout=_timeout(20), allow_redirects=False,
+            ) as response:
+                if response.status != 200:
+                    raise Problem("unavailable")
+                if response.content_length is not None and response.content_length > VOICE_BYTE_LIMIT:
+                    raise Problem("too_large")
+                return await read_bytes(response, VOICE_BYTE_LIMIT)
+    except Problem as err:
+        if str(err) in ("partial", "too_large"):
+            error = "too_large"
+    except Exception:
+        pass
+    # The request URL and response may appear in the original exception.
+    raise Problem(error)
 
 
 def _forwarded(message: dict) -> bool:
@@ -246,6 +310,14 @@ def parse_update(update: dict, *, allow_text: bool = False, bot_id: int | None =
     else:
         message = update["message"]
         value = message.get("text")
+        voice = None
+        if "voice" in message:
+            if not allow_text or not _positive(message.get("message_id")):
+                return None
+            voice = Voice.parse(message["voice"])
+            if voice is None:
+                return None
+            value = ""
         if isinstance(value, str):
             stamp = message.get("date")
             date = stamp if _positive(stamp) else None
@@ -257,14 +329,20 @@ def parse_update(update: dict, *, allow_text: bool = False, bot_id: int | None =
                 quoted = reply.get("text")
                 author = reply.get("from")
                 return Incoming(
-                    chat, value, reply_to=reply["message_id"],
+                    chat, value, message_id=message["message_id"] if voice else None,
+                    reply_to=reply["message_id"],
                     reply_text=quoted if isinstance(quoted, str) else None,
                     forwarded=forwarded,
                     reply_from_bot=(
                         isinstance(author, dict) and author.get("is_bot") is True
                         and _positive(author.get("id")) and author["id"] == bot_id
                     ),
+                    voice=voice,
                     date=date,
+                )
+            if voice:
+                return Incoming(
+                    chat, value, message_id=message["message_id"], forwarded=forwarded, voice=voice, date=date,
                 )
             if allow_text and value.strip() and (
                 forwarded or (not is_bot_command(value) and not value.lstrip().startswith("sec-code "))
@@ -342,7 +420,10 @@ class PairingManager:
     def receive(self, bot_id: int, update: dict) -> bool:
         """Return whether this update consumed a pairing code."""
         message = update.get("message")
-        if not isinstance(message, dict) or not isinstance(message.get("text"), str) or _forwarded(message):
+        if (
+            not isinstance(message, dict) or "voice" in message
+            or not isinstance(message.get("text"), str) or _forwarded(message)
+        ):
             return False
         sender = message.get("from")
         chat_id = private_chat(message, sender)

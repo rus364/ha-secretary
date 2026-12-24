@@ -185,6 +185,8 @@ Your organization decides whether external access is allowed, so ask the adminis
 
 Reading works now. Before Secretary can change anything, connect a [Telegram bot for approvals](telegram-approvals.md#set-up-and-review).
 
+To chat by voice in Telegram, enable Watch and choose a speech engine under **Scheduled checks → Check settings**. The engine receives your audio and may be a cloud service. [Telegram voice settings](watch.md#voice-messages)
+
 ## Add a permission to a connected account
 
 Do this when you want an account to do more than before, for example edit contacts. You don't need to delete the account. Its calendars, access settings and saved app passwords stay.
