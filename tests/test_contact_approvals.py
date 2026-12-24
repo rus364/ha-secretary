@@ -6,10 +6,10 @@ from importlib.util import find_spec
 import json
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
 
-from custom_components.secretary import contact_data, contacts, telegram
+from custom_components.secretary import accounts, contact_data, contacts, telegram
 from custom_components.secretary.approvals import Book, Proposal, status_key
 from custom_components.secretary.assist_scope import run
 from custom_components.secretary.contact_fields import ContactChange, ContactKey, ContactValue
@@ -38,6 +38,7 @@ class People:
         self.writes = []
         self.on_change = None
         self.on_read = None
+        self.refusal = None
         self.groups = {}
 
     def saved(self, **fields):
@@ -66,6 +67,8 @@ class People:
                 if key == "resourceName" or key in params["personFields"].split(",")
             })
         self.writes.append((method, deepcopy(json)))
+        if self.refusal:
+            return harness.Response({}, self.refusal)
         if method == "DELETE":
             self.card = None
         else:
@@ -139,6 +142,166 @@ class ContactApprovalsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCas
             action=action, change=change,
             revision="" if create else self.people.card["metadata"]["sources"][0]["etag"],
         )
+
+    async def use_yandex(self, card):
+        from custom_components.secretary import yandex
+
+        email = "provider@example.invalid"
+        self.profile["provider"] = "yandex"
+        self.provider.data = {
+            **self.provider.data, "provider": "yandex", "token": {"scope": "login:email"},
+            "contacts_password": "fixture", "contacts_user": digest(email),
+        }
+        root = yandex.DAV.rstrip("/") + "/synthetic/"
+        revision = '"synthetic-v1"'
+        book = yandex.Book(root, "Synthetic", frozenset({"write"}))
+        self.enterContext(patch.object(yandex, "address_books", AsyncMock(return_value=(book,))))
+        transport = yandex.contact_request
+
+        async def read_or_write(*args, **kwargs):
+            if kwargs.get("method", "GET") == "GET":
+                return card, revision
+            return await transport(*args, **kwargs)
+
+        self.enterContext(patch.object(yandex, "contact_request", AsyncMock(side_effect=read_or_write)))
+        self.people.request = Mock()
+        await self.restart()
+        self.provider.runtime_data._verify.return_value = email
+        self.provider.runtime_data._check_card = AsyncMock()
+        target = ContactKey(self.target.binding, root + "contact.vcf")
+        return target, revision
+
+    async def test_google_card_cannot_approve_when_a_sent_name_group_is_hidden(self):
+        for action, note in (("create", None), ("create", "Still visible"), ("edit", "Still visible")):
+            with self.subTest(action=action, note=note):
+                key = await self.propose(action, ContactChange(
+                    given_name="G" * 256, family_name="F" * 256, note=note,
+                ))
+                if note:
+                    self.assertIn(note, self.sent[-1]["message"])
+                self.assertNotIn("Approve", self.buttons())
+                review = self.reviews._book.pending[key].proposal.contact
+                self.assertTrue(review.incomplete)
+                self.assertFalse(review.unchanged)
+        self.assertFalse(self.people.writes)
+
+    @unittest.skipUnless(find_spec("aiohttp") and find_spec("defusedxml"), "Requires CardDAV dependencies")
+    async def test_yandex_card_cannot_approve_when_a_sent_name_group_is_hidden(self):
+        target, revision = await self.use_yandex(
+            "BEGIN:VCARD\nVERSION:4.0\nFN:Synthetic Display\nN:Fox,Roe;Robin;;;\nEND:VCARD\n"
+        )
+        key = await contacts.async_propose_contact(
+            self.hass, self.writer.id, "home", target, action="edit", revision=revision,
+            change=ContactChange(given_name="Riley", note="Still visible"),
+        )
+        self.assertIn("Still visible", self.sent[-1]["message"])
+        self.assertNotIn("Approve", self.buttons())
+        self.assertTrue(self.reviews._book.pending[key].proposal.contact.incomplete)
+        self.people.request.assert_not_called()
+
+    async def test_uncertain_create_blocks_retry_with_different_domain_case(self):
+        def lost():
+            raise TimeoutError
+
+        self.people.on_change = lost
+        key = await self.propose("create", ContactChange(add_emails=(ContactValue("alex@EXAMPLE.INVALID"),)))
+        await self.tap("Approve")
+        self.assertTrue(self.reviews._book.pending[key].uncertain)
+        self.assertEqual(self.people.writes[0][1]["emailAddresses"], [{"value": "alex@example.invalid"}])
+        await self.restart()
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await self.propose("create", ContactChange(add_emails=(ContactValue("alex@example.invalid"),)))
+        self.assertEqual(len(self.people.writes), 1)
+
+    async def test_draft_entry_edits_compare_normalized_addresses(self):
+        key = await self.propose("create", ContactChange(
+            given_name="Robin", add_emails=(ContactValue("alex@EXAMPLE.INVALID"),),
+        ))
+        for field, expected in (("add_email", ("alex@EXAMPLE.INVALID",)), ("remove_email", ())):
+            with self.subTest(field=field):
+                await run(self.hass, NS(user_id=self.writer.id), "prepare", {
+                    "action": "revise", "request": status_key(key), field: "alex@example.invalid",
+                })
+                change = self.reviews._book.pending[key].proposal.contact.change
+                self.assertEqual(tuple(entry.value for entry in change.add_emails), expected)
+                self.assertFalse(change.remove_emails)
+        await self.tap("Approve")
+        self.assertNotIn("emailAddresses", self.people.writes[0][1])
+
+    @unittest.skipUnless(find_spec("aiohttp") and find_spec("defusedxml"), "Requires CardDAV dependencies")
+    async def test_review_revise_retries_a_failed_carddav_probe(self):
+        target, revision = await self.use_yandex("BEGIN:VCARD\nVERSION:4.0\nFN:Robin\nEND:VCARD\n")
+        key = await contacts.async_propose_contact(
+            self.hass, self.writer.id, "home", target, action="edit", revision=revision,
+            change=ContactChange(note="Original"),
+        )
+        probe = self.provider.runtime_data._check_card
+        probe.side_effect = Problem("unavailable")
+        with self.assertRaisesRegex(Problem, "no_access"):
+            await accounts.async_read_access(self.hass, "home", "contacts_read", self.writer.id)
+        self.assertFalse(accounts.operation_available(self.provider, "contacts_write"))
+        probe.reset_mock()
+        changes = {"action": "revise", "request": status_key(key), "note": "Recovered"}
+        data = self.provider.data
+        self.provider.data = {**data, "operations": ["contacts_read"]}
+        with self.assertRaisesRegex(Problem, "no_access"):
+            await run(self.hass, NS(user_id=self.writer.id), "prepare", changes)
+        probe.assert_not_awaited()
+        self.provider.data = data
+        with self.assertRaisesRegex(Problem, "no_access"):
+            await run(self.hass, NS(user_id=self.writer.id), "prepare", changes)
+        probe.assert_awaited()
+        self.assertEqual(self.reviews._book.pending[key].proposal.contact.change.note, "Original")
+        probe.side_effect = None
+        result, _ = await run(self.hass, NS(user_id=self.writer.id), "prepare", changes)
+        self.assertEqual(result["status"], "pending")
+        self.assertTrue(result["revised"])
+        self.assertIn("Recovered", self.sent[-1]["message"])
+        self.people.request.assert_not_called()
+
+    @unittest.skipUnless(find_spec("aiohttp") and find_spec("defusedxml"), "Requires CardDAV dependencies")
+    async def test_carddav_write_refusals_release_the_request_for_manual_approval(self):
+        target, revision = await self.use_yandex("BEGIN:VCARD\nVERSION:4.0\nFN:Robin\nEND:VCARD\n")
+        key = await contacts.async_propose_contact(
+            self.hass, self.writer.id, "home", target, action="edit", revision=revision,
+            change=ContactChange(note="Private draft"),
+        )
+        for status in (403, 405):
+            with self.subTest(status=status):
+                self.people.request.return_value = harness.Response({}, status)
+                approve = self.decision("Approve")
+                await self.click(*approve)
+                self.assertIn("Nothing was submitted", self.sent[-1]["message"])
+                self.assertIn("read-only", self.sent[-1]["message"])
+                self.assertNotIn("Check result", self.buttons())
+                self.assertFalse(self.reviews._book.pending[key].uncertain)
+                self.assertFalse(Book.load(self.book.data).pending[key].uncertain)
+                await self.assert_stale_alert(*approve)
+                await self.open_request(key)
+                self.assertIn("Approve", self.buttons())
+        self.assertEqual([call.args[0] for call in self.people.request.call_args_list], ["PUT", "PUT"])
+
+    async def test_google_write_permission_refusal_releases_the_request(self):
+        self.people.refusal = 403
+        key = await self.propose("edit", ContactChange(note="Private draft"))
+        await self.tap("Approve")
+        self.assertIn("read-only", self.sent[-1]["message"])
+        self.assertFalse(self.reviews._book.pending[key].uncertain)
+        self.assertEqual(len(self.people.writes), 1)
+        self.assertEqual(self.people.card["biographies"][0]["value"], "Owner-only note")
+
+    async def test_explicit_slot_can_remove_one_of_two_identical_addresses(self):
+        self.people.card["emailAddresses"].append(deepcopy(self.people.card["emailAddresses"][0]))
+        await self.propose("edit", ContactChange(remove_emails=(ContactValue("robin@example.invalid", slot=1),)))
+        await self.tap("Approve")
+        self.assertEqual(self.people.writes[0][1]["emailAddresses"], [{"value": "robin@example.invalid"}])
+
+    async def test_changed_revision_does_not_use_a_slot_to_disambiguate_duplicates(self):
+        await self.propose("edit", ContactChange(remove_emails=(ContactValue("robin@example.invalid", slot=0),)))
+        self.people.card["emailAddresses"].append(deepcopy(self.people.card["emailAddresses"][0]))
+        self.people.card["metadata"]["sources"][0]["etag"] = "changed"
+        await self.tap("Approve")
+        self.assertFalse(self.people.writes)
 
     async def test_create_edit_delete_and_escaped_full_values(self):
         key = await self.propose("create", ContactChange(given_name="Robin", note="<b>draft</b>"))
@@ -275,7 +438,7 @@ class ContactApprovalsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCas
             urls=[{"value": "https://example.invalid/robin"}],
             userDefined=[{"key": "Favorite trail", "value": "Ridge"}],
             clientData=[{"key": "private-client", "value": "hidden-client-value"}],
-            externalIds=[{"value": "hidden-id"}],
+            externalIds=[{"value": "synthetic-id", "type": "account"}],
             ageRanges=[{"ageRange": "hidden-age"}],
             locales=[{"value": "hidden-locale"}],
             memberships=[
@@ -283,12 +446,17 @@ class ContactApprovalsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCas
                 for key in ("contactGroups/myContacts", custom_group, "contactGroups/syntheticMissing")
             ],
         ))
+        self.people.card["locales"].append({
+            "value": "hidden-profile-locale", "metadata": {"source": {"type": "PROFILE", "id": "profile1"}},
+        })
+        self.people.card["etag"] = "hidden-metadata"
         await self.propose("delete")
         message = self.sent[-1]["message"]
         for value in (
             "Photo", "Cover photo", "Address: <code>Synthetic Street", "Birthday: <code>1990-05-17",
             "Website: <code>https://example.invalid/robin", "Favorite trail</code>: <code>Ridge",
             "Group: <code>Hiking", "Group: Unreadable",
+            "Other card data: <code>synthetic-id · account</code>", "Fields not shown: 3.",
         ):
             self.assertIn(value, message)
         for value in ("fixture.png", "cover.png", "contactGroups", "myContacts", "hidden-", "metadata"):

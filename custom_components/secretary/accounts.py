@@ -368,7 +368,7 @@ async def active_user(hass, user_id):
 
 
 async def _authorize(
-    hass, name, operation, user_id, calendar, *, proposal, local=False
+    hass, name, operation, user_id, calendar, *, proposal, local=False, retry_carddav=False,
 ):
     op = OPERATIONS.get(operation)
     if not op or op.write != proposal:
@@ -401,7 +401,11 @@ async def _authorize(
     if not current():
         raise Problem("no_access")
     allowed, email = await runtime.check(
-        hass, entry, check_contacts=operation == "contacts_read"
+        hass, entry, check_contacts=operation == "contacts_read" or (
+            operation == "contacts_write" and retry_carddav
+            and runtime.status == "partial" and runtime._card_failed
+            and operation_available(entry, operation, retry_carddav=True)
+        ),
     )
     # A removed user can disappear from HA without mutating the old User object.
     verified = entry.data
@@ -439,7 +443,7 @@ def operation_available(entry, operation: str, *, recovery=False, retry_carddav=
     ):
         return False
     if operation == "contacts_write" and not operation_available(
-        entry, "contacts_read", recovery=recovery
+        entry, "contacts_read", recovery=recovery, retry_carddav=retry_carddav,
     ):
         return False
     # Yandex mail requires a verified address at read time. For local decisions
@@ -453,10 +457,9 @@ def operation_available(entry, operation: str, *, recovery=False, retry_carddav=
     elif data["provider"] == "yandex" and operation in ("contacts_read", "contacts_write"):
         if EMAIL not in token["scope"].split() or not data.get("contacts_password"):
             return False
-        # Discovery and search may retry the probe. Only _authorize can release access.
+        # Recovery can retry the probe. Only _authorize can release access.
         if (
-            operation == "contacts_read" and retry_carddav
-            and runtime.status == "partial" and runtime._card_failed
+            retry_carddav and runtime.status == "partial" and runtime._card_failed
         ):
             return True
     elif operation not in permissions(data, None):
@@ -524,10 +527,10 @@ def calendar_review_guard(hass, name: str, calendar: str, *, create=False):
 
 
 async def async_check_proposal(
-    hass, name: str, operation: str, user_id: str, *, calendar: str | None = None
+    hass, name: str, operation: str, user_id: str, *, calendar: str | None = None, retry_carddav=False,
 ) -> None:
     """Check proposal eligibility. Never release write credentials or approve a write."""
-    await _authorize(hass, name, operation, user_id, calendar, proposal=True)
+    await _authorize(hass, name, operation, user_id, calendar, proposal=True, retry_carddav=retry_carddav)
 
 
 async def async_read_access(

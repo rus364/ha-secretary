@@ -103,20 +103,22 @@ class ContactAdapter:
             raise Problem("unavailable")
         return reviews
 
-    async def can_propose(self, user_id):
+    async def can_propose(self, user_id, *, retry_carddav=False):
         self.current()
-        await accounts.async_check_proposal(self.hass, self.name, "contacts_write", user_id)
+        await accounts.async_check_proposal(
+            self.hass, self.name, "contacts_write", user_id, retry_carddav=retry_carddav,
+        )
         self.current(write=True)
 
     async def refresh(self, proposal):
         async with asyncio.timeout(40):
             reviews = self.reviews()
             proposer, guard = reviews.handler_guard(self.handler, proposal, None)
-            await self.can_propose(proposer)
+            await self.can_propose(proposer, retry_carddav=True)
             review, revision = await contact_data.async_preview_contact(
                 self.hass, self.owner, self.name, ContactKey(proposal.binding, proposal.destination),
                 ContactKey(proposal.binding, proposal.resource) if proposal.resource else None,
-                proposal.contact,
+                proposal.contact, proposal.revision,
             )
             guard()
             self.current(write=True)
@@ -162,6 +164,8 @@ class ContactAdapter:
                     *context, resource, proposal.revision, authorize=authorize,
                 )
         except (Problem, TimeoutError) as err:
+            if str(err) == "contact_read_only":
+                return contact_data.ContactResult("read_only")
             if not dispatched or str(err) == "stale_contact":
                 return Outcome.NOT_SUBMITTED
             return Outcome.UNKNOWN

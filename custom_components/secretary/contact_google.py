@@ -35,10 +35,8 @@ _OUTPUT = {
     "phoneNumbers": {"formattedType", "canonicalForm"},
     "organizations": {"formattedType"},
 }
-_DELETE_SKIP = {
-    "resourceName", "etag", "metadata", "ageRanges", "clientData", "externalIds", "locales",
-    "memberships",
-}
+_DELETE_METADATA = {"resourceName", "etag", "metadata"}
+_DELETE_OMIT = {"ageRanges", "clientData", "locales"}
 _DELETE_KINDS = {
     "addresses": "address", "birthdays": "birthday", "calendarUrls": "event",
     "events": "event", "photos": "photo", "coverPhotos": "cover_photo",
@@ -100,6 +98,12 @@ def _deletion_values(field, row):
     if field in ("photos", "coverPhotos"):
         if not row.get("default"):
             yield kind, "", ""
+        return
+    if field == "externalIds":
+        value, id_type = row.get("value"), row.get("type")
+        if isinstance(value, str) and value and isinstance(id_type, str) and id_type:
+            value = f"{value} · {id_type}"
+        yield kind, "", value if isinstance(value, str) and value else None
         return
     if field in ("names", "organizations"):
         keys = {attribute: key for key, attribute in _FIELDS[field].items()}
@@ -182,6 +186,8 @@ async def request(session, token, resource, *, method="GET", fields=None, source
             **(single_attempt() if write else {}),
         ) as response:
             status = response.status
+            if status == 403 and write:
+                raise Problem("contact_read_only")
             if status in (401, 403):
                 raise Problem("no_access")
             if status == 404:
@@ -448,14 +454,15 @@ class GoogleContact:
     def preview(self, change):
         updated = self.edit(change)
         if not updated:
-            return {}
+            return {}, ()
         if rows := updated.get("names"):
             row = rows[0]
             row["displayName"] = row.get("unstructuredName") or format_name(
                 tuple(text(row.get(key, "")) for key in _NAME_PARTS)
             )
-        keys = {key for group in updated for key in _FIELDS[group]}
-        return {key: value for key, value in GoogleContact(updated).fields().items() if key in keys}
+        groups = tuple(_FIELDS[group].keys() for group in updated)
+        keys = {key for group in groups for key in group}
+        return {key: value for key, value in GoogleContact(updated).fields().items() if key in keys}, groups
 
     def adjusted_value(self, key):
         for group, keys in _FIELDS.items():
@@ -487,9 +494,13 @@ class GoogleContact:
     async def deletion_details(self, session, token):
         """Describe the values in the contact source, including attachment types."""
         details = []
-        for field in sorted(self.person.keys() - _DELETE_SKIP):
+        omitted = 0
+        for field in sorted(self.person.keys() - _DELETE_METADATA - {"memberships"}):
             for row in self._deletion_rows(field):
-                if row is not None:
+                if field in _DELETE_OMIT:
+                    if row and any(value for key, value in row.items() if key not in _DELETE_METADATA):
+                        omitted += 1
+                elif row is not None:
                     details.extend(_deletion_values(field, row))
                 else:
                     kind = _DELETE_KINDS.get(field, "other")
@@ -506,7 +517,7 @@ class GoogleContact:
                 resources.append(key)
         groups = await _group_names(session, token, resources)
         details.extend(("group", "", groups.get(key)) for key in resources if groups.get(key) != "")
-        return details
+        return details, omitted
 
     def _read_fingerprint(self, key):
         field, _, attribute = key.partition(".")

@@ -6,7 +6,7 @@ import re
 
 from .contact_fields import (
     MAX_ENTRIES, MULTIPLE, NAME_PARTS, SINGLE, ContactChange, ContactKey, ContactReceipt, ContactValue,
-    note_text, text,
+    entry_identity, entry_value, note_text, text,
 )
 from .planner import Problem
 from .providers import digest
@@ -154,8 +154,14 @@ class ContactReview:
             return None
         patch = asdict(self.change)
         for key in ENTRY_EDITS.values():
+            _, field = key.split("_", 1)
             for entry in patch[key]:
                 entry.pop("slot")
+                try:
+                    entry["value"] = entry_value(field, entry["value"])
+                except Problem:
+                    # Removal can target a provider value that is not a simple address.
+                    pass
         return patch
 
 
@@ -204,14 +210,16 @@ def revise_contact(review, changes):
             values[name] = value
             continue
         key = ENTRY_EDITS[name]
-        other = ("remove_" if key.startswith("add_") else "add_") + key.split("_", 1)[1]
+        action, field = key.split("_", 1)
+        other = ("remove_" if action == "add" else "add_") + field
+        identity = entry_identity(field, value)
         entries = values.get(other, getattr(patch, other))
-        kept = tuple(entry for entry in entries if entry.value != value)
+        kept = tuple(entry for entry in entries if entry_identity(field, entry.value) != identity)
         if kept != entries:
             values[other] = kept
         else:
             entries = values.get(key, getattr(patch, key))
-            if not any(entry.value == value for entry in entries):
+            if not any(entry_identity(field, entry.value) == identity for entry in entries):
                 values[key] = (*entries, ContactValue(value))
     try:
         return replace(review, change=replace(patch, **values))

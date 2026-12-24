@@ -286,10 +286,10 @@ class ContactChange:
             if entry not in kept:
                 raise Problem("stale_contact")
             kept.remove(entry)
-        seen = {_comparison(field, entry.value) for entry in kept}
+        seen = {entry_identity(field, entry.value) for entry in kept}
         for entry in getattr(self, f"add_{field}"):
-            value = literal_address(entry.value) if field == "emails" else entry.value
-            identity = _comparison(field, value)
+            value = entry_value(field, entry.value)
+            identity = entry_identity(field, value)
             if identity not in seen:
                 seen.add(identity)
                 kept.append(ContactValue(value, types=entry.types))
@@ -297,7 +297,7 @@ class ContactChange:
             raise Problem("invalid_contact")
         return kept
 
-    def on_card(self, card):
+    def on_card(self, card, *, same_revision=False):
         """Resolve removal intent against a fresh card without trusting stale slots."""
         patch = self.singles()
         touched = set(patch)
@@ -310,7 +310,7 @@ class ContactChange:
             for entry in getattr(self, f"remove_{field}"):
                 choices = [
                     item for item in existing
-                    if _comparison(field, item.value) == _comparison(field, entry.value)
+                    if entry_identity(field, item.value) == entry_identity(field, entry.value)
                 ]
                 if not choices:
                     continue
@@ -319,6 +319,8 @@ class ContactChange:
                         item for item in choices if
                         replace(item, slot=None) == replace(entry, slot=None)
                     ]
+                if same_revision and entry.slot is not None and entry in choices:
+                    choices = [entry]
                 if len(choices) != 1:
                     raise Problem("stale_contact")
                 removed.append(choices[0])
@@ -332,5 +334,11 @@ class ContactChange:
         return None
 
 
-def _comparison(field, value):
+def entry_value(field, value):
+    """Return the spelling used to write a new entry."""
+    return literal_address(value) if field == "emails" else value
+
+
+def entry_identity(field, value):
+    """Match entry values without changing their stored spelling."""
     return value.casefold() if field == "emails" else value.removeprefix("tel:")

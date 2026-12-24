@@ -38,7 +38,7 @@ async def _authorize(guard):
 class ContactResult:
     """A write outcome and the names of any managed fields adjusted after it applied."""
 
-    state: Literal["applied", "unchanged", "uncertain"]
+    state: Literal["applied", "unchanged", "uncertain", "read_only"]
     card: ContactCard | None = None
     receipt: ContactReceipt | None = None
     adjusted: tuple[str, ...] = ()
@@ -316,7 +316,7 @@ async def async_read_contact(hass, user_id: str, account: str, key: ContactKey) 
     return snapshot.card
 
 
-async def async_preview_contact(hass, user_id, account, target, resource, review):
+async def async_preview_contact(hass, user_id, account, target, resource, review, reviewed_revision):
     """Compute a private review using the same provider translation as execution."""
     access = _ContactAccess(hass, user_id, account)
     access.bound_key(target)
@@ -350,42 +350,48 @@ async def async_preview_contact(hass, user_id, account, target, resource, review
 
     card = snapshot.card if snapshot else None
     if review.change is None:
+        omitted = 0
         if access.provider == "google":
-            details = await data.deletion_details(access.session, access.access.credential)
+            details, omitted = await data.deletion_details(access.session, access.access.credential)
             await access.current(write=True)
         else:
             details = data.deletion_details()
-        rows, omitted = deletion_snapshot(details)
+        rows, overflow = deletion_snapshot(details)
         name = card.display_name or " ".join(filter(None, (card.given_name, card.family_name)))
         return replace(
             review, name=name[:512], book=book.name, before=(), after=(),
-            deletion=rows, deletion_omitted=omitted, incomplete=False, unchanged=False,
+            deletion=rows, deletion_omitted=omitted + overflow, incomplete=False, unchanged=False,
         ), revision
 
     defaults = {key: () if key in MULTIPLE else "" for key in DISPLAY_FIELDS}
     before = {key: getattr(card, key, default) for key, default in defaults.items()}
-    patch = review.change.on_card(card)
-    if patch is None:
-        projected = {}
-    elif access.provider == "google":
-        projected = data.preview(patch)
-    else:
-        edited = data.edit(patch)
-        _vcard_payload(edited)
-        projected = VCard(edited).fields() if edited != data.source else {}
-        if set(patch.singles()) & projected.get("unreadable", ()):
-            raise Problem("contact_card_format")
-    unchanged = not projected
+    patch = review.change.on_card(card, same_revision=revision == reviewed_revision)
+    projected, groups = {}, ()
+    if patch is not None:
+        if access.provider == "google":
+            projected, groups = data.preview(patch)
+        else:
+            edited = data.edit(patch)
+            _vcard_payload(edited)
+            if edited != data.source:
+                updated = VCard(edited)
+                projected, groups = updated.fields(), data.changed_groups(updated)
+    unchanged = not projected and not groups
     if resource is None and unchanged:
         raise Problem("invalid_contact")
     after = {**before, **projected}
     for key in MULTIPLE:
-        if patch and patch.changes_entries(key):
+        if key in projected and patch.changes_entries(key):
             after[key] = tuple(patch.entries(key, before[key]))
         before[key] = tuple(replace(entry, slot=None) for entry in before[key])
         after[key] = tuple(replace(entry, slot=None) for entry in after[key])
     keys = [key for key in DISPLAY_FIELDS if before[key] != after[key]]
-    incomplete = not unchanged and not keys
+    rendered = projected.keys() - (card.unreadable if card else ())
+    changed = set(keys)
+    incomplete = not unchanged and (not keys or any(
+        not rendered.issuperset(group) or changed.isdisjoint(group)
+        for group in groups
+    ))
 
     values = before if card else after
     name = values["display_name"] or " ".join(filter(None, (values["given_name"], values["family_name"])))
@@ -464,7 +470,7 @@ async def _change_contact(hass, user_id, account, key, revision, change, authori
         if capability == "no":
             raise Problem("contact_read_only")
         if reviewed and change is not None:
-            change = change.on_card(before.card)
+            change = change.on_card(before.card, same_revision=True)
             if change is None:
                 return ContactResult("unchanged", before.card)
         body, source, fingerprint, source_id, sent_fields = None, None, "", "", ()

@@ -16,6 +16,8 @@ _SINGLE = {
     "TITLE": "job_title", "NOTE": "note",
 }
 _MULTIPLE = {"EMAIL": "emails", "TEL": "phones"}
+_REVIEW_GROUPS = {prop: (key,) for prop, key in (_SINGLE | _MULTIPLE).items()}
+_REVIEW_GROUPS["N"] = ("family_name", "given_name")
 _ATTACHMENTS = {"PHOTO": "photo", "SOUND": "sound", "LOGO": "logo", "KEY": "key"}
 _DELETE_KINDS = {
     **_SINGLE, **_MULTIPLE, **_ATTACHMENTS, "N": "given_name",
@@ -268,6 +270,14 @@ class VCard:
             except Problem:
                 unreadable.add(key)
         return {**result, "unreadable": frozenset(unreadable)}
+
+    def changed_groups(self, updated):
+        """Identify properties changed by an edit, including derived name changes."""
+        return tuple(
+            keys for prop, keys in _REVIEW_GROUPS.items()
+            if [self.lines[index].unfolded for index in self.properties.get(prop, ())]
+            != [updated.lines[index].unfolded for index in updated.properties.get(prop, ())]
+        )
 
     def adjusted_name(self, key):
         part = self._names()[2][NAME_PARTS.index(key)]

@@ -99,6 +99,8 @@ def _now() -> int:
 
 def _outcome(result):
     if isinstance(result, ContactResult):
+        if result.state == "read_only":
+            return Outcome.NOT_SUBMITTED
         return Outcome.APPLIED if result.state in ("applied", "unchanged") else Outcome.UNKNOWN
     return result
 
@@ -323,7 +325,9 @@ class Reviews:
                     operations = {"contacts_write"}
                 else:
                     operations = {"tasks_write"} if p.source == "google" else set()
-                if not all(accounts.operation_available(entry, op, recovery=recovery) for op in operations):
+                if not all(accounts.operation_available(
+                    entry, op, recovery=recovery, retry_carddav=recovery and op == "contacts_write",
+                ) for op in operations):
                     return False
                 if p.meeting:
                     for account, operations in p.meeting.contact_proof_accounts(p.account).items():
@@ -1588,8 +1592,9 @@ class Reviews:
             result = Outcome.UNKNOWN
         finally:
             self._dispatch = None
-        if result is Outcome.NOT_SUBMITTED and request.proposal.feature != "tasks":
-            await self._release(request, "not_submitted")
+        if _outcome(result) is Outcome.NOT_SUBMITTED and request.proposal.feature != "tasks":
+            notice = "contact_write_refused" if isinstance(result, ContactResult) else "not_submitted"
+            await self._release(request, notice)
             return
         if _outcome(result) is Outcome.APPLIED and (
             not self._allowed(request, await self._channel.users(self._owner))
@@ -1604,7 +1609,10 @@ class Reviews:
         saved = self._book.pending[request.id] = replace(request, uncertain=False)
         await self._channel.save(self._book)
         await self._expire()
-        if request.proposal.contact and request.id in self._book.pending and await self._show(saved, notice):
+        if (
+            notice != "contact_write_refused" and request.proposal.contact
+            and request.id in self._book.pending and await self._show(saved, notice)
+        ):
             return
         await self._pending(notice)
 
