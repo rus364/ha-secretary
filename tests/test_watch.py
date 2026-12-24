@@ -271,6 +271,44 @@ class NotebookTest(unittest.IsolatedAsyncioTestCase):
         self.users["manager"].is_active = False
         self.assertEqual((await call("manager", operation="list"))[0]["status"], "no_access")
 
+    async def test_handoff_requires_assist_dispatch_and_an_active_telegram_pairing(self):
+        chat = self.runtime.runner.chat
+        send = AsyncMock(return_value=None)
+        edit = AsyncMock()
+        text = "Draft <address> & details."
+        with patch.object(self.runtime.runner, "channel", return_value=NS(send=send)):
+            result, error = await assist.async_call(
+                self.hass, NS(user_id="owner"), "watch", {"operation": "handoff", "text": text},
+                watch_edit=edit,
+            )
+            self.assertTrue(error)
+            self.assertEqual(result["status"], "no_access")
+            edit.assert_not_awaited()
+            with self.assertRaisesRegex(Problem, "^no_access$"):
+                await chat.handoff("owner", text, caller="stranger")
+            self.users["manager"].is_active = False
+            with self.assertRaisesRegex(Problem, "^no_access$"):
+                await chat.handoff("owner", text, caller="manager")
+            with self.assertRaisesRegex(Problem, "^no_access$"):
+                await chat.handoff("friend", text, caller="friend")
+            send.assert_not_awaited()
+            with self.assertRaisesRegex(Problem, "^unavailable$"):
+                await chat.handoff("owner", text, caller="owner")
+            self.assertFalse(chat.turns)
+            send.assert_awaited_once()
+        with self.assertRaisesRegex(Problem, "^unavailable$"):
+            await chat.handoff("owner", text, caller="owner")
+        self.assertFalse(chat.turns)
+
+    async def test_handoff_header_uses_integration_language(self):
+        self.entry.options = {**self.entry.options, "language": "ru"}
+        await self.restart()
+        send = AsyncMock(return_value=1)
+        chat = self.runtime.runner.chat
+        with patch.object(self.runtime.runner, "channel", return_value=NS(send=send)):
+            await chat.handoff("owner", "Draft <address> & details.", caller="manager")
+        self.assertEqual(send.await_args.args[0].text, "Продолжим в Telegram:\nDraft &lt;address&gt; &amp; details.")
+
     async def test_off_preserves_store_and_removed_pair_or_user_cleans_up(self):
         await self.book.async_edit("set_wishes", wishes="Check the garden\r\nWeekly")
         self.entry.options = {**self.entry.options, "watch": {"owner": {}, "friend": {}}}

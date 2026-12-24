@@ -30,6 +30,7 @@ _ERRORS = {
     "calendar_plan", "choose_account",
     "invalid_schedule", "invalid_wishes", "invalid_watch_text", "watch_builtin_task",
     "watch_no_undo", "watch_task_limit", "watch_task_missing", "watch_edit_limit",
+    "watch_handoff_limit",
 }
 
 

@@ -7,7 +7,7 @@ from html import escape
 import re
 from uuid import uuid4
 
-from . import schedule, watch_reads
+from . import accounts, schedule, watch_reads
 from .planner import Problem
 from .telegram_bot_api import MessageRejected
 from .telegram_ui import MESSAGE_LIMIT, WATCH_CALLBACK, Screen, block, exact
@@ -104,6 +104,21 @@ class WatchChat:
 
     async def send_notice(self, owner, key, **options):
         await self._send(owner, self.label(key), **options)
+
+    async def handoff(self, owner, text, *, caller):
+        """Deliver an Assist draft and retain it as untrusted conversation context."""
+        await self.runner.authorize(owner)
+        if caller != owner:
+            if caller not in self.runner.config(owner).managers:
+                raise Problem("no_access")
+            await accounts.active_user(self.runner.hass, caller)
+        preview = _preview(text, MESSAGE_LIMIT - 128, collapse=False)
+        message = f"{self.label('watch_handoff_header')}\n{preview}"
+        if await self._send(owner, message) is None:
+            raise Problem("unavailable")
+        self.turns.setdefault(owner, deque(maxlen=4)).append({
+            "untrusted_handoff": text, "secretary": "", "tainted": True,
+        })
 
     async def send_report(self, owner, report, *, guard=None, raise_rejected=False):
         return await self._send(
@@ -486,6 +501,7 @@ class WatchChat:
                 await self.flush_notices(owner)
             payload = {
                 "owner_wishes": data["wishes"],
+                "home_time": utcnow().astimezone(self.runner.zone).isoformat(),
                 "untrusted_earlier_turns": [
                     {key: value for key, value in turn.items() if key != "tainted"} for turn in history
                 ],
