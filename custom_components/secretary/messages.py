@@ -28,7 +28,12 @@ ENGLISH = {
     "setup_save_calendars": "Choose Save & close to enable Calendars, then reopen Configure to discover calendars.",
     "assist_ok": "Search complete.",
     "pending_status": "Pending requests.",
+    "withdraw_only": "You can withdraw this request. Changes are currently unavailable.",
     "revision_stale": "That request is no longer current. Check the pending requests.",
+    "revision_saved_without_card": (
+        "The change was saved. Telegram did not confirm delivery of the new card. "
+        "The owner can open /secretary → Pending requests to review it."
+    ),
     "watch_title": "Watch",
     "watch_active": "Active",
     "watch_wishes_label": "Wishes",
@@ -443,7 +448,12 @@ RUSSIAN = {
     "setup_save_calendars": "Нажмите «Сохранить и закрыть», чтобы включить «Календари». Затем снова откройте «Настроить», чтобы получить список календарей.",
     "assist_ok": "Поиск завершён.",
     "pending_status": "Запросы на рассмотрении.",
+    "withdraw_only": "Этот запрос можно отозвать. Изменения сейчас недоступны.",
     "revision_stale": "Этот запрос уже не актуален. Проверьте запросы на рассмотрении.",
+    "revision_saved_without_card": (
+        "Изменение сохранено. Telegram не подтвердил доставку новой карточки. "
+        "Владелец может открыть /secretary → Ожидают решения и проверить запрос там."
+    ),
     "assist_pending": "Запрос ждёт решения владельца в личном чате Telegram.",
     "invalid_arguments": "Проверьте выбранное действие и обязательные поля.",
     "select_again": "Повторите поиск и выберите нужный вариант заново.",

@@ -178,6 +178,15 @@ class BotApiTest(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(api.parse_update(message(self.chat, edit, reply_to=reply_to)))
         self.assertIsNone(api.parse_update(message(self.chat, "sec-code replacement")))
 
+    def test_slash_text_and_bot_commands_are_distinct(self):
+        for text in ("/srv/reports is the new location", "/" + "a" * 33, "/doc.txt", "/"):
+            with self.subTest(text=text):
+                incoming = api.parse_update(message(self.chat, text), allow_text=True)
+                self.assertEqual(incoming, api.Incoming(self.chat, text))
+        for command in ("/unknown", " /Other_2@demo_bot next", "/" + "a" * 32):
+            with self.subTest(command=command):
+                self.assertIsNone(api.parse_update(message(self.chat, command), allow_text=True))
+
     def test_forward_provenance_and_quote_are_parsed_separately(self):
         for field in ("forward_origin", "forward_from", "forward_from_chat", "forward_sender_name",
                       "forward_date", "is_automatic_forward"):

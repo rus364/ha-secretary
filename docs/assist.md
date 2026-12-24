@@ -72,7 +72,7 @@ A voice request rarely names an account or a calendar. Secretary fills in what t
 
 Each example shows the input object followed by result data. Every result also has a localized `message`, omitted from most examples. A nested `items[].message` is a mail selection handle. The examples use synthetic keys. Always substitute the exact values returned to the current caller. Never guess a handle or pass a raw provider ID.
 
-- Use a flat JSON object with only the fields for that operation, at most 16 keys of up to 32 characters each. Omit unused fields. Use integers for numbers and JSON booleans for flags. Strings must be printable, nonempty and trimmed except as specified for bodies, notes, dates and location. The default string limit is 254 characters. Use the exact `account` shown by `profiles` (up to 128 characters). For older nicknames that fail these rules, Assist normalizes Unicode (NFKC) and collapses whitespace to single spaces, then skips all profiles with invalid or duplicate aliases.
+- Use a flat JSON object with only the fields for that operation, at most 16 keys of up to 32 characters each. Omit unused fields. Use integers for numbers and JSON booleans for flags. Strings must be printable, nonempty and trimmed except as specified for bodies, notes, dates and location. The default string limit is 254 characters. For `account` (up to 128 characters), an exact normalized name takes precedence. An inflected name must match exactly one visible profile before Secretary checks access for the action. For older nicknames that fail these rules, Assist normalizes Unicode (NFKC) and collapses whitespace to single spaces, then skips all profiles with invalid or duplicate aliases.
 - Selection handles (`calendar`, `person`, `event`, `message`, `task_list`, `task`) are 32 lowercase hexadecimal characters. They belong to one caller, connection and kind. They live in memory for up to **15 minutes**. Each connection retains at most 512 across callers, evicting the oldest first. A service or account reload or HA restart clears affected selections. On `select_again`, search again. The [request key](#secretary__status) has a separate lifetime.
 - Use `YYYY-MM-DD` for dates. Timestamps use `YYYY-MM-DDTHH:MM[:SS]`, optionally followed by `Z` or a signed `HH:MM` offset, at most 25 characters. Ranges include `start` and exclude `end`, with a positive span of at most 62 days. When supplied, `time_zone` is an IANA name up to 128 characters. For meeting creation and rescheduling, the `start` offset must agree with that zone. `minutes` is 1–1440 elapsed whole minutes.
 - Where allowed, `limit` is 1–10 (default 5), except for calendars (1–3, default 3). Start at `offset` 0 and pass back `next_offset` as `offset` while present, up to 10000. Results can change between pages. Ask the caller to distinguish matches, including across pages.
@@ -86,7 +86,7 @@ Supply `kind` and the fields in its row. Narrow a read with `account` or a handl
 | `kind` | Required besides `kind` | Optional |
 | --- | --- | --- |
 | `profiles` | — | `offset`, `limit` |
-| `calendars` | — | `account`, `offset`, `limit` |
+| `calendars` | None | `account`, `offset`, `limit`, `people` (1–5 person handles for an invitation) |
 | `agenda` | `start`, `end` | `account`, `calendar`, `calendars`, `query`, `offset`, `limit` |
 | `contact` | `query` | `account`, `calendar`, `source`, `confirmed_email`. Source `email` requires `confirmed_email`. With `confirmed_email` and no `source`, the source is `email`. Other sources reject `confirmed_email`. |
 | `mail` | — | `account`, `sender`, `topic`, `since`, `before`, `unread`, `limit`, `details` |
@@ -100,9 +100,9 @@ Profiles list connected accounts with at least one readable feature. Each item g
 
 Calendars appear in configured order. `read_only: true` marks one that accepts no new events. **List calendars** allows labels. Listing alone returns no selection handle. With **Read calendar events** and no listing, only positions are available. If a label is missing or ambiguous, ask the user to confirm the configured position before using its handle.
 
-`can_propose: true` marks a calendar that accepts solo event proposals. `can_invite: true` also requires **Check availability**. Preparation checks whether the owner can read the selected guests' address books.
+`can_propose: true` marks calendars that accept solo event proposals. For an invitation, pass the guest handles from contact search in `people`. Offer only calendars marked `can_invite: true`.
 
-Skip calendars whose `cannot_invite_from` lists a guest's address-book account.
+`can_invite: true` requires **Check availability**. With `people`, it also requires the calendar owner to have read access to each guest's address book and the organizer to be distinct from every guest. A confirmed literal address has no address-book requirement. Without `people`, `can_invite` describes invitation capability before guest checks.
 
 For Yandex without a Calendar app password, enable Calendars and Contacts locally, enter an allowed calendar ID manually and authorize **Read contacts** with a Contacts app password. The profile can show only `contacts`. Still call `kind: "calendars"` and confirm the position. A `contact_only: true` handle supports contact search only. Agenda and availability require event reads on every selected calendar.
 
@@ -292,7 +292,7 @@ If supplied, `notification` must suit the provider, `all` for Google or `provide
 
 For an invitation, supply 1–5 distinct person handles. The inviting calendar account needs **Check availability**. Both requester and owner need read access to each guest's address book. A confirmed literal address can be invited from any eligible calendar. The approval card shows the exact guest addresses and meeting time.
 
-When more than one account can accept the proposal, `choose_account` lists all writable calendars for each account with more than one. A writable default is marked `"default": true` in that list. The user can choose the account and calendar together, or name just the account to use its writable default. Before asking for missing details, search for contacts and calendars, and check availability when enough details are known. Use `search(kind="calendars")`. Offer calendars marked `can_invite: true` when the meeting has guests and `can_propose: true` for solo events. Ask one question covering the choices and missing details, including the duration whenever the user omitted it.
+When more than one account can accept the proposal, `choose_account` lists eligible calendars for accounts that need a calendar choice. An eligible default is marked `"default": true` in that list. The user can choose the account and calendar together, or name just the account to use its eligible default. Before asking for missing details, search for contacts and calendars, and check availability when enough details are known. Use `search(kind="calendars")` with the guest handles in `people` and offer only calendars marked `can_invite: true`. For solo events, offer only calendars marked `can_propose: true`. Ask one question covering the choices and missing details, including the duration whenever the user omitted it.
 
 ```json
 {"action":"create","account":"demo","calendar":"aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa",
@@ -429,7 +429,7 @@ Use the `request` from a Telegram card reply, a previous result or the pending l
 | `reply` | `recipient` (must match the original sender), `body`, `cc`, `bcc` |
 | `create_task`, `edit_task` | `title`, `notes`, `scheduled`, `deadline` |
 
-Use `""` to clear location, notes or a date. Use `[]` to clear guests or copies. A supplied list replaces the group. In `people`, reuse an exact address from this request to keep a guest. Use a person handle to add a guest, including after confirming a new literal address. A time without an offset uses the draft's time zone. An empty calendar, notification or time zone restores its usual default.
+Use `""` to clear location, notes or a date. Use `[]` to clear guests or copies. A supplied list replaces the group. In `people`, reuse an exact address from this request to keep a guest. Use a person handle to add a guest, including after confirming a new literal address. When `time_zone` is omitted, a local time uses the draft's time zone and an offset time is converted to that zone. An empty calendar, notification or time zone restores its usual default.
 
 ```json
 {"action":"revise","request":"33333333333333333333333333333333","start":"2027-03-15T11:00"}
@@ -440,11 +440,13 @@ Use `""` to clear location, notes or a date. Use `[]` to clear guests or copies.
   "revised":true,"message":"Details changed. Review again."}
 ```
 
-Secretary checks the revision and issues a fresh card for the same request. If a check fails, the original proposal stays pending. Ask one question if the request or correction is unclear. `{"action":"withdraw","request":"33333333333333333333333333333333"}` records a rejection. Speak or type a withdrawal as the requester or the profile owner. Only the owner's **Approve** button applies a proposal. An uncertain submission needs **Check result** in Telegram.
+Secretary checks the revision and issues a fresh card for the same request. If Telegram does not acknowledge the new card, the result includes `card_delivered: false`. The change is saved and the owner can review it under `/secretary` → **Pending requests**. If a check fails, the original proposal stays pending. Ask one question if the request or correction is unclear. `{"action":"withdraw","request":"33333333333333333333333333333333"}` records a rejection. Speak or type a withdrawal as the requester or the profile owner. The same local checks as **Reject** apply, including during a provider outage. Only the owner's **Approve** button applies a proposal. An uncertain submission needs **Check result** in Telegram.
 
 ## secretary__status
 
-Pass `{}` to list the newest five visible pending requests. Each item includes the request key, action, account, status, expiry and current editable fields in `untrusted_values`. There may be more when `more` is true. The requester can see their own requests, and the profile owner can see requests for their profile. Current grants still apply. For mail, the owner sees the review fields and other requesters see the fields they supplied. Drafts created before this feature may have no saved authorship.
+Pass `{}` to list the newest five visible pending requests. Pass `next_offset` as `offset` to continue when `more` is true. Each item includes the request key, action, account, status and expiry. Drafts that can be changed include the current editable fields in `untrusted_values`. The requester can see their own requests, and the profile owner can see requests for their profile. Current grants still apply. For mail and tasks, the owner sees the review fields and other requesters see the fields they supplied and the previews their read grants allow. A mail reply may include its original subject in `untrusted_subject`. Older drafts may have no saved authorship.
+
+An item with `status: withdraw_only` has a usable withdrawal key and no draft values.
 
 Pass only the exact `request` key from preparation (32 lowercase hexadecimal characters). This example continues the approved invitation from the walkthrough in a new conversation.
 
