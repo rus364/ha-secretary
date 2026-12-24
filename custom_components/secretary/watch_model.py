@@ -79,7 +79,7 @@ _INSTRUCTIONS = {
         "Use prompt_field to interpret a reply to an edit prompt. For add_guest, keep existing guests "
         "unless the owner asks to remove them. "
         "Use the existing request for a correction and tell the owner to tap '{approve}' on the card "
-        "if they say yes or send. "
+        "if they say yes or send about that request. "
         "Use prepare for account changes "
         "which require private Telegram approval. Use watch for explicit notebook edits. "
         "If watch returns pending_confirmation, Secretary already sent the Save and Cancel card. "

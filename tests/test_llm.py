@@ -832,6 +832,13 @@ class Scheduling(Calls):
         self.assertEqual(mixed["people_slots"], [[START, END]])
         self.assertEqual(self.f.blue.busy_queries, [schedule.GUEST])
         self.f.blue.busy_queries.clear()
+        # A guest from an account without calendars leaves the user's own openings intact.
+        with patch.dict(green.data, operations=operations), patch.object(
+            assist_scope._Scope, "reads_calendars", lambda scope, alias: alias != "blue",
+        ):
+            alone = await self.call("availability", **await self.calendar("green"), **args)
+        self.assertEqual((alone["slots"], alone["unchecked"]), ([[START, END]], args["people"]))
+        self.assertNotIn("people_slots", alone)
         self.f.blue.partial = True
         result = await self.call("availability", **calendar, **args)
         self.assertEqual(result["people_status"], "partial")

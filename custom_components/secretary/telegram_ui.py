@@ -596,8 +596,9 @@ class Menu:
             return [*lines, self.label("contact_uncertain")]
         lines.append(self.label("contact_already" if review.unchanged else "review"))
         lines.append(f"{self.label('account')}: {exact(p.account)}")
-        book = review.book or p.destination
-        lines.append(f"{self.label('contact_book')}: {exact(book)}")
+        # A Google account has one book without a name of its own.
+        if review.book or p.provider != "google":
+            lines.append(f"{self.label('contact_book')}: {exact(review.book or p.destination)}")
         name = exact(review.name) if review.name else self.label("untitled")
         lines.append(f"{self.label('name')}: {name}")
         expires = f"\n{self.label('expires')}: {self.timestamp(request.expires, relative=False)}"

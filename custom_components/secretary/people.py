@@ -84,6 +84,7 @@ class ContactMatch:
     fingerprint: str
     editable: str
     google: dict | None = None
+    invalid_emails: tuple[str, ...] = ()
 
 
 def book_available(hass, settings, account, binding, source, *users, recovery=False):
@@ -223,17 +224,16 @@ def _card_matches(query, rows, payloads, *, suggestions=(), exact=True):
         name = _display_name(names)
         matched = exact and wanted in map(folded, labels)
         if matched or name in suggestions:
-            values = set()
+            values, invalid = set(), []
             for value in emails or ():
                 try:
                     if not isinstance(value, str) or value.strip():
                         values.add(literal_address(value))
                 except Problem:
-                    if matched:
-                        raise
+                    invalid.append(str(value))
             values = sorted(values)
             yield ContactMatch(key, name, tuple(values), matched, _fingerprint(key, labels, values),
-                               editable, payloads.get(key))
+                               editable, payloads.get(key), tuple(invalid) if matched else ())
 
 
 def _google_rows(page, directory, query, *, payloads=None, candidates=None):

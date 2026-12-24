@@ -427,6 +427,10 @@ class _Scope:
             alias, CalendarRef(name, profile.default_calendar or profile.calendars[0])
         )
 
+    def reads_calendars(self, alias):
+        profile = self.settings.accounts[self.name(alias)]
+        return bool(profile.calendars) and self.user in profile.readers("calendars")
+
     def readable(self, alias, operation="calendar_read"):
         """List the allowed calendars of one account whose events this caller may read."""
         name = self.name(alias)
@@ -588,17 +592,18 @@ class _Scope:
                     _, entry = accounts.connection(self.hass, account)
                 except Problem:
                     continue
-                if alias not in groups:
-                    profile = self.settings.accounts[account]
-                    if not profile.calendars or self.user not in profile.readers("calendars"):
-                        continue
+                if alias not in groups and not self.reads_calendars(alias):
+                    continue
                 if accounts.operation_available(entry, "free_busy", recovery=True):
                     busy_accounts[alias] = groups[alias][0] if alias in groups else self.position(alias)
         fallback = next((alias for alias in groups if alias in busy_accounts), None)
         for route, keys in hosts.items():
             host, prefer_source = route
-            query_account = host if prefer_source and host in busy_accounts else fallback or host
+            query_account = host if prefer_source and host in busy_accounts else fallback
+            if query_account is None and host is not None and self.reads_calendars(host):
+                query_account = host
             if query_account is None:
+                # The user's own calendar still answers and reports these guests as unchecked.
                 query_account = next(iter(groups), None)
                 if query_account is None:
                     raise Problem("no_access")
@@ -1292,7 +1297,8 @@ class _Scope:
             return alias, books[0]
         raise Choose("choose_address_book", [
             {"account": alias, "address_book": self.remember(alias, "address_book", book),
-             "untrusted_name": _preview(book.name), "position": position}
+             "untrusted_name": _preview(book.name), "position": position,
+             **({"editable": "unknown"} if book.editable == "unknown" else {})}
             for position, book in enumerate(books, 1)
         ])
 

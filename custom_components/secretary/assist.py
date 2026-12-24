@@ -663,15 +663,18 @@ class _Call:
                     confirmed_email=args.get("confirmed_email"), **options,
                 ),
             )
-        except (people.ClarifyAddress, people.ClarifyPerson, people.UnknownPerson) as err:
-            if not cards and not getattr(err, "choices", ()):
+        except Problem as err:
+            # A card stays usable when its address cannot be invited or its name needs a choice.
+            if str(err) not in ("clarify_address", "clarify_person", "unknown_person", "invalid_email") or (
+                not cards and not getattr(err, "choices", ())
+            ):
                 raise
             if isinstance(err, people.ClarifyAddress):
                 choices = ((email, fingerprint, err.name) for email, fingerprint in err.choices)
                 suggestions = {}
             else:
                 choices = getattr(err, "choices", ())
-                suggestions = {"suggestions": list(map(_preview, err.names))}
+                suggestions = {"suggestions": list(map(_preview, getattr(err, "names", ())))}
             rows = await self.contact_rows(cards, source, binding)
             return {
                 "status": str(err), **suggestions, "contacts": list(rows.values()),
@@ -744,15 +747,18 @@ class _Call:
             if card is not None:
                 editable = card.editable
             reason = self.contact_reason(source, editable)
+            unknown = reason is None and editable == "unknown"
             directory = _personal_fields(match.name, match.emails, card) if source == "directory" else None
             rows[match.fingerprint] = {
                 "contact": self.remember("contact", _ContactSelection(
                     key, source, match.name, match.emails, directory,
                 )),
-                "exact": match.exact, "editable": reason is None,
+                "exact": match.exact, "editable": "unknown" if unknown else reason is None,
                 "untrusted_name": _preview(match.name),
                 **({"emails": list(match.emails)} if match.exact else {}),
-                **({"reason": self.label(reason)} if reason else {}),
+                **({"untrusted_invalid_emails": list(map(_preview, match.invalid_emails))}
+                   if match.invalid_emails else {}),
+                **({"reason": self.label(reason or "contact_rights_unknown")} if reason or unknown else {}),
                 **({
                     "untrusted_" + field: (
                         [entry.value for entry in card.phones] if field == "phones" else getattr(card, field)
@@ -786,10 +792,12 @@ class _Call:
         await self.users()
         if not self.can_edit_contacts():
             raise Problem("no_access")
-        return tuple(
-            book for book in await self.checked(contact_data.async_contact_books(
-                self.hass, self.user, self.account,
-            ), "contacts_read") if book.editable != "no"
+        books = await self.checked(contact_data.async_contact_books(
+            self.hass, self.user, self.account,
+        ), "contacts_read")
+        # A book with unknown rights is worth a try only when no other book is known to accept changes.
+        return tuple(book for book in books if book.editable == "yes") or tuple(
+            book for book in books if book.editable == "unknown"
         )
 
     def hidden(self, row):

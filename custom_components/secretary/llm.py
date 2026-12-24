@@ -104,7 +104,7 @@ _DESCRIPTIONS = {
         "Keep the request handle private for status."
         " For a correction use action revise, the pending request handle and only the changed fields, "
         "using a complete corrected mail body as written. Recipient and guest lists replace the whole group, so keep "
-        "unchanged members and add guests by contact handle or exact address in people. "
+        "unchanged members and add guests by person handle or exact address in people. "
         "Move a pending new meeting with the named account or the destination's calendar handle. "
         "Pending contact cards accept replacement text and address or phone additions and removals. "
         "If card_delivered is false, relay the saved revision and recovery instructions in message. "

@@ -135,6 +135,17 @@ class ContactCalls(base.Calls):
         self.assertNotIn("emails", suggestion)
         self.assertFalse(self.f.sent)
 
+    async def test_card_with_an_address_that_cannot_be_invited_stays_usable(self):
+        self.f.people.card["emailAddresses"][0]["value"] = "robin@пример.example"
+        result = await self.find(source="contacts")
+        self.assertEqual(result["status"], "invalid_email")
+        self.assertNotIn("person", result)
+        card, = result["contacts"]
+        self.assertEqual((card["editable"], card["emails"]), (True, []))
+        self.assertEqual(len(card["untrusted_invalid_emails"]), 1)
+        pending = await self.call("prepare", action="edit_contact", contact=card["contact"], email=ADDRESS)
+        self.assertEqual(pending["status"], "pending")
+
     async def test_create_chooses_only_eligible_accounts(self):
         f = self.f
         for name, allowed in (("second", True), ("hidden", False)):
@@ -187,9 +198,13 @@ class ContactCalls(base.Calls):
                 writable = yandex.address_books.return_value
                 yandex.address_books.return_value = (yandex.Book(root, "Company", frozenset({"read"})),)
                 locked, = (await self.find())["contacts"]
+                yandex.address_books.return_value = (yandex.Book(root, "Silent", None),)
+                silent, = (await self.find())["contacts"]
                 yandex.address_books.return_value = writable
         self.assertEqual((plain["editable"], locked["editable"]), (True, False))
         self.assertIn("read-only", locked["reason"])
+        self.assertEqual(silent["editable"], "unknown")
+        self.assertIn("does not report", silent["reason"])
         self.assertTrue(row["editable"])
         self.assertEqual(row["emails"], [])
         self.assertEqual(row["untrusted_phones"], ["+15550100001"])
@@ -202,6 +217,15 @@ class ContactCalls(base.Calls):
         pending = await self.call("prepare", action="edit_contact", contact=row["contact"], add_emails=ADDRESS)
         self.assertEqual(pending["status"], "pending")
         self.assertIn(ADDRESS, self.f.sent[-1]["message"])
+        silent = [yandex.Book(root + name, name, None) for name in ("one/", "two/")]
+        fields = {"action": "create_contact", "name": "Alex", "email": ADDRESS}
+        yandex.address_books.return_value = silent
+        choose = await self.call("prepare", **fields)
+        self.assertEqual(choose["status"], "choose_address_book")
+        self.assertEqual([row["editable"] for row in choose["choices"]], ["unknown", "unknown"])
+        yandex.address_books.return_value = [*silent, yandex.Book(root, "Personal", frozenset({"write"}))]
+        self.assertEqual((await self.call("prepare", **fields))["status"], "pending")
+        self.assertIn("Personal", self.f.sent[-1]["message"])
 
     async def test_voice_and_telegram_use_the_same_approval_flow(self):
         if not HAS_HA:
