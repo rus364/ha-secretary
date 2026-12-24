@@ -1,0 +1,110 @@
+"""Parse watch schedules and find their next run in the home time zone."""
+
+from datetime import UTC, date, datetime, timedelta, tzinfo
+from itertools import pairwise
+import re
+
+from .planner import Problem
+
+MIN_GAP = timedelta(minutes=15)
+MAX_GAP = timedelta(days=31)
+MAX_LENGTH = 254
+_INTERVAL = re.compile(r"every\s+([0-9]+)\s*(m(?:inutes?)?|h(?:ours?)?|d(?:ays?)?)", re.I)
+_MOMENT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}")
+_UNITS = {"m": "minutes", "h": "hours", "d": "days"}
+
+
+def _invalid(hint="Use every 30m, a five-field cron expression or 2027-03-15T18:00"):
+    error = Problem("invalid_schedule")
+    error.hint = hint
+    return error
+
+
+def _cron(text, after):
+    # The integration manifest installs this dependency. Offline tools can use intervals
+    # and local moments without loading cron support.
+    from cronsim import CronSim, CronSimError
+
+    try:
+        return CronSim(text, after)
+    except CronSimError:
+        raise _invalid() from None
+
+
+def _matches_consecutive_days(cron) -> bool:
+    # These 28 years contain every combination of leap status and starting weekday.
+    # Include the following January 1 to check the final December 31 as well.
+    start = date(2028, 1, 1).toordinal()
+    end = date(2056, 1, 1).toordinal()
+    previous = False
+    for ordinal in range(start, end + 1):
+        day = date.fromordinal(ordinal)
+        matches = day.month in cron.months and cron.match_day(day)
+        if previous and matches:
+            return True
+        previous = matches
+    return False
+
+
+def interval(text: str) -> timedelta | None:
+    """Return the elapsed period for a canonical interval schedule."""
+    if match := _INTERVAL.fullmatch(text):
+        return timedelta(**{_UNITS[match[2][0].lower()]: int(match[1])})
+    return None
+
+
+def parse(text: str) -> str:
+    """Validate and canonicalize an interval, local moment or cron expression."""
+    if not isinstance(text, str) or len(text) > MAX_LENGTH or not text.isprintable():
+        raise _invalid()
+    text = text.strip()
+    if match := _INTERVAL.fullmatch(text):
+        try:
+            gap = interval(text)
+        except OverflowError:
+            gap = MAX_GAP + MIN_GAP
+        if not MIN_GAP <= gap <= MAX_GAP:
+            raise _invalid("Use an interval from 15 minutes to 31 days")
+        return f"every {int(match[1])}{match[2][0].lower()}"
+    if _MOMENT.fullmatch(text):
+        try:
+            return datetime.fromisoformat(text).isoformat(timespec="minutes")
+        except ValueError:
+            raise _invalid("Use a valid local date and time, such as 2027-03-15T18:00") from None
+    if len(fields := text.upper().split()) != 5:
+        raise _invalid()
+    text = " ".join(fields)
+    cron = _cron(text, datetime(2027, 12, 31, 23, 59, 59, tzinfo=UTC))
+    if next(cron, None) is None:
+        raise _invalid("This cron expression never runs")
+    minutes = sorted(hour * 60 + minute for hour in cron.hours for minute in cron.minutes)
+    minimum = MIN_GAP // timedelta(minutes=1)
+    midnight_gap = 24 * 60 - minutes[-1] + minutes[0]
+    if any(right - left < minimum for left, right in pairwise(minutes)) or (
+        midnight_gap < minimum and _matches_consecutive_days(cron)
+    ):
+        raise _invalid("Runs must be at least 15 minutes apart")
+    return text
+
+
+def upcoming(text: str, after: datetime, tz: tzinfo) -> datetime | None:
+    """Return the next UTC instant after an aware datetime for a canonical schedule."""
+    after = after.astimezone(UTC)
+    try:
+        if gap := interval(text):
+            return after + gap
+        if _MOMENT.fullmatch(text):
+            moment = datetime.fromisoformat(text).replace(tzinfo=tz).astimezone(UTC)
+            return moment if moment > after else None
+
+        # CronSim can catch up skipped wall times and can return a past instant
+        # when started in the repeated hour. Use elapsed UTC time for both checks.
+        previous = None
+        for run in _cron(text, (after - MIN_GAP).astimezone(tz)):
+            run = run.astimezone(UTC)
+            if run > after and (previous is None or run - previous >= MIN_GAP):
+                return run
+            previous = run
+    except OverflowError:
+        raise _invalid("Use a date and time that can be represented in the home time zone") from None
+    return None

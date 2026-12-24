@@ -9,18 +9,27 @@ from uuid import uuid4
 
 from custom_components.secretary.accounts import bound, set_binding
 from custom_components.secretary import telegram_bot_api as api
+from custom_components.secretary import watch
 from custom_components.secretary.planner import DOMAIN, Problem
 from custom_components.secretary.providers import scopes
 from custom_components.secretary.settings import Settings
 
 HAS_HA = find_spec("homeassistant") is not None
 if HAS_HA:
+    from homeassistant.components.http import KEY_HASS_USER, current_request
     from homeassistant.data_entry_flow import FlowResultType
+    from homeassistant.helpers import config_validation
+    import probatio
 
     from custom_components.secretary.config_flow import (
         SecretaryConfigFlow,
         SecretaryOptionsFlow,
     )
+
+if __package__:
+    from .test_watch import paired_options
+else:
+    from test_watch import paired_options
 
 
 @unittest.skipUnless(HAS_HA, "Requires Home Assistant Core")
@@ -67,6 +76,99 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         """Apply a successful flow result as Core would, replacing the mapping."""
         self.assertEqual(result["type"], FlowResultType.CREATE_ENTRY)
         self.entry.options = result["data"]
+
+    async def test_watch_settings_serialization_missing_requirements_and_draft(self):
+        flow = await self.open_dialog()
+        step = await flow.async_step_watch_settings()
+        self.assertIn("No private chat", step["description_placeholders"]["notice"])
+        second = SimpleNamespace(id=uuid4().hex, name="Other", is_active=True, system_generated=False)
+        manager = SimpleNamespace(id=uuid4().hex, name="Voice", is_active=True, system_generated=False)
+        self.hass.auth.async_get_users.return_value = [self.user, second, manager]
+        self.entry.options = {**self.entry.options, **paired_options(self.user.id, second.id), "watch": {
+            second.id: {"managers": [manager.id]},
+        }}
+        self.hass.states = SimpleNamespace(async_entity_ids=lambda domain: [])
+        flow = await self.open_dialog()
+        picker = await flow.async_step_watch_settings()
+        self.assertEqual(picker["step_id"], "watch_settings")
+        form = await flow.async_step_watch_settings({"owner_id": self.user.id})
+        self.assertIn("No suitable AI Task", form["description_placeholders"]["notice"])
+        opts = {"enabled": True, "entity_id": "preferred", "managers": [manager.id]}
+        self.assertEqual((await flow.async_step_watch_settings_edit(opts))["errors"], {"base": "watch_no_ai"})
+        self.hass.states.async_entity_ids = lambda domain: ["ai_task.demo"]
+        form = await flow.async_step_watch_settings_edit()
+        serialized = probatio.to_field_list(form["data_schema"], custom_serializer=config_validation.custom_serializer)
+        self.assertIn("entity_id", {field["name"] for field in serialized})
+        self.assertEqual((await flow.async_step_watch_settings_edit(
+            form["data_schema"](opts),
+        ))["errors"], {"base": "watch_manager_conflict"})
+        await flow.async_step_watch_settings_edit(form["data_schema"]({**opts, "managers": []}))
+        self.assertNotIn(self.user.id, self.entry.options["watch"])
+        self.save(await flow.async_step_save_and_close())
+        saved = Settings.from_options(self.entry.options).watch_for(self.user.id)
+        self.assertEqual((saved.enabled, saved.entity_id, saved.first_hour), (True, "", 8))
+
+    async def test_watch_pages_use_saved_access_and_apply_immediately(self):
+        self.entry.options = {**self.entry.options, **paired_options(self.user.id), "watch": {self.user.id: {}}}
+        self.entry.runtime_data = Settings.from_options(self.entry.options)
+        self.hass.config.time_zone = "UTC"
+        self.hass.states = SimpleNamespace(async_entity_ids=lambda domain: [])
+        self.hass.auth.async_get_user = AsyncMock(return_value=self.user)
+        self.hass.async_add_executor_job = AsyncMock(side_effect=lambda fn, *args: fn(*args))
+        data = {}
+
+        async def load():
+            return deepcopy(data) if data else None
+
+        async def save(update):
+            data.clear()
+            data.update(deepcopy(update))
+
+        self.enterContext(patch.object(watch, "_store", return_value=SimpleNamespace(async_load=load, async_save=save)))
+        await watch.async_start(self.hass, self.entry)
+        self.addAsyncCleanup(watch.async_stop, self.hass)
+        flow = await self.open_dialog()
+        self.assertNotIn("watch_wishes", (await flow.async_step_watch_menu())["menu_options"])
+        token = current_request.set({KEY_HASS_USER: self.user})
+        try:
+            menu = await flow.async_step_watch_menu()
+            self.assertIn("watch_wishes", menu["menu_options"])
+            self.assertNotIn("watch_undo", menu["menu_options"])
+            menu = await flow.async_step_watch_wishes({"wishes": "Check the garden"})
+            page = await flow.async_step_watch_wishes()
+            schema = probatio.to_field_list(page["data_schema"], custom_serializer=config_validation.custom_serializer)
+            self.assertEqual(schema[0]["description"]["suggested_value"], "Check the garden")
+            self.assertIn("watch_undo", menu["menu_options"])
+            other_flow = await self.open_dialog()
+            await other_flow.async_step_watch_wishes({"wishes": "Check the porch"})
+            menu = await flow.async_step_watch_undo()
+            self.assertIn("watch_undo", menu["menu_options"])
+            self.assertEqual(data["wishes"], "Check the porch")
+            await flow.async_step_watch_undo()
+            self.assertEqual(data["wishes"], "Check the garden")
+            menu = await flow.async_step_watch_undo()
+            self.assertEqual(menu["step_id"], "watch_menu")
+            self.assertEqual(data["wishes"], "")
+            self.assertNotIn("watch_undo", menu["menu_options"])
+            await flow.async_step_watch_tasks({"task": "new"})
+            await flow.async_step_watch_task({"text": "Check the workshop", "schedule": "Every 2 Hours"})
+            item = data["tasks"][1]
+            self.assertEqual(item["schedule"], "every 2h")
+            await flow.async_step_watch_tasks({"task": item["id"]})
+            await flow.async_step_watch_task({"paused": True})
+            self.assertIsNone(data["tasks"][1]["next_run"])
+            await flow.async_step_watch_tasks({"task": item["id"]})
+            await flow.async_step_watch_task({"remove": True})
+            self.assertEqual(len(data["tasks"]), 1)
+            menu = await flow.async_step_watch_menu()
+            self.assertIn("watch_undo", menu["menu_options"])
+            await flow.async_step_watch_undo()
+            self.assertEqual(data["tasks"][1], {**item, "paused": True, "next_run": None})
+            await flow.async_step_watch_undo()
+            self.assertEqual(data["tasks"][1], item)
+        finally:
+            current_request.reset(token)
+        self.assertFalse(flow._dirty)
 
     def save_during_user_lookup(self, result):
         """Finish another dialog while the pending step is awaiting HA users."""
@@ -120,7 +222,7 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
     async def test_persistent_navigation_and_save_only_on_request(self):
         flow = await self.open_dialog()
         self.assertEqual(self.menu["menu_options"], [
-            "manage_account", "telegram_menu", "language", "guides_menu", "close"
+            "manage_account", "telegram_menu", "watch_menu", "language", "guides_menu", "close"
         ])
         self.assertIn("blue", self.menu["description_placeholders"]["summary"])
         self.assertEqual((await flow.async_step_close())["reason"], "closed")

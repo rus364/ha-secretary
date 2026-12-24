@@ -252,7 +252,8 @@
           "language": "Secretary language",
           "guides_menu": "Setup guides",
           "save_and_close": "Save & close",
-          "close": "Done"
+          "close": "Done",
+          "watch_menu": "Scheduled checks"
         }
       },
       "language": {
@@ -517,6 +518,81 @@
       "guide_assist": {
         "title": "Assist and shared devices",
         "description": "1. In Home Assistant, choose a conversation agent that supports tools, enable its built-in Assist API and select the agent in your voice assistant.\n2. Give a shared terminal its own non-admin HA user, such as Kiosk. Sign in on the device as that user. Secretary checks the authenticated HA user. Saying someone else’s name cannot change access.\n3. In Secretary → Configure → Manage accounts, choose a profile. Add a short hint such as Alex — Personal to distinguish similar accounts. Keep secrets out of hints.\n4. Give Kiosk read access to Calendars and Tasks only, choose allowed calendars and leave Mail and Contacts private. Keep dashboard publication off for private data. HA entities can reach viewers outside Secretary grants.\n5. Add proposal access only where needed. Changes require private Telegram approval by the owner. Save and close, then ask on the shared device “What’s on my calendar tomorrow?” Assist answers from all accounts this user can read.\n\nSubmit to return to Setup guides."
+      },
+      "watch_menu": {
+        "title": "Scheduled checks",
+        "description": "Save the owner's check settings to give the owner and chosen users access to the notebook.",
+        "menu_options": {
+          "watch_settings": "Check settings",
+          "watch_wishes": "Wishes",
+          "watch_tasks": "Scheduled tasks",
+          "watch_undo": "Undo latest notebook edit",
+          "back": "← Back"
+        }
+      },
+      "watch_undo": {
+        "title": "Undo latest notebook edit"
+      },
+      "watch_settings": {
+        "title": "Check settings",
+        "description": "{notice}",
+        "data": {
+          "owner_id": "Owner",
+          "back": "← Back"
+        }
+      },
+      "watch_settings_edit": {
+        "title": "Check settings",
+        "description": "Owner {owner}. Choose **Save & close** in the main menu to apply these settings.\n\n{notice}",
+        "data": {
+          "enabled": "Enable scheduled checks",
+          "entity_id": "AI Task entity",
+          "first_hour": "Active from (hour)",
+          "last_hour": "Active until (hour)",
+          "messages": "Messages per day",
+          "calls": "Model calls per day",
+          "managers": "Users who can edit the notebook",
+          "back": "← Back"
+        },
+        "data_description": {
+          "first_hour": "Use the Home Assistant time zone.",
+          "last_hour": "Enter 24 for the end of the day.",
+          "managers": "A shared voice device can use one of these identities."
+        }
+      },
+      "watch_wishes": {
+        "title": "Wishes",
+        "description": "Changes apply immediately.",
+        "data": {
+          "wishes": "Wishes",
+          "back": "← Back"
+        },
+        "data_description": {
+          "wishes": "Up to 4000 characters. Clear this field to remove the wishes."
+        }
+      },
+      "watch_tasks": {
+        "title": "Scheduled tasks",
+        "description": "Choose a task to edit, pause or remove, or add a task. Changes apply immediately.",
+        "data": {
+          "task": "Task",
+          "back": "← Back"
+        }
+      },
+      "watch_task": {
+        "title": "Scheduled task",
+        "description": "Changes apply immediately.",
+        "data": {
+          "text": "What to check",
+          "schedule": "Schedule",
+          "paused": "Pause this task",
+          "remove": "Remove this task",
+          "back": "← Back"
+        },
+        "data_description": {
+          "text": "Enter up to 500 characters.",
+          "schedule": "Use an interval such as every 30m, a five-field cron expression such as 0 8 * * *, or a local moment such as 2027-03-15T18:00."
+        }
       }
     },
     "error": {
@@ -535,7 +611,19 @@
       "invalid_chat_id": "Enter a positive chat ID using digits 0–9 only, without spaces or signs.",
       "duplicate_chat": "This chat belongs to another owner. Use a different private chat or disconnect that owner first.",
       "invalid_label": "Use up to 128 printable characters for the display name.",
-      "calendar_plan": "This Yandex plan doesn’t include the Calendar API. Use Reconfigure on the account, leave the paid API option off and enter a Calendar app password."
+      "calendar_plan": "This Yandex plan doesn’t include the Calendar API. Use Reconfigure on the account, leave the paid API option off and enter a Calendar app password.",
+      "watch_no_chat": "No private chat is paired. Open Telegram bot and approval owners to pair a chat, then choose Save & close.",
+      "watch_no_ai": "No suitable AI Task entity is available. Add an AI Task provider under Settings → Devices & services.",
+      "invalid_schedule": "Use an interval of 15 minutes to 31 days, a five-field cron expression, or a local date and time. Runs must be at least 15 minutes apart.",
+      "invalid_wishes": "Use up to 4000 printable characters for wishes. Line breaks are allowed.",
+      "invalid_watch_text": "Enter 1 to 500 printable characters for the task. Line breaks are allowed.",
+      "watch_builtin_task": "You can only reschedule or pause the built-in account check.",
+      "watch_task_limit": "The notebook holds up to 20 tasks, including the account check. Remove one before adding another.",
+      "watch_task_missing": "Select a scheduled task from the current notebook.",
+      "watch_invalid_settings": "Choose valid hours (start before end), 1 to 100 messages and 1 to 1440 model calls per day.",
+      "watch_manager_conflict": "A selected user already manages a notebook. Choose a different user.",
+      "watch_unavailable": "The notebook is unavailable. Try again later.",
+      "invalid_arguments": "Check the task text and schedule."
     },
     "abort": {
       "options_changed": "Secretary settings changed. Your changes were not saved. Reopen Configure, review the current settings and try again.",
@@ -552,7 +640,8 @@
       "slow_down": "Authorization pending. Wait before checking again.",
       "checked": "Account checked.",
       "closed": "Settings closed.",
-      "app_blocked": "Yandex refused this app. Your organization probably forbids external apps. Add the account again and choose app passwords."
+      "app_blocked": "Yandex refused this app. Your organization probably forbids external apps. Add the account again and choose app passwords.",
+      "watch_unavailable": "The notebook is unavailable. Try again later."
     }
   },
   "selector": {

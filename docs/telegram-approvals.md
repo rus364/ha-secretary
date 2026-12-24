@@ -35,6 +35,8 @@ If the result is uncertain, **Check result** performs a read-only lookup. An act
 
 Resolve uncertain outcomes before switching chats or account owners. Secretary retains unresolved attempts privately and checks matching submissions across owner stores before a new approval. When a detached attempt is confirmed, `confirmed_digests()` stores write signatures that block duplicates across owner queues without disclosing another owner's outcome. Confirmed absence still requires a fresh proposal and approval. Attempts without enough proof continue to block matching retries. Verify outstanding writes before deleting the service, which removes the approval stores, including unresolved attempts. Backups and Telegram messages can still contain private data.
 
+Scheduled checks keep wishes and standing tasks in a separate private Store for each owner. Reloading, restarting and turning checks off preserve the notebook and its undo history. Removing the HA user, disconnecting their private chat, disconnecting the bot or removing the Secretary service deletes the affected notebook. [Set up scheduled checks](assist.md#secretary__watch).
+
 ## Connect a provider adapter
 
 Register an adapter during provider setup and release it on provider unload. Use the configured profile name and one of `calendars`, `mail` or `tasks`. The registry survives Secretary reloads. Secretary rechecks eligibility and renews its built-in meeting, mail and task registrations when the service loads. Each handler belongs to the profile name, provider, connection, identity and feature it was set up for. Release an explicit registration before registering again, even if you reuse the same `Handler`. A second explicit registration in an occupied slot raises `ValueError`.

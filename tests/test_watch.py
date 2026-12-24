@@ -1,0 +1,264 @@
+"""Verify private notebook storage, scheduling and Assist authorization."""
+
+import asyncio
+from datetime import UTC, datetime, timedelta
+from importlib.util import find_spec
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace as NS
+import unittest
+from unittest.mock import AsyncMock, patch
+from zoneinfo import ZoneInfo
+
+from custom_components.secretary import assist, schedule, watch
+from custom_components.secretary.planner import DOMAIN, Problem
+from custom_components.secretary.providers import digest
+from custom_components.secretary.settings import Settings
+
+
+def paired_options(*owners):
+    return {
+        "telegram_bot": {"token": "synthetic", "bot_id": 1, "username": "demo_bot"},
+        "telegram_channels": {
+            owner: {"owner_id": owner, "chat_id": index + 1, "nonce": "pairing"}
+            for index, owner in enumerate(owners)
+        },
+    }
+
+
+class ScheduleTest(unittest.TestCase):
+    def test_interval_and_local_moment_across_clock_change(self):
+        home = ZoneInfo("America/New_York")
+        after = datetime(2027, 3, 14, 6, 45, tzinfo=UTC)
+        self.assertEqual(schedule.parse(" Every 0030 Minutes "), "every 30m")
+        self.assertEqual(schedule.upcoming("every 30m", after, home), after + timedelta(minutes=30))
+        local = schedule.parse("2027-03-14 02:30")
+        self.assertEqual(local, "2027-03-14T02:30")
+        future = datetime(2027, 3, 14, 7, 30, tzinfo=UTC)
+        self.assertEqual(schedule.upcoming(local, after, home), future)
+        self.assertIsNone(schedule.upcoming(local, future, home))
+        local = "2027-11-07T01:30"
+        first = datetime(2027, 11, 7, 5, 30, tzinfo=UTC)
+        self.assertEqual(schedule.upcoming(local, first - timedelta(minutes=15), home), first)
+        self.assertIsNone(schedule.upcoming(local, first + timedelta(minutes=30), home))
+
+    def test_invalid_intervals_and_moments_have_hints(self):
+        for text in ("every 14m", "every 32 days", "every 9999999999d", "2027-02-30T18:00",
+                     "2027-03-15T18:00Z", "every\n2h", "every morning"):
+            with self.subTest(text=text), self.assertRaisesRegex(Problem, "^invalid_schedule$") as err:
+                schedule.parse(text)
+            self.assertTrue(err.exception.hint)
+
+    @unittest.skipUnless(find_spec("cronsim"), "Requires cronsim")
+    def test_cron_minimum_gap_and_clock_changes(self):
+        home = ZoneInfo("America/New_York")
+        canonical = schedule.parse("0 8 * * mon-FRI")
+        self.assertEqual(canonical, "0 8 * * MON-FRI")
+        overnight = datetime(2027, 3, 14, 6, 59, tzinfo=UTC)
+        self.assertEqual(schedule.upcoming("30 2 * * *", overnight, home), overnight + timedelta(minutes=1))
+        repeats = datetime(2027, 11, 7, 6, tzinfo=UTC)
+        self.assertEqual(schedule.upcoming("30 1 * * *", repeats, home), repeats + timedelta(days=1, minutes=30))
+        compressed = schedule.parse("5,50 2,3 * * *")
+        first = schedule.upcoming(compressed, overnight, home)
+        self.assertEqual(first, overnight + timedelta(minutes=1))
+        self.assertEqual(schedule.upcoming(compressed, first, home), first + timedelta(minutes=50))
+        for text in ("*/5 * * * *", "0,59 * * * *", "0 0 8 * * *", "0 3 31 FEB *", "0 3 LW FEB */7"):
+            with self.subTest(text=text), self.assertRaisesRegex(Problem, "^invalid_schedule$"):
+                schedule.parse(text)
+
+    @unittest.skipUnless(find_spec("cronsim"), "Requires cronsim")
+    def test_cron_minimum_gap_across_matching_dates(self):
+        for text in ("0,55 0,23 1,8,15,22,28 * *", "0,55 0,23 1,L DEC,JAN *"):
+            with self.subTest(text=text):
+                with self.assertRaisesRegex(Problem, "^invalid_schedule$") as err:
+                    schedule.parse(text)
+                self.assertIn("15 minutes", err.exception.hint)
+        for text in ("0,15 0,23 1,8,15,22,28 * *", "0,45 0,23 * * *", "0,55 0,23 * * MON", "0 8 * * *"):
+            with self.subTest(text=text):
+                self.assertEqual(schedule.parse(text), text)
+
+
+class NotebookTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        folder = self.enterContext(TemporaryDirectory())
+        self.directory = Path(folder, ".storage")
+        self.directory.mkdir()
+        self.users = {
+            uid: NS(id=uid, is_active=True, system_generated=False)
+            for uid in ("owner", "friend", "manager", "stranger")
+        }
+        options = paired_options("owner", "friend")
+        options["watch"] = {"owner": {"enabled": True, "managers": ["manager"]}, "friend": {}}
+        self.entry = NS(entry_id="demo", unique_id=DOMAIN, options=options, state=NS(value="loaded"))
+        self.hass = NS(
+            data={}, config=NS(time_zone="Europe/Istanbul", language="en", path=lambda name: str(Path(folder, name))),
+            config_entries=NS(
+                async_entries=lambda domain: [self.entry],
+                async_get_entry=lambda eid: self.entry if eid == self.entry.entry_id else None,
+            ),
+            auth=NS(async_get_users=AsyncMock(side_effect=lambda: list(self.users.values())),
+                    async_get_user=AsyncMock(side_effect=self.users.get)),
+            async_add_executor_job=asyncio.to_thread,
+        )
+        self._real_store = watch._store
+        self.enterContext(patch.object(watch, "_store", side_effect=self.fake_store))
+        await self.restart()
+
+    def fake_store(self, hass, key):
+        path = self.directory / key
+
+        async def load():
+            await asyncio.sleep(0)
+            return json.loads(path.read_text()) if path.exists() else None
+
+        async def save(data):
+            await asyncio.sleep(0)
+            path.write_text(json.dumps(data))
+
+        async def remove():
+            path.unlink(missing_ok=True)
+
+        return NS(async_load=load, async_save=save, async_remove=remove)
+
+    async def restart(self):
+        await watch.async_stop(self.hass)
+        self.entry.runtime_data = Settings.from_options(self.entry.options)
+        await watch.async_start(self.hass, self.entry)
+        self.runtime = watch.get_runtime(self.hass)
+        self.book = self.runtime.notebook("owner") if self.runtime.paired("owner") else None
+
+    async def test_parallel_edits_round_trip_and_undo_latest_only(self):
+        changes = await asyncio.gather(*(
+            self.book.async_edit("add", text=title, schedule="every 30m")
+            for title in ("Check the workshop", "Check the garden")
+        ))
+        before = await self.book.async_read()
+        self.assertEqual(len(before["tasks"]), 3)
+        self.assertEqual({task["text"] for task in before["tasks"][1:]}, {"Check the workshop", "Check the garden"})
+        for task in before["tasks"]:
+            self.assertRegex(task["id"], r"^[0-9a-f]{32}$")
+            self.assertEqual(datetime.fromisoformat(task["next_run"]).tzinfo, UTC)
+        await self.book.async_update_checks(lambda state, tasks: state.update(checks=1) or {})
+        await self.restart()
+        self.assertEqual((await self.book.async_read())["tasks"], before["tasks"])
+        with self.assertRaisesRegex(Problem, "^watch_no_undo$"):
+            await self.book.async_edit("undo", change_id=changes[0]["change_id"])
+        await self.book.async_edit("undo", change_id=changes[1]["change_id"])
+        await self.book.async_edit("undo")
+        remaining = await self.book.async_read()
+        self.assertEqual(remaining["tasks"], before["tasks"][:1])
+        self.assertEqual(remaining["state"], {"checks": 1})
+        with self.assertRaisesRegex(Problem, "^watch_no_undo$"):
+            await self.book.async_edit("undo")
+
+    async def test_text_only_edit_preserves_the_next_interval_run(self):
+        added = await self.book.async_edit("add", text="Check the garden", schedule="every 30m")
+        task_id = added["task"]["id"]
+        next_run = datetime(2027, 3, 15, 12, tzinfo=UTC)
+        await self.book.async_update_checks(lambda state, tasks: {task_id: next_run})
+
+        changed = await self.book.async_edit(
+            "change", task=task_id, text="Check the workshop", schedule="Every 30 Minutes", paused=False,
+        )
+        self.assertEqual(changed["task"]["text"], "Check the workshop")
+        self.assertEqual(changed["task"]["next_run"], next_run.isoformat())
+        self.assertEqual((await self.book.async_read())["tasks"][1], changed["task"])
+
+    async def test_undo_wishes_preserves_a_completed_one_shot(self):
+        await self.book.async_edit("set_wishes", wishes="Check the garden")
+        added = await self.book.async_edit("add", text="Check the workshop", schedule="2099-03-15T18:00")
+        task = added["task"]
+        self.assertIsNotNone(task["next_run"])
+        change = await self.book.async_edit("set_wishes", wishes="Check the porch")
+        await self.book.async_update_checks(lambda state, tasks: {task["id"]: None})
+
+        await self.book.async_edit("undo", change_id=change["change_id"])
+        restored = await self.book.async_read()
+        self.assertEqual(restored["wishes"], "Check the garden")
+        self.assertEqual(restored["tasks"][1], {**task, "next_run": None})
+
+    async def test_limits_pause_and_protection_of_builtin(self):
+        with self.assertRaisesRegex(Problem, "^invalid_wishes$"):
+            await self.book.async_edit("set_wishes", wishes="a" * 4001)
+        with self.assertRaisesRegex(Problem, "^invalid_wishes$"):
+            await self.book.async_edit("set_wishes", wishes="bad\x00text")
+        with self.assertRaisesRegex(Problem, "^invalid_watch_text$"):
+            await self.book.async_edit("add", text="a" * 501, schedule="every 30m")
+        with self.assertRaisesRegex(Problem, "^watch_builtin_task$"):
+            await self.book.async_edit("remove", task=watch.BUILTIN_TASK)
+        with self.assertRaisesRegex(Problem, "^watch_builtin_task$"):
+            await self.book.async_edit("change", task=watch.BUILTIN_TASK, text="Other check")
+        for paused in (True, False):
+            change = await self.book.async_edit("change", task=watch.BUILTIN_TASK, paused=paused)
+            self.assertEqual(change["task"]["next_run"] is None, paused)
+        for _ in range(watch.MAX_TASKS - 1):
+            await self.book.async_edit("add", text="Weekly check", schedule="every 7d")
+        with self.assertRaisesRegex(Problem, "^watch_task_limit$"):
+            await self.book.async_edit("add", text="One too many", schedule="every 7d")
+
+    async def test_assist_authorizes_before_validation_and_returns_the_whole_notebook(self):
+        async def call(user, **args):
+            return await assist.async_call(self.hass, NS(user_id=user), "watch", args)
+
+        for caller in ("stranger", "friend", None):
+            for args in ({"operation": "list"}, {"operation": {"untrusted": True}}):
+                result, error = await call(caller, **args)
+                self.assertTrue(error)
+                self.assertEqual(result["status"], "no_access")
+                self.assertEqual(set(result), {"status", "message"})
+        wishes = "🙂" * watch.MAX_WISHES
+        self.assertFalse((await call("manager", operation="set_wishes", wishes=wishes))[1])
+        self.assertEqual((await call("owner", operation="list"))[0]["wishes"], wishes)
+        self.assertFalse((await call("owner", operation="set_wishes", wishes=""))[1])
+        self.assertEqual((await call("manager", operation="list"))[0]["wishes"], "")
+        _, error = await call("manager", operation="change", task=watch.BUILTIN_TASK)
+        self.assertTrue(error)
+        self.users["manager"].is_active = False
+        self.assertEqual((await call("manager", operation="list"))[0]["status"], "no_access")
+
+    async def test_off_preserves_store_and_removed_pair_or_user_cleans_up(self):
+        await self.book.async_edit("set_wishes", wishes="Check the garden\r\nWeekly")
+        self.entry.options = {**self.entry.options, "watch": {"owner": {}, "friend": {}}}
+        orphan = self.directory / f"secretary.watch.older.{digest('owner')}"
+        orphan.write_text("{}")
+        await self.restart()
+        self.assertFalse(orphan.exists())
+        self.assertIsNone(self.runtime.owner_for("owner"))
+        self.assertEqual((await self.book.async_read())["wishes"], "Check the garden\nWeekly")
+        friend = self.runtime.notebook("friend")
+        await friend.async_read()
+        await self.runtime.user_removed(NS(data={"user_id": "friend"}))
+        self.assertTrue((self.directory / friend.key).exists())
+        del self.users["friend"]
+        await self.runtime.user_removed(NS(data={"user_id": "friend"}))
+        self.assertFalse((self.directory / friend.key).exists())
+        book = self.book
+        settings = {**self.entry.options["telegram_channels"]}
+        del settings["owner"]
+        self.entry.options = {**self.entry.options, "telegram_channels": settings}
+        await self.restart()
+        self.assertFalse((self.directory / book.key).exists())
+        with self.assertRaisesRegex(Problem, "^no_access$"):
+            await book.async_read()
+
+    @unittest.skipUnless(find_spec("homeassistant"), "Requires Home Assistant Core")
+    async def test_core_store_private_file_restart_and_removal(self):
+        from homeassistant.core import HomeAssistant
+
+        hass = HomeAssistant(str(self.directory.parent))
+        hass.config.time_zone = "Europe/Istanbul"
+        hass.config_entries, hass.auth = self.hass.config_entries, self.hass.auth
+        with patch.object(watch, "_store", wraps=self._real_store):
+            await watch.async_start(hass, self.entry)
+            book = watch.get_runtime(hass).notebook("owner")
+            await book.async_edit("add", text="Check the garden", schedule="0 8 * * *")
+            expected = await book.async_read()
+            path = self.directory / book.key
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            await watch.async_stop(hass)
+            await watch.async_start(hass, self.entry)
+            self.assertEqual(await watch.get_runtime(hass).notebook("owner").async_read(), expected)
+            await watch.async_stop(hass)
+            await watch.async_remove(hass, self.entry.entry_id)
+            self.assertFalse(path.exists())

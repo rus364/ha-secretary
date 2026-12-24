@@ -1,6 +1,6 @@
 # Secretary for Home Assistant
 
-Ask Assist to find a shared opening, prepare an invitation, add a personal calendar event, search an inbox or update a task. Secretary works across Google and Yandex accounts. **Every change needs the profile owner's approval in a private Telegram chat.** Reads work without Telegram.
+Ask Assist to find a shared opening, prepare an invitation, add a personal calendar event, search an inbox or update a task. Secretary works across Google and Yandex accounts. **Changes to accounts need the profile owner's approval in a private Telegram chat.** Account reads work without Telegram.
 
 ## Install
 
@@ -19,6 +19,7 @@ Restart Home Assistant and refresh the browser. Open **Settings → Devices & se
 4. Open **Configure** on the Secretary service any time to manage accounts, Telegram and language. Use **Save & close** to apply drafts or **Done** to close when there are no pending changes. **Setup guides** covers Google, Yandex, Telegram and household approvals, and Assist and shared devices.
 5. For changes, create a dedicated bot with BotFather and enter its token under **Telegram bot and approval owners** in Secretary. The built-in bot uses long polling and registers `/secretary`. Pair each HA owner to a separate private chat with `/start <code>` or a verified manual chat ID. Give the owner read access to the feature under review. Each owner gets a separate queue, with in-place menu updates and stale-button alerts. [Set up the bot and review a request](docs/telegram-approvals.md).
 6. On a shared speaker or kiosk, grant the device's HA identity only the features it needs. A question covers every account that identity can read. [Talk to Secretary](#talk-to-secretary).
+7. Open **Scheduled checks** to keep an owner's wishes and standing tasks with schedules. The owner needs a paired private Telegram chat. [Notebook setup and Assist commands](docs/assist.md#secretary__watch).
 
 ## Talk to Secretary
 

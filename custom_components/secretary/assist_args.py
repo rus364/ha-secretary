@@ -6,7 +6,7 @@ from datetime import UTC, date, datetime, timedelta
 import re
 from unicodedata import normalize
 
-from . import meeting_api
+from . import meeting_api, schedule, watch
 from .mail_model import mailbox
 from .planner import Problem, window
 from .task_data import day
@@ -18,6 +18,7 @@ COMMON = {
     "availability": "start end minutes",
     "prepare": "action",
     "status": "request",
+    "watch": "operation",
 }
 _SEARCH = {
     "profiles": ("", "offset limit"),
@@ -44,6 +45,15 @@ _PREPARE = {
     "complete_task": ("task", "account source task_list"),
     "delete_task": ("task", "account source task_list"),
 }
+_WATCH = {
+    "list": ("", ""),
+    "add": ("text schedule", "paused"),
+    "change": ("task", "text schedule paused"),
+    "remove": ("task", ""),
+    "set_wishes": ("wishes", ""),
+    "undo": ("", ""),
+}
+_SELECTORS = {"search": "kind", "prepare": "action", "watch": "operation"}
 VARIANTS = {
     "search": _SEARCH,
     "availability": {None: (
@@ -51,10 +61,12 @@ VARIANTS = {
     )},
     "prepare": _PREPARE,
     "status": {None: ("", "")},
+    "watch": _WATCH,
 }
 CHOICES = {
     "kind": tuple(_SEARCH),
     "action": tuple(_PREPARE),
+    "operation": tuple(_WATCH),
     "source": ("google", "local", "contacts", "directory", "email"),
     "view": ("open", "done", "all", "due", "overdue"),
     "scope": ("single", "instance"),
@@ -64,7 +76,7 @@ NUMBERS = {
     "offset": (0, 10000), "limit": (1, 10), "minutes": (1, 1440),
     "first_hour": (0, 23), "last_hour": (1, 24),
 }
-FLAGS = ("details", "unread")
+FLAGS = ("details", "unread", "paused")
 HANDLE_LISTS = ("people", "calendars")
 ARRAYS = ("to", "cc", "bcc", *HANDLE_LISTS)
 HANDLES = ("calendar", "event", "task_list", "task", "message", "request")
@@ -72,6 +84,7 @@ LENGTHS = {
     "account": 128, "query": 254, "topic": 80, "subject": 200,
     "body": 3200, "title": 1024, "notes": 8192, "location": 1024,
     "time_zone": 128, "start": 25, "end": 25,
+    "wishes": watch.MAX_WISHES, "text": watch.MAX_TEXT, "schedule": schedule.MAX_LENGTH,
 }
 
 
@@ -125,7 +138,7 @@ def normalize_arguments(tool, args, tz, today):
     """
     if type(args) is not dict:
         return args
-    selector = {"search": "kind", "prepare": "action"}.get(tool)
+    selector = _SELECTORS.get(tool)
     variant = args.get(selector) if selector else None
     known = VARIANTS.get(tool, {}).get(variant) if type(variant) in (str, type(None)) else None
     if known is None:
@@ -137,11 +150,14 @@ def normalize_arguments(tool, args, tz, today):
             name in _IGNORABLE or name == "query" and variant in ("profiles", "calendars", "lists")
         ):
             continue
-        if name in ("body", "notes"):
+        if name in ("body", "notes", "wishes", "text", "schedule"):
             pass
         elif type(value) is str:
             value = value.strip()
-        if value == "" and not (tool == "prepare" and name in _CLEARABLE):
+        if value == "" and not (
+            tool == "prepare" and name in _CLEARABLE
+            or tool == "watch" and name in ("wishes", "text", "schedule") and name in allowed
+        ):
             continue
         if value == [] and name in ARRAYS:
             continue
@@ -209,7 +225,13 @@ def _string(name, value):
 
 def _value(name, value, variant):
     """Check one field alone and return its immutable form."""
-    if name in FLAGS:
+    if name in ("wishes", "text"):
+        return watch.checked_text(name, value)
+    if name == "schedule":
+        # Notebook edits parse and canonicalize the schedule before saving.
+        if type(value) is not str or len(value) > LENGTHS[name]:
+            raise _hinted("invalid_schedule", "Use a schedule of at most 254 characters")
+    elif name in FLAGS:
         _require(type(value) is bool)
     elif name in NUMBERS:
         low, high = NUMBERS[name]
@@ -269,7 +291,7 @@ def validate(tool: str, args: dict) -> dict:
     """Bound depth, width and scalar sizes before parsing or calling an adapter."""
     _require(tool in COMMON and type(args) is dict and len(args) <= 16)
     _require(all(type(key) is str and len(key) <= 32 for key in args))
-    selector = {"search": "kind", "prepare": "action"}.get(tool)
+    selector = _SELECTORS.get(tool)
     variant = args.get(selector)
     if selector:
         _require(selector in args, f"Missing: {selector}")
@@ -322,6 +344,8 @@ def validate(tool: str, args: dict) -> dict:
             args.keys() & {"title", "notes", "scheduled", "deadline"},
             "Missing: title, notes, scheduled or deadline",
         )
+    if tool == "watch" and variant == "change":
+        _require(args.keys() & {"text", "schedule", "paused"}, "Missing: text, schedule or paused")
     if variant == "calendars":
         _require(args.get("limit", 3) <= 3, "Invalid value: limit")
     for key in ("since", "before"):

@@ -11,11 +11,12 @@ import unittest
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
-from custom_components.secretary import accounts, assist, assist_args, review, telegram
+from custom_components.secretary import accounts, assist, assist_args, review, telegram, watch
 from custom_components.secretary.approvals import Book, MAX_HISTORY
 from custom_components.secretary.messages import ENGLISH, RUSSIAN
 from custom_components.secretary.planner import DOMAIN, Problem
 from custom_components.secretary.providers import digest, scopes
+from custom_components.secretary.settings import Settings
 
 if __package__:
     from . import test_mail as inbox, test_meetings as schedule, test_tasks as todo
@@ -1764,7 +1765,9 @@ class HomeAssistantTools(Calls):
             if count:
                 await self.f.start(list(self.f.providers.values())[count - 1])
             tools = self.tools()
-            self.assertEqual(set(tools), {f"secretary__{name}" for name in assist_args.COMMON})
+            self.assertEqual(set(tools), {
+                f"secretary__{name}" for name in ("search", "availability", "prepare", "status")
+            })
             for name, tool in tools.items():
                 operation = name.split("__")[1]
                 self.assertIsInstance(tool, llm.Tool)
@@ -1785,6 +1788,30 @@ class HomeAssistantTools(Calls):
         await self.f.stop(self.f.service)
         self.assertIsNone(platform.async_get_tools(self.hass, self.context, llm.LLM_API_ASSIST))
         self.assertTrue((await tool.async_call(self.hass, request, self.context)).error)
+
+    async def test_watch_discovery_respects_manager_and_feature_state(self):
+        service = self.f.service
+        service.options = {**service.options, "watch": {
+            self.f.owner.id: {"enabled": True, "managers": [self.user.id]},
+        }}
+        service.runtime_data = Settings.from_options(service.options)
+        await watch.async_start(self.hass, service)
+        self.addAsyncCleanup(watch.async_stop, self.hass)
+        tools = platform.async_get_tools(self.hass, self.context, llm.LLM_API_ASSIST).tools
+        self.assertEqual(len(tools), 5)
+        tool = next(tool for tool in tools if tool.name == "secretary__watch")
+        self.assertFalse(tool.annotations.read_only)
+        self.assertTrue(tool.annotations.destructive)
+        self.assertEqual(probatio.to_openapi(tool.parameters)["required"], ["operation"])
+        outsider = NS(context=Context(user_id=uuid4().hex))
+        self.assertEqual(len(platform.async_get_tools(self.hass, outsider, llm.LLM_API_ASSIST).tools), 4)
+        result = await tool.async_call(self.hass, llm.ToolInput(
+            tool_name=tool.name, tool_args={"operation": "list"},
+        ), outsider)
+        self.assertEqual(result.data["status"], "no_access")
+        service.options = {**service.options, "watch": {}}
+        service.runtime_data = Settings.from_options(service.options)
+        self.tools()
 
     async def test_core_tools_across_calls_and_restart(self):
         async def invoke(operation, **args):

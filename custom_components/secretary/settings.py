@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+import re
 from types import MappingProxyType
 from typing import Any
 from uuid import uuid4
@@ -14,6 +15,8 @@ from .planner import Problem
 
 PROVIDERS = ("google", "yandex")
 FEATURES = ("calendars", "contacts", "mail", "tasks")
+WATCH_MAX_MESSAGES = 100
+WATCH_MAX_CALLS = 1440
 
 
 def _identifier(value: object) -> bool:
@@ -209,6 +212,56 @@ def _channels(value: object) -> dict[str, TelegramBinding]:
 
 
 @dataclass(frozen=True)
+class WatchConfig:
+    """One paired owner's settings for proactive checks."""
+
+    enabled: bool = False
+    entity_id: str = ""
+    first_hour: int = 8
+    last_hour: int = 22
+    messages: int = 4
+    calls: int = 60
+    managers: tuple[str, ...] = ()
+
+    @classmethod
+    def from_options(cls, data: object) -> WatchConfig | None:
+        if not isinstance(data, Mapping):
+            return None
+        defaults = cls()
+        enabled = data.get("enabled", defaults.enabled)
+        entity = data.get("entity_id", defaults.entity_id)
+        first = data.get("first_hour", defaults.first_hour)
+        last = data.get("last_hour", defaults.last_hour)
+        messages = data.get("messages", defaults.messages)
+        calls = data.get("calls", defaults.calls)
+        managers = data.get("managers", [])
+        if (
+            type(enabled) is not bool or not isinstance(entity, str)
+            or entity and not re.fullmatch(r"ai_task\.[a-z0-9_]+", entity)
+            or type(first) is not int or type(last) is not int or not 0 <= first < last <= 24
+            or not _positive(messages) or messages > WATCH_MAX_MESSAGES
+            or not _positive(calls) or calls > WATCH_MAX_CALLS
+            or not isinstance(managers, list) or not all(_identifier(uid) for uid in managers)
+        ):
+            return None
+        return cls(enabled, entity, first, last, messages, calls, _identifiers(managers))
+
+
+def _watch_configs(value: object, channels: Mapping[str, TelegramBinding]) -> dict[str, WatchConfig]:
+    if not isinstance(value, Mapping):
+        return {}
+    counts = Counter(
+        uid for owner, row in value.items() if owner in channels and isinstance(row, Mapping)
+        for uid in _identifiers(row.get("managers")) if uid != owner
+    )
+    return {
+        owner: replace(config, managers=tuple(uid for uid in config.managers if counts[uid] == 1))
+        for owner, row in value.items()
+        if owner in channels and (config := WatchConfig.from_options(row)) is not None
+    }
+
+
+@dataclass(frozen=True)
 class Settings:
     """A snapshot rebuilt from the single service entry on each load."""
 
@@ -216,6 +269,7 @@ class Settings:
     accounts: dict[str, Account]
     telegram_bot: TelegramBotConfig | None
     telegram_channels: dict[str, TelegramBinding]
+    watch: dict[str, WatchConfig] = field(default_factory=dict)
 
     @classmethod
     def from_options(cls, options: Mapping[str, Any]) -> Settings:
@@ -223,6 +277,8 @@ class Settings:
         accounts = options.get("accounts")
         if not isinstance(accounts, Mapping):
             accounts = {}
+        bot = TelegramBotConfig.from_options(options.get("telegram_bot"))
+        channels = _channels(options.get("telegram_channels"))
         return cls(
             language=language if language in LANGUAGES else "en",
             accounts={
@@ -232,14 +288,32 @@ class Settings:
                 and isinstance(data, Mapping)
                 and data.get("provider") in PROVIDERS
             },
-            telegram_bot=TelegramBotConfig.from_options(options.get("telegram_bot")),
-            telegram_channels=_channels(options.get("telegram_channels")),
+            telegram_bot=bot,
+            telegram_channels=channels,
+            watch=_watch_configs(options.get("watch"), channels) if bot else {},
         )
 
     def telegram_for(self, owner_id: str | None) -> TelegramBinding | None:
         if self.telegram_bot is None or owner_id is None:
             return None
         return self.telegram_channels.get(owner_id)
+
+    def watch_for(self, owner_id: str) -> WatchConfig | None:
+        return self.watch.get(owner_id)
+
+    def watch_owner_for(self, user_id: str | None, *, enabled_only: bool = True) -> str | None:
+        if not isinstance(user_id, str):
+            return None
+        if user_id in self.watch:
+            owner = user_id
+        else:
+            owner = next((owner for owner, config in self.watch.items() if user_id in config.managers), None)
+        if owner is not None and (not enabled_only or self.watch[owner].enabled):
+            return owner
+        return None
+
+    def watch_enabled(self) -> bool:
+        return any(config.enabled for config in self.watch.values())
 
     def owner_for(self, account: str) -> str | None:
         profile = self.accounts.get(account)
