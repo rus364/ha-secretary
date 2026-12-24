@@ -1368,6 +1368,14 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
             made = calendars.CalendarRef("blue", "c0ffee@group.calendar.google.com")
             adapter.profile = NS(calendars=("c0ffee", made.calendar))
             self.assertEqual(await adapter.place(made), "Calendar 2")
+            async def stall(*args):
+                await asyncio.sleep(60)
+
+            with (
+                patch.object(calendars, "async_calendar", stall),
+                patch.object(meetings, "_NAME_SECONDS", 0.01),
+            ):
+                self.assertEqual(await adapter.place(made), "Calendar 2")
         # A provider without a name repeats the ID.
         with patch.object(calendars, "async_calendar", return_value=NS(name="c0ffee")):
             self.assertEqual(await adapter.place(random), "Calendar 1")

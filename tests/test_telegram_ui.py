@@ -171,6 +171,8 @@ class TelegramScreenTest(unittest.TestCase):
             ("a\u034fb\nc", "a\\u034fb\nc"),
             ("a\u200bb\n\\u200b", "a\\u200bb\n\\\\u200b"),
             ("ok ❤️", "ok ❤️"),
+            ("1\ufe0f\u20e3 ↔\ufe0f", "1\ufe0f\u20e3 ↔\ufe0f"),
+            ("Budget\ufe0f", "Budget\\ufe0f"),
         ):
             with self.subTest(value=value):
                 self.assertEqual(block(value), f"<pre>{text}</pre>")
@@ -182,6 +184,8 @@ class TelegramScreenTest(unittest.TestCase):
         self.assertEqual(block(" \n"), '<code>" \\n"</code>')
         self.assertEqual(exact("Bu\u034fy"), '<code>"Bu\\u034fy"</code>')
         self.assertEqual(plain("Bu\u034fy"), "Bu y")
+        self.assertEqual(exact("Budget\ufe0f"), '<code>"Budget\\ufe0f"</code>')
+        self.assertEqual(exact("Love ❤️"), "<code>Love ❤️</code>")
 
     def request(self, **changes):
         proposal = Proposal(

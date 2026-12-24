@@ -20,6 +20,8 @@ from .settings import Account
 from .telegram import get_reviews, register_builtin
 from .telegram_ui import Listing, Row
 
+_NAME_SECONDS = 10
+
 
 @dataclass(frozen=True, repr=False)
 class Target:
@@ -768,8 +770,10 @@ class MeetingAdapter:
 
         Ask before the events are read. The answer can also end the access to them.
         """
-        with suppress(Problem):
-            name = (await calendars.async_calendar(self.hass, self.owner, via)).name
+        with suppress(Problem, TimeoutError):
+            # The events need most of the time that the menu waits.
+            async with asyncio.timeout(_NAME_SECONDS):
+                name = (await calendars.async_calendar(self.hass, self.owner, via)).name
             # Providers repeat the ID if there is no name.
             if name != via.calendar:
                 return name

@@ -8,6 +8,7 @@ from datetime import UTC, date, datetime, timedelta, tzinfo
 from html import escape
 import json
 import re
+from unicodedata import category
 
 from .approvals import BUILTIN_ACTIONS, Decision, Proposal, Request
 from .mail_model import Recipients
@@ -27,21 +28,42 @@ ICONS = {
 }
 
 
-# Python counts these as printable, but nothing is drawn for them. The two selectors
-# that follow an emoji are left out.
+# Python counts these as printable, but nothing is drawn for them.
 _BLANK = re.compile(
     "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180d\u180f\u3164\uffa0\ufe00-\ufe0d"
     "\U000e0100-\U000e01ef]"
 )
 
 
-def _visible(char: str) -> bool:
-    return char.isprintable() and not _BLANK.match(char)
+# Emoji outside the Unicode category of other symbols.
+_EMOJI = "\u203c\u2049\u2194\u2934\u2935\u25fb\u25fc\u25fd\u25fe\u3030"
+
+
+def _marked(text: str) -> list[tuple[str, bool]]:
+    """Pair every character with whether the reader can see it."""
+    result = []
+    for index, char in enumerate(text):
+        shown = char.isprintable() and not _BLANK.match(char)
+        if char in "\ufe0e\ufe0f":
+            # The selectors only change the look of an emoji or a keycap before them.
+            base = text[index - 1] if index else " "
+            shown = category(base) == "So" or base in _EMOJI or (
+                base in "0123456789#*" and text[index + 1:index + 2] == "\u20e3"
+            )
+        result.append((char, shown))
+    return result
+
+
+def _visible(text: str) -> bool:
+    return all(shown for _, shown in _marked(text))
 
 
 def _revealed(text: str) -> str:
     """Write every invisible character as its code."""
-    return "".join(c if _visible(c) else json.dumps(c, ensure_ascii=True)[1:-1] for c in text)
+    return "".join(
+        char if shown else json.dumps(char, ensure_ascii=True)[1:-1]
+        for char, shown in _marked(text)
+    )
 
 
 def quoted(value: object) -> str:
@@ -52,7 +74,7 @@ def quoted(value: object) -> str:
 
 def plain(value: str, limit: int = 0) -> str:
     """Show provider text in a list. It cannot format, link or address anything."""
-    text = " ".join("".join(c if _visible(c) else " " for c in value).split())
+    text = " ".join("".join(char if shown else " " for char, shown in _marked(value)).split())
     if limit and len(text) > limit:
         text = text[:limit - 1] + "…"
     # A word joiner keeps Telegram from turning addresses, links and commands into buttons.
@@ -62,7 +84,7 @@ def plain(value: str, limit: int = 0) -> str:
 def exact(value: str) -> str:
     """Show a value under review literally. Quote it if anything in it is invisible."""
     if (
-        value and all(map(_visible, value)) and value == " ".join(value.split())
+        value and _visible(value) and value == " ".join(value.split())
         # Only a quoted value starts with a quote.
         and not value.startswith('"')
     ):
@@ -75,7 +97,8 @@ def block(value: str) -> str:
     text = value
     if not text.strip():
         return quoted(value)
-    if not all(_visible(c) for c in text if c != "\n") or re.search(r"\\[bfrtu]", text):
+    hidden = any(not shown for char, shown in _marked(text) if char != "\n")
+    if hidden or re.search(r"\\[bfrtu]", text):
         # A code in the text itself must not look like a hidden character.
         text = "\n".join(_revealed(line.replace("\\", "\\\\")) for line in text.split("\n"))
     return f"<pre>{escape(text, quote=False)}</pre>"
