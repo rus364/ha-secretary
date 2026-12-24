@@ -91,7 +91,7 @@ def update_display_name(display, parts, replacements):
     if edits and any(
         start < kept_end and kept_start < end
         for index, part in enumerate(parts) if part and index not in replacements
-        for word in part.split()
+        for word, _ in _name_tokens(part) if _token_kind(word[0]) == "word"
         for kept_start, kept_end in _name_spans(display, word)
         for start, end, _ in edits
     ):

@@ -133,6 +133,7 @@ class VCardTest(unittest.TestCase):
     def test_keeps_a_display_name_that_can_hold_one_word_of_an_unchanged_part(self):
         for names, display in (
             ("Lee,Park;Lee", "Lee"), ("Lee,Park;Lee", "Lee Park"), ("Lee Park;Lee", "Lee"),
+            ("Lee-Anne;Lee", "Lee"), ("Lee-Anne;Lee", "Lee-Anne"),
         ):
             with self.subTest(names=names, display=display):
                 source = f"BEGIN:VCARD\nVERSION:3.0\nN:{names};;;\nFN:{display}\nEND:VCARD\n"
