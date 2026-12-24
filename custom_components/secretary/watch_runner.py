@@ -482,7 +482,10 @@ class WatchRunner:
                 signature = " ".join(report["message"].casefold().split())
                 reports = [
                     *state.get("reports", ()),
-                    *(item["report"] for item in state.get("pending_reports", ())),
+                    *(
+                        item["report"] for item in state.get("pending_reports", ())
+                        if item.get("watch_nonce", "") == config.nonce
+                    ),
                 ]
                 repeat = any(
                     row["audience"] == report["audience"]
@@ -795,6 +798,7 @@ class WatchRunner:
         owner, key = book.owner, report["id"]
         if self._settlements.get(owner):
             return
+        prior_index = None
         evicted = None
         attempted = False
 
@@ -805,27 +809,38 @@ class WatchRunner:
             self.alive(owner)
 
         def stage(state, tasks):
-            nonlocal evicted
-            if run.current(state, tasks) and self.report_for(owner, state, key) is None:
+            nonlocal prior_index, evicted
+            if not run.current(state, tasks):
+                return {}
+            stored = self.report_for(owner, state, key)
+            if stored is None:
                 evicted = self._stage_report(state, report)
+            else:
+                # Refresh the button window before Telegram can deliver the resend.
+                reports = state["reports"]
+                prior_index = reports.index(stored)
+                reports.append(reports.pop(prior_index))
             return {}
 
         def retract(runner, state, _tasks):
             stored = runner.report_for(owner, state, key)
-            if stored is not None and stored.get("staged"):
+            if stored is None:
+                return {}
+            if prior_index is not None:
+                reports = state["reports"]
+                reports.remove(stored)
+                reports.insert(prior_index, stored)
+            elif stored.get("staged"):
                 runner._retract_report(state, stored, evicted)
             return {}
 
         async def rollback():
-            if evicted is not None:
+            if prior_index is not None or evicted is not None:
                 await self._settle_report(book, report, retract)
 
         def confirm(runner, state, tasks):
-            stored = runner.report_for(owner, state, key) or report.copy()
-            runner._finalize_report(state, stored)
-            reports = [item for item in state.get("reports", ()) if item["id"] != key]
-            reports.append(stored)
-            state["reports"] = reports[-REPORT_LIMIT:]
+            if stored := runner.report_for(owner, state, key):
+                runner._finalize_report(state, stored)
             return remove(state, tasks)
 
         def send_guard():
@@ -839,17 +854,16 @@ class WatchRunner:
         if report["audience"] != self.audience(owner):
             await book.async_update_checks(remove, guard=guard)
             return
-        if self.report_for(owner, data["state"], key) is None:
-            try:
-                await book.async_update_checks(stage, guard=guard)
-            except asyncio.CancelledError:
-                await rollback()
-                raise
-            except (Problem, OSError):
-                await rollback()
-                return
-            if evicted is None:
-                return
+        try:
+            await book.async_update_checks(stage, guard=guard)
+        except asyncio.CancelledError:
+            await rollback()
+            raise
+        except (Problem, OSError):
+            await rollback()
+            return
+        if prior_index is None and evicted is None:
+            return
 
         sent = None
         try:

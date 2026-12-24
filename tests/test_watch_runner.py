@@ -152,6 +152,12 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
     async def check(self, now=NOW):
         await self.runner.run_owner(self.owner, now=now, manual=True)
 
+    async def check_from_chat(self, now):
+        await self.f.emit(self.f.message(tg.COMMAND))
+        await self.tap("Watch")
+        with patch.object(self.runner, "_now", return_value=now):
+            await self.tap("Check now")
+
     async def state(self):
         return (await self.book.async_read())["state"]
 
@@ -1617,8 +1623,8 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
 
         await self.assert_report_buttons_work(pending["report"])
 
-    async def assert_report_buttons_work(self, report):
-        mid = self.f.mid
+    async def assert_report_buttons_work(self, report, *, mid=None):
+        mid = self.f.mid if mid is None else mid
         await self.tap("Why?", mid)
         self.assertIn(report["reason"], self.f.text)
         await self.tap("Later", mid)
@@ -1946,7 +1952,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         await self.assert_recent_messages()
         self.generate.assert_awaited_once()
 
-    async def test_disable_and_reenable_with_failed_cleanup_discards_old_report_after_restart(self):
+    async def restart_after_failed_watch_cleanup(self):
         await self.f.reload(watch={})
         await self.save_watch_options(enabled=True)
         nonce = self.runner.config(self.owner).nonce
@@ -1976,11 +1982,30 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(self.runner.runtime.needs_report_cleanup(self.owner))
         self.assertEqual((await self.state())["pending_reports"], [pending])
+        return pending
+
+    async def test_disable_and_reenable_with_failed_cleanup_discards_old_report_after_restart(self):
+        await self.restart_after_failed_watch_cleanup()
         await self.runner.run_owner(self.owner, now=NOW + timedelta(minutes=1))
         self.assertNotIn("pending_reports", await self.state())
         self.assertFalse(self.f.sent)
         await self.assert_recent_messages()
         self.generate.assert_awaited_once()
+
+    async def test_check_now_delivers_matching_wording_after_failed_cleanup_and_restart(self):
+        pending = await self.restart_after_failed_watch_cleanup()
+        self.rows["mail"].append({
+            "untrusted_subject": "New sample mail", "text": False, "message": uuid4().hex,
+        })
+        await self.check_from_chat(NOW + timedelta(minutes=1))
+
+        item, = self.payload()["untrusted_account_items"]
+        self.assertEqual(item["untrusted_subject"], "New sample mail")
+        self.assertEqual(self.generate.await_count, 2)
+        report, = (await self.state())["reports"]
+        self.assertNotEqual(report["id"], pending["report"]["id"])
+        self.assertEqual(self.f.text, pending["report"]["message"])
+        self.assertEqual(self.f.buttons()["Why?"], f"sec:w:why:{report['id']}")
 
     async def test_reload_during_retry_claim_restores_pending_report(self):
         self.fill()
@@ -2199,7 +2224,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         await self.tap("Why?", resent)
         self.assertIn(report["reason"], self.f.text)
 
-    async def prepare_evicted_later(self):
+    async def prepare_later_report(self, newer_count):
         self.fill()
         await self.check()
         report, = (await self.state())["reports"]
@@ -2208,12 +2233,61 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
             await self.tap("Later")
             await self.tap("In one hour")
         reminder, = (await self.state())["reminders"]
-        newer = await self.append_newer_reports(50)
-        self.assertEqual((await self.state())["reports"], newer)
+        newer = await self.append_newer_reports(newer_count)
+        self.assertEqual((await self.state())["reports"], [report, *newer][-watch.REPORT_LIMIT:])
         return report, reminder, newer
 
+    async def test_retained_later_buttons_survive_reload_and_a_new_check_now_report(self):
+        report, reminder, newer = await self.prepare_later_report(watch.REPORT_LIMIT - 1)
+        due = datetime.fromisoformat(reminder["at"])
+        await self.reload_during_report_send(due)
+        resent = self.f.mid
+        self.assertEqual(self.f.text, report["message"])
+
+        self.rows["tasks"][0]["untrusted_title"] = "A new sample task"
+        self.entity.respond.return_value = {**REPORT, "message": "A new sample report."}
+        await self.check_from_chat(due + timedelta(minutes=1))
+
+        self.assertEqual(self.f.text, "A new sample report.")
+        self.assertEqual((await self.state())["reports"][:-1], [*newer[1:], report])
+        self.assertEqual((await self.state())["reminders"], [reminder])
+        self.assertEqual(self.generate.await_count, 2)
+        await self.assert_report_buttons_work(report, mid=resent)
+
+    async def test_reload_while_refreshing_retained_later_report_restores_original_order(self):
+        report, reminder, newer = await self.prepare_later_report(watch.REPORT_LIMIT - 1)
+        state = await self.reload_during_report_save(
+            datetime.fromisoformat(reminder["at"]),
+            lambda state: state["reports"][-1]["id"] == report["id"],
+        )
+        self.assertEqual(state["reports"], [report, *newer])
+        self.assertEqual(state["reminders"], [reminder])
+
+    async def test_rejected_retained_later_report_restores_original_order_after_rollback_failure(self):
+        report, reminder, newer = await self.prepare_later_report(watch.REPORT_LIMIT - 1)
+        due = datetime.fromisoformat(reminder["at"])
+        sent = self.f.sent.copy()
+        store = watch._store(self.f.hass, self.book.key)
+        commit = store.async_save
+
+        async def drop_rollback(data):
+            if data["state"]["reports"][0]["id"] != report["id"]:
+                await commit(data)
+
+        await self.reject_report(due)
+        self.assertEqual((await self.state())["reports"], [report, *newer])
+        with patch.object(store, "async_save", side_effect=drop_rollback):
+            await self.reject_report(due)
+            self.assertEqual((await self.state())["reports"], [*newer, report])
+
+        await self.f.reload()
+        state = await self.state()
+        self.assertEqual(state["reports"], [report, *newer])
+        self.assertEqual(state["reminders"], [reminder])
+        self.assertEqual(self.f.sent, sent)
+
     async def test_evicted_later_report_buttons_survive_reload_before_acknowledgment(self):
-        report, reminder, newer = await self.prepare_evicted_later()
+        report, reminder, newer = await self.prepare_later_report(watch.REPORT_LIMIT)
         await self.reload_during_report_send(datetime.fromisoformat(reminder["at"]))
 
         state = await self.state()
@@ -2224,7 +2298,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         await self.assert_report_buttons_work(report)
 
     async def test_reload_while_staging_evicted_later_report_restores_button_window(self):
-        report, reminder, newer = await self.prepare_evicted_later()
+        report, reminder, newer = await self.prepare_later_report(watch.REPORT_LIMIT)
         due = datetime.fromisoformat(reminder["at"])
         state = await self.reload_during_report_save(
             due, lambda state: any(item["id"] == report["id"] for item in state["reports"]),
@@ -2240,7 +2314,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.generate.assert_awaited_once()
 
     async def test_evicted_later_report_retracts_staging_on_rejection_or_before_send(self):
-        report, reminder, newer = await self.prepare_evicted_later()
+        report, reminder, newer = await self.prepare_later_report(watch.REPORT_LIMIT)
         due = datetime.fromisoformat(reminder["at"])
         before = len(self.f.sent)
 
