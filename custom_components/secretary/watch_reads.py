@@ -45,7 +45,7 @@ class Evidence:
 
     def snapshot(self):
         """Persist only the bindings and local read requirements for a retry."""
-        return [
+        return {"reads": [
             {
                 "account": source.account,
                 "entry_id": source.entry.entry_id,
@@ -57,13 +57,19 @@ class Evidence:
                 "mail_text": call.args.get("kind") == "message",
                 "local_tasks": call.feature == "tasks" and call.args.get("source") == "local",
                 "retry_carddav": call.args.get("kind") == "contact",
+                **({"profile_features": sorted(source.profile_features)} if call.feature == "profiles" else {}),
             }
             for call in self.calls for source in call.sources
-        ]
+        ]}
 
     @classmethod
-    def restore(cls, hass, owner, snapshot):
+    def restore(cls, hass, owner, snapshot, *, sources):
         evidence = cls()
+        if isinstance(snapshot, dict):
+            snapshot = snapshot.get("reads")
+        elif "profiles" in sources:
+            # Older snapshots did not record which profile rows were exposed.
+            snapshot = None
         evidence._retry = hass, owner, snapshot
         return evidence
 
@@ -98,7 +104,20 @@ def _check_snapshot(hass, owner, snapshot):
             entry.entry_id != proof["entry_id"] or profile.binding != proof["binding"]
             or profile.identity != proof["identity"]
             or runtime._invalid or runtime.status in accounts.RENEW
-            or feature not in profile.features or owner not in profile.readers(feature)
+        ):
+            raise Problem("no_access")
+        if feature == "profiles":
+            features = proof.get("profile_features")
+            if (
+                not isinstance(features, list) or not features
+                or any(not isinstance(value, str) for value in features)
+                or name not in assist._account_aliases(settings).values()
+                or not set(features) <= assist._profile_features(settings, name, entry, owner)
+            ):
+                raise Problem("no_access")
+            continue
+        if (
+            feature not in profile.features or owner not in profile.readers(feature)
             or proof["mail_text"] and not settings.can_read_text(name, owner)
             or proof["local_tasks"] and not profile.local_tasks
         ):

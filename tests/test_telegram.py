@@ -1222,7 +1222,10 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
     def reply(self, prompt, text, *, quote=False):
         update = message(self.chat, text, reply_to=prompt)
         if quote:
-            update["message"]["reply_to_message"]["text"] = self.sent[prompt]["text"]
+            update["message"]["reply_to_message"].update({
+                "text": self.sent[prompt]["text"],
+                "from": {"id": self.entry.options["telegram_bot"]["bot_id"], "is_bot": True},
+            })
         return update
 
     def callback(self, value, mid=None, **kwargs):
@@ -4002,9 +4005,21 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         await self.reload()
 
         await self.emit(reply)
-        self.assertIn("That prompt has expired", self.text)
+        self.assertEqual(self.text, "That prompt has expired. Open the menu or request again.")
         self.assertEqual(self.store.data["pending"][0]["proposal"]["content"], self.proposal.content)
         self.execute.assert_not_awaited()
+
+    async def test_reply_to_other_authors_quoting_a_prompt_is_silent_with_watch_off(self):
+        await self.reload()
+        before = list(self.calls)
+        for author in ({"id": self.chat, "is_bot": False}, {"id": self.other, "is_bot": True}, None):
+            with self.subTest(author=author):
+                reply = message(self.chat, "Sample reply", reply_to=1)
+                reply["message"]["reply_to_message"].update({
+                    "text": "Reply with the task title.", "from": author,
+                })
+                await self.emit(reply)
+                self.assertEqual(self.calls, before)
 
     async def test_menu_command_sent_as_a_reply_expires_the_edit_prompt(self):
         await self.propose()

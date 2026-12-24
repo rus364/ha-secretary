@@ -102,6 +102,29 @@ def _calendar_operations(entry, profile, user, *, recovery=False):
     )
 
 
+def _profile_features(settings, account, entry, user):
+    """Return the readable features that make a connected profile visible."""
+    profile = settings.accounts[account]
+    runtime = entry.runtime_data
+    if user not in profile.readers() or runtime._invalid or runtime.status in accounts.RENEW:
+        return set()
+    features = {
+        OPERATIONS[op].feature for op in available(profile)
+        if not OPERATIONS[op].write
+        and OPERATIONS[op].feature not in ("calendars", "contacts")
+        and settings.can_read(account, user, OPERATIONS[op].feature)
+        and accounts.operation_available(entry, op, recovery=True)
+    }
+    features.update(
+        OPERATIONS[op].feature for op in _calendar_operations(entry, profile, user, recovery=True)
+    )
+    if profile.local_tasks and settings.can_read(account, user, "tasks") and runtime.status in (
+        "unchecked", "ready", "partial", "unavailable", "invalid_response",
+    ):
+        features.add("tasks")
+    return features
+
+
 def _event_signature(start, end, title):
     return instant(start), instant(end), digest(title)
 
@@ -128,6 +151,7 @@ class _Source:
         self.via: calendars.CalendarRef | None = None
         self.required = set()
         self.positions = set()
+        self.profile_features = set()
 
 
 class _Call:
@@ -181,6 +205,8 @@ class _Call:
             self.feature = "mail"
         elif action.endswith("_task") or kind in ("tasks", "lists"):
             self.feature = "tasks"
+        elif kind == "profiles":
+            self.feature = "profiles"
         elif (
             kind == "contact" and args["source"] in ("contacts", "directory")
             or kind == "calendars" and self.user not in self.primary.profile.readers("calendars")
@@ -208,11 +234,18 @@ class _Call:
                 or source.entry.runtime_data is not source.runtime
                 or self.settings.accounts.get(source.account) != source.profile
                 or source.runtime.status in accounts.RENEW or source.runtime._invalid
-                or (not self.new_mail and self.user not in source.profile.readers(self.feature))
+                or (
+                    self.feature != "profiles" and not self.new_mail
+                    and self.user not in source.profile.readers(self.feature)
+                )
                 or (
                     self.args.get("kind") == "message"
                     and not self.settings.can_read_text(source.account, self.user)
                 )
+            ):
+                raise Problem("no_access")
+            if self.feature == "profiles" and not source.profile_features <= _profile_features(
+                self.settings, source.account, source.entry, self.user,
             ):
                 raise Problem("no_access")
             if local_only:
@@ -403,27 +436,10 @@ class _Call:
             if self.user not in profile.readers() or not profile.connection:
                 continue
             try:
-                _, entry = accounts.connection(self.hass, name)
+                source = _Source(self.hass, self.settings, name, alias)
             except Problem:
                 continue
-            features = {
-                OPERATIONS[op].feature for op in available(profile)
-                if not OPERATIONS[op].write
-                and OPERATIONS[op].feature not in ("calendars", "contacts")
-                and self.settings.can_read(name, self.user, OPERATIONS[op].feature)
-                and accounts.operation_available(entry, op, recovery=True)
-            }
-            features.update(
-                OPERATIONS[op].feature
-                for op in _calendar_operations(entry, profile, self.user, recovery=True)
-            )
-            runtime = entry.runtime_data
-            if profile.local_tasks and self.settings.can_read(name, self.user, "tasks") and (
-                not runtime._invalid and runtime.status in (
-                    "unchecked", "ready", "partial", "unavailable", "invalid_response",
-                )
-            ):
-                features.add("tasks")
+            features = _profile_features(self.settings, name, source.entry, self.user)
             if not features:
                 continue
             item = {"account": alias, "provider": profile.provider, "features": sorted(features)}
@@ -431,10 +447,13 @@ class _Call:
                 item["hint"] = hint
             if owner_name := owner_names.get(profile.owner_id):
                 item["owner"] = owner_name
-            result.append(item)
+            source.profile_features = features
+            result.append((item, source))
             if len(result) > offset + limit:
                 break
-        return _page(result[offset:offset + limit], offset, len(result) > offset + limit)
+        page = result[offset:offset + limit]
+        self.sources.extend(source for _, source in page)
+        return _page([item for item, _ in page], offset, len(result) > offset + limit)
 
     async def calendar_info(self, via):
         try:

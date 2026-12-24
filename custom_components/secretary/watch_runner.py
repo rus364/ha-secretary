@@ -439,19 +439,21 @@ class WatchRunner:
                     item["kind"] == "check" and item["at"] == follow["at"]
                     and item.get("task_id", BUILTIN_TASK) == run.task_id for item in reminders
                 ):
-                    reminders.append(follow)
+                    reminder = follow.copy()
+                    if report:
+                        reminder.pop("reason")
+                        reminder["report_id"] = report["id"]
+                    reminders.append(reminder)
             if report:
-                reports = state.setdefault("reports", [])
                 today = counts(state, clock(), self.zone)
                 signature = " ".join(report["message"].casefold().split())
+                reports = [*state.get("reports", ()), *(item["report"] for item in state.get("pending_reports", ()))]
                 repeat = any(
                     row["audience"] == report["audience"]
                     and " ".join(row["message"].casefold().split()) == signature for row in reports
                 )
                 if run.general and (repeat or today["messages"] >= self.config(owner).messages):
                     return runs
-                reports.append(report)
-                del reports[:-REPORT_LIMIT]
                 if run.general:
                     today["messages"] += 1
                     state["counts"] = today
@@ -480,19 +482,32 @@ class WatchRunner:
     async def _deliver_report(self, book, delivery, clock, *, evidence):
         owner = book.owner
         report = delivery["report"]
+        attempted = False
 
         def alive():
             self._report_alive(owner, report, evidence)
 
         def send_guard():
+            nonlocal attempted
             alive()
             if delivery["respect_hours"] and not self._active_hours(owner, clock()):
                 raise OutsideActiveHours
+            attempted = True
 
         def defer(state, _tasks):
             pending = state.setdefault("pending_reports", [])
             pending.append(delivery)
             del pending[:-_PENDING_REPORT_LIMIT]
+            return {}
+
+        def record(state, _tasks):
+            reports = state.setdefault("reports", [])
+            reports.append(report)
+            del reports[:-REPORT_LIMIT]
+            for reminder in state.get("reminders", ()):
+                if reminder.get("report_id") == report["id"]:
+                    reminder.pop("report_id")
+                    reminder["reason"] = report["reason"]
             return {}
 
         try:
@@ -501,9 +516,12 @@ class WatchRunner:
         except (MessageRejected, OutsideActiveHours):
             await self.authorize(owner)
             await book.async_update_checks(defer, guard=alive)
+            return
         except OSError:
             # A lost response can follow a successful delivery.
-            return
+            pass
+        if attempted:
+            await book.async_update_checks(record, guard=lambda: self._report_alive(owner, report, None))
 
     async def _retry_reports(self, book, pending, clock):
         owner = book.owner
@@ -512,7 +530,9 @@ class WatchRunner:
             self.alive(owner)
 
         for delivery in pending:
-            evidence = watch_reads.Evidence.restore(self.hass, owner, delivery.get("authorization"))
+            evidence = watch_reads.Evidence.restore(
+                self.hass, owner, delivery.get("authorization"), sources=delivery["report"]["sources"],
+            )
             claimed = False
 
             def authorized():

@@ -204,6 +204,7 @@ class Incoming:
     reply_to: int | None = None
     reply_text: str | None = None
     forwarded: bool = False
+    reply_from_bot: bool = False
 
 
 def _forwarded(message: dict) -> bool:
@@ -214,7 +215,7 @@ def _forwarded(message: dict) -> bool:
     )
 
 
-def parse_update(update: dict, *, allow_text: bool = False) -> Incoming | None:
+def parse_update(update: dict, *, allow_text: bool = False, bot_id: int | None = None) -> Incoming | None:
     """Recognize the same private commands, edits and callbacks for replay and delivery."""
     chat = update_chat(update)
     if chat is None:
@@ -238,10 +239,15 @@ def parse_update(update: dict, *, allow_text: bool = False) -> Incoming | None:
             reply = message.get("reply_to_message")
             if isinstance(reply, dict) and _positive(reply.get("message_id")):
                 quoted = reply.get("text")
+                author = reply.get("from")
                 return Incoming(
                     chat, value, reply_to=reply["message_id"],
                     reply_text=quoted if isinstance(quoted, str) else None,
                     forwarded=forwarded,
+                    reply_from_bot=(
+                        isinstance(author, dict) and author.get("is_bot") is True
+                        and _positive(author.get("id")) and author["id"] == bot_id
+                    ),
                 )
             if allow_text and value.strip() and (forwarded or not value.lstrip().startswith(("/", "sec-code "))):
                 return Incoming(chat, value, forwarded=forwarded)

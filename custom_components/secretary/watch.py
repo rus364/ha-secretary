@@ -144,6 +144,16 @@ class Notebook:
         if data is not None:
             for task in data["tasks"]:
                 self._load_task(task)
+            state = data["state"]
+            if pending := state.get("pending_reports"):
+                # Older notebooks recorded queued reports in history, too.
+                queued = {delivery["report"]["id"] for delivery in pending}
+                if "reports" in state:
+                    state["reports"] = [report for report in state["reports"] if report["id"] not in queued]
+                reasons = {delivery["report"]["reason"] for delivery in pending}
+                for reminder in state.get("reminders", ()):
+                    if reminder["kind"] == "check" and reminder.get("reason") in reasons:
+                        reminder.pop("reason")
             return data, False
         if not create:
             return None, False

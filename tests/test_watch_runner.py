@@ -139,6 +139,11 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
     async def state(self):
         return (await self.book.async_read())["state"]
 
+    async def assert_recent_messages(self, *messages):
+        recent = await self.assist_turn(self.owner)("watch", operation="recent")
+        self.assertFalse(recent.error)
+        self.assertEqual([report["message"] for report in recent.data["reports"]], list(messages))
+
     async def due(self, task=watch.BUILTIN_TASK, when=NOW):
         await self.book.async_update_checks(lambda state, tasks: {task: when})
 
@@ -1277,11 +1282,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.f.text, second["message"])
         self.assertFalse((await self.state())["reminders"])
 
-    async def test_proactive_report_retries_http_429_after_restart_without_model(self):
-        await self.configure(first_hour=8, last_hour=22)
-        await self.book.async_edit("change", task=watch.BUILTIN_TASK, paused=True, notify=False)
-        early = NOW.replace(hour=0)
-        task = await self.standing("Report the sample deadline.", "2027-03-12T03:00", when=early)
+    async def reject_report(self, now=NOW):
         attempts = []
 
         @asynccontextmanager
@@ -1293,8 +1294,16 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
             patch.object(tg.api, "_post", telegram_post),
             patch.object(tg.api, "_session", return_value=NS(post=limited)),
         ):
-            await self.runner.run_owner(self.owner, now=early)
+            await self.runner.run_owner(self.owner, now=now)
         self.assertEqual(len(attempts), 1)
+        return attempts[0]
+
+    async def test_proactive_report_retries_http_429_after_restart_without_model(self):
+        await self.configure(first_hour=8, last_hour=22)
+        await self.book.async_edit("change", task=watch.BUILTIN_TASK, paused=True, notify=False)
+        early = NOW.replace(hour=0)
+        task = await self.standing("Report the sample deadline.", "2027-03-12T03:00", when=early)
+        attempted = await self.reject_report(early)
         self.assertFalse(self.f.sent)
         snapshot = await self.book.async_read()
         standing = next(item for item in snapshot["tasks"] if item["id"] == task)
@@ -1305,7 +1314,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         await self.f.reload()
         self.assertEqual((await self.state())["pending_reports"], [pending])
         await self.runner.run_owner(self.owner, now=early + timedelta(minutes=1))
-        self.assertEqual(self.f.sent[self.f.mid], attempts[0])
+        self.assertEqual(self.f.sent[self.f.mid], attempted)
         self.assertNotIn("pending_reports", await self.state())
         await self.runner.run_owner(self.owner, now=early + timedelta(minutes=2))
         self.assertEqual(len(self.f.sent), 1)
@@ -1326,27 +1335,15 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         provider.primary = await provider.connect("blue")
         self.reads.side_effect = self.real_scope
         await self.due()
-        attempts = []
-
         async def respond(task, chat_log):
             self.assertIn(preview, task.instructions)
             return {**REPORT, "message": preview}
 
-        @asynccontextmanager
-        async def limited(_url, *, json, **kwargs):
-            attempts.append(json)
-            yield NS(status=429)
-
         self.entity.respond.side_effect = respond
-        with (
-            patch.object(tg.api, "_post", telegram_post),
-            patch.object(tg.api, "_session", return_value=NS(post=limited)),
-        ):
-            await self.runner.run_owner(self.owner, now=NOW)
-        self.assertEqual(len(attempts), 1)
+        attempted = await self.reject_report()
         self.assertFalse(self.f.sent)
         pending, = (await self.state())["pending_reports"]
-        proof = next(proof for proof in pending["authorization"] if proof["mail_text"])
+        proof = next(proof for proof in pending["authorization"]["reads"] if proof["mail_text"])
         self.assertEqual(proof["operations"], ["mail_read"])
         self.assertEqual(proof["account"], "blue")
         self.assertEqual(proof["binding"], self.f.profile["binding"])
@@ -1355,26 +1352,71 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(preview, serialized)
         self.assertNotIn(provider.primary.data["token"]["access_token"], serialized)
         await self.book.async_edit("change", task=watch.BUILTIN_TASK, paused=True, notify=False)
-        return provider, attempts[0]
+        return provider, attempted
+
+    async def check_without_recent_reports(self, now):
+        self.reads.side_effect = self.read
+        self.rows["tasks"] = [{"untrusted_title": "Unrelated sample task", "account": "demo"}]
+        self.entity.respond.side_effect = None
+        self.entity.respond.return_value = {"message": "", "reason": ""}
+        await self.check(now)
+        self.assertEqual(self.payload()["untrusted_previous_reports"], [])
+
+    async def test_queued_mail_preview_is_hidden_from_assist_and_model(self):
+        await self.queue_mail_text_report()
+        pending, = (await self.state())["pending_reports"]
+        self.assertFalse((await self.state()).get("reports"))
+        await self.assert_recent_messages()
+        await self.check_without_recent_reports(NOW + timedelta(minutes=1))
+        self.assertEqual(self.generate.await_count, 2)
+        self.assertEqual((await self.state())["pending_reports"], [pending])
+        self.assertFalse(self.f.sent)
 
     async def test_retry_drops_mail_preview_after_grant_revocation_and_restart(self):
         provider, _ = await self.queue_mail_text_report()
+
+        def legacy_history(state, tasks):
+            state["reports"] = [state["pending_reports"][0]["report"]]
+            return {}
+
+        await self.book.async_update_checks(legacy_history)
         self.f.profile["mail_text"] = []
         await provider.restart()
+        await self.assert_recent_messages()
         # Invalid deliveries are removed even on ticks that cannot send.
         await self.runner.run_owner(self.owner, now=NOW.replace(hour=19))
         self.assertNotIn("pending_reports", await self.state())
+        self.assertFalse((await self.state()).get("reports"))
         await self.runner.run_owner(self.owner, now=NOW.replace(hour=5) + timedelta(days=1))
         self.assertFalse(self.f.sent)
         self.generate.assert_awaited_once()
+        await self.assert_recent_messages()
+        await self.check_without_recent_reports(NOW + timedelta(days=1))
+        self.assertEqual(self.generate.await_count, 2)
 
     async def test_retry_delivers_mail_preview_when_grants_survive_restart(self):
         provider, payload = await self.queue_mail_text_report()
+        pending, = (await self.state())["pending_reports"]
         await provider.restart()
         await self.runner.run_owner(self.owner, now=NOW + timedelta(minutes=1))
         self.assertEqual(list(self.f.sent.values()), [payload])
-        self.assertNotIn("pending_reports", await self.state())
+        state = await self.state()
+        self.assertNotIn("pending_reports", state)
+        self.assertEqual(state["reports"], [pending["report"]])
+        await self.assert_recent_messages(pending["report"]["message"])
         self.generate.assert_awaited_once()
+        mid = self.f.mid
+        await self.tap("Why?", mid)
+        self.assertIn(pending["report"]["reason"], self.f.text)
+        await self.tap("Later", mid)
+        await self.tap("In one hour")
+        reminder, = (await self.state())["reminders"]
+        self.assertEqual(reminder["report"]["id"], pending["report"]["id"])
+        self.entity.respond.side_effect = None
+        self.entity.respond.return_value = {"rule": "Skip synthetic previews."}
+        await self.tap("Not interesting", mid)
+        draft, = (await self.state())["feedback_drafts"]
+        self.assertEqual(draft["report_id"], pending["report"]["id"])
 
     async def test_retry_rechecks_mail_operation_after_durable_claim(self):
         provider, _ = await self.queue_mail_text_report()
@@ -1387,6 +1429,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         with patch.object(self.book, "async_update_checks", side_effect=revoke_after_claim):
             await self.runner.run_owner(self.owner, now=NOW + timedelta(minutes=1))
         self.assertNotIn("pending_reports", await self.state())
+        self.assertFalse((await self.state()).get("reports"))
         self.assertFalse(self.f.sent)
         self.generate.assert_awaited_once()
 
@@ -1404,6 +1447,109 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.f.sent)
         self.generate.assert_awaited_once()
 
+    async def queue_profile_report(self):
+        provider = inbox.MailTest()
+        provider.t, provider.hass = self.f, self.f.hass
+        self.f.unregister["mail"]()
+        self.f.profile["local_tasks"] = True
+        await self.f.reload()
+        provider.primary = await provider.connect("blue")
+        await self.book.async_edit("change", task=watch.BUILTIN_TASK, paused=True, notify=False)
+        await self.standing("List the features available on my accounts.", "2027-03-12T11:00")
+
+        async def respond(task, chat_log):
+            result = await chat_log.llm_api.async_call_tool(llm.ToolInput("secretary__search", {"kind": "profiles"}))
+            self.assertFalse(result.error)
+            row, = result.data["untrusted_data"]["items"]
+            self.assertEqual(row["account"], "blue")
+            self.assertEqual(row["features"], ["mail", "tasks"])
+            return {"message": "Account blue has mail and tasks.", "reason": "The account profile lists both."}
+
+        self.entity.respond.side_effect = respond
+        await self.reject_report()
+        delivery, = (await self.state())["pending_reports"]
+        proof, = delivery["authorization"]["reads"]
+        self.assertEqual(
+            {key: proof[key] for key in ("account", "entry_id", "binding", "identity", "profile_features")},
+            {"account": "blue", "entry_id": provider.primary.entry_id, "binding": self.f.profile["binding"],
+             "identity": self.f.profile["identity"], "profile_features": ["mail", "tasks"]},
+        )
+        return provider, delivery
+
+    async def test_retry_delivers_profile_report_when_read_grants_survive_restart(self):
+        provider, delivery = await self.queue_profile_report()
+        await provider.restart()
+        await self.runner.run_owner(self.owner, now=NOW + timedelta(minutes=1))
+        self.assertEqual(self.f.text, delivery["report"]["message"])
+        self.assertNotIn("pending_reports", await self.state())
+        await self.assert_recent_messages(delivery["report"]["message"])
+        self.generate.assert_awaited_once()
+
+    async def test_retry_discards_profile_report_when_one_exposed_grant_is_revoked(self):
+        provider, _ = await self.queue_profile_report()
+        self.f.profile["feature_read"]["mail"] = []
+        await provider.restart()
+        profiles = await self.assist_turn(self.owner)("search", kind="profiles")
+        row, = profiles.data["items"]
+        self.assertEqual(row["features"], ["tasks"])
+        await self.runner.run_owner(self.owner, now=NOW + timedelta(minutes=1))
+        self.assertNotIn("pending_reports", await self.state())
+        self.assertFalse(self.f.sent)
+        await self.assert_recent_messages()
+        self.generate.assert_awaited_once()
+
+    async def test_retry_discards_profile_report_when_listed_account_is_removed(self):
+        provider, _ = await self.queue_profile_report()
+        await provider.stop_provider(provider.primary)
+        del self.f.entries[provider.primary.entry_id]
+        await self.f.reload(accounts={})
+        await self.runner.run_owner(self.owner, now=NOW + timedelta(minutes=1))
+        self.assertNotIn("pending_reports", await self.state())
+        self.assertFalse(self.f.sent)
+        await self.assert_recent_messages()
+        self.generate.assert_awaited_once()
+
+    async def test_queue_eviction_removes_legacy_report_from_history(self):
+        await self.configure(first_hour=8)
+        await self.book.async_edit("change", task=watch.BUILTIN_TASK, paused=True, notify=False)
+        early = NOW.replace(hour=0)
+        await self.standing("Report the sample deadline.", "2027-03-12T03:00", when=early)
+
+        def fill_queue(state, tasks):
+            reports = [
+                {"id": uuid4().hex, "audience": self.runner.audience(self.owner), "at": early.isoformat(),
+                 "message": f"Queued sample {index}", "reason": "Synthetic reason", "sources": []}
+                for index in range(20)
+            ]
+            state["pending_reports"] = [
+                {"report": report, "day": None, "respect_hours": True, "authorization": {"reads": []}}
+                for report in reports
+            ]
+            state["reports"] = [reports[0]]
+            return {}
+
+        await self.book.async_update_checks(fill_queue)
+        evicted = (await self.state())["pending_reports"][0]["report"]
+        await self.reject_report(early)
+        state = await self.state()
+        self.assertEqual(len(state["pending_reports"]), 20)
+        self.assertNotIn(evicted, [delivery["report"] for delivery in state["pending_reports"]])
+        self.assertFalse(state.get("reports"))
+        await self.assert_recent_messages()
+
+    async def test_follow_up_cannot_expose_the_reason_of_a_queued_report(self):
+        await self.book.async_edit("change", task=watch.BUILTIN_TASK, paused=True, notify=False)
+        await self.standing("Report the sample deadline.", "2027-03-12T11:00")
+        later = NOW + timedelta(minutes=1)
+        self.entity.respond.return_value = {**REPORT, "look_again": later.isoformat()}
+        await self.reject_report()
+        self.entity.respond.return_value = {"message": "", "reason": ""}
+        await self.reject_report(later)
+        self.assertEqual(self.generate.await_count, 2)
+        self.assertEqual(self.payload()["untrusted_previous_reports"], [])
+        self.assertEqual(self.payload()["untrusted_follow_up_reason"], "")
+        self.assertFalse(self.f.sent)
+
     async def test_proactive_report_with_lost_acknowledgment_is_never_retried(self):
         await self.book.async_edit("change", task=watch.BUILTIN_TASK, paused=True, notify=False)
         await self.standing("Report the sample deadline.", "2027-03-12T11:00")
@@ -1420,6 +1566,22 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         attempt.assert_awaited_once()
         self.assertEqual(len(self.f.sent), 1)
         self.assertNotIn("pending_reports", await self.state())
+        await self.assert_recent_messages(REPORT["message"])
+        self.generate.assert_awaited_once()
+
+    async def test_retry_with_uncertain_delivery_keeps_the_report_and_does_not_retry_again(self):
+        await self.book.async_edit("change", task=watch.BUILTIN_TASK, paused=True, notify=False)
+        await self.standing("Report the sample deadline.", "2027-03-12T11:00")
+        await self.reject_report()
+        pending, = (await self.state())["pending_reports"]
+        with patch.object(tg.api, "async_send_message", return_value=None) as uncertain:
+            await self.runner.run_owner(self.owner, now=NOW + timedelta(minutes=1))
+            await self.f.reload()
+            await self.runner.run_owner(self.owner, now=NOW + timedelta(minutes=2))
+        uncertain.assert_awaited_once()
+        self.assertNotIn("pending_reports", await self.state())
+        self.assertEqual((await self.state())["reports"], [pending["report"]])
+        await self.assert_recent_messages(REPORT["message"])
         self.generate.assert_awaited_once()
 
     async def test_later_reminder_retries_after_unconfirmed_delivery_and_restart(self):

@@ -199,7 +199,10 @@ class _Runtime:
         self.poller = poller
 
     def _route(self, update: dict) -> tuple[Reviews, api.Incoming] | None:
-        if incoming := api.parse_update(update, allow_text=self.settings.watch_enabled()):
+        bot = self.settings.telegram_bot
+        if incoming := api.parse_update(
+            update, allow_text=self.settings.watch_enabled(), bot_id=bot.bot_id if bot else None,
+        ):
             reviews = self.reviews.get(self.owners.get(incoming.chat_id))
             if reviews:
                 return reviews, incoming
