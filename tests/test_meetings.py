@@ -1149,6 +1149,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         await self.tap("Approve")
         saved = self.book.data["pending"][0]["proposal"]
         self.assertTrue(saved.pop("builtin"))
+        self.assertEqual(saved.pop("previous_title"), "")
         del saved["meeting"]["previous_zones"], saved["meeting"]["unchecked"]
         receipt = self.receipts[entry.entry_id].data[result.request_id]
         self.assertEqual(receipt[0], digest(json.dumps(saved, sort_keys=True)))
@@ -1174,6 +1175,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(pending["uncertain"])
         saved = pending["proposal"]
         self.assertTrue(saved.pop("builtin"))
+        self.assertEqual(saved.pop("previous_title"), "")
         del saved["meeting"]["previous_zones"], saved["meeting"]["unchecked"]
         receipt = self.receipts[entry.entry_id].data[result.request_id]
         self.assertEqual(receipt, [digest(json.dumps(saved, sort_keys=True)), self.green.key])
@@ -1361,6 +1363,12 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
             adapter.profile = NS(calendars=("c0ffee",))
             self.assertEqual(await adapter.place(random), "Calendar 1")
             self.assertEqual(await adapter.place(self.blue.ref), self.blue.ref.calendar)
+            made = calendars.CalendarRef("blue", "c0ffee@group.calendar.google.com")
+            adapter.profile = NS(calendars=("c0ffee", made.calendar))
+            self.assertEqual(await adapter.place(made), "Calendar 2")
+        # A provider without a name repeats the ID.
+        with patch.object(calendars, "async_calendar", return_value=NS(name="c0ffee")):
+            self.assertEqual(await adapter.place(random), "Calendar 1")
 
     async def test_menu_reads_events_after_the_calendar_name(self):
         self.blue.existing()
@@ -1872,6 +1880,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         await self.stop(self.service)
         # A detached pre-marker meeting must also stay with its original adapter.
         self.assertTrue(self.book.data["pending"][0]["proposal"].pop("builtin"))
+        del self.book.data["pending"][0]["proposal"]["previous_title"]
         self.service.options["telegram_channels"][self.owner.id]["nonce"] = uuid4().hex
         await self.start(self.service)
         with self.assertRaisesRegex(Problem, "unavailable"):

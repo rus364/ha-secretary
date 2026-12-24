@@ -382,6 +382,7 @@ class TaskTest(ProviderChat, unittest.IsolatedAsyncioTestCase):
             target, action="edit", task_id=hit.task_id, revision=hit.revision,
             deadline="", scheduled="2026-03-01", title="Updated",
         )
+        self.assertIn("Now called: <code>", self.sent[-1]["message"])
         for value in ("Window", "Deadline: No date", "Sunday, 1 March 2026", "Inbox"):
             self.assertIn(value, self.sent[-1]["message"])
         self.assertFalse(self.google.writes)

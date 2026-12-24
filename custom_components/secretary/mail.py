@@ -218,18 +218,17 @@ class _Adapter:
             raise Problem("no_access")
         async with _bounded():
             gate = Gate(self.hass, self.name, adapter=self)
-            # One more than shown tells whether anything is left out.
-            hits = await _hits(gate, Query(limit=_MENU_MAIL + 1), section)
+            hits = await _hits(gate, Query(limit=_MENU_MAIL), section)
             language = self.hass.config.language
             notes = (
                 Settings.from_options(gate.options).message("mail_more", language),
-            ) if len(hits) > _MENU_MAIL else ()
+            ) if hits else ()
             return Listing(tuple(
                 Row(
                     hit.subject, hit.moment or hit.received, marked=hit.unread,
                     # Every draft has the same sender, the owner.
                     sender=hit.sender_name or hit.sender if section == "mail" else "",
-                ) for hit in hits[:_MENU_MAIL]
+                ) for hit in hits
             ), notes=notes)
 
 

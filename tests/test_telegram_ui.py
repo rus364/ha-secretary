@@ -167,7 +167,7 @@ class TelegramScreenTest(unittest.TestCase):
     def test_blocks_keep_paragraphs_and_show_hidden_characters(self):
         for value, text in (
             ("First\n\nSecond\n", "First\n\nSecond\n"),
-            ("One\r\nTwo", "One\nTwo"),
+            ("One\r\nTwo", "One\\r\nTwo"),
             ("a\u034fb\nc", "a\\u034fb\nc"),
             ("a\u200bb\n\\u200b", "a\\u200bb\n\\\\u200b"),
             ("ok ❤️", "ok ❤️"),
@@ -200,6 +200,12 @@ class TelegramScreenTest(unittest.TestCase):
 
         text = shown(self.menu().pending([replace(self.request(), uncertain=True)]))
         self.assertIn("1. Create task · Check result", text)
+
+    def test_a_renamed_task_shows_its_current_name(self):
+        edit = self.request(action="edit", title="Book appointment", previous_title="Book vet")
+        text = self.menu().detail(edit).text
+        self.assertIn("Name: <code>Book appointment</code>\nNow called: <code>Book vet</code>", text)
+        self.assertNotIn("Now called", self.menu().detail(self.request()).text)
 
     def test_long_queues_and_histories_say_what_is_missing(self):
         requests = [self.request(title="<&" * 200, content=str(n)) for n in range(20)]

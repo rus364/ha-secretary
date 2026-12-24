@@ -72,7 +72,7 @@ def exact(value: str) -> str:
 
 def block(value: str) -> str:
     """Keep the line breaks of a text under review."""
-    text = value.replace("\r\n", "\n")
+    text = value
     if not text.strip():
         return quoted(value)
     if not all(_visible(c) for c in text if c != "\n") or re.search(r"\\[bfrtu]", text):
@@ -455,6 +455,8 @@ class Menu:
         add("subject" if p.feature == "mail" else "name",
             exact(p.title) if p.title
             else self.label("no_subject" if p.feature == "mail" else "untitled"))
+        if p.previous_title:
+            add("previous_title", exact(p.previous_title))
         if p.meeting:
             self.meeting(p, lines, add)
         elif p.feature == "tasks":

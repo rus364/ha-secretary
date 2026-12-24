@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 import json
@@ -625,8 +625,8 @@ class MeetingAdapter:
     @staticmethod
     def _signature(p):
         snapshot = asdict(p)
-        # The meeting payload predates the shared adapter marker.
-        del snapshot["builtin"]
+        # The meeting payload predates the shared adapter marker and a field of tasks.
+        del snapshot["builtin"], snapshot["previous_title"]
         # Older receipts predate these fields. Keep their exact digest.
         for key in ("previous_zones", "unchecked"):
             if not snapshot["meeting"][key]:
@@ -767,13 +767,15 @@ class MeetingAdapter:
 
         Ask before the events are read. The answer can also end the access to them.
         """
-        try:
-            return (await calendars.async_calendar(self.hass, self.owner, via)).name
-        except Problem:
-            if "@" in via.calendar:
-                return via.calendar
-            label = self.settings.message("calendar_place", self.hass.config.language)
-            return f"{label} {self.profile.calendars.index(via.calendar) + 1}"
+        with suppress(Problem):
+            name = (await calendars.async_calendar(self.hass, self.owner, via)).name
+            # Providers repeat the ID if there is no name.
+            if name != via.calendar:
+                return name
+        if "@" in via.calendar and not via.calendar.endswith(".calendar.google.com"):
+            return via.calendar
+        label = self.settings.message("calendar_place", self.hass.config.language)
+        return f"{label} {self.profile.calendars.index(via.calendar) + 1}"
 
     async def browse(self, section, calendar):
         self.current()

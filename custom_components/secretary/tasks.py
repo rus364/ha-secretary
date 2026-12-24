@@ -388,7 +388,10 @@ class TaskAdapter:
         )
         if before == after:
             raise Problem("invalid_task")
-        return replace(p, list_title=target.label), before, after
+        renamed = before is not None and before.title != after.title
+        return replace(
+            p, list_title=target.label, previous_title=before.title if renamed else "",
+        ), before, after
 
     async def refresh(self, p):
         try:
