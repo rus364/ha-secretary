@@ -77,8 +77,11 @@ class Refreshed:
     proposal: Proposal
     registration: Registration
     unchanged: Callable[[], bool] | None
+    conflict: bool = False
 
-    def verifies(self, proposal: Proposal, registration: Registration | None) -> bool:
+    def verifies(
+        self, proposal: Proposal, registration: Registration | None, *, allow_conflict=False
+    ) -> bool:
         """Only release the exact meeting verified during this interaction.
 
         Guests whose availability became unknown only add a warning, and a calendar
@@ -91,7 +94,7 @@ class Refreshed:
             ))
         return (
             self.registration is registration and self.proposal == proposal
-            and not proposal.conflicts
+            and not proposal.conflicts and (allow_conflict or not self.conflict)
             and self.unchanged is not None and self.unchanged()
         )
 
@@ -315,14 +318,15 @@ class Reviews:
         return None
 
     async def _can_proceed(
-        self, request: Request, registration: Registration, refreshed: Refreshed | None = None
+        self, request: Request, registration: Registration, refreshed: Refreshed | None = None,
+        *, allow_conflict=False,
     ) -> bool:
         return (
             self._allowed(request, await self._channel.users(self._owner))
             and self._registration(request.proposal) is registration
             and (
                 not request.proposal.meeting or refreshed is None
-                or refreshed.verifies(request.proposal, registration)
+                or refreshed.verifies(request.proposal, registration, allow_conflict=allow_conflict)
             )
         )
 
@@ -377,18 +381,23 @@ class Reviews:
         return dispatch.proposer, check
 
     async def _refresh(
-        self, registration: Registration, request: Request, *, editing=False
+        self, registration: Registration, request: Request, *, editing=False, allow_conflict=False
     ) -> Refreshed | None:
         """Require an authoritative snapshot with verified conflicts and revision."""
         proposal = request.proposal
         dispatch = _Dispatch(request, registration, self._owner, None)
         self._dispatch = dispatch
+        conflict = False
         try:
             current = await registration.handler.refresh(proposal)
         except Problem as err:
-            if editing and proposal.meeting and str(err) == "meeting_conflict":
+            if not proposal.meeting or str(err) != "meeting_conflict":
+                return None
+            if editing:
                 raise
-            return None
+            if not allow_conflict or proposal.action != "create" or not dispatch.claimed:
+                return None
+            current, conflict = proposal, True
         except Exception:
             return None
         finally:
@@ -416,7 +425,7 @@ class Reviews:
                 )
             except Problem:
                 return None
-        return Refreshed(current, registration, guard)
+        return Refreshed(current, registration, guard, conflict)
 
     async def _receipt_owner(self, key: str, proposal: Proposal) -> Proposal:
         """Only a receipt on the original connection can identify a legacy task."""
@@ -699,10 +708,11 @@ class Reviews:
             return False
         menu = self._channel.menu
         verified = True
+        conflict = False
         if not request.uncertain and p.meeting:
             # Never reuse a refresh across callbacks, even for the same draft.
             if refreshed is None and registration:
-                refreshed = await self._refresh(registration, request)
+                refreshed = await self._refresh(registration, request, allow_conflict=True)
                 if (
                     not self._visible(request, await self._channel.users(self._owner))
                     or self._registration(p) is not registration
@@ -719,16 +729,23 @@ class Reviews:
                     await self._revise(request, refreshed)
                     return True
                 request = replace(request, proposal=refreshed.proposal)
-            verified = refreshed is not None and refreshed.verifies(p, registration)
+            verified = refreshed is not None and refreshed.verifies(p, registration, allow_conflict=True)
+            conflict = verified and refreshed.conflict
         if edit_error and not verified:
             return False
         screen = menu.detail(request, notice) if verified else menu.back(menu.label("unavailable"))
+        if conflict and notice != "meeting_conflict":
+            screen.text = f"{menu.label('meeting_conflict')}\n{screen.text}"
         verbs = ("reject", "defer")
         if request.uncertain:
             # A retained attempt needs a read-only way out even if labels grew.
             if not screen.fits():
                 screen = menu.back(menu.label("uncertain"))
             verbs = ("check",)
+        elif conflict:
+            if not screen.fits():
+                screen = menu.back(menu.label("meeting_conflict"))
+            verbs = ("edit_fields", "reject", "defer")
         elif verified:
             if not screen.fits() or not menu.can_display(request):
                 # Apply the same size limits to reopened drafts as to new proposals.
@@ -1029,9 +1046,11 @@ class Reviews:
         if not registration:
             return
         if p.meeting:
-            refreshed = await self._refresh(registration, request)
+            refreshed = await self._refresh(registration, request, allow_conflict=True)
             if (
-                not refreshed or not await self._can_proceed(request, registration, refreshed)
+                not refreshed or not await self._can_proceed(
+                    request, registration, refreshed, allow_conflict=True,
+                )
                 or request.expires <= _now()
             ):
                 await self._pending("unavailable")
