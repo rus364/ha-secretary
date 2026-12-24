@@ -92,9 +92,7 @@ class SecretaryWatchAPI(llm.API):
     async def call(self, hass, context, operation, args):
         if operation not in _TOOLS[self.mode] or context.user_id != self.owner:
             raise Problem("no_access")
-        if operation in _READS or (
-            operation == "watch" and isinstance(args, dict) and args.get("operation") == "recent"
-        ):
+        if operation != "watch" or (isinstance(args, dict) and args.get("operation") == "recent"):
             self.tainted = True
         await self.runner.authorize(self.owner)
         options = {"watch_edit": self._draft_edit} if self.tainted and operation == "watch" else {}
