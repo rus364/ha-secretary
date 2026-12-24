@@ -247,12 +247,17 @@ def revise_contact(review, changes):
                 entry for entry in values.get(other, getattr(patch, other)) if entry not in cancelled
             )
         else:
-            entries = values.get(key, getattr(patch, key))
-            if not any(same(field, entry.value) == same(field, value) for entry in entries):
-                # A new spelling of an added address replaces the earlier one.
-                values[key] = (
-                    *(entry for entry in entries if entry_identity(field, entry.value) != identity), ContactValue(value),
-                )
+            entries = list(values.get(key, getattr(patch, key)))
+            matches = [entry for entry in entries if entry_identity(field, entry.value) == identity]
+            if not matches:
+                entries.append(ContactValue(value))
+            elif action == "add":
+                # The latest spelling replaces the earlier ones and keeps the type.
+                entries = [
+                    replace(entry, value=value) if entry is matches[0] else entry
+                    for entry in entries if entry is matches[0] or entry not in matches
+                ]
+            values[key] = tuple(entries)
     try:
         return replace(review, change=replace(patch, **values))
     except ValueError:

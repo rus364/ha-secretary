@@ -336,11 +336,8 @@ class Proposal(ProfileScope):
 
     def blocks_retry(self, other: Proposal, *, uncertain: bool = True) -> bool:
         """Block possible duplicates without treating them as interchangeable."""
-        if not uncertain and self.contact and other.contact:
-            # Drafts that wait for a decision stay separate unless they ask for the same change.
-            slots = self.revision == other.revision
-            if self.contact.draft_key(slots=slots) != other.contact.draft_key(slots=slots):
-                return False
+        if not uncertain and not self._same_contact_draft(other):
+            return False
         match = self.retry_match(other, uncertain=uncertain)
         if (
             match is None and not uncertain and self.feature == "mail"
@@ -386,6 +383,13 @@ class Proposal(ProfileScope):
                 ])
         return frozenset(digest(json.dumps(payload, separators=(",", ":"))) for payload in payloads)
 
+    def _same_contact_draft(self, other: Proposal) -> bool:
+        """Contact drafts that wait for a decision stay separate unless they ask for the same change."""
+        if not self.contact or not other.contact:
+            return True
+        slots = self.revision == other.revision
+        return self.contact.draft_key(slots=slots) == other.contact.draft_key(slots=slots)
+
     def retry_match(self, other: Proposal, *, uncertain: bool) -> bool | None:
         """Only True proves a retry. None blocks while submission is uncertain."""
         if self.feature != other.feature:
@@ -426,6 +430,8 @@ class Proposal(ProfileScope):
             not self.identity or not other.identity
             or not self.dispatchable() or not other.dispatchable()
         ):
+            match = None
+        if not self._same_contact_draft(other):
             match = None
         candidate = replace(self, **changes) if changes else self
         return match if candidate._compatible_write(other) else False

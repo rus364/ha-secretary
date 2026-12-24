@@ -2,6 +2,7 @@
 
 import asyncio
 from copy import deepcopy
+from dataclasses import replace
 from importlib.util import find_spec
 import json
 from types import SimpleNamespace as NS
@@ -13,6 +14,7 @@ from custom_components.secretary import accounts, contact_data, contacts, telegr
 from custom_components.secretary.approvals import Book, Proposal, status_key
 from custom_components.secretary.assist_scope import run
 from custom_components.secretary.contact_fields import ContactChange, ContactKey, ContactValue
+from custom_components.secretary.contact_review import ContactReview, revise_contact
 from custom_components.secretary.planner import DOMAIN, Problem
 from custom_components.secretary.providers import GOOGLE, digest
 from custom_components.secretary.telegram_ui import Screen
@@ -222,7 +224,7 @@ class ContactApprovalsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCas
         key = await self.propose("create", ContactChange(
             given_name="Robin", add_emails=(ContactValue("alex@EXAMPLE.INVALID"),),
         ))
-        for field, expected in (("add_email", ("alex@EXAMPLE.INVALID",)), ("remove_email", ())):
+        for field, expected in (("add_email", ("alex@example.invalid",)), ("remove_email", ())):
             with self.subTest(field=field):
                 await run(self.hass, NS(user_id=self.writer.id), "prepare", {
                     "action": "revise", "request": status_key(key), field: "alex@example.invalid",
@@ -240,8 +242,16 @@ class ContactApprovalsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCas
             await self.propose("edit", ContactChange(remove_emails=(entry,))) for entry in contact.emails[:2]
         }
         self.assertEqual(len(keys), 2)
+        # A confirmed write of one row keeps the other request.
+        first, second = (self.reviews._book.pending[key].proposal for key in keys)
+        self.assertIsNone(first.retry_match(second, uncertain=False))
+        self.assertTrue(first.blocks_retry(second))
+        self.assertFalse(first.blocks_retry(second, uncertain=False))
+        await self.tap("Approve")
+        self.assertEqual(len(self.people.writes), 1)
+        self.assertEqual(len(self.reviews._book.pending), 1)
         # The provider can still have the old revision while the result is unknown.
-        self.reviews._book.pending[min(keys)].uncertain = True
+        self.reviews._book.pending[next(iter(self.reviews._book.pending))].uncertain = True
         with self.assertRaisesRegex(Problem, "uncertain"):
             await self.propose("edit", ContactChange(remove_emails=(ContactValue(contact.emails[0].value),)))
 
@@ -277,6 +287,7 @@ class ContactApprovalsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCas
         both = {"add_email": new, "remove_email": old}
         swapped = dict(reversed(both.items()))
         note = ContactChange(note="Synthetic")
+        twice = replace(other, add_emails=(ContactValue(old.upper(), types=("work",)), ContactValue(new)))
         for change, fields in (
             (note, both), (note, swapped), (same, both), (same, swapped), (other, both), (other, swapped),
             (removal, {"add_email": new}),
@@ -290,6 +301,8 @@ class ContactApprovalsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCas
                 change = self.reviews._book.pending[key].proposal.contact.change
                 self.assertEqual([entry.value for entry in change.remove_emails], [old])
                 self.assertEqual([entry.value for entry in change.add_emails], [new])
+        change = revise_contact(ContactReview(twice), swapped).change
+        self.assertEqual(change.add_emails, (ContactValue(new, types=("work",)),))
         await self.tap("Approve")
         self.assertIn(new, [row["value"] for row in self.people.writes[0][1]["emailAddresses"]])
 
