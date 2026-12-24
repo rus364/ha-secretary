@@ -18,6 +18,7 @@ from .providers import digest
 from .settings import Settings
 
 DATA_WATCH = f"{DOMAIN}.watch"
+_CLEANUP_KEY = f"{DATA_WATCH}.pending_report_cleanup"
 BUILTIN_TASK = "0" * 32
 REPORT_LIMIT = 50
 MAX_TASKS = 20
@@ -147,20 +148,27 @@ class Notebook:
             for task in data["tasks"]:
                 self._load_task(task)
             state = data["state"]
-            if staged := state.pop("staged_reports", None):
-                reports = state.setdefault("reports", [])
-                retained = {report["id"] for report in reports}
-                reports.extend({**report, "staged": True} for report in staged if report["id"] not in retained)
-                # The legacy lists did not record their order relative to each other.
-                reports.sort(key=lambda report: datetime.fromisoformat(report["at"]))
-            if pending := state.get("pending_reports"):
+            queued = {delivery["report"]["id"] for delivery in state.get("pending_reports") or ()}
+            if queued:
                 # Older notebooks recorded queued reports in history, too.
-                queued = {delivery["report"]["id"] for delivery in pending}
                 if "reports" in state:
                     state["reports"] = [report for report in state["reports"] if report["id"] not in queued]
                 for reminder in state.get("reminders", ()):
                     if reminder["kind"] == "check" and reminder.get("report_id") in queued:
                         reminder.pop("reason", None)
+            if staged := state.pop("staged_reports", None):
+                reports = state.setdefault("reports", [])
+                retained = {report["id"] for report in reports} | queued
+                for report in staged:
+                    if report["id"] in retained:
+                        continue
+                    # Use generation time to place legacy claims without reordering deliveries.
+                    at = datetime.fromisoformat(report["at"])
+                    index = len(reports)
+                    while index and datetime.fromisoformat(reports[index - 1]["at"]) > at:
+                        index -= 1
+                    reports.insert(index, {**report, "staged": True})
+                    retained.add(report["id"])
             if "reports" in state:
                 del state["reports"][:-REPORT_LIMIT]
             return data, False
@@ -487,6 +495,7 @@ class WatchRuntime:
         self.options, self.settings = entry.options, entry.runtime_data
         self.users = {}
         self.books: dict[str, Notebook] = {}
+        self._pending_report_cleanup: set[tuple[str, str]] = hass.data.setdefault(_CLEANUP_KEY, set())
         self.closed = False
         self.unsubscribe = None
         self.runner = WatchRunner(self)
@@ -534,6 +543,23 @@ class WatchRuntime:
         if owner not in self.books:
             self.books[owner] = Notebook(self, owner)
         return self.books[owner]
+
+    def needs_report_cleanup(self, owner: str) -> bool:
+        return (self.entry.entry_id, owner) in self._pending_report_cleanup
+
+    async def async_clear_pending_reports(self, owner: str) -> bool:
+        """Block old reports across reloads until cleanup is confirmed."""
+        if not self.paired(owner, settle_claim=True):
+            return False
+        key = (self.entry.entry_id, owner)
+        self._pending_report_cleanup.add(key)
+        try:
+            await self.notebook(owner, settle_claim=True).async_clear_pending_reports()
+        except (Problem, OSError):
+            _LOGGER.warning("Secretary could not clear pending Watch reports")
+            return False
+        self._pending_report_cleanup.discard(key)
+        return True
 
     async def async_notebook_for(self, caller: str | None, *, enabled_only: bool = True) -> Notebook:
         owner = self.owner_for(caller, enabled_only=enabled_only)
@@ -594,8 +620,8 @@ async def async_start(hass, entry) -> None:
     ))
     for owner in runtime.settings.telegram_channels:
         config = runtime.settings.watch_for(owner)
-        if config is None or not config.enabled:
-            await runtime.runner.clear_pending_reports(owner)
+        if config is None or not config.enabled or runtime.needs_report_cleanup(owner):
+            await runtime.async_clear_pending_reports(owner)
     if runtime.settings.watch and hasattr(hass, "loop"):
         runtime.runner.start()
 
@@ -613,4 +639,6 @@ async def async_stop(hass) -> None:
 
 
 async def async_remove(hass, entry_id: str) -> None:
+    if cleanup := hass.data.get(_CLEANUP_KEY):
+        cleanup.difference_update(key for key in tuple(cleanup) if key[0] == entry_id)
     await _remove_matching(hass, lambda entry, owner: entry == entry_id)

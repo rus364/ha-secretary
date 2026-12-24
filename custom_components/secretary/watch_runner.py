@@ -163,6 +163,13 @@ class WatchRunner:
         for job in jobs:
             job.cancel()
         await asyncio.gather(*jobs, return_exceptions=True)
+        for owner in tuple(self._settlements):
+            try:
+                # Use the saved pairing while the old runtime is closed for delivery.
+                book = self.runtime.notebook(owner, settle_claim=True)
+                await self._flush_settlements(book)
+            except (Problem, OSError):
+                continue
 
     def launch(self, action, *args, **kwargs):
         """Return to polling while long Watch operations run independently."""
@@ -203,7 +210,7 @@ class WatchRunner:
 
     async def _run_owner(self, owner, clock, *, manual):
         if not self.runtime.watch_enabled(owner):
-            await self.clear_pending_reports(owner)
+            await self.runtime.async_clear_pending_reports(owner)
             await self.chat.flush_notices(owner)
             return
         try:
@@ -215,6 +222,8 @@ class WatchRunner:
         book = self.runtime.notebook(owner)
         if not await self._flush_settlements(book):
             return
+        if self.runtime.needs_report_cleanup(owner) and not await self.runtime.async_clear_pending_reports(owner):
+            return
         data = await book.async_read(caller=owner)
         if data["state"].get("pending_notices"):
             await self.chat.flush_notices(owner)
@@ -224,6 +233,8 @@ class WatchRunner:
             return
         if pending := data["state"].get("pending_reports"):
             await self._retry_reports(book, pending, clock)
+            if self._settlements.get(owner):
+                return
             data = await book.async_read(caller=owner)
         for reminder in data["state"].get("reminders", ()):
             now = clock()
@@ -242,6 +253,8 @@ class WatchRunner:
                     if run.respect_hours and not self._active_hours(owner, now):
                         continue
                     await self._check(book, run, data, clock)
+            if self._settlements.get(owner):
+                return
             data = await book.async_read(caller=owner)
         for task_id in [task["id"] for task in data["tasks"]]:
             task = next((item for item in data["tasks"] if item["id"] == task_id), None)
@@ -278,6 +291,8 @@ class WatchRunner:
                 await self._finish(book, run, clock, watch_reads.Evidence())
             else:
                 await self._check(book, run, data, clock)
+            if self._settlements.get(owner):
+                return
             data = await book.async_read(caller=owner)
         # A successful check on this tick clears its pending warning.
         failures = data["state"].get("failures")
@@ -503,15 +518,6 @@ class WatchRunner:
             pending.insert(index, delivery)
         del pending[:-_PENDING_REPORT_LIMIT]
 
-    async def clear_pending_reports(self, owner):
-        self._settlements.pop(owner, None)
-        if self.runtime.paired(owner, settle_claim=True):
-            try:
-                await self.runtime.notebook(owner, settle_claim=True).async_clear_pending_reports()
-            except Problem as err:
-                if str(err) != "no_access":
-                    raise
-
     @staticmethod
     def _finalize_report(state, report):
         if report.pop("staged", False):
@@ -556,7 +562,10 @@ class WatchRunner:
                     state["reports"] = [*evicted, *reports][-REPORT_LIMIT:]
                 else:
                     state.pop("reports")
-                if action == "requeue" and self.runtime.watch_enabled(owner):
+                if (
+                    action == "requeue" and self.runtime.watch_enabled(owner)
+                    and not self.runtime.needs_report_cleanup(owner)
+                ):
                     self._queue_report(state, delivery, index=index)
             return {}
 
@@ -612,6 +621,8 @@ class WatchRunner:
                     self.hass, book.owner, delivery.get("authorization"), sources=delivery["report"]["sources"],
                 )
                 await self._send_pending_report(book, delivery, clock, evidence)
+                if self._settlements.get(book.owner):
+                    break
         except Problem:
             return
 
@@ -756,7 +767,13 @@ class WatchRunner:
         def remove(state, tasks):
             if not run.current(state, tasks):
                 return {}
-            if sent is not None and (stored := self.report_for(owner, state, report["id"])) is not None:
+            if sent is not None:
+                stored = self.report_for(owner, state, report["id"])
+                if stored is None:
+                    reports = state.setdefault("reports", [])
+                    stored = report.copy()
+                    reports.append(stored)
+                    del reports[:-REPORT_LIMIT]
                 self._finalize_report(state, stored)
             return run.advance(state, None)
 

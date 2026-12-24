@@ -1317,23 +1317,27 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.f.sent), 1)
         self.generate.assert_awaited_once()
 
-    async def test_proactive_report_retries_http_429_after_settlement_write_failure(self):
-        await self.book.async_edit("change", task=watch.BUILTIN_TASK, paused=True, notify=False)
-        await self.standing("Report the sample deadline.", "2027-03-12T11:00")
+    @asynccontextmanager
+    async def drop_report_requeues(self):
         store = watch._store(self.f.hass, self.book.key)
         commit = store.async_save
         dropped = []
 
         async def save(data):
             before = (await store.async_load())["state"]
-            if data["state"].get("pending_reports") and any(
-                report.get("staged") for report in before.get("reports", ())
-            ):
+            staged = {report["id"] for report in before.get("reports", ()) if report.get("staged")}
+            if any(delivery["report"]["id"] in staged for delivery in data["state"].get("pending_reports", ())):
                 dropped.append(data)
                 return
             await commit(data)
 
         with patch.object(store, "async_save", side_effect=save):
+            yield dropped
+
+    async def test_proactive_report_retries_http_429_after_settlement_write_failure(self):
+        await self.book.async_edit("change", task=watch.BUILTIN_TASK, paused=True, notify=False)
+        await self.standing("Report the sample deadline.", "2027-03-12T11:00")
+        async with self.drop_report_requeues() as dropped:
             attempted = await self.reject_report()
         self.assertEqual(len(dropped), 1)
         state = await self.state()
@@ -1348,6 +1352,88 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("pending_reports", await self.state())
         await self.assert_recent_messages(REPORT["message"])
         self.generate.assert_awaited_once()
+
+    async def test_reload_flushes_a_rejected_report_with_a_failed_settlement(self):
+        await self.book.async_edit("change", task=watch.BUILTIN_TASK, paused=True, notify=False)
+        await self.standing("Report the sample deadline.", "2027-03-12T11:00")
+        async with self.drop_report_requeues() as dropped:
+            attempted = await self.reject_report()
+        self.assertEqual(len(dropped), 1)
+        staged, = (await self.state())["reports"]
+        self.assertTrue(staged["staged"])
+        self.assertNotIn("pending_reports", await self.state())
+
+        old = self.runner
+        await self.f.reload(language="en")
+        self.assertIsNot(self.runner, old)
+        pending, = (await self.state())["pending_reports"]
+        self.assertEqual(pending["report"]["id"], staged["id"])
+        await self.runner.run_owner(self.owner, now=NOW + timedelta(minutes=1))
+        await self.runner.run_owner(self.owner, now=NOW + timedelta(minutes=2))
+        self.assertEqual(list(self.f.sent.values()), [attempted])
+        self.assertNotIn("pending_reports", await self.state())
+        await self.assert_recent_messages(REPORT["message"])
+        self.generate.assert_awaited_once()
+
+    async def test_due_standing_report_waits_for_rollback_to_restore_the_button_window(self):
+        await self.book.async_edit("change", task=watch.BUILTIN_TASK, paused=True, notify=False)
+        await self.standing("Report the first sample deadline.", "2027-03-12T11:00")
+        second_task = await self.standing("Report the second sample deadline.", "2027-03-12T11:00")
+        second = {**REPORT, "message": "A second sample deadline is approaching."}
+        self.entity.respond.side_effect = [REPORT, second]
+        retained = [
+            {**REPORT, "id": uuid4().hex, "audience": self.runner.audience(self.owner), "sources": [],
+             "message": f"Earlier sample report {index}", "at": (NOW - timedelta(minutes=50 - index)).isoformat()}
+            for index in range(50)
+        ]
+        await self.book.async_update_checks(lambda state, _tasks: state.update(reports=retained) or {})
+
+        async with self.drop_report_requeues() as dropped:
+            attempted = await self.reject_report()
+            data = await self.book.async_read()
+            self.assertEqual(data["state"]["reports"][:-1], retained[1:])
+            self.assertTrue(data["state"]["reports"][-1]["staged"])
+            second_run = next(task for task in data["tasks"] if task["id"] == second_task)
+            self.assertEqual(second_run["next_run"], NOW.isoformat())
+            await self.runner.run_owner(self.owner, now=NOW + timedelta(minutes=1))
+        self.assertEqual(len(dropped), 2)
+        self.assertFalse(self.f.sent)
+        self.generate.assert_awaited_once()
+
+        store = watch._store(self.f.hass, self.book.key)
+        with patch.object(store, "async_save", wraps=store.async_save) as save:
+            await self.runner.run_owner(self.owner, now=NOW + timedelta(minutes=2))
+        self.assertEqual(save.await_args_list[0].args[0]["state"]["reports"], retained)
+        self.assertEqual(list(self.f.sent.values())[0], attempted)
+        self.assertEqual([message["text"] for message in self.f.sent.values()], [REPORT["message"], second["message"]])
+        state = await self.state()
+        self.assertNotIn("pending_reports", state)
+        self.assertEqual(state["reports"][:-2], retained[2:])
+        self.assertEqual(len(state["reports"]), 50)
+        self.assertEqual(self.generate.await_count, 2)
+
+    async def test_retry_stops_before_the_next_pending_report_when_rollback_fails(self):
+        await self.book.async_edit("change", task=watch.BUILTIN_TASK, paused=True, notify=False)
+        await self.standing("Report the first sample deadline.", "2027-03-12T11:00")
+        first = await self.reject_report()
+        self.entity.respond.return_value = {**REPORT, "message": "A second sample deadline is approaching."}
+        due = NOW + timedelta(minutes=1)
+        await self.standing("Report the second sample deadline.", "2027-03-12T11:01", when=due)
+        # Hold the first report briefly while the second one joins the queue.
+        with patch.object(self.runner, "_retry_reports", new_callable=AsyncMock):
+            second = await self.reject_report(due)
+        _, pending = (await self.state())["pending_reports"]
+
+        async with self.drop_report_requeues() as dropped:
+            self.assertEqual(await self.reject_report(NOW + timedelta(minutes=2)), first)
+        self.assertEqual(len(dropped), 1)
+        self.assertEqual((await self.state())["pending_reports"], [pending])
+        self.assertFalse(self.f.sent)
+
+        await self.runner.run_owner(self.owner, now=NOW + timedelta(minutes=3))
+        self.assertEqual(list(self.f.sent.values()), [second, first])
+        self.assertNotIn("pending_reports", await self.state())
+        self.assertEqual(self.generate.await_count, 2)
 
     async def queue_mail_text_report(self):
         provider = inbox.MailTest()
@@ -1752,6 +1838,42 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.f.sent)
         self.generate.assert_awaited_once()
 
+    async def test_disable_cleanup_write_failure_keeps_setup_healthy_and_blocks_stale_pending_reports(self):
+        self.fill()
+        await self.due()
+        await self.reject_report()
+        store = watch._store(self.f.hass, self.book.key)
+        pending = (await self.state())["pending_reports"]
+        profiles = await self.assist_turn(self.owner)("search", kind="profiles")
+        self.assertFalse(profiles.error)
+
+        with (
+            patch.object(store, "async_save", side_effect=Problem("unavailable")) as save,
+            self.assertLogs(watch.__name__, level="WARNING"),
+        ):
+            await self.f.reload(watch={self.owner: {"enabled": False}})
+            self.assertEqual(self.f.entry.state.value, "loaded")
+            request = await self.f.propose()
+            await self.f.open_request(request)
+            self.assertIn("Reject", self.f.buttons())
+            result = await self.assist_turn(self.owner)("search", kind="profiles")
+            self.assertFalse(result.error)
+            self.assertEqual(result.data, profiles.data)
+            sent = self.f.sent.copy()
+
+            await self.configure()
+            self.assertEqual(self.f.entry.state.value, "loaded")
+            await self.runner.run_owner(self.owner, now=NOW + timedelta(minutes=1))
+            self.assertEqual(save.await_count, 3)
+            self.assertEqual((await self.state())["pending_reports"], pending)
+            self.assertEqual(self.f.sent, sent)
+
+        await self.runner.run_owner(self.owner, now=NOW + timedelta(minutes=2))
+        self.assertNotIn("pending_reports", await self.state())
+        self.assertEqual(self.f.sent, sent)
+        await self.assert_recent_messages()
+        self.generate.assert_awaited_once()
+
     async def test_reload_during_retry_claim_restores_pending_report(self):
         self.fill()
         await self.due()
@@ -1878,6 +2000,32 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("staged_reports", state)
         self.assertEqual(state["reports"][-1], {**staged, "staged": True})
 
+    async def test_legacy_staged_report_migration_preserves_finalized_delivery_order(self):
+        await self.state()
+        store = watch._store(self.f.hass, self.book.key)
+        saved = await store.async_load()
+        base = {**REPORT, "sources": [], "audience": self.runner.audience(self.owner)}
+        evening = {
+            **base, "id": uuid4().hex, "message": "Evening standing report",
+            "at": (NOW - timedelta(hours=14)).isoformat(),
+        }
+        morning = {
+            **base, "id": uuid4().hex, "message": "Morning delivery of a queued report",
+            "at": (NOW - timedelta(hours=15)).isoformat(),
+        }
+        staged = {**base, "id": uuid4().hex, "at": NOW.isoformat()}
+        newer = [
+            {**base, "id": uuid4().hex, "at": (NOW + timedelta(minutes=index)).isoformat()}
+            for index in range(1, 49)
+        ]
+        saved["state"].update(reports=[evening, morning, *newer], staged_reports=[staged])
+        await store.async_save(saved)
+        await self.f.reload()
+
+        state = await self.state()
+        self.assertNotIn("staged_reports", state)
+        self.assertEqual(state["reports"], [morning, {**staged, "staged": True}, *newer])
+
     async def test_staged_report_buttons_expire_after_50_newer_deliveries(self):
         await self.configure(first_hour=0, last_hour=24)
         await self.book.async_edit("change", task=watch.BUILTIN_TASK, paused=True, notify=False)
@@ -1931,6 +2079,37 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.f.text, REPORT["message"])
         await self.assert_recent_messages(REPORT["message"])
         self.generate.assert_awaited_once()
+
+    async def test_acknowledged_later_resend_restores_an_evicted_report_and_its_buttons(self):
+        await self.configure(first_hour=0, last_hour=24)
+        await self.book.async_edit("change", task=watch.BUILTIN_TASK, paused=True, notify=False)
+        task = await self.standing("Report a sample deadline.", "every 15m")
+        await self.reload_during_report_send(NOW)
+        report, = (await self.state())["reports"]
+        self.assertIs(report.pop("staged"), True)
+        with patch("custom_components.secretary.watch_chat.utcnow", return_value=NOW):
+            await self.tap("Later")
+            await self.tap("Tomorrow morning")
+        reminder, = (await self.state())["reminders"]
+
+        messages = [f"Newer sample report {index}" for index in range(50)]
+        for index, message in enumerate(messages, 1):
+            self.entity.respond.return_value = {**REPORT, "message": message}
+            await self.runner.run_owner(self.owner, now=NOW + timedelta(minutes=15 * index))
+        self.assertEqual([item["message"] for item in (await self.state())["reports"]], messages)
+        await self.book.async_edit("change", task=task, paused=True, notify=False)
+
+        sent = len(self.f.sent)
+        await self.runner.run_owner(self.owner, now=datetime.fromisoformat(reminder["at"]))
+        state = await self.state()
+        self.assertFalse(state["reminders"])
+        self.assertEqual(state["reports"][-1], report)
+        self.assertEqual([item["message"] for item in state["reports"][:-1]], messages[1:])
+        self.assertEqual(len(self.f.sent), sent + 1)
+        self.assertEqual(self.f.text, REPORT["message"])
+        await self.assert_recent_messages(*messages[-19:], REPORT["message"])
+        self.assertEqual(self.generate.await_count, 51)
+        await self.assert_report_buttons_work(report)
 
     async def test_proactive_report_with_lost_acknowledgment_is_never_retried(self):
         await self.book.async_edit("change", task=watch.BUILTIN_TASK, paused=True, notify=False)
