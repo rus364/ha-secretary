@@ -6,7 +6,7 @@ from datetime import date, timedelta
 import json
 from types import SimpleNamespace as NS
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
 
 from custom_components.secretary import (
@@ -14,7 +14,7 @@ from custom_components.secretary import (
     planner, tasks,
 )
 from custom_components.secretary.planner import Problem
-from custom_components.secretary.providers import scopes
+from custom_components.secretary.providers import digest, scopes
 
 if __package__:
     from . import test_llm as base, test_mail as inbox, test_meetings as schedule
@@ -40,6 +40,19 @@ class Scheduling(base.Calls):
 
     def profile(self, name):
         return self.f.service.options["accounts"][name]
+
+    async def carddav_rows(self, *rows):
+        entry = self.f.providers["green"]
+        entry.data["operations"].append("contacts_read")
+        entry.data["token"]["scope"] = " ".join(scopes("yandex", entry.data["operations"]))
+        entry.data.update(contacts_user=digest(schedule.HOST), contacts_password="synthetic")
+        entry.runtime_data._check_card = AsyncMock()
+        await entry.runtime_data.check(self.hass, entry)
+        lookup = AsyncMock(return_value=list(rows))
+        self.enterContext(patch.dict("sys.modules", {
+            "custom_components.secretary.yandex": NS(contacts=lookup),
+        }))
+        return lookup
 
     async def agenda(self, **changes):
         return await self.call("search", **{"kind": "agenda", **SPAN, **changes})
@@ -274,13 +287,114 @@ class Scheduling(base.Calls):
         )
         self.assertEqual(free["slots"], [[START, END]])
         self.assertEqual(self.f.blue.busy_queries, [schedule.GUEST])
+        fields = dict(action="create", title="Review", start=START, minutes=30, people=[found["person"]])
+        choice = await self.call("prepare", **fields)
+        self.assertEqual(choice["status"], "choose_account")
+        self.assertEqual([row["account"] for row in choice["choices"]], ["blue", "green"])
+        for account in ("blue", "green"):
+            pending = await self.call("prepare", **fields, account=account)
+            self.assertEqual(pending["status"], "pending")
+            self.assertIn(schedule.GUEST, self.f.sent[-1]["message"])
+            proposal = self.f.book.data["pending"][0]["proposal"]
+            proof, = proposal["meeting"]["proofs"]
+            self.assertEqual(proposal["account"], account)
+            self.assertEqual(tuple(proof[4:]), () if account == "blue" else ("blue",))
+            await self.f.tap("Reject")
+        self.assertFalse(self.f.blue.writes + self.f.green.writes)
+
+    async def test_people_in_two_accounts_have_common_and_individual_coverage(self):
+        other = "second@example.invalid"
+        await self.carddav_rows(("two", ["Alex"], [other]))
+        self.f.green.expected_guests.add(other)
+        lee = (await self.call("search", kind="contact", query="Lee", account="blue"))["person"]
+        alex = (await self.call("search", kind="contact", query="Alex", account="green"))["person"]
+        fields = dict(**SPAN, minutes=30, people=[alex, lee])
+        self.f.blue.busy = True
+        free = await self.call("availability", **fields)
+        self.assertEqual((free["slots"], free["people_slots"]), ([], []))
+        self.assertEqual(self.f.blue.busy_queries, [schedule.GUEST])
+        self.assertEqual(self.f.green.busy_queries, [other])
+        self.f.blue.busy_error = "notFound"
+        partial = await self.call("availability", **fields)
+        self.assertEqual((partial["people_slots"], partial["unchecked"]), ([[START, END]], [lee]))
+        self.f.blue.busy_error, self.f.blue.partial = None, True
+        partial = await self.call("availability", **fields)
+        self.assertEqual((partial["people_slots"], partial["unchecked"]), ([[START, END]], [lee]))
+        self.assertEqual(partial["people_status"], "partial")
+        self.f.blue.busy = self.f.blue.partial = False
+        entry = self.f.providers["blue"]
+        with patch.dict(entry.data, operations=["calendar_list", "calendar_read", "free_busy", "calendar_write"]):
+            partial = await self.call("availability", **fields)
+        self.assertEqual((partial["people_slots"], partial["unchecked"]), ([[START, END]], [lee]))
+        self.assertEqual(partial["people_status"], "no_access")
+        await entry.runtime_data.check(self.hass, entry)
         pending = await self.call(
             "prepare", action="create", title="Review", start=START, minutes=30,
-            people=[found["person"]],
+            account="green", people=[alex, lee],
         )
         self.assertEqual(pending["status"], "pending")
-        self.assertIn(schedule.GUEST, self.f.sent[-1]["message"])
-        self.assertFalse(self.f.blue.writes)
+        proofs = self.f.book.data["pending"][0]["proposal"]["meeting"]["proofs"]
+        self.assertEqual({proof[0]: tuple(proof[4:]) for proof in proofs}, {schedule.GUEST: ("blue",), other: ()})
+
+    async def test_ambiguous_book_offers_redacted_full_names_and_preserves_other_matches(self):
+        lookup = await self.carddav_rows()
+        second_name = "Leon Franks (name@example.invalid)"
+        self.f.blue.contacts = [schedule.CONTACT, dict(
+            schedule.CONTACT, resourceName="people/2", names=[{"displayName": second_name}],
+        )]
+        found = await self.call("search", kind="contact", query="Lee", account="blue")
+        self.assertEqual(found["status"], "clarify_person")
+        self.assertEqual(found["suggestions"], ["Leslie Reed", "Leon Franks ([redacted])"])
+        self.assertNotIn("@", json.dumps(found))
+        self.assertNotIn("person", found)
+        lookup.return_value = [("other", ["Lee"], ["other@example.invalid"])]
+        combined = await self.call("search", kind="contact", query="Lee")
+        self.assertEqual(combined["status"], "clarify_person")
+        self.assertEqual(combined["suggestions"], found["suggestions"])
+        self.assertEqual([match["account"] for match in combined["matches"]], ["green"])
+
+    async def test_multiple_emails_return_selectable_address_choices(self):
+        other = "other@example.invalid"
+        card = dict(schedule.CONTACT, emailAddresses=[{"value": schedule.GUEST}, {"value": other}])
+        self.f.blue.contacts = [card]
+        found = await self.call("search", kind="contact", query="Lee")
+        self.assertEqual(found["status"], "clarify_address")
+        self.assertNotIn("person", found)
+        self.assertEqual([
+            (choice["account"], choice["source"], choice["email"]) for choice in found["choices"]
+        ], [("blue", "contacts", schedule.GUEST), ("blue", "contacts", other)])
+        self.assertTrue(all(len(choice["person"]) == 32 for choice in found["choices"]))
+        self.f.blue.expected_guests.add(other)
+        chosen = found["choices"][1]["person"]
+        self.assertEqual((await self.call("availability", **SPAN, minutes=30, people=[chosen]))["slots"], [[START, END]])
+        self.assertEqual(self.f.blue.busy_queries, [other])
+        for changed in (
+            dict(card, resourceName="people/2"),
+            dict(card, names=[{"displayName": "Leslie Changed"}]),
+            dict(card, emailAddresses=[{"value": other}, {"value": "new@example.invalid"}]),
+            dict(card, emailAddresses=[{"value": schedule.GUEST}]),
+        ):
+            self.f.blue.contacts = [changed]
+            error = await self.call("availability", **SPAN, minutes=30, people=[chosen], error=True)
+            self.assertEqual(error["status"], "clarify_person")
+        self.f.blue.contacts = [card]
+        await self.carddav_rows(("other", ["Lee"], ["separate@example.invalid"]))
+        found = await self.call("search", kind="contact", query="Lee")
+        self.assertEqual(found["status"], "clarify_person")
+        self.assertEqual(len(found["choices"]), 2)
+        self.assertEqual([match["account"] for match in found["matches"]], ["green"])
+
+    async def test_phone_only_matches_do_not_mask_an_address_in_another_book(self):
+        self.f.blue.contacts = [dict(schedule.CONTACT, emailAddresses=[])]
+        absent = await self.call("search", kind="contact", query="Lee")
+        self.assertEqual(absent["status"], "unknown_person")
+        self.assertTrue(absent["no_email"])
+        self.assertEqual(absent["suggestions"], ["Leslie Reed"])
+        self.assertNotIn("person", absent)
+        await self.carddav_rows(("other", ["Lee"], [schedule.GUEST]))
+        found = await self.call("search", kind="contact", query="Lee")
+        self.assertEqual((found["status"], found["account"], found["email"]), ("ok", "green", schedule.GUEST))
+        self.assertNotIn("no_email", found)
 
     async def test_unknown_name_offers_similar_people_only(self):
         unknown = await self.call("search", kind="contact", query="Leslie")
@@ -345,6 +459,23 @@ class Scheduling(base.Calls):
         self.profile("blue")["default_calendar"] = schedule.HOST
         await self.f.restart()
         self.assertEqual((await self.call("prepare", **fields))["status"], "pending")
+
+    async def test_account_choice_also_lists_its_writable_calendars(self):
+        self.add_calendar("team@example.invalid")
+        self.add_calendar("archive@example.invalid", writable=False)
+        self.f.blue.name = "Work (host@example.invalid)"
+        await self.f.restart()
+        fields = {"action": "create", "title": "Dentist", "start": START, "minutes": 30}
+        choice = await self.call("prepare", **fields)
+        self.assertEqual(choice["status"], "choose_account")
+        blue, green = choice["choices"]
+        self.assertEqual((blue["account"], green["account"]), ("blue", "green"))
+        self.assertNotIn("calendars", green)
+        self.assertEqual([c["position"] for c in blue["calendars"]], [1, 2])
+        self.assertEqual([c["untrusted_label"] for c in blue["calendars"]], ["Work ([redacted])", "Team"])
+        self.assertNotIn("@", json.dumps(choice))
+        pending = await self.call("prepare", **fields, calendar=blue["calendars"][0]["calendar"])
+        self.assertEqual(pending["status"], "pending")
 
     def add_calendar(self, name, *, writable=True):
         """Give the first account another calendar next to its primary one."""
@@ -1173,6 +1304,13 @@ class Arguments(unittest.TestCase):
         self.assertEqual(people._similar("nat", [("Natalie Reed",), ("Pat Nat",)]), ("Pat Nat",))
         self.assertEqual(people._similar("Nat Ree", [("Natalie Reed",)]), ("Natalie Reed",))
         self.assertEqual(people._similar("Pat", [(f"Pat {n}",) for n in "ABCDEF"]), ())
+
+    def test_similar_names_share_reverse_prefixes_and_strong_stems(self):
+        book = [("Кристина Орлова",), ("Крипа Петрова",), ("Маша Белова",)]
+        for query in ("Кристинка", "Кристиной"):
+            self.assertEqual(people._similar(query, book), ("Кристина Орлова",))
+        self.assertEqual(people._similar("Машами", book), ("Маша Белова",))
+        self.assertEqual(people._similar("Кромка", book), ())
 
 
 if __name__ == "__main__":

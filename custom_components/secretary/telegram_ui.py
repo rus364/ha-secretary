@@ -653,7 +653,8 @@ class Menu:
             add("meeting_location", exact(p.content))
         if p.attendees:
             add("attendees", ", ".join(map(exact, p.attendees)))
-        for email, source, query, _ in m.proofs:
+        for proof in m.proofs:
+            email, source, query = proof[:3]
             text = exact(email) if source == "email" else f"{exact(query)} → {exact(email)}"
             add("meeting_" + source, text)
         if m.unchecked:

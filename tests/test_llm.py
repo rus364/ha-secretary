@@ -447,9 +447,11 @@ class Scheduling(Calls):
         calendar = await self.calendar()
         self.f.blue.contacts *= 2
         result = await self.call(
-            "search", **calendar, kind="contact", source="contacts", query="Lee", error=True
+            "search", **calendar, kind="contact", source="contacts", query="Lee",
         )
         self.assertEqual(result["status"], "clarify_person")
+        self.assertEqual(result["suggestions"], ["Leslie Reed"])
+        self.assertNotIn("person", result)
         self.f.blue.contacts = [schedule.CONTACT]
         fields = await self.invitation()
         self.f.blue.contacts = [dict(schedule.CONTACT, resourceName="people/changed")]
@@ -1743,12 +1745,33 @@ class Contracts(unittest.TestCase):
                 self.assertEqual(_is_clock_time(hour + tail, 0, len(hour)), expected)
 
     def test_localized_assist_prompts_read_first_and_ask_before_a_change(self):
-        for messages, read, ask in (
-            (ENGLISH, "without asking first", "ask which one"),
-            (RUSSIAN, "не переспрашивайте", "спросите, какой использовать"),
+        for messages, fragments in (
+            (ENGLISH, (
+                "without asking first", "ask which one", "first name", "diminutive", "before asking for an email",
+                "without invitations", "calendars", "availability", "one concise question", "duration if omitted",
+            )),
+            (RUSSIAN, (
+                "не переспрашивайте", "спросите, какой использовать", "уменьшительная форма", "после поиска",
+                "без приглашений", "календари и занятость", "одним коротким вопросом", "длительность, если она не указана",
+            )),
         ):
-            self.assertIn(read, messages["assist_prompt"])
-            self.assertIn(ask, messages["assist_prompt"])
+            for fragment in fragments:
+                self.assertIn(fragment, messages["assist_prompt"])
+            self.assertNotIn("—", messages["assist_prompt"])
+
+    @unittest.skipUnless(HAS_HA, "Requires Home Assistant")
+    def test_scheduling_tool_descriptions_use_lookup_and_explicit_duration(self):
+        for tool, fragments in (
+            ("search", ("first name or diminutive", "clarify_person", "clarify_address", "unknown_person", "no_email")),
+            ("availability", ("duration when omitted", "multiple accounts")),
+            ("prepare", ("check availability", "one concise question", "Never invent a duration", "same question")),
+        ):
+            description = platform._DESCRIPTIONS[tool]
+            for fragment in fragments:
+                self.assertIn(fragment, description)
+            self.assertNotIn("—", description)
+        self.assertNotIn("nominative", platform._DESCRIPTIONS["search"])
+        self.assertNotIn("use 30", platform._DESCRIPTIONS["availability"])
 
     def test_calendar_arrays_take_one_to_five_distinct_handles_and_no_account(self):
         keys = [uuid4().hex for _ in range(5)]

@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
-from custom_components.secretary.people import _match
+from custom_components.secretary.people import ClarifyAddress, UnknownPerson, _match, _similar
 from custom_components.secretary.planner import Problem
 from custom_components.secretary.providers import digest
 
@@ -147,6 +147,27 @@ class CardDAVTest(unittest.IsolatedAsyncioTestCase):
             if expected:
                 self.assertEqual(_match(query, found)[0], f"{expected[0]}@example.invalid")
             self.responses.extend([*self.discovery(), listing])
+
+    async def test_phone_only_and_multi_address_cards_keep_their_separate_outcomes(self):
+        cache = {}
+        listing, cards = self.book(
+            one=("a", "FN:Кристина Орлова\nNICKNAME:Кристина\nTEL:+10000000000"),
+            two=("b", "FN:Кристина Соколова\nNICKNAME:Кристина\n"
+                 "EMAIL:home@example.invalid\nEMAIL:work@example.invalid"),
+        )
+        self.responses.extend([*self.discovery(), listing, cards("one", "two")])
+        rows = await self.lookup("Кристина", cache=cache)
+        with self.assertRaises(ClarifyAddress) as choices:
+            _match("Кристина", rows)
+        self.assertEqual([email for email, _ in choices.exception.choices], ["home@example.invalid", "work@example.invalid"])
+        with self.assertRaises(UnknownPerson) as phone:
+            _match("Кристина Орлова", rows)
+        self.assertTrue(phone.exception.no_email)
+        self.assertEqual(phone.exception.names, ("Кристина Орлова",))
+        self.responses.extend([*self.discovery(), listing])
+        everyone = []
+        self.assertEqual(await self.lookup("Кристинка", cache=cache, everyone=everyone), [])
+        self.assertEqual(_similar("Кристинка", everyone), ("Кристина Орлова", "Кристина Соколова"))
 
     async def test_cache_follows_changed_and_deleted_cards(self):
         cache = {}

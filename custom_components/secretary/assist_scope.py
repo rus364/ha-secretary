@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 import time
 from zoneinfo import ZoneInfo
 
-from . import _providers, accounts, meeting_api, watch
+from . import _providers, accounts, meeting_api, people, watch
 from .assist import (
     _ERRORS, _Call, _account_aliases, _arguments, _calendar_operations, _pick, _preview,
     current_service,
@@ -413,25 +413,31 @@ class _Scope:
             part[0]: ("availability", {**base, "calendars": part}, {})
             for part in self.parts(groups, chosen)
         }
-        if "people" in args:
-            # Only the account that found the guests can ask for their schedule.
-            hosts = {self.owner("person", key)[0] for key in args["people"]}
-            if len(hosts) != 1:
-                raise InvalidArguments("Find all people in one account")
-            host, = hosts
-            jobs[None] = ("availability", {
+        hosts = {}
+        for key in args.get("people", ()):
+            hosts.setdefault(self.owner("person", key)[0], []).append(key)
+        for host, keys in hosts.items():
+            jobs["guests", host] = ("availability", {
                 **base, "account": host, "calendar": self.position(host),
-                "people": values["people"],
+                "people": keys,
             }, {"guests_only": True})
         done, failed = await self.each(jobs, partial=True)
-        guests = done.pop(None, None)
-        lost = failed.pop(None, None)
-        if lost and str(lost) not in _OUTAGES:
-            raise lost
+        guest_schedules, unchecked, people_status = [], set(), None
+        for host, keys in hosts.items():
+            job = ("guests", host)
+            if lost := failed.pop(job, None):
+                if str(lost) not in _OUTAGES:
+                    raise lost
+                people_status = people_status or str(lost)
+                unchecked.update(keys)
+            else:
+                guests = done.pop(job)
+                guest_schedules.append(guests)
+                unchecked.update(guests.get("unchecked", ()))
         if not done or chosen and failed:
-            raise next(iter(failed.values()))
+            raise next(iter(failed.values()), Problem("no_access"))
         limit = args.get("limit", 5)
-        parts = [*done.values(), *([guests] if guests else [])]
+        parts = [*done.values(), *guest_schedules]
         slots = _common([part["slots"] for part in parts], args["minutes"])
         result = {
             "slots": slots[:limit], "more": len(slots) > limit,
@@ -442,15 +448,14 @@ class _Scope:
         }
         if "calendars" in args:
             result["calendars"] = args["calendars"]
-        if lost:
-            # The caller's own openings remain true. The people may still be busy.
-            result.update(unchecked=args["people"], people_status=str(lost))
-        elif guests:
-            unchecked = guests.get("unchecked", [])
-            if unchecked:
-                result["unchecked"] = unchecked
-            if len(unchecked) < len(args["people"]):
-                result["people_slots"] = guests["slots"][:limit]
+        if unchecked:
+            result["unchecked"] = [key for key in args["people"] if key in unchecked]
+        if people_status:
+            result["people_status"] = people_status
+        if hosts and len(unchecked) < len(args["people"]):
+            result["people_slots"] = _common(
+                [part["slots"] for part in guest_schedules], args["minutes"],
+            )[:limit]
         return {**result, **self.failures({
             alias: failed[key] for alias, group in groups.items() for key in group if key in failed
         })}
@@ -510,33 +515,46 @@ class _Scope:
                 return err
 
         found = await asyncio.gather(*map(look, jobs.values()))
-        matches, names, unclear, failed, misses = [], {}, None, {}, 0
+        matches, choices, names, failed = [], [], {}, {}
+        unclear, missed, no_email = None, False, False
         for (alias, source), result in zip(jobs, found, strict=True):
             if not isinstance(result, Problem):
-                if not any(m["email"] == result["email"] and m["account"] == alias for m in matches):
+                if result.get("status") == "clarify_address":
+                    choices.extend({"account": alias, "source": source, **choice} for choice in result["choices"])
+                elif not any(m["email"] == result["email"] and m["account"] == alias for m in matches):
                     matches.append(
                         {"account": alias, "source": source, **_pick(result, "person email")}
                     )
             elif str(result) == "unknown_person":
-                misses += 1
+                missed = True
+                no_email |= getattr(result, "no_email", False)
                 names.update(dict.fromkeys(map(_preview, getattr(result, "names", ()))))
             elif str(result) in ("clarify_person", "clarify_address"):
                 unclear = result
+                names.update(dict.fromkeys(map(_preview, getattr(result, "names", ()))))
             else:
                 failed[alias] = result
+        similar = {"suggestions": list(names)[:people.SUGGESTIONS]} if names else {}
         # Books of one person often differ in capitals. The owner reviews the exact address.
         addresses = {match["email"].lower() for match in matches}
-        if unclear or len(addresses) > 1:
-            if not matches:
+        if unclear or len(addresses) > 1 or matches and choices:
+            if not (matches or choices or similar):
                 raise unclear
-            return {"status": "clarify_person", "matches": matches, **self.failures(failed)}
+            return {
+                "status": "clarify_person", **({"matches": matches} if matches else {}),
+                **({"choices": choices} if choices else {}), **similar, **self.failures(failed),
+            }
+        if choices:
+            return {"status": "clarify_address", "choices": choices, **self.failures(failed)}
         if matches:
             rest = {"matches": matches} if len(matches) > 1 else {}
             return {**matches[0], **rest, **self.failures(failed)}
-        if not misses:
+        if not missed:
             raise next(iter(failed.values()))
-        similar = {"suggestions": list(names)[:5]} if names else {}
-        return {"status": "unknown_person", **similar, **self.failures(failed)}
+        return {
+            "status": "unknown_person", **({"no_email": True} if no_email else {}),
+            **similar, **self.failures(failed),
+        }
 
     async def mail(self, args, values):
         if "account" in args:
@@ -720,6 +738,8 @@ class _Scope:
 
     async def meeting(self, args, values):
         extra = {}
+        for key in args.get("people", ()):
+            self.owner("person", key)
         if "event" in args:
             alias, (via, _, original, _) = self.owner("event", args["event"])
             extra["scope"] = args.get("scope", "instance" if original else "single")
@@ -728,15 +748,7 @@ class _Scope:
             calendar = args["calendar"]
             alias = self.owner("calendar", calendar)[0]
         else:
-            if "people" in args:
-                hosts = {self.owner("person", key)[0] for key in args["people"]}
-                if len(hosts) != 1:
-                    raise InvalidArguments("Find all people in one account")
-                alias, = hosts
-                names = [alias]
-                if args.get("account", alias) != alias:
-                    raise InvalidArguments("Find the people in the account of the calendar")
-            elif "account" in args:
+            if "account" in args:
                 names = [args["account"]]
             else:
                 # The review shows the calendar by name, so a proposal needs the listing as well.
@@ -789,7 +801,12 @@ class _Scope:
         if not targets:
             raise next(iter(failed.values()), Problem("denied"))
         if len(targets) > 1 or failed:
-            raise Choose("choose_account", self.choices(targets), failed)
+            choices = self.choices(targets)
+            for choice in choices:
+                alias = choice["account"]
+                if len(targets[alias]) > 1 or alias in unsure:
+                    choice["calendars"] = targets[alias]
+            raise Choose("choose_account", choices, failed)
         (alias, items), = targets.items()
         if len(items) > 1 or alias in unsure:
             raise Choose("choose_calendar", [{"account": alias, **item} for item in items])

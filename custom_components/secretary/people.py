@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from itertools import takewhile
 import json
 from unicodedata import normalize
 
@@ -33,6 +34,12 @@ class Person:
     def proof(self):
         return self.email, self.source, self.query, self.fingerprint
 
+    def proof_for(self, target_account):
+        proof = self.proof()
+        if self.source != "email" and self.via.account != target_account:
+            return (*proof, self.via.account)
+        return proof
+
 
 def _fold(value):
     if not isinstance(value, str) or not value.isprintable():
@@ -41,34 +48,61 @@ def _fold(value):
 
 
 class UnknownPerson(Problem):
-    """No exact match. Similar names help to ask again and never select anyone."""
+    """No exact match with an email address. Names can help the caller clarify."""
 
-    def __init__(self, names=()):
+    def __init__(self, names: tuple[str, ...] = (), *, no_email: bool = False):
         super().__init__("unknown_person")
+        self.names = names
+        self.no_email = no_email
+
+
+class ClarifyPerson(Problem):
+    def __init__(self, names: tuple[str, ...]):
+        super().__init__("clarify_person")
         self.names = names
 
 
+class ClarifyAddress(Problem):
+    def __init__(self, choices: tuple[tuple[str, str], ...]):
+        super().__init__("clarify_address")
+        self.choices = choices
+
+
+def _display_name(names):
+    return max(names, key=lambda name: len(name.split()))
+
+
+def _related(word, part):
+    if part.startswith(word) or (len(part) >= 3 and word.startswith(part)):
+        return True
+    shortest = min(len(word), len(part))
+    if shortest < 4:
+        return False
+    common = sum(1 for _ in takewhile(lambda pair: pair[0] == pair[1], zip(word, part)))
+    return common >= max(4, shortest - 2) and common * 10 >= shortest * 7
+
+
 def _similar(query, people):
-    """Offer a few people whose names contain or continue the given words."""
+    """Offer a few people whose names share words or stems with the query."""
     words = {word for word in folded(query).split() if len(word) > 2}
     scores = {}
     for names in people:
         for name in names:
             parts = folded(name).split()
             score = sum(
-                2 if word in parts else any(part.startswith(word) for part in parts)
+                2 if word in parts else any(_related(word, part) for part in parts)
                 for word in words
             )
             if score:
-                best = max(names, key=lambda n: len(n.split()))
+                best = _display_name(names)
                 scores[best] = max(scores.get(best, 0), score)
     top = max(scores.values(), default=0)
     found = sorted(name for name, score in scores.items() if score == top)
     return tuple(found) if len(found) <= SUGGESTIONS else ()
 
 
-def _match(query, rows):
-    matches = []
+def _match(query, rows, *, selected_email=None):
+    matches, without_email = [], []
     for key, names, emails in rows:
         if not isinstance(key, str) or not key.strip():
             raise Problem("contact_server")
@@ -77,14 +111,25 @@ def _match(query, rows):
         if folded(query) not in map(folded, labels):
             continue
         values = sorted({literal_address(value) for value in emails})
-        if len(values) != 1:
-            raise Problem("clarify_address")
-        matches.append((values[0], digest(json.dumps([key, labels, values]))))
+        name = _display_name(names)
+        if values:
+            matches.append((name, values, digest(json.dumps([key, labels, values]))))
+        else:
+            without_email.append(name)
     if not matches:
-        raise Problem("unknown_person")
+        raise UnknownPerson(
+            tuple(dict.fromkeys(without_email))[:SUGGESTIONS], no_email=bool(without_email),
+        )
     if len(matches) != 1:
-        raise Problem("clarify_person")
-    return matches[0]
+        raise ClarifyPerson(tuple(dict.fromkeys(name for name, _, _ in matches))[:SUGGESTIONS])
+    _, values, fingerprint = matches[0]
+    if len(values) == 1:
+        return values[0], fingerprint
+    if selected_email in values:
+        return selected_email, fingerprint
+    raise ClarifyAddress(
+        tuple((email, fingerprint) for email in values) if len(values) <= SUGGESTIONS else ()
+    )
 
 
 def _google_rows(page, directory):
@@ -154,7 +199,7 @@ def _profile(hass, user_id, via, *, feature="calendars"):
 
 async def async_resolve(
     hass, user_id: str, via: CalendarRef, query: str, *,
-    source: str = "contacts", confirmed_email: str | None = None,
+    source: str = "contacts", confirmed_email: str | None = None, selected_email: str | None = None,
 ) -> Person:
     """Resolve one exact name or alias, or a separately confirmed literal address."""
     feature = "contacts" if source in ("contacts", "directory") else "calendars"
@@ -210,6 +255,16 @@ async def async_resolve(
                 page = await _google(session, grant, query, directory)
                 rows = list(_google_rows(page, directory))
                 everyone = [names for _, names, _ in rows]
+                if not directory and not rows:
+                    word = max(query.split(), key=len, default="")
+                    if len(word) >= 5:
+                        await current()
+                        try:
+                            stem = word[:max(4, len(word) - 3)]
+                            page = await _google(session, grant, stem, False)
+                            everyone = [names for _, names, _ in _google_rows(page, False)]
+                        except Problem:
+                            pass  # Fallback results can only offer names.
             elif grant.provider == "yandex" and not directory:
                 from .yandex import contacts
 
@@ -223,7 +278,7 @@ async def async_resolve(
             await current()
             if not rows or not any(folded(query) in map(folded, names) for _, names, _ in rows):
                 raise UnknownPerson(_similar(query, everyone))
-            email, fingerprint = _match(query, rows)
+            email, fingerprint = _match(query, rows, selected_email=selected_email)
             return Person(user_id, via, binding, email, source, query, fingerprint)
     except Problem:
         raise
@@ -231,17 +286,21 @@ async def async_resolve(
         raise Problem("contact_server") from None
 
 
-async def verify(hass, user_id, via, binding, proof):
-    """Repeat the same authorized lookup. Never promote a changed match."""
+async def verify(hass, user_id, via, binding, proof, *, contact_via=None):
+    """Repeat the authorized lookup before checking availability on the target calendar."""
     email, source, query, _ = proof
     # Address book lookups check Contacts. Scheduling also needs calendar access
     # before the lookup and when releasing the verified selection.
     if source != "email":
         _profile(hass, user_id, via)
-    selected = await async_resolve(
-        hass, user_id, via, query, source=source,
-        confirmed_email=email if source == "email" else None,
-    )
+    try:
+        selected = await async_resolve(
+            hass, user_id, contact_via or via, query, source=source,
+            confirmed_email=email if source == "email" else None,
+            selected_email=email if source != "email" else None,
+        )
+    except (UnknownPerson, ClarifyAddress, ClarifyPerson):
+        raise Problem("clarify_person") from None
     if source != "email":
         _profile(hass, user_id, via)
     if selected.binding != binding or selected.proof() != proof:

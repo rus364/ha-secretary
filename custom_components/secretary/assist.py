@@ -391,21 +391,42 @@ class _Call:
 
     def guests(self, via):
         guests = []
-        for key in self.args.get("people", ()):
-            person = self.selected("person", key)
+        keys = self.args.get("people", ())
+        entries = tuple(_providers(self.hass, self.service)) if keys else ()
+        now = time.monotonic()
+        for key in keys:
+            for entry in entries:
+                choice = entry.runtime_data.assist_choices.get(key)
+                if (
+                    choice and choice.user == self.user and choice.kind == "person"
+                    and choice.expires > now
+                ):
+                    break
+            else:
+                raise Problem("select_again")
+            person = choice.value
             if (
                 not isinstance(person, people.Person) or person.user_id != self.user
-                or person.via.account != via.account
-                or person.binding != self.primary.entry.data["binding"]
+                or person.via.account != entry.data["profile"]
+                or person.binding != entry.data["binding"]
             ):
                 raise Problem("select_again")
-            # The address book belongs to the account. Each calendar is checked itself.
-            person = replace(person, via=via)
-            if person.source != "email":
-                self.primary.required.add(
-                    "directory_read" if person.source == "directory" else "contacts_read"
-                )
-            guests.append(person)
+            account = person.via.account
+            if accounts.connection(self.hass, account)[1] is not entry:
+                raise Problem("no_access")
+            if person.source == "email":
+                if account != via.account:
+                    raise Problem("select_again")
+            else:
+                operation = "directory_read" if person.source == "directory" else "contacts_read"
+                if (
+                    not self.settings.can_read(account, self.user, "contacts")
+                    or not accounts.operation_available(entry, operation, recovery=not self.preparing)
+                ):
+                    raise Problem("no_access")
+                if account == via.account:
+                    self.primary.required.add(operation)
+            guests.append(replace(person, via=via) if account == via.account else person)
         self.check(recovery=not self.preparing)
         return guests
 
@@ -540,12 +561,22 @@ class _Call:
             operation = "contacts_read" if source == "contacts" else "directory_read"
             self.primary.required.add(operation)
             self.check(recovery=True)
-        person = await self.checked(
-            people.async_resolve(
-                self.hass, self.user, via, args["query"], source=source,
-                confirmed_email=args.get("confirmed_email"),
-            ),
-        )
+        binding = self.primary.entry.data["binding"]
+        try:
+            person = await self.checked(
+                people.async_resolve(
+                    self.hass, self.user, via, args["query"], source=source,
+                    confirmed_email=args.get("confirmed_email"),
+                ),
+            )
+        except people.ClarifyAddress as err:
+            if not err.choices:
+                raise
+            return {"status": "clarify_address", "choices": [
+                {"email": email, "person": self.remember("person", people.Person(
+                    self.user, via, binding, email, source, args["query"], fingerprint,
+                ))} for email, fingerprint in err.choices
+            ]}
         return {"person": self.remember("person", person), "email": person.email}
 
     def hidden(self, row):

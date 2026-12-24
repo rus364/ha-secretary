@@ -108,16 +108,21 @@ ENGLISH = {
     ),
     "assist_prompt": (
         "Answer Secretary requests in English. Read across all accessible accounts "
-        "without asking first. Before a change with several possible accounts, ask which one "
-        "to use."
+        "without asking first. Search contacts for any mentioned person, even by first name "
+        "or diminutive, before asking for an email. Offer returned names or address choices. "
+        "If the contact has no email, offer a solo event without invitations. Check calendars "
+        "and availability before asking when the details allow it. Before a change with "
+        "several possible accounts, ask which one to use and include any listed calendar "
+        "choices. Ask for all missing details in one concise question. Always ask for the "
+        "duration if omitted. Never invent a duration."
     ),
     "invalid_app_password": "Contacts rejected the app password. Reconnect Contacts.",
     "choose_calendar": "Choose one connected account and an allowed calendar.",
     "choose_account": "Choose the account for this change.",
     "choose_list": "Choose the task list for this change.",
-    "clarify_person": "Give one full name or confirm the exact email address.",
-    "clarify_address": "Confirm one exact email address.",
-    "unknown_person": "No exact match. Confirm an email address or try a different name.",
+    "clarify_person": "Choose the intended contact or give a more specific name.",
+    "clarify_address": "Choose or confirm the exact email address.",
+    "unknown_person": "No exact contact match with an email address.",
     "invalid_meeting": "Check the meeting, action, time and recurrence scope.",
     "missing_event": "Event not found. Select the source again.",
     "meeting_conflict": "Time is busy. Choose another opening.",
@@ -396,16 +401,22 @@ RUSSIAN = {
     ),
     "assist_prompt": (
         "Отвечайте на запросы к Secretary по-русски. Читайте данные сразу из всех доступных "
-        "аккаунтов и не переспрашивайте. Если изменение можно внести в нескольких аккаунтах, "
-        "спросите, какой использовать."
+        "аккаунтов и не переспрашивайте. Сначала ищите человека в контактах, даже если "
+        "указано только имя или его уменьшительная форма. Уточняйте адрес почты после поиска. "
+        "Предлагайте найденные имена или адреса. Если у контакта нет адреса, предложите "
+        "создать событие без приглашений. Перед уточнением проверьте календари и занятость, "
+        "если хватает данных. Если изменение можно внести в нескольких аккаунтах, "
+        "спросите, какой использовать, и перечислите доступные календари из ответа. "
+        "Уточняйте все недостающие данные одним коротким вопросом. Всегда спрашивайте "
+        "длительность, если она не указана. Не придумывайте длительность."
     ),
     "invalid_app_password": "Контакты отклонили пароль приложения. Подключите Контакты заново.",
     "choose_calendar": "Выберите один подключённый аккаунт и доступный календарь.",
     "choose_account": "Выберите аккаунт для этого изменения.",
     "choose_list": "Выберите список задач для этого изменения.",
-    "clarify_person": "Укажите одно полное имя или подтвердите точный адрес почты.",
-    "clarify_address": "Подтвердите один точный адрес почты.",
-    "unknown_person": "Точного совпадения нет. Подтвердите адрес почты или укажите другое имя.",
+    "clarify_person": "Выберите нужный контакт или уточните имя.",
+    "clarify_address": "Выберите или подтвердите точный адрес почты.",
+    "unknown_person": "Нет точного совпадения с контактом, у которого указан адрес почты.",
     "invalid_meeting": "Проверьте встречу, действие, время и выбор повтора.",
     "missing_event": "Событие не найдено. Выберите источник заново.",
     "meeting_conflict": "Время занято. Выберите другое окно.",

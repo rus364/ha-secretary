@@ -106,16 +106,18 @@ class Meeting:
     previous_start: str = ""
     previous_end: str = ""
     previous_zones: tuple[str, ...] = ()
-    proofs: tuple[tuple[str, str, str, str], ...] = ()
+    proofs: tuple[tuple[str, str, str, str] | tuple[str, str, str, str, str], ...] = ()
     unchecked: tuple[str, ...] = ()  # The provider hides these guests' availability.
     calendar_name: str = ""  # Only for the reader. The destination is the exact ID.
 
-    @property
-    def contact_operations(self) -> set[str]:
-        return {
-            "directory_read" if source == "directory" else "contacts_read"
-            for _, source, _, _ in self.proofs if source != "email"
-        }
+    def contact_proof_accounts(self, default_account: str) -> dict[str, set[str]]:
+        required: dict[str, set[str]] = {}
+        for _, source, _, _, *provenance in self.proofs:
+            if source != "email":
+                account = provenance[0] if provenance else default_account
+                operation = "directory_read" if source == "directory" else "contacts_read"
+                required.setdefault(account, set()).add(operation)
+        return required
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -260,8 +262,18 @@ class Proposal(ProfileScope):
         if not self.fields_match_feature():
             return False
         if self.feature == "calendars":
-            return self.builtin == (self.meeting is not None) and (
-                not self.builtin or self.action in MEETING_ACTIONS
+            if self.builtin != (self.meeting is not None):
+                return False
+            if self.meeting is None:
+                return True
+            return self.action in MEETING_ACTIONS and all(
+                isinstance(proof, tuple) and len(proof) in (4, 5)
+                and all(isinstance(value, str) for value in proof)
+                and proof[1] in ("email", "contacts", "directory")
+                and (len(proof) == 4 or (
+                    proof[1] != "email" and _identifier(proof[4]) and proof[4] != self.account
+                ))
+                for proof in self.meeting.proofs
             )
         if self.feature == "mail" and self.builtin:
             try:
@@ -432,8 +444,10 @@ class Proposal(ProfileScope):
         if self.meeting is not None:
             if not self.readable(settings, proposer):
                 return False
-            if self.meeting.contact_operations and not all(
-                settings.can_read(self.account, user, "contacts") for user in (owner, proposer)
+            if not all(
+                settings.can_read(account, user, "contacts")
+                for account in self.meeting.contact_proof_accounts(self.account)
+                for user in (owner, proposer)
             ):
                 return False
         return (

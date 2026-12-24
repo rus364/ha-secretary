@@ -203,10 +203,13 @@ async def async_prepare(
     for person in attendees:
         if (
             not isinstance(person, people.Person) or person.user_id != user_id
-            or person.via != via or person.binding != target.binding
+            or (person.source == "email" and person.via != via)
         ):
             raise Problem("no_access")
-        proofs.append(person.proof())
+        _, entry = accounts.connection(hass, person.via.account)
+        if person.binding != entry.data["binding"]:
+            raise Problem("no_access")
+        proofs.append(person.proof_for(via.account))
     p = _proposal(
         adapter, via, action, target.event, notification=notification, start=start,
         minutes=minutes, time_zone=time_zone, title=title, location=location,
@@ -215,13 +218,14 @@ async def async_prepare(
     reviews = get_reviews(hass, account=via.account)
     if not reviews or not p.permitted(adapter.settings, user_id, adapter.owner):
         raise Problem("no_access")
+    contact_grants = adapter._contact_grants(p)
     await accounts.async_check_proposal(
         hass, via.account, "calendar_write", user_id, calendar=via.calendar
     )
     adapter.current()
     p = adapter.bind_organizer(p)
     async with _deadline():
-        info, verified = await adapter.verify_selection(user_id, p)
+        info, verified = await adapter.verify_selection(user_id, p, contact_grants)
     p = replace(p, meeting=replace(p.meeting, calendar_name=_calendar_name(info)))
     if reviews is not get_reviews(hass, account=via.account):
         raise Problem("unavailable")
@@ -229,12 +233,14 @@ async def async_prepare(
     async with _deadline():
         before = await adapter.snapshot(user_id, p, info)
         result = await adapter.availability(user_id, p, before, verified)
+        adapter._check_contact_grants(p, contact_grants)
         if result is not None and not result.slots:
             if action not in ("create", "reschedule"):
                 return Preparation("meeting_conflict")
             alternatives = await adapter.availability(
                 user_id, p, before, verified, alternatives=True
             )
+            adapter._check_contact_grants(p, contact_grants)
             return Preparation(
                 "meeting_conflict", alternatives=alternatives.slots[:3],
                 unchecked=alternatives.unchecked,
@@ -383,7 +389,26 @@ class MeetingAdapter:
         if self.bind_organizer(p) != p:
             raise Problem("stale")
 
-    async def verify_selection(self, user, p):
+    def _contact_grants(self, p):
+        """Pin each proof's connection and consent for the duration of a check."""
+        grants = {}
+        for account in p.meeting.contact_proof_accounts(p.account):
+            _, entry = accounts.connection(self.hass, account)
+            grants[account] = (entry, entry.runtime_data, entry.data)
+        return grants
+
+    def _check_contact_grants(self, p, grants):
+        for account, operations in p.meeting.contact_proof_accounts(p.account).items():
+            entry, runtime, data = grants[account]
+            if (
+                accounts.connection(self.hass, account)[1] is not entry
+                or entry.runtime_data is not runtime or not accounts.same_grant(data, entry.data)
+                or runtime.status not in ("ready", "partial")
+                or not all(accounts.operation_available(entry, op) for op in operations)
+            ):
+                raise Problem("no_access")
+
+    async def verify_selection(self, user, p, contact_grants):
         """Verify this caller's source and contact proofs even for a matching retry."""
         self.current()
         if (
@@ -398,8 +423,20 @@ class MeetingAdapter:
         verified = []
         if p.action == "create":
             for proof in p.meeting.proofs:
-                verified.append(await people.verify(self.hass, user, via, p.binding, proof))
+                if len(proof) == 4:
+                    verified.append(await people.verify(self.hass, user, via, p.binding, proof))
+                else:
+                    account = proof[4]
+                    profile = self.settings.accounts[account]
+                    if not profile.calendars:
+                        raise Problem("no_access")
+                    contact_via = CalendarRef(account, profile.default_calendar or profile.calendars[0])
+                    binding = contact_grants[account][2]["binding"]
+                    verified.append(await people.verify(
+                        self.hass, user, via, binding, proof[:4], contact_via=contact_via,
+                    ))
         self.current()
+        self._check_contact_grants(p, contact_grants)
         if not {"calendar_read", "calendar_write"}.issubset(self.runtime.granted):
             raise Problem("no_access")
         return info, verified
@@ -463,21 +500,18 @@ class MeetingAdapter:
                 raise Problem("denied")
         return result
 
-    def _check_access(self, p, info, data, projection):
+    def _check_access(self, p, info, data, projection, contact_grants):
         """Keep the listing and grants valid through later reads and awaits."""
         self.current()
         required = {"calendar_list", "calendar_read", "calendar_write"}
         if p.action in ("create", "reschedule") and p.attendees:
             required.add("free_busy")
-        required.update(p.meeting.contact_operations)
-        # CardDAV authorization is verified by the account check, outside OAuth.
-        scoped = required if self.google else required - {"contacts_read"}
         if (
             not accounts.same_grant(data, self.entry.data)
             or self.runtime.status not in ("ready", "partial")
             or self.runtime._invalid or not required.issubset(data["operations"])
             or not required.issubset(self.runtime.granted)
-            or not scoped.issubset(permissions(data, None))
+            or not required.issubset(permissions(data, None))
             or self.runtime.calendar_settings is not self.settings
             or (self.google and (
                 not projection or projection.role != info.relation
@@ -485,19 +519,21 @@ class MeetingAdapter:
             ))
         ):
             raise Problem("no_access")
+        self._check_contact_grants(p, contact_grants)
 
     async def _check(self, p):
-        """Return the event, guests the owner was not warned about and the calendar name."""
-        info, verified = await self.verify_selection(self.owner, p)
+        """Recheck the review as owner and pin contact grants through dispatch."""
+        contact_grants = self._contact_grants(p)
+        info, verified = await self.verify_selection(self.owner, p, contact_grants)
         data = self.entry.data
         projection = self.runtime.calendar_roles.get(p.destination)
         before = await self.snapshot(self.owner, p, info)
         result = await self.availability(self.owner, p, before, verified)
         if result is not None and not result.slots:
             raise Problem("meeting_conflict")
-        self._check_access(p, info, data, projection)
+        self._check_access(p, info, data, projection, contact_grants)
         unchecked = set(result.unchecked) if result else set()
-        return before, unchecked - set(p.meeting.unchecked), _calendar_name(info)
+        return before, unchecked - set(p.meeting.unchecked), _calendar_name(info), contact_grants
 
     async def refresh(self, p):
         try:
@@ -506,7 +542,7 @@ class MeetingAdapter:
                 if not reviews:
                     raise Problem("no_access")
                 _, guard = reviews.handler_guard(self.handler, p, None)
-                _, unchecked, name = await self._check(p)
+                _, unchecked, name, _ = await self._check(p)
                 guard()
                 if not unchecked and name == p.meeting.calendar_name:
                     return p
@@ -520,7 +556,7 @@ class MeetingAdapter:
             return None
 
     @asynccontextmanager
-    async def _authorize(self, reviews, user, guard, p, before):
+    async def _authorize(self, reviews, user, guard, p, before, contact_grants):
         via = CalendarRef(self.name, p.destination)
         if not p.permitted(self.settings, user, self.owner):
             raise Problem("no_access")
@@ -548,7 +584,7 @@ class MeetingAdapter:
                 if u.is_active and not u.system_generated
             }
             guard()
-            self._check_access(p, info, data, projection)
+            self._check_access(p, info, data, projection, contact_grants)
             self._check_organizer(p)
             if reviews is not get_reviews(self.hass, account=self.name) or not {self.owner, user} <= users:
                 raise Problem("no_access")
@@ -710,12 +746,14 @@ class MeetingAdapter:
             try:
                 async with asyncio.timeout_at(deadline):
                     guard()
-                    before, unchecked, _ = await self._check(p)
+                    before, unchecked, _, contact_grants = await self._check(p)
                     if unchecked:
                         raise Problem("stale")
                     guard()
                     method, url, params, body = api.mutation(p, key, before)
-                    async with self._authorize(reviews, user, guard, p, before) as (access, role, check):
+                    async with self._authorize(
+                        reviews, user, guard, p, before, contact_grants,
+                    ) as (access, role, check):
                         async def submit():
                             """CalDAV still reads after it is called. Only its writes count as sent."""
                             nonlocal dispatched

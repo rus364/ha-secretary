@@ -18,7 +18,7 @@ from custom_components.secretary.approvals import PREVIOUS, Handler, Outcome, Pr
 from custom_components.secretary.calendar_api import GOOGLE, YANDEX, CalendarRef
 from custom_components.secretary.planner import DOMAIN, Problem
 from custom_components.secretary.providers import digest, scopes
-from custom_components.secretary.settings import telegram_channel_options
+from custom_components.secretary.settings import Settings, telegram_channel_options
 from custom_components.secretary.telegram_ui import VIEW, plain, split_button
 
 if __package__:
@@ -395,6 +395,51 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.resolve("Lee", source="directory")).email, GUEST)
         self.assertIn("searchDirectoryPeople", self.blue.searches[-1][0])
 
+    async def test_google_stem_query_only_supplies_suggestions_after_zero_results(self):
+        request = self.blue.respond
+        person = dict(CONTACT, names=[{"displayName": "Кристина Орлова"}])
+        queries = []
+        fallback = {"results": [{"person": person}]}
+
+        def contact_search(method, url, headers, params, body):
+            if "people.googleapis.com" not in url:
+                return request(method, url, headers, params, body)
+            query = params["query"]
+            queries.append(query)
+            if query == "Кристи":
+                return 200, fallback
+            return 200, {"people": []} if "Directory" in url else {"results": []}
+
+        with patch.object(self.blue, "respond", side_effect=contact_search):
+            with self.assertRaises(people.UnknownPerson) as caught:
+                await self.resolve("Кристинка")
+            self.assertEqual(caught.exception.names, ("Кристина Орлова",))
+            self.assertEqual(queries, ["", "Кристинка", "Кристи"])
+
+            # Even a row matching the full query is evidence for a suggestion only.
+            person["nicknames"] = [{"value": "Кристинка"}]
+            with self.assertRaises(people.UnknownPerson) as caught:
+                await self.resolve("Кристинка")
+            self.assertEqual(caught.exception.names, ("Кристина Орлова",))
+
+            fallback["results"] *= 30
+            with self.assertRaises(people.UnknownPerson) as caught:
+                await self.resolve("Кристинка")
+            self.assertEqual(caught.exception.names, ())
+
+            data = self.providers["blue"].data
+            data["operations"].append("directory_read")
+            data["token"]["scope"] = " ".join(scopes("google", data["operations"]))
+            queries.clear()
+            with self.assertRaises(people.UnknownPerson):
+                await self.resolve("Кристинка", source="directory")
+            self.assertEqual(queries, ["Кристинка"])
+        self.blue.contacts = [dict(person, nicknames=[])]
+        with self.assertRaises(people.UnknownPerson) as caught:
+            await self.resolve("Кристинкой")
+        self.assertEqual(caught.exception.names, ("Кристина Орлова",))
+        self.assertEqual([params["query"] for _, params in self.blue.searches], ["", "Кристинкой"])
+
     async def test_contacts_reader_needs_an_allowed_position_and_cannot_schedule(self):
         reads = self.service.options["accounts"]["blue"]["feature_read"]
         reads["calendars"] = [self.owner.id]
@@ -460,6 +505,60 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         await self.tap("Approve")
         self.assertFalse(self.blue.writes)
         self.assertFalse(self.green.writes)
+
+    async def test_cross_account_proof_survives_restart_and_uses_the_inviting_calendar(self):
+        profiles = self.service.options["accounts"]
+        profiles["blue"]["feature_read"]["calendars"] = []
+        profiles["green"]["feature_read"]["contacts"] = []
+        await self.restart()
+        person = await self.resolve("Lee")
+        with self.assertRaisesRegex(Problem, "no_access"):
+            await self.prepare(self.green, person=replace(person, binding="old"))
+        result = await self.prepare(self.green, person=person)
+        saved = self.book.data["pending"][0]["proposal"]
+        proposal = Proposal.load(saved)
+        self.assertEqual(proposal.meeting.proofs, ((*person.proof(), "blue"),))
+        self.assertEqual(proposal.meeting.contact_proof_accounts(proposal.account), {"blue": {"contacts_read"}})
+        self.assertTrue(proposal.permitted(self.service.runtime_data, self.writer.id, self.owner.id))
+        for user in (self.owner.id, self.writer.id):
+            with patch.dict(profiles["blue"]["feature_read"], contacts=[uid for uid in self.users if uid != user]):
+                self.assertFalse(proposal.permitted(Settings.from_options(self.service.options), self.writer.id, self.owner.id))
+        for proof in ((*person.proof(), "green"), (GUEST, "email", GUEST, "", "blue")):
+            invalid = replace(proposal, meeting=replace(proposal.meeting, proofs=(proof,)))
+            self.assertFalse(invalid.dispatchable())
+        self.assertFalse(self.blue.busy_queries)
+        await self.restart()
+        await self.open_request(result.request_id)
+        self.assertIn(GUEST, self.sent[-1]["message"])
+        await self.tap("Approve")
+        self.assertEqual(self.green.notifications, [GUEST])
+        self.assertEqual(set(self.green.busy_queries), {GUEST})
+        self.assertFalse(self.blue.writes)
+
+    async def test_cross_account_revocation_during_dispatch_blocks_the_invitation(self):
+        entry = self.providers["blue"]
+        data = entry.data
+        data["operations"].append("directory_read")
+        data["token"]["scope"] = " ".join(scopes("google", data["operations"]))
+        result = await self.prepare(self.green, person=await self.resolve("Lee", source="directory"))
+        proposal = Proposal.load(self.book.data["pending"][0]["proposal"])
+        self.assertEqual(proposal.meeting.contact_proof_accounts(proposal.account), {"blue": {"directory_read"}})
+        check = accounts.async_check_proposal
+        for operations, scope in (
+            ([op for op in data["operations"] if op != "directory_read"], data["token"]["scope"]),
+            (data["operations"], data["token"]["scope"] + " changed-synthetic-consent"),
+        ):
+            with self.subTest(operations=operations):
+                async def revoke_after_proof(*args, **kwargs):
+                    await check(*args, **kwargs)
+                    entry.data = {**data, "operations": operations, "token": {**data["token"], "scope": scope}}
+
+                await self.open_request(result.request_id)
+                with patch.object(accounts, "async_check_proposal", side_effect=revoke_after_proof):
+                    await self.tap("Approve")
+                self.assertFalse(self.green.writes)
+                self.assertFalse(self.book.data["pending"][0]["uncertain"])
+                entry.data = data
 
     async def test_create_private_decision_and_exact_notification(self):
         for backend in (self.blue, self.green):
