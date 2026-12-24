@@ -14,7 +14,7 @@ from custom_components.secretary import (
     planner, tasks,
 )
 from custom_components.secretary.planner import Problem
-from custom_components.secretary.providers import digest, scopes
+from custom_components.secretary.providers import EMAIL, digest, scopes
 
 if __package__:
     from . import test_llm as base, test_mail as inbox, test_meetings as schedule
@@ -316,6 +316,79 @@ class Scheduling(base.Calls):
         self.f.providers["blue"].data["operations"].remove("free_busy")
         denied = await self.call("prepare", **fields, people=[person], error=True)
         self.assertEqual(denied["status"], "no_access")
+
+    async def test_yandex_invitation_requires_scope_and_verified_organizer(self):
+        blue, green = (self.f.providers[name] for name in ("blue", "green"))
+        token = green.data["token"]
+        original_scope = token["scope"]
+        for grant, email in ((False, schedule.HOST), (True, None)):
+            with self.subTest(grant=grant, email=email):
+                token["scope"] = " ".join(
+                    scope for scope in original_scope.split() if grant or scope != EMAIL
+                )
+                await self.f.restart()
+                green.runtime_data._verify.return_value = email
+                listed = await self.call("search", kind="calendars")
+                google, yandex = listed["items"]
+                self.assertIs(google["can_invite"], True)
+                self.assertIs(yandex["can_propose"], True)
+                self.assertNotIn("can_invite", yandex)
+
+                fields = dict(action="create", title="Review", start=START, minutes=30)
+                solo = await self.call("prepare", **fields)
+                self.assertEqual([choice["account"] for choice in solo["choices"]], ["blue", "green"])
+                person = (await self.call("search", kind="contact", account="blue", query="Lee"))["person"]
+                fields["people"] = [person]
+                pending = await self.call("prepare", **fields)
+                self.assertEqual(pending["status"], "pending")
+                self.assertEqual(self.f.book.data["pending"][0]["proposal"]["account"], "blue")
+                await self.f.tap("Reject")
+
+                operations = [op for op in blue.data["operations"] if op != "free_busy"]
+                with patch.dict(blue.data, operations=operations):
+                    denied = await self.call("prepare", **fields, error=True)
+                self.assertEqual(denied["status"], "yandex_organizer")
+
+    async def test_yandex_invitation_candidate_is_verified_when_listed_after_restart(self):
+        fields = dict(action="create", title="Review", start=START, minutes=30)
+        for email in (schedule.HOST, None):
+            with self.subTest(verified_address=bool(email)):
+                await self.f.restart()
+                runtime = self.f.providers["green"].runtime_data
+                runtime._verify.return_value = email
+                person = (await self.call("search", kind="contact", account="blue", query="Lee"))["person"]
+                self.assertEqual(runtime.status, "unchecked")
+
+                choice = await self.call("prepare", **fields, people=[person])
+                runtime._verify.assert_awaited()
+                if email:
+                    self.assertEqual(choice["status"], "choose_account")
+                    self.assertEqual([item["account"] for item in choice["choices"]], ["blue", "green"])
+                else:
+                    self.assertEqual(choice["status"], "pending")
+                    self.assertEqual(self.f.book.data["pending"][0]["proposal"]["account"], "blue")
+                    await self.f.tap("Reject")
+
+                listed = await self.call("search", kind="calendars", account="green")
+                calendar, = listed["items"]
+                self.assertIs(calendar["can_propose"], True)
+                self.assertEqual(calendar.get("can_invite", False), bool(email))
+
+    async def test_yandex_invitation_retries_after_an_organizer_check_outage(self):
+        blue, green = (self.f.providers[name] for name in ("blue", "green"))
+        blue.data["operations"].remove("free_busy")
+        person = (await self.call("search", kind="contact", account="blue", query="Lee"))["person"]
+        fields = dict(action="create", title="Review", start=START, minutes=30, people=[person])
+
+        verify = green.runtime_data._verify
+        verify.side_effect = Problem("unavailable")
+        for _ in range(2):
+            denied = await self.call("prepare", **fields, error=True)
+            self.assertEqual(denied["status"], "unavailable")
+        verify.side_effect = None
+        pending = await self.call("prepare", **fields)
+        self.assertEqual(pending["status"], "pending")
+        self.assertEqual(self.f.book.data["pending"][0]["proposal"]["account"], "green")
 
     async def test_invitation_excludes_destination_owner_without_contact_access(self):
         other = schedule.harness.user()

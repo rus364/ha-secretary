@@ -569,7 +569,10 @@ class _Call:
                 and accounts.operation_available(entry, "calendar_write")
             ):
                 item["can_propose"] = True
-                if accounts.operation_available(entry, "free_busy", recovery=True):
+                if (
+                    accounts.operation_available(entry, "free_busy", recovery=True)
+                    and accounts.can_organize_invitation(entry)
+                ):
                     item["can_invite"] = True
                     if cannot_invite_from:
                         item["cannot_invite_from"] = cannot_invite_from
