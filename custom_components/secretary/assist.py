@@ -31,6 +31,7 @@ _ERRORS = {
     "invalid_schedule", "invalid_wishes", "invalid_watch_text", "watch_builtin_task",
     "watch_no_undo", "watch_task_limit", "watch_task_missing", "watch_edit_limit",
     "watch_handoff_limit",
+    "revision_stale",
 }
 
 
@@ -393,9 +394,10 @@ class _Call:
         self.check(recovery=True)
         return selected
 
-    def guests(self, via):
+    def guests(self, via, *, keys=None, bind_email=False):
         guests = []
-        keys = self.args.get("people", ())
+        if keys is None:
+            keys = self.args.get("people", ())
         entries = tuple(_providers(self.hass, self.service)) if keys else ()
         now = time.monotonic()
         for key in keys:
@@ -419,7 +421,7 @@ class _Call:
             if accounts.connection(self.hass, account)[1] is not entry:
                 raise Problem("no_access")
             if person.source == "email":
-                if self.preparing:
+                if self.preparing or bind_email:
                     person = replace(person, via=via, binding=self.primary.entry.data["binding"])
             else:
                 operation = "directory_read" if person.source == "directory" else "contacts_read"
@@ -946,6 +948,10 @@ def _response(settings, language, data, feature=None, *, error=False):
         label = "meeting_applied"
     if status == "ok" and feature == "watch":
         label = "watch_ok"
+    if status == "ok" and feature == "pending_reviews":
+        label = "pending_status"
+    if status == "pending" and data.get("revised"):
+        label = "changed"
     data["message"] = settings.message(label, language)
     return data, error
 
@@ -963,7 +969,7 @@ async def async_call(hass, context, tool, args, **options) -> tuple[dict, bool]:
         async with asyncio.timeout(90):
             data, feature = await assist_scope.run(hass, context, tool, args, **options)
         # A watch list returns the entire notebook, including Unicode text.
-        limit = 65000 if feature == "watch" else 12000
+        limit = 65000 if feature in ("watch", "pending_reviews") else 12000
         if len(json.dumps(data, ensure_ascii=False).encode()) <= limit:
             return _response(settings, language, data, feature)
         code = "partial"

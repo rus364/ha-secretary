@@ -489,10 +489,14 @@ class WatchChat:
         finally:
             self.feedback.remove(owner)
 
+    @staticmethod
+    def accepts(incoming):
+        return incoming.voice is not None or bool(incoming.value.strip()) and (
+            incoming.forwarded or not incoming.value.lstrip().startswith("/")
+        )
+
     def enqueue(self, owner, incoming):
-        if incoming.voice is None and (
-            not incoming.value.strip() or not incoming.forwarded and incoming.value.lstrip().startswith("/")
-        ):
+        if not self.accepts(incoming):
             return
         turn = incoming, utcnow().astimezone(self.runner.zone).isoformat()
         if owner in self.queues:
@@ -555,6 +559,9 @@ class WatchChat:
         return text
 
     async def _turn(self, owner, incoming, at):
+        from homeassistant.core import Context
+
+        from .assist_scope import replied_review
         from .watch_model import SecretaryWatchAPI, generate
 
         evidence = watch_reads.Evidence()
@@ -588,7 +595,15 @@ class WatchChat:
                 **({"quoted_message": incoming.reply_text[:4096]} if incoming.reply_text is not None else {}),
                 kind: request,
             }
-            api = SecretaryWatchAPI(self.runner, owner, mode, evidence, payload, history=history)
+            snapshot = None
+            if not incoming.forwarded and incoming.reply_to is not None:
+                review_context, snapshot = await replied_review(
+                    self.runner.hass, Context(user_id=owner), incoming.reply_to,
+                )
+                payload.update(review_context)
+            api = SecretaryWatchAPI(
+                self.runner, owner, mode, evidence, payload, history=history, replied_request=snapshot,
+            )
             if typing is None:
                 typing = asyncio.create_task(self._typing(owner), name="Secretary Watch typing")
             result = await generate(self.runner, owner, mode, payload, evidence, api=api)

@@ -34,6 +34,7 @@ Choose a conversation agent that supports tools and give it the built-in Assist 
 | “Any unread mail today?” “Who wrote?” “What does it say?” | A sampled count per account, then senders and subjects. Reading a selected message needs the account's **Read message text** grant. |
 | “What do I still have to do?” | Open tasks from all lists |
 | “Add a dentist visit tomorrow at three for an hour.” “Cancel tomorrow's planning.” | The change waits for the owner in Telegram |
+| “Move my pending dentist visit to eleven.” “Withdraw the letter I just drafted.” | Secretary updates or withdraws the pending request. Approve the latest card in Telegram to apply a change. |
 
 In the private `/secretary` menu, open a numbered task or event and choose an action. You can add, finish, postpone, rename or delete tasks, cancel eligible events and respond to invitations. Review the proposal and tap **Approve** to apply it. [Telegram menu](docs/telegram-approvals.md)
 

@@ -17,7 +17,7 @@ COMMON = {
     "search": "kind",
     "availability": "start end minutes",
     "prepare": "action",
-    "status": "request",
+    "status": "",
     "watch": "operation",
 }
 _SEARCH = {
@@ -30,6 +30,24 @@ _SEARCH = {
     "mail": ("", "account sender topic since before unread limit details"),
     "message": ("message", "account"),
 }
+# Public draft fields and their stored counterparts. Computed values use None.
+_MEETING_FIELDS = {
+    "start": "start", "minutes": None, "time_zone": "time_zone", "notification": None,
+}
+_TASK_FIELDS = {"title": "title", "notes": "content", "scheduled": "scheduled", "deadline": "deadline"}
+REVISION_FIELDS = {
+    "create": {
+        **_MEETING_FIELDS, "title": "title", "location": "content",
+        "people": "attendees", "calendar": None,
+    },
+    "reschedule": _MEETING_FIELDS,
+    "send": {"to": None, "cc": None, "bcc": None, "subject": "title", "body": "content"},
+    "reply": {"recipient": None, "cc": None, "bcc": None, "body": "content"},
+    "create_task": _TASK_FIELDS,
+    "edit_task": _TASK_FIELDS,
+}
+_REVISABLE = frozenset().union(*REVISION_FIELDS.values())
+REVIEW_ACTIONS = ("revise", "withdraw")
 _PREPARE = {
     "create": (
         "title start minutes", "account calendar notification time_zone location people",
@@ -45,6 +63,8 @@ _PREPARE = {
     "edit_task": ("task", "account source task_list title notes scheduled deadline"),
     "complete_task": ("task", "account source task_list"),
     "delete_task": ("task", "account source task_list"),
+    "revise": ("request", " ".join(sorted(_REVISABLE))),
+    "withdraw": ("request", ""),
 }
 _WATCH = {
     "list": ("", ""),
@@ -63,7 +83,7 @@ VARIANTS = {
         "", "account calendar calendars people time_zone first_hour last_hour limit"
     )},
     "prepare": _PREPARE,
-    "status": {None: ("", "")},
+    "status": {None: ("", "request")},
     "watch": _WATCH,
 }
 CHOICES = {
@@ -118,6 +138,7 @@ def fields(tool):
 # Paging and preview switches never change what a request means.
 _IGNORABLE = ("limit", "offset", "details", "time_zone")
 _CLEARABLE = ("location", "notes", "scheduled", "deadline")
+_REVISION_DEFAULTS = ("calendar", "time_zone", "notification")
 
 
 class InvalidArguments(Problem):
@@ -149,7 +170,7 @@ def normalize_arguments(tool, args, tz, today):
     allowed = {selector, *COMMON[tool].split(), *known[0].split(), *known[1].split()}
     fields = {}
     for name, value in args.items():
-        if value is None or name not in allowed and (
+        if value is None or variant not in REVIEW_ACTIONS and name not in allowed and (
             name in _IGNORABLE or name == "query" and variant in ("profiles", "calendars", "lists")
         ):
             continue
@@ -157,16 +178,21 @@ def normalize_arguments(tool, args, tz, today):
             pass
         elif type(value) is str:
             value = value.strip()
-        if value == "" and not (
+        if variant in REVIEW_ACTIONS:
+            if value == "" and variant == "revise" and name in ("cc", "bcc", "people"):
+                value = []
+        elif value == "" and not (
             tool == "prepare" and name in _CLEARABLE
             or tool == "watch" and name in ("wishes", "text", "schedule") and name in allowed
         ):
             continue
-        if value == [] and name in ARRAYS:
+        if value == [] and name in ARRAYS and variant not in REVIEW_ACTIONS:
             continue
         if name == "limit" and type(value) is int and value > 0:
             value = min(value, 3 if variant == "calendars" else NUMBERS["limit"][1])
         fields[name] = value
+    if variant in REVIEW_ACTIONS:
+        return fields
     if variant == "contact" and "confirmed_email" in fields:
         fields.setdefault("source", "email")
     zone = args.get("time_zone")
@@ -230,6 +256,8 @@ def _string(name, value):
 
 def _value(name, value, variant):
     """Check one field alone and return its immutable form."""
+    if variant == "revise" and value == "" and name in (*_CLEARABLE, *_REVISION_DEFAULTS):
+        return value
     if name in ("wishes", "text"):
         return watch.checked_text(name, value)
     if name == "schedule":
@@ -242,11 +270,17 @@ def _value(name, value, variant):
         low, high = NUMBERS[name]
         _require(type(value) is int and low <= value <= high)
     elif name in ARRAYS:
-        minimum = 0 if name == "people" and variant == "create" else 1
-        maximum = 5 if name in HANDLE_LISTS else 10
+        minimum = 0 if (
+            name == "people" and variant == "create"
+            or variant == "revise" and name in ("people", "cc", "bcc")
+        ) else 1
+        maximum = 25 if variant == "revise" and name == "people" else 5 if name in HANDLE_LISTS else 10
         _require(type(value) is list and minimum <= len(value) <= maximum)
         for item in value:
-            _string(name, item)
+            if variant == "revise" and name == "people" and type(item) is str and "@" in item:
+                _mailbox(name, item)
+            else:
+                _string(name, item)
             if name not in HANDLE_LISTS:
                 _mailbox(name, item)
         _require(len(set(value)) == len(value))
@@ -349,6 +383,10 @@ def validate(tool: str, args: dict) -> dict:
             args.keys() & {"title", "notes", "scheduled", "deadline"},
             "Missing: title, notes, scheduled or deadline",
         )
+    if variant == "revise":
+        _require(args.keys() & _REVISABLE, "Supply at least one field to change")
+        if args.get("time_zone"):
+            named_zone(args["time_zone"])
     if tool == "watch" and variant == "change":
         _require(args.keys() & {"text", "schedule", "paused"}, "Missing: text, schedule or paused")
     if variant == "calendars":
@@ -371,7 +409,7 @@ def validate(tool: str, args: dict) -> dict:
                 err.hint = f"Invalid value: {key}, use YYYY-MM-DD"
                 raise
     try:
-        if "start" in args:
+        if "start" in args and variant != "revise":
             zone = named_zone(args["time_zone"]) if "time_zone" in args else None
             values["start"] = _timestamp(args["start"], zone, "start")
             if "end" in args:

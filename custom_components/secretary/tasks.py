@@ -415,7 +415,7 @@ class TaskAdapter:
                 current, _, _ = await self._snapshot(p)
                 guard()
                 return current
-        except (Problem, TimeoutError):
+        except TimeoutError:
             return None
 
     def _write_dispatch(self, key, p):

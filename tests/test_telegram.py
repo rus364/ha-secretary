@@ -4157,6 +4157,26 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.data["pending"][0]["proposal"]["content"], self.proposal.content)
         self.execute.assert_not_awaited()
 
+    async def test_forwarded_field_reply_does_not_consume_the_prompt_with_watch_off(self):
+        telegram.register_builtin(
+            self.hass, "blue", "mail", self.handler,
+            profile=self.entry.runtime_data.accounts["blue"],
+        )
+        draft = self.mail_proposal()
+        key = await self.propose(draft)
+        await self.tap("Edit")
+        await self.tap("Subject")
+        prompt = self.mid
+        incoming = self.reply(prompt, "Forwarded subject", quote=True)
+        incoming["message"]["forward_origin"] = {"type": "hidden_user", "sender_user_name": "Sample"}
+        before = list(self.calls)
+        await self.emit(incoming)
+        self.assertEqual(self.calls, before)
+        self.assertEqual(self.reviews._book.pending[key].proposal, draft)
+        await self.emit(self.reply(prompt, "Add that I will be late", quote=True))
+        self.assertEqual(self.reviews._book.pending[key].proposal.title, "Add that I will be late")
+        self.execute.assert_not_awaited()
+
     async def test_mixed_proposal_fields_denied_at_intake_and_refresh(self):
         meeting = Meeting(scope="single", original="", notification="all", organizer="team")
         for proposal in (

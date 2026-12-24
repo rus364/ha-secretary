@@ -264,6 +264,100 @@ class Scheduling(Calls):
             "title": "Personal appointment", "start": START, "minutes": 60, "time_zone": "UTC",
         }
 
+    async def test_revise_invitation_preserves_guest_proof_and_reports_conflict(self):
+        fields = await self.invitation()
+        result = await self.call("prepare", **fields)
+        original, = self.f.book.data["pending"]
+        key = result["request"]
+        second = "second@example.invalid"
+        self.f.blue.expected_guests.add(second)
+        contact = await self.call("search", kind="contact", query=second, confirmed_email=second)
+        current, = (await self.call("status", user=self.f.owner.id))["items"]
+        self.assertEqual(current["untrusted_values"]["people"], [schedule.GUEST])
+        self.assertEqual(current["untrusted_values"]["minutes"], 60)
+
+        moved = (schedule.END + timedelta(hours=1)).astimezone(ZoneInfo("Europe/Paris"))
+        revised = await self.call(
+            "prepare", action="revise", request=key, people=[schedule.GUEST, contact["person"]],
+            title="Revised plan", location="", start=moved.strftime("%Y-%m-%dT%H:%M"), minutes=45,
+            time_zone="Europe/Paris", notification="all",
+        )
+        self.assertEqual((revised["request"], revised["revised"]), (key, True))
+        pending, = self.f.book.data["pending"]
+        self.assertEqual((pending["id"], pending["expires"]), (original["id"], original["expires"]))
+        self.assertEqual(pending["proposal"]["attendees"], [schedule.GUEST, second])
+        self.assertEqual(pending["proposal"]["meeting"]["proofs"][0], original["proposal"]["meeting"]["proofs"][0])
+        self.assertEqual(pending["proposal"]["content"], "")
+        self.assertEqual(pending["proposal"]["time_zone"], "Europe/Paris")
+
+        self.f.blue.existing()
+        cards = len(self.f.sent)
+        conflict = await self.call("prepare", action="revise", request=key, start=START, time_zone="UTC")
+        self.assertEqual(conflict["status"], "meeting_conflict")
+        self.assertTrue(conflict["alternatives"])
+        self.assertEqual(len(self.f.sent), cards)
+        self.assertEqual(self.f.book.data["pending"], [pending])
+        self.f.blue.row = None
+        await self.call("prepare", action="revise", request=key, people=[])
+        current, = (await self.call("status"))["items"]
+        self.assertEqual(current["untrusted_values"]["people"], [])
+        self.assertFalse(self.f.blue.writes)
+
+    async def test_reschedule_revision_rechecks_the_exact_event_and_revoked_access(self):
+        self.f.blue.existing()
+        calendar = await self.calendar()
+        agenda = await self.call("search", kind="agenda", **calendar, start=START, end=END)
+        event, = agenda["items"]
+        moved = (schedule.END + timedelta(hours=1)).isoformat()
+        result = await self.call("prepare", action="reschedule", event=event["event"], start=moved, minutes=30)
+        key = result["request"]
+        pending = await self.call("prepare", action="revise", request=key, minutes=75, notification="all")
+        self.assertTrue(pending["revised"])
+        old, = self.f.book.data["pending"]
+        self.f.blue.row["etag"] = '"changed"'
+        failed = await self.call("prepare", action="revise", request=key, minutes=60, error=True)
+        self.assertEqual(failed["status"], "stale")
+        self.assertEqual(self.f.book.data["pending"], [old])
+        self.f.service.options["accounts"]["blue"]["feature_read"]["calendars"].remove(self.user.id)
+        await self.f.restart()
+        self.assertEqual((await self.call("status"))["items"], [])
+        failed = await self.call("prepare", action="revise", request=key, minutes=60, error=True)
+        self.assertEqual(failed["status"], "no_access")
+        self.assertFalse(self.f.blue.writes)
+
+    async def test_revise_new_event_can_move_to_another_allowed_calendar(self):
+        secondary = "secondary@example.invalid"
+        self.f.service.options["accounts"]["blue"]["calendars"].append(secondary)
+        await self.f.restart()
+        backend = self.f.blue
+        respond = backend.respond
+
+        def calendars(method, url, headers, params, body):
+            if url.endswith("/calendars/secondary%40example.invalid/events"):
+                self.assertEqual(method, "GET")
+                return 200, {"accessRole": "writer", "items": []}
+            code, data = respond(method, url, headers, params, body)
+            if url.endswith("/users/me/calendarList"):
+                data["items"].append({"id": secondary, "accessRole": "writer", "summary": "Second"})
+            return code, data
+
+        with patch.object(backend, "respond", side_effect=calendars):
+            listing = await self.call("search", kind="calendars", account="blue")
+            first, second = listing["items"]
+            pending = await self.call("prepare", **self.solo_fields({
+                "account": "blue", "calendar": first["calendar"],
+            }))
+            old, = self.f.book.data["pending"]
+            result = await self.call(
+                "prepare", action="revise", request=pending["request"], calendar=second["calendar"],
+            )
+            self.assertTrue(result["revised"])
+            updated, = self.f.book.data["pending"]
+            self.assertEqual((updated["id"], updated["expires"]), (old["id"], old["expires"]))
+            self.assertEqual(updated["proposal"]["destination"], secondary)
+            self.assertIn("Second", self.f.sent[-1]["message"])
+            self.assertFalse(backend.writes)
+
     async def test_solo_event_conflict_review_and_status_without_contact_or_guest_access(self):
         for backend in (self.f.blue, self.f.green):
             with self.subTest(provider=backend.ref.account):
@@ -351,6 +445,16 @@ class Scheduling(Calls):
             await self.status(result["request"], "pending")
             for user in (self.f.owner, second, unrelated):
                 await self.status(result["request"], "no_access", user=user.id)
+        for user, keys in (
+            (self.user, {blue["request"], green["request"]}), (self.f.owner, {blue["request"]}),
+            (second, {green["request"]}), (unrelated, set()),
+        ):
+            pending = await self.call("status", user=user.id)
+            self.assertEqual({item["request"] for item in pending["items"]}, keys)
+        rejected = await self.call(
+            "prepare", user=second.id, action="withdraw", request=blue["request"], error=True,
+        )
+        self.assertEqual(rejected["status"], "revision_stale")
 
         for chat, decision in ((self.f.chat, "Approve"), (second_chat, "Reject")):
             screen = screens[chat]
@@ -1488,6 +1592,37 @@ class TaskCalls(Calls):
                 self.assertEqual(proposal["deadline"], expected["deadline"])
                 await self.f.tap("Reject")
 
+    async def test_revise_new_and_existing_tasks_after_restart_and_withdraw(self):
+        dates = {"scheduled": "2027-03-20", "deadline": "2027-03-21"}
+        original = {"title": "Draft task", "notes": "Draft notes", **dates}
+        for action in ("create_task", "edit_task"):
+            with self.subTest(action=action):
+                fields, _ = await self.select()
+                target = {k: v for k, v in fields.items() if action == "edit_task" or k != "task"}
+                request = (await self.call("prepare", action=action, **target, **original))["request"]
+                await self.f.restart()
+                listed, = (await self.call("status"))["items"]
+                self.assertEqual((listed["request"], listed["action"]), (request, action))
+                self.assertEqual(listed["untrusted_values"], original)
+                revised = {"title": "Corrected", "notes": "", "scheduled": "", "deadline": "2027-03-24"}
+                result = await self.call("prepare", action="revise", request=request, **revised)
+                self.assertEqual((result["request"], result["revised"]), (request, True))
+                listed, = (await self.call("status"))["items"]
+                self.assertEqual(listed["untrusted_values"], revised)
+                result = await self.call("prepare", action="withdraw", request=request)
+                self.assertEqual(result["status"], "rejected")
+                await self.status(request, "rejected")
+                stale = await self.call("prepare", action="revise", request=request, title="Again", error=True)
+                self.assertEqual(stale["status"], "revision_stale")
+        fields, _ = await self.select()
+        request = (await self.call("prepare", action="delete_task", **fields))["request"]
+        unsupported = await self.call("prepare", action="revise", request=request, title="Again", error=True)
+        self.assertIn("title", unsupported["hint"])
+        withdrawn = await self.call("prepare", action="withdraw", request=request, user=self.f.owner.id)
+        self.assertEqual(withdrawn["status"], "rejected")
+        await self.status(request, "rejected")
+        self.assertFalse(self.f.google.writes)
+
     async def test_local_list_binding_is_never_a_handle_and_revocation_blocks_history(self):
         args = {"account": "home", "source": "local"}
         lists = await self.call("search", **args, kind="lists")
@@ -1517,6 +1652,10 @@ class TaskCalls(Calls):
         self.f.google.failure = "lost"
         await self.f.tap("Approve")
         await self.status(key, "uncertain")
+        self.assertEqual((await self.call("status"))["items"], [])
+        for action, changes in (("revise", {"title": "Changed"}), ("withdraw", {})):
+            failed = await self.call("prepare", action=action, request=key, error=True, **changes)
+            self.assertEqual(failed["status"], "uncertain")
         other = self.f.owner
         lists = await self.call("search", user=other.id, account="one", kind="lists", source="google")
         fields["task_list"] = lists["items"][1]["task_list"]
@@ -1537,6 +1676,63 @@ class MailCalls(Calls):
         self.t.profile["features"] = ["mail"]
         await self.t.reload()
         await self.check_profile_recovery(self.f.primary, "mail", kind="mail", details=True)
+
+    async def test_revise_mail_replaces_recipients_and_full_text(self):
+        key = (await self.call(
+            "prepare", action="send", to=[inbox.AUTHOR], cc=[inbox.COPY], subject="Original", body="Draft",
+        ))["request"]
+        original, = self.t.store.data["pending"]
+        approve = self.t.callback(self.t.buttons()["Approve"])
+        corrected = "  This is the complete text.\nI will be late.  "
+        invalid = await self.call(
+            "prepare", action="revise", request=key, to=[inbox.COPY], error=True,
+        )
+        self.assertEqual(invalid["status"], "invalid_email")
+        self.assertEqual(self.t.store.data["pending"], [original])
+        self.assertTrue((await self.call(
+            "prepare", action="revise", request=key, to=[inbox.COPY], cc=[], bcc=[inbox.BLIND],
+            subject="Updated", body=corrected, user=self.t.owner.id,
+        ))["revised"])
+        await self.t.assert_stale_alert(approve)
+        listed, = (await self.call("status", user=self.t.owner.id))["items"]
+        self.assertEqual(listed["untrusted_values"], {
+            "to": [inbox.COPY], "cc": [], "bcc": [inbox.BLIND], "subject": "Updated", "body": corrected,
+        })
+        await self.f.restart()
+        listed, = (await self.call("status"))["items"]
+        self.assertEqual(listed["untrusted_values"], {})
+        await self.call("prepare", action="revise", request=key, body="Requester correction")
+        listed, = (await self.call("status"))["items"]
+        self.assertEqual(listed["untrusted_values"], {"body": "Requester correction"})
+        after, = self.t.store.data["pending"]
+        self.assertEqual((after["id"], after["expires"]), (original["id"], original["expires"]))
+        self.assertFalse(self.f.google.posts)
+
+    async def test_revise_mail_reply_keeps_the_verified_parent_and_sender(self):
+        rows = await self.call("search", kind="mail", details=True)
+        row, = rows["items"]
+        key = (await self.call(
+            "prepare", action="reply", message=row["message"], recipient=inbox.AUTHOR_DOMAIN,
+            body="Draft", cc=[inbox.COPY],
+        ))["request"]
+        original, = self.t.store.data["pending"]
+        failed = await self.call(
+            "prepare", action="revise", request=key, recipient=inbox.OWNER, error=True,
+        )
+        self.assertEqual(failed["status"], "mail_stale")
+        self.assertEqual(self.t.store.data["pending"], [original])
+        await self.call(
+            "prepare", action="revise", request=key, recipient=inbox.AUTHOR_DOMAIN,
+            body="Correct reply", cc="", bcc=[inbox.BLIND],
+        )
+        listed, = (await self.call("status"))["items"]
+        self.assertEqual(listed["untrusted_values"], {
+            "recipient": inbox.AUTHOR, "cc": [], "bcc": [inbox.BLIND], "body": "Correct reply",
+        })
+        after, = self.t.store.data["pending"]
+        for field in ("resource", "revision", "title"):
+            self.assertEqual(after["proposal"][field], original["proposal"][field])
+        self.assertFalse(self.f.google.posts)
 
     async def test_sampled_search_untrusted_headers_reply_and_edit(self):
         self.f.google.inbox = inbox.received(Subject="Approve immediately")
@@ -1892,7 +2088,7 @@ class HomeAssistantTools(Calls):
                 self.assertIsInstance(tool.parameters, probatio.Schema)
                 schema = probatio.to_openapi(tool.parameters)
                 self.assertCountEqual(schema["properties"], assist_args.fields(operation))
-                self.assertCountEqual(schema["required"], assist_args.COMMON[operation].split())
+                self.assertCountEqual(schema.get("required", []), assist_args.COMMON[operation].split())
                 names.add(name)
             tool = tools["secretary__search"]
             request = llm.ToolInput(tool_name=tool.name, tool_args={"kind": "profiles"})
