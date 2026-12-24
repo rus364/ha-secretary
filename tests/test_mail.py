@@ -685,9 +685,23 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
                 b"<img src='https://example.invalid/image'></div>",
                 kind="text/html",
             ), "Hello & welcome\nDetails"),
+            (gmail_text(
+                b"<head><title>Ignored</title><body><div hidden><div>Inner</div>"
+                b"Internal note</div><p>Meeting moved</p>",
+                kind="text/html",
+            ), "Meeting moved"),
         ):
             payload["parts"] = [part]
             self.assertEqual((await self.text(hit))["untrusted_text"], expected)
+
+        payload["parts"] = [
+            gmail_text(b"Opening note"),
+            gmail_text(b"Attachment text", attachment=True),
+            gmail_text(b"Closing note"),
+        ]
+        mixed = await self.text(hit)
+        self.assertEqual(mixed["untrusted_text"], "Opening note\n\nClosing note")
+        self.assertNotIn("truncated", mixed)
 
         payload["headers"].append({"name": "Subject", "value": "Changed"})
         with self.assertRaisesRegex(Problem, "^mail_stale$"):
@@ -778,6 +792,17 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
             b"Content-Transfer-Encoding: base64\r\n\r\n" + b64encode("Текст".encode())
         )
         self.assertEqual((await self.text(hit, "red"))["untrusted_text"], "Текст")
+        box.mime = (
+            b"Content-Type: multipart/mixed; boundary=outer\r\n\r\n"
+            b"--outer\r\nContent-Type: text/plain\r\n\r\nBefore attachment\r\n"
+            b"--outer\r\nContent-Type: text/plain\r\n"
+            b"Content-Disposition: attachment; filename=notes.txt\r\n\r\nSkipped\r\n"
+            b"--outer\r\nContent-Type: text/plain\r\n\r\nAfter attachment\r\n"
+            b"--outer--\r\n"
+        )
+        mixed_imap = await self.text(hit, "red")
+        self.assertEqual(mixed_imap["untrusted_text"], "Before attachment\n\nAfter attachment")
+        self.assertNotIn("truncated", mixed_imap)
         box.mime = (
             b"Content-Type: multipart/mixed; boundary=outer\r\n\r\n"
             b"--outer\r\nContent-Type: text/plain\r\n\r\n" + b"x" * 262144
