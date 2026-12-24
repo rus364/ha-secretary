@@ -105,6 +105,7 @@ class Connection:
         self.calendar_cache = {}
         self.calendar_roles = {}
         self.calendar_names = {}
+        self.calendar_names_at = 0.0
         self.calendar_settings = None
         self.retry_at = 0.0
         self.on_calendar_reset = None
@@ -162,6 +163,7 @@ class Connection:
         # A new object also tells finished reads of Yandex calendars, which have no roles.
         self.calendar_roles = {}
         self.calendar_names = {}
+        self.calendar_names_at = 0.0
         self.calendar_settings = None
         self.invalidate_events()
 

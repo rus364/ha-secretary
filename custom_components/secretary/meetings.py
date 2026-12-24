@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 import json
 import re
+import time
 
 from . import accounts, calendar_api, calendars, meeting_api as api, people
 from .approvals import PREVIOUS, Handler, Meeting, Outcome, Proposal
@@ -22,6 +23,7 @@ from .telegram import get_reviews, register_builtin
 from .telegram_ui import Listing, Menu, MenuAction, Row, button_label
 
 _NAME_SECONDS = 10
+_NAME_CACHE_SECONDS = 900
 _EVENTS_SECONDS = 40
 
 
@@ -786,13 +788,18 @@ class MeetingAdapter:
     async def place(self, via):
         """Use the inventory for display names. The agenda verifies event access."""
         names = self.runtime.calendar_names
-        if via.calendar in names:
+        fresh = time.monotonic() - self.runtime.calendar_names_at < _NAME_CACHE_SECONDS
+        if fresh and via.calendar in names:
             name = self.menu_name(via.calendar, names[via.calendar])
         else:
             name = ""
-            with suppress(Problem, TimeoutError):
+            try:
                 async with asyncio.timeout(_NAME_SECONDS):
                     info = await calendars.async_calendar(self.hass, self.owner, via)
+            except (Problem, TimeoutError):
+                if via.calendar in names:
+                    name = self.menu_name(via.calendar, names[via.calendar])
+            else:
                 name = self.menu_name(info.id, info.name)
         return name or Menu(self.settings, self.hass.config.language).calendar_label(
             self.name, via.calendar,

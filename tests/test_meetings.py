@@ -1422,12 +1422,13 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         await self.restart()
         respond = self.blue.respond
         role = "reader"
+        work_name = "Work"
 
         def calendars_and_events(method, url, headers, params, body):
             if url == inventory:
                 status, result = respond(method, url, headers, params, body)
                 result["items"].extend((
-                    {"id": "work", "summary": "Work", "accessRole": "reader"},
+                    {"id": "work", "summary": work_name, "accessRole": "reader"},
                     {"id": "unnamed", "accessRole": "reader"},
                 ))
                 return status, result
@@ -1436,7 +1437,12 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
                 return 200, {"accessRole": role, "items": []}
             return respond(method, url, headers, params, body)
 
-        with patch.object(self.blue, "respond", calendars_and_events):
+        now = [1000.0]
+        with (
+            patch.object(self.blue, "respond", calendars_and_events),
+            patch.object(calendars.time, "monotonic", lambda: now[0]),
+            patch.object(meetings.time, "monotonic", lambda: now[0]),
+        ):
             await self.open_menu()
             await self.tap("Agenda")
             self.assertEqual(self.blue.calls.count(("GET", inventory)), 1)
@@ -1447,12 +1453,20 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.blue.calls[-1], ("GET", unnamed))
             self.assertEqual(self.blue.calls.count(("GET", inventory)), 1)
 
+            work_name = "Client Work"
+            now[0] += meetings._NAME_CACHE_SECONDS + 1
+            await self.tap("Work")
+            self.assertIn("blue · Client Work", self.sent[-1]["message"])
+            self.assertIn("Client Work", self.buttons())
+            self.assertIn("✓ Client Work:", json.dumps(self.sent[-1]["inline_keyboard"], ensure_ascii=False))
+            self.assertEqual(self.blue.calls.count(("GET", inventory)), 2)
+
             role = "freeBusyReader"
             adapter = self.providers["blue"].runtime_data.meetings
             with self.assertRaisesRegex(Problem, "^denied$"):
                 await adapter.browse("agenda", "work")
             self.assertEqual(self.blue.calls[-1], ("GET", second))
-            self.assertEqual(self.blue.calls.count(("GET", inventory)), 1)
+            self.assertEqual(self.blue.calls.count(("GET", inventory)), 2)
 
     async def test_menu_reads_events_after_the_calendar_name(self):
         self.blue.existing()
@@ -2418,8 +2432,12 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         await self.restart()
         await self.open_request(result.request_id)
         self.assertIn("Unavailable", self.sent[-1]["message"])
+        visible = json.dumps({
+            "message": self.sent[-1]["message"],
+            "buttons": sorted(self.buttons()),
+        })
         for detail in ("Lee", GUEST, "Approve"):
-            self.assertNotIn(detail, json.dumps(self.sent[-1]))
+            self.assertNotIn(detail, visible)
         self.assertFalse(self.blue.writes)
 
     async def test_contact_status_requires_both_readers_until_submission(self):

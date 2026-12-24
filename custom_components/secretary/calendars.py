@@ -460,6 +460,7 @@ async def async_calendar(hass, user_id: str, ref: CalendarRef) -> CalendarInfo:
         cid: names[cid] for cid in reader.settings.accounts[ref.account].calendars
         if cid in names and reader.settings.can_read(ref.account, user_id, "calendars", calendar=cid)
     }
+    reader.runtime.calendar_names_at = time.monotonic()
     return values[0]
 
 
