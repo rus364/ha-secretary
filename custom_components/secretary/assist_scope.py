@@ -413,12 +413,26 @@ class _Scope:
             part[0]: ("availability", {**base, "calendars": part}, {})
             for part in self.parts(groups, chosen)
         }
+        guest_keys = args.get("people", ())
+        busy_accounts = {}
+        if guest_keys:
+            for alias, keys in groups.items():
+                try:
+                    _, entry = accounts.connection(self.hass, self.name(alias))
+                except Problem:
+                    continue
+                if accounts.operation_available(entry, "free_busy", recovery=True):
+                    busy_accounts[alias] = keys[0]
+        fallback = next(iter(busy_accounts), None)
         hosts = {}
-        for key in args.get("people", ()):
+        # Keep contact sources independent even when they share a free/busy account.
+        for key in guest_keys:
             hosts.setdefault(self.owner("person", key)[0], []).append(key)
         for host, keys in hosts.items():
+            query_account = host if host in busy_accounts else fallback or host
             jobs["guests", host] = ("availability", {
-                **base, "account": host, "calendar": self.position(host),
+                **base, "account": query_account,
+                "calendar": busy_accounts.get(query_account) or self.position(query_account),
                 "people": keys,
             }, {"guests_only": True})
         done, failed = await self.each(jobs, partial=True)
@@ -515,7 +529,8 @@ class _Scope:
                 return err
 
         found = await asyncio.gather(*map(look, jobs.values()))
-        matches, choices, names, failed = [], [], {}, {}
+        matches, choices, failed = [], [], {}
+        exact_names, similar_names = {}, {}
         unclear, missed, no_email = None, False, False
         for (alias, source), result in zip(jobs, found, strict=True):
             if not isinstance(result, Problem):
@@ -528,21 +543,22 @@ class _Scope:
             elif str(result) == "unknown_person":
                 missed = True
                 no_email |= getattr(result, "no_email", False)
-                names.update(dict.fromkeys(map(_preview, getattr(result, "names", ()))))
+                similar_names.update(dict.fromkeys(map(_preview, getattr(result, "names", ()))))
             elif str(result) in ("clarify_person", "clarify_address"):
                 unclear = result
-                names.update(dict.fromkeys(map(_preview, getattr(result, "names", ()))))
+                exact_names.update(dict.fromkeys(map(_preview, getattr(result, "names", ()))))
             else:
                 failed[alias] = result
-        similar = {"suggestions": list(names)[:people.SUGGESTIONS]} if names else {}
+        names = exact_names | similar_names
+        suggestions = {"suggestions": list(names)[:people.SUGGESTIONS]} if names else {}
         # Books of one person often differ in capitals. The owner reviews the exact address.
         addresses = {match["email"].lower() for match in matches}
         if unclear or len(addresses) > 1 or matches and choices:
-            if not (matches or choices or similar):
+            if not (matches or choices or suggestions):
                 raise unclear
             return {
                 "status": "clarify_person", **({"matches": matches} if matches else {}),
-                **({"choices": choices} if choices else {}), **similar, **self.failures(failed),
+                **({"choices": choices} if choices else {}), **suggestions, **self.failures(failed),
             }
         if choices:
             return {"status": "clarify_address", "choices": choices, **self.failures(failed)}
@@ -553,7 +569,7 @@ class _Scope:
             raise next(iter(failed.values()))
         return {
             "status": "unknown_person", **({"no_email": True} if no_email else {}),
-            **similar, **self.failures(failed),
+            **suggestions, **self.failures(failed),
         }
 
     async def mail(self, args, values):

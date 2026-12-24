@@ -120,8 +120,9 @@ def _match(query, rows, *, selected_email=None):
         raise UnknownPerson(
             tuple(dict.fromkeys(without_email))[:SUGGESTIONS], no_email=bool(without_email),
         )
-    if len(matches) != 1:
-        raise ClarifyPerson(tuple(dict.fromkeys(name for name, _, _ in matches))[:SUGGESTIONS])
+    if len(matches) + len(without_email) > 1:
+        names = [name for name, _, _ in matches] + without_email
+        raise ClarifyPerson(tuple(dict.fromkeys(names))[:SUGGESTIONS])
     _, values, fingerprint = matches[0]
     if len(values) == 1:
         return values[0], fingerprint

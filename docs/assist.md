@@ -138,7 +138,11 @@ Agenda refreshes the selected calendars. Each item names its `accounts`. `query`
 
 ### Contact by name or confirmed address
 
-Use one exact name or nickname (up to 254 characters). Without `source`, every readable address book is searched, both personal contacts (`contacts`) and a separately authorized Google Workspace lookup (`directory`). With `directory`, Yandex uses its contacts book, which includes the company directory. A `calendar` limits the lookup to its account. The person belongs to the returned `account` and `source`. The same address in several books, ignoring case, is one person with all copies in `matches`. Different addresses return `clarify_person` with `matches` to choose from. If nobody matches, `unknown_person` can include up to five `suggestions`, names that contain or continue a word of at least three letters from the query. A suggestion selects nobody. Search again with the name the user confirms.
+Search with the name the user gave, including a first name, nickname or diminutive (up to 254 characters). Without `source`, Secretary searches every readable address book, including personal contacts (`contacts`) and a separately authorized Google Workspace lookup (`directory`). With `directory`, Yandex uses its contacts book, which includes the company directory. A `calendar` limits the lookup to its account. The person handle belongs to the returned `account` and `source`. The same address in several books, ignoring case, is one person with all copies in `matches`.
+
+`clarify_person` can include up to five redacted full names in `suggestions`, with exact matches first, plus any selectable `matches` or `choices` from other books. `unknown_person` can suggest names that share words or stems with the query. Search again with the full name the user confirms. If the only exact matches have no email address, `unknown_person` includes `no_email: true`. Offer a solo event without invitations when an address is unavailable.
+
+For an exact contact with two to five distinct addresses, `clarify_address` includes `choices`. Each choice gives its `account`, `source`, `email` and `person` handle. Confirm which address the user wants and use that choice's handle. Secretary rechecks the selected address against the exact contact card before checking availability or preparing an invitation.
 
 ```json
 {"kind":"contact","account":"demo","calendar":"aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa",
@@ -227,7 +231,9 @@ A `query` of up to 200 characters searches titles and notes case-insensitively. 
 
 ## secretary__availability
 
-Supply `start`, `end` and `minutes`, with a [calendar selection](#secretary__search) only to narrow the search. The result names the checked `accounts`. A successful array query returns the checked handles in `calendars`. Optionally add `people`, `time_zone`, `first_hour`, `last_hour` and `limit`. Omit `people` for calendars alone or pass 1–5 distinct person handles found in one account. They can come from another account than the selected calendars. Only the profile that found them needs **Check availability**. `slots` then suit the calendars and the people together. `people_slots` are openings of the people alone and are omitted if nobody's schedule is visible. If their provider fails, `people_status` names the error, and `slots` cover only the calendars. Supply both hour bounds or neither, with `0 ≤ first_hour < last_hour ≤ 24`.
+Supply `start`, `end` and `minutes`, with a [calendar selection](#secretary__search) only to narrow the search. The result names the checked `accounts`. A successful array query returns the checked handles in `calendars`. Optionally add `people`, `time_zone`, `first_hour`, `last_hour` and `limit`. Omit `people` for calendars alone or pass 1–5 distinct person handles from any readable account, including Contacts-only profiles. Secretary verifies each contact in its original account. For guest free/busy, it uses that account if it is among the selected accounts and supports **Check availability**. Otherwise it uses the first selected account that supports **Check availability**, when available.
+
+`slots` combine calendar openings with the guest schedules Secretary can see. `people_slots` cover the people alone and are omitted if nobody's schedule is visible. If a guest lookup fails, `people_status` names the error, and `unchecked` identifies the affected guests. Supply both hour bounds or neither, with `0 ≤ first_hour < last_hour ≤ 24`.
 
 The offsets on `start` and `end` define the search interval. You can supply both timestamps in UTC and choose a different `time_zone` for daily working hours, the 62-day limit and returned slots. Slot timestamps include the local offset at each endpoint, accounting for daylight saving changes. Without `time_zone`, dates and local times at both ends use the Home Assistant zone. Otherwise Secretary uses the fixed offset of `start` throughout the interval.
 
@@ -274,7 +280,9 @@ If supplied, `notification` must suit the provider, `all` for Google or `provide
   "minutes":30,"time_zone":"UTC"}
 ```
 
-For an invitation, supply 1–5 distinct person handles found in the account of the calendar. Confirm the time and guests. Enable guest availability and grant both requester and owner read access to any contact source used.
+For an invitation, supply 1–5 distinct person handles from any readable contact account. The guest handles leave the calendar choice open. The inviting calendar account needs **Check availability**, and both requester and owner need read access to the contact sources. A separately confirmed literal address uses a handle from the inviting account. Confirm the time and guests.
+
+When more than one account can accept the proposal, `choose_account` includes a nested `calendars` list for an account with multiple writable calendars and no usable default. The user can choose the account and calendar together. Before asking for missing details, search for contacts and calendars, and check availability when enough details are known. Use `search(kind="calendars")` and offer the calendars marked `can_propose: true`. Ask one question covering the choices and missing details, including the duration whenever the user omitted it.
 
 ```json
 {"action":"create","account":"demo","calendar":"aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa",

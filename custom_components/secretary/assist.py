@@ -346,19 +346,22 @@ class _Call:
             raise Problem("no_access")
         return choice.value
 
+    def can_propose(self, feature, calendar):
+        owner = self.settings.owner_for(self.account)
+        return (
+            self.reviews is not None and self.settings.telegram_for(owner) is not None
+            and self.settings.can_propose(self.account, self.user, feature, calendar=calendar)
+            and self.settings.can_read(self.account, owner, feature, calendar=calendar)
+            and self.reviews.serving(self.account, feature, builtin=True, owner=owner)
+        )
+
     def require(self, feature, calendar=None, source=None):
         if not self.new_mail and not self.settings.can_read(
             (source or self.primary).account, self.user, feature, calendar=calendar
         ):
             raise Problem("no_access")
-        if self.preparing:
-            owner = self.settings.owner_for(self.account)
-            if (
-                not self.settings.can_propose(self.account, self.user, feature, calendar=calendar)
-                or not self.settings.can_read(self.account, owner, feature, calendar=calendar)
-                or not self.reviews.serving(self.account, feature, builtin=True, owner=owner)
-            ):
-                raise Problem("no_access")
+        if self.preparing and not self.can_propose(feature, calendar):
+            raise Problem("no_access")
 
     def require_position(self, source, calendar, feature):
         if feature == "contacts":
@@ -415,8 +418,10 @@ class _Call:
             if accounts.connection(self.hass, account)[1] is not entry:
                 raise Problem("no_access")
             if person.source == "email":
-                if account != via.account:
-                    raise Problem("select_again")
+                if self.preparing:
+                    if account != via.account:
+                        raise Problem("select_again")
+                    person = replace(person, via=via)
             else:
                 operation = "directory_read" if person.source == "directory" else "contacts_read"
                 if (
@@ -426,7 +431,7 @@ class _Call:
                     raise Problem("no_access")
                 if account == via.account:
                     self.primary.required.add(operation)
-            guests.append(replace(person, via=via) if account == via.account else person)
+            guests.append(person)
         self.check(recovery=not self.preparing)
         return guests
 
@@ -551,6 +556,12 @@ class _Call:
                     continue
                 item["contact_only"] = True
             item["calendar"] = self.remember("calendar", via, contact_only="contact_only" in item)
+            if (
+                info is not None and info.can_create and "contact_only" not in item
+                and self.can_propose("calendars", calendar)
+                and accounts.operation_available(entry, "calendar_write")
+            ):
+                item["can_propose"] = True
         return _page(items, offset, len(allowed) > offset + limit)
 
     async def contact(self):
@@ -741,10 +752,12 @@ class _Call:
             return await self.message()
         return await self.inbox()
 
-    async def openings(self, refs, guests):
-        # Revalidate the original contact proofs before asking for schedules.
+    async def openings(self, refs, guests, *, via):
+        # Verify each proof at its source before querying the selected calendar account.
         verified = [
-            await people.verify(self.hass, self.user, person.via, person.binding, person.proof())
+            await people.verify(
+                self.hass, self.user, via, person.binding, person.proof(), contact_via=person.via,
+            )
             for person in guests
         ]
         args = self.args
@@ -755,15 +768,17 @@ class _Call:
         )
 
     async def availability(self):
+        via = None
         if self.guests_only:
             # The guests' own schedules need a permitted position, not its events.
-            refs, guests = [], self.guests(self.calendar())
+            via = self.calendar()
+            refs, guests = [], self.guests(via)
         else:
             refs, guests = list(self.read_calendars()), []
         if guests:
             self.primary.required.add("free_busy")
             self.check(recovery=True)
-        result = await self.checked(self.openings(refs, guests))
+        result = await self.checked(self.openings(refs, guests, via=via))
         limit = self.args.get("limit", 5)
         response = {
             "slots": [list(pair) for pair in result.slots[:limit]],

@@ -472,15 +472,22 @@ class Scheduling(Calls):
         self.assertEqual(contact["email"], schedule.GUEST)
         args = {"people": [contact["person"]], "start": START, "end": END, "minutes": 30}
         await self.call("availability", **calendar, **args, user=self.f.owner.id, error=True)
-        # The account that found the guest answers for them next to any own calendar.
+        # The selected calendar account supplies free/busy when it has permission.
         mixed = await self.call("availability", **await self.calendar("green"), **args)
         self.assertEqual(mixed["accounts"], ["green"])
-        self.assertEqual(self.f.blue.busy_queries, [schedule.GUEST])
-        self.f.blue.busy_queries.clear()
-        self.assertFalse(self.f.green.busy_queries)
+        self.assertEqual(mixed["people_slots"], [[START, END]])
+        self.assertFalse(self.f.blue.busy_queries)
+        self.assertEqual(self.f.green.busy_queries, [schedule.GUEST])
         await self.call(
             "availability", **await self.calendar("green"), **args, user=self.f.owner.id, error=True,
         )
+        green = self.f.providers["green"]
+        operations = [op for op in green.data["operations"] if op != "free_busy"]
+        with patch.dict(green.data, operations=operations):
+            mixed = await self.call("availability", **await self.calendar("green"), **args)
+        self.assertEqual(mixed["people_slots"], [[START, END]])
+        self.assertEqual(self.f.blue.busy_queries, [schedule.GUEST])
+        self.f.blue.busy_queries.clear()
         self.f.blue.partial = True
         result = await self.call("availability", **calendar, **args)
         self.assertEqual(result["people_status"], "partial")
@@ -1762,9 +1769,15 @@ class Contracts(unittest.TestCase):
     @unittest.skipUnless(HAS_HA, "Requires Home Assistant")
     def test_scheduling_tool_descriptions_use_lookup_and_explicit_duration(self):
         for tool, fragments in (
-            ("search", ("first name or diminutive", "clarify_person", "clarify_address", "unknown_person", "no_email")),
+            ("search", (
+                "first name or diminutive", "clarify_person", "clarify_address", "unknown_person",
+                "no_email", "can_propose=true",
+            )),
             ("availability", ("duration when omitted", "multiple accounts")),
-            ("prepare", ("check availability", "one concise question", "Never invent a duration", "same question")),
+            ("prepare", (
+                "check availability", "one concise question", "Never invent a duration", "same question",
+                "can_propose=true",
+            )),
         ):
             description = platform._DESCRIPTIONS[tool]
             for fragment in fragments:

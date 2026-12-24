@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
-from custom_components.secretary.people import ClarifyAddress, UnknownPerson, _match, _similar
+from custom_components.secretary.people import ClarifyAddress, ClarifyPerson, UnknownPerson, _match, _similar
 from custom_components.secretary.planner import Problem
 from custom_components.secretary.providers import digest
 
@@ -157,8 +157,11 @@ class CardDAVTest(unittest.IsolatedAsyncioTestCase):
         )
         self.responses.extend([*self.discovery(), listing, cards("one", "two")])
         rows = await self.lookup("Кристина", cache=cache)
-        with self.assertRaises(ClarifyAddress) as choices:
+        with self.assertRaises(ClarifyPerson) as ambiguous:
             _match("Кристина", rows)
+        self.assertEqual(ambiguous.exception.names, ("Кристина Соколова", "Кристина Орлова"))
+        with self.assertRaises(ClarifyAddress) as choices:
+            _match("Кристина Соколова", rows)
         self.assertEqual([email for email, _ in choices.exception.choices], ["home@example.invalid", "work@example.invalid"])
         with self.assertRaises(UnknownPerson) as phone:
             _match("Кристина Орлова", rows)

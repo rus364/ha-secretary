@@ -325,8 +325,11 @@ class Scheduling(base.Calls):
         entry = self.f.providers["blue"]
         with patch.dict(entry.data, operations=["calendar_list", "calendar_read", "free_busy", "calendar_write"]):
             partial = await self.call("availability", **fields)
+            shared_route = await self.call("availability", **fields, account="green")
         self.assertEqual((partial["people_slots"], partial["unchecked"]), ([[START, END]], [lee]))
         self.assertEqual(partial["people_status"], "no_access")
+        self.assertEqual((shared_route["people_slots"], shared_route["unchecked"]), ([[START, END]], [lee]))
+        self.assertEqual(shared_route["people_status"], "no_access")
         await entry.runtime_data.check(self.hass, entry)
         pending = await self.call(
             "prepare", action="create", title="Review", start=START, minutes=30,
@@ -335,6 +338,37 @@ class Scheduling(base.Calls):
         self.assertEqual(pending["status"], "pending")
         proofs = self.f.book.data["pending"][0]["proposal"]["meeting"]["proofs"]
         self.assertEqual({proof[0]: tuple(proof[4:]) for proof in proofs}, {schedule.GUEST: ("blue",), other: ()})
+
+    async def test_contacts_only_guest_uses_the_selected_calendars_free_busy(self):
+        self.profile("blue")["feature_read"]["calendars"] = []
+        entry = self.f.providers["blue"]
+        operations = ["contacts_read"]
+        entry.data = {
+            **entry.data, "operations": operations,
+            "token": {**entry.data["token"], "scope": " ".join(scopes("google", operations))},
+        }
+        await self.f.restart()
+        listed = await self.call("search", kind="calendars", account="blue")
+        contact_only, = listed["items"]
+        self.assertTrue(contact_only["contact_only"])
+        self.assertNotIn("can_propose", contact_only)
+        person = (await self.call("search", kind="contact", query="Lee", account="blue"))["person"]
+        listed = await self.call("search", kind="calendars", account="green")
+        calendar = listed["items"][0]["calendar"]
+        fields = dict(**SPAN, minutes=30, people=[person])
+        for selection in ({"account": "green"}, {"calendar": calendar}, {}):
+            with self.subTest(selection=selection):
+                found = await self.call("availability", **fields, **selection)
+                self.assertEqual(found["accounts"], ["green"])
+                self.assertEqual(found["slots"], [[START, END]])
+                self.assertEqual(found["people_slots"], [[START, END]])
+                self.assertNotIn("unchecked", found)
+        self.assertEqual(self.f.blue.busy_queries, [])
+        self.assertEqual(self.f.green.busy_queries, [schedule.GUEST] * 3)
+        self.f.blue.contacts = [dict(schedule.CONTACT, resourceName="changed")]
+        changed = await self.call("availability", **fields, account="green", error=True)
+        self.assertEqual(changed["status"], "clarify_person")
+        self.assertEqual(self.f.green.busy_queries, [schedule.GUEST] * 3)
 
     async def test_ambiguous_book_offers_redacted_full_names_and_preserves_other_matches(self):
         lookup = await self.carddav_rows()
@@ -352,6 +386,33 @@ class Scheduling(base.Calls):
         self.assertEqual(combined["status"], "clarify_person")
         self.assertEqual(combined["suggestions"], found["suggestions"])
         self.assertEqual([match["account"] for match in combined["matches"]], ["green"])
+
+    async def test_phone_only_card_still_counts_toward_ambiguity_in_its_book(self):
+        self.f.blue.contacts.append(dict(
+            schedule.CONTACT, resourceName="people/2", names=[{"displayName": "Leon Franks"}],
+            emailAddresses=[], phoneNumbers=[{"value": "+10000000000"}],
+        ))
+        found = await self.call("search", kind="contact", query="Lee", account="blue")
+        self.assertEqual(found["status"], "clarify_person")
+        self.assertEqual(found["suggestions"], ["Leslie Reed", "Leon Franks"])
+        self.assertEqual(set(found), {"status", "message", "suggestions"})
+
+    async def test_exact_ambiguity_names_come_before_earlier_fuzzy_suggestions(self):
+        fuzzy = [f"Leena {surname}" for surname in ("Adams", "Baker", "Cole", "Drew", "Finch")]
+        self.f.blue.contacts = [
+            dict(schedule.CONTACT, resourceName=f"people/{index}",
+                 names=[{"displayName": name}], nicknames=[])
+            for index, name in enumerate(fuzzy)
+        ]
+        earlier = await self.call("search", kind="contact", query="Lee", account="blue")
+        self.assertEqual(earlier["suggestions"], fuzzy)
+        await self.carddav_rows(
+            ("one", ["Leslie Reed", "Lee"], [schedule.GUEST]),
+            ("two", ["Leon Franks", "Lee"], ["other@example.invalid"]),
+        )
+        found = await self.call("search", kind="contact", query="Lee")
+        self.assertEqual(found["status"], "clarify_person")
+        self.assertEqual(found["suggestions"], ["Leslie Reed", "Leon Franks", *fuzzy[:3]])
 
     async def test_multiple_emails_return_selectable_address_choices(self):
         other = "other@example.invalid"
@@ -505,6 +566,27 @@ class Scheduling(base.Calls):
         denied = await self.call("prepare", **fields, error=True)
         self.assertEqual(denied["status"], "denied")
 
+    async def test_calendar_discovery_marks_only_proposal_ready_calendars(self):
+        self.add_calendar("archive@example.invalid", writable=False)
+        await self.f.restart()
+        listed = await self.call("search", kind="calendars")
+        blue, archive, green = listed["items"]
+        self.assertIs(blue["can_propose"], True)
+        self.assertIs(green["can_propose"], True)
+        self.assertTrue(archive["read_only"])
+        self.assertNotIn("can_propose", archive)
+
+        entry = self.f.providers["blue"]
+        entry.data = {**entry.data, "operations": [
+            op for op in entry.data["operations"] if op != "calendar_write"
+        ]}
+        self.profile("green")["feature_propose"]["calendars"] = []
+        await self.f.restart()
+        listed = await self.call("search", kind="calendars")
+        self.assertEqual(len(listed["items"]), 3)
+        self.assertTrue(all("calendar" in item for item in listed["items"]))
+        self.assertTrue(all("can_propose" not in item for item in listed["items"]))
+
     async def test_a_read_only_default_never_moves_an_event_elsewhere(self):
         self.add_calendar("team@example.invalid", writable=False)
         self.profile("blue")["default_calendar"] = "team@example.invalid"
@@ -593,6 +675,9 @@ class Scheduling(base.Calls):
         self.profile("green")["owner_id"] = other.id
         self.profile("green")["feature_read"]["calendars"].append(other.id)
         await self.f.restart()
+        listed = await self.call("search", kind="calendars", account="green")
+        self.assertIn("calendar", listed["items"][0])
+        self.assertNotIn("can_propose", listed["items"][0])
         fields = {"action": "create", "title": "Dentist", "start": START, "minutes": 30}
         self.assertEqual((await self.call("prepare", **fields))["status"], "pending")
 
