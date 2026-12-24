@@ -80,12 +80,13 @@ async def verify_contacts(session, user, password):
 def _card(text):
     """Unfold vCard lines. Return names and every address, or None for an unreadable part.
 
+    The display name comes first, because lookups show the first full name.
     One odd card must not break every lookup, so the caller decides whether it matters.
     """
     lines = re.sub(r"\r?\n[ \t]", "", text or "").splitlines()
     if not lines or lines[0].upper() != "BEGIN:VCARD" or lines[-1].upper() != "END:VCARD":
         return None, None
-    names, emails = [], []
+    display, names, emails = [], [], []
     for line in lines[1:-1]:
         head, sep, value = line.partition(":")
         field = head.partition(";")[0].split(".")[-1].upper()
@@ -116,11 +117,13 @@ def _card(text):
                 emails.extend(parts)
         elif field == "N":
             names.extend(_orders(*(parts + [""])[1::-1]))
-        else:
+        elif field == "NICKNAME":
             names.extend(parts)
-            if field == "FN" and len(words := parts[0].replace(",", " ").split()) == 2:
+        else:
+            display.extend(parts)
+            if len(words := parts[0].replace(",", " ").split()) == 2:
                 names.extend(_orders(*words))
-    return list(dict.fromkeys(filter(None, names))), emails
+    return list(dict.fromkeys(filter(None, display + names))), emails
 
 
 def _orders(one, other):

@@ -46,7 +46,7 @@ Reads never require choosing an account. A new event, message or task needs one 
 2. Give each account a short hint, such as “work” or “personal”. The agent uses it to match your words.
 3. If an account shows **Reconfigure** or a repair, renew it. Until then the answer names it as not checked.
 4. Let the agent reload its tools after an update. Restart the voice client or start a new conversation.
-5. If the agent has long instructions of its own that tell it to confirm everything, add this line: “For calendars, mail, contacts and tasks call the Secretary tools first and answer from the result. Ask only when a tool returns choices.” A client in which one model talks and another calls the tools may need the line in both.
+5. If the agent has long instructions of its own that tell it to confirm everything, add this line: “For calendars, mail, contacts and tasks call the Secretary tools first and answer from the result. Ask only when a tool returns choices or when a new meeting has no duration.” A client in which one model talks and another calls the tools may need the line in both.
 
 To hear events, tasks and mail as part of a morning routine, call the action `secretary.briefing` in a script. [Example](docs/assist.md#daily-briefing-in-scripts)
 
