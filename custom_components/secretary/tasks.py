@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from unicodedata import normalize
 from uuid import uuid4
 
 from . import accounts, task_data
@@ -300,8 +301,8 @@ class TaskAdapter:
             raise Problem("unsupported_tasks")
         if any(not isinstance(row.get("title"), str) for row in rows):
             raise Problem("invalid_response")
-        # Compare what the owner sees, without invisible characters.
-        names = [plain(row["title"]).casefold() for row in rows]
+        # Compare what the owner sees, without invisible characters or other codes of a letter.
+        names = [normalize("NFKC", plain(row["title"])).casefold() for row in rows]
         return [
             TaskList(
                 self.name, self.profile.binding, source, row["id"],

@@ -310,6 +310,15 @@ class TaskTest(ProviderChat, unittest.IsolatedAsyncioTestCase):
     async def propose(self, target, **kwargs):
         return await tasks.async_propose(self.hass, self.writer.id, target, **kwargs)
 
+    async def test_lists_that_look_the_same_get_a_tag(self):
+        adapter = self.providers["one"].runtime_data.tasks
+        rows = [{"id": "a", "title": "Мой"}, {"id": "b", "title": "Мои\u0306"}, {"id": "c", "title": "Дом"}]
+        with patch.object(tasks.task_data, "pages", return_value=rows):
+            labels = [found.label for found in await adapter.lists(self.owner.id, "google")]
+        self.assertRegex(labels[0], "^Мой #")
+        self.assertRegex(labels[1], "^Мои\u0306 #")
+        self.assertEqual(labels[2], "Дом")
+
     async def test_discovery_paging_search_and_grants(self):
         first, a = await self.lists()
         _, b = await self.lists("two")
