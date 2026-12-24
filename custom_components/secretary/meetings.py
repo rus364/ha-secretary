@@ -784,27 +784,29 @@ class MeetingAdapter:
             return Outcome.UNKNOWN
 
     async def place(self, via):
-        """Prefer the calendar's name. Its ID can be a random string.
-
-        Ask before the events are read. The answer can also end the access to them.
-        """
-        with suppress(Problem, TimeoutError):
-            async with asyncio.timeout(_NAME_SECONDS):
-                info = await calendars.async_calendar(self.hass, self.owner, via)
-            if name := self.menu_name(info.id, info.name):
-                return name
-        return Menu(self.settings, self.hass.config.language).calendar_label(self.name, via.calendar)
+        """Use the inventory for display names. The agenda verifies event access."""
+        names = self.runtime.calendar_names
+        if via.calendar in names:
+            name = self.menu_name(via.calendar, names[via.calendar])
+        else:
+            name = ""
+            with suppress(Problem, TimeoutError):
+                async with asyncio.timeout(_NAME_SECONDS):
+                    info = await calendars.async_calendar(self.hass, self.owner, via)
+                name = self.menu_name(info.id, info.name)
+        return name or Menu(self.settings, self.hass.config.language).calendar_label(
+            self.name, via.calendar,
+        )
 
     @staticmethod
     def menu_name(calendar, name):
+        # Assist also imports the meeting adapter for proposal preparation.
+        from .assist import _redact_emails
+
         if not isinstance(name, str) or name == calendar:
             return ""
         label = button_label(name)
-        try:
-            literal_address(label)
-        except Problem:
-            return label
-        return ""
+        return label if _redact_emails(label) == label else ""
 
     def menu_names(self):
         return {

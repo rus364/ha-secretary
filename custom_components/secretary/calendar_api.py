@@ -156,8 +156,8 @@ async def calendars(request, google, selected=None, observe=None, names=None):
             if google and item.get("primary", False) is not False:
                 primaries.append(cid if item["primary"] is True else None)
             name = (item.get("summaryOverride") or item.get("summary")) if google else item.get("name")
-            if names is not None and isinstance(name, str) and name.strip():
-                names[cid] = name
+            if names is not None:
+                names[cid] = name if isinstance(name, str) and name.strip() else ""
             if selected is not None and cid != selected:
                 continue
             if google:

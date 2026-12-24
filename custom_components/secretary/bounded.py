@@ -1,10 +1,24 @@
-"""Bound decoded provider responses, including streamed and compressed data."""
+"""Bound provider responses and prevent replay of non-repeatable requests."""
 
 import json
 
 from .planner import Problem
 
 _DEFAULT_LIMIT = 2 * 1024 * 1024
+
+
+def single_attempt():
+    """Allow one send even if aiohttp retries after a disconnect."""
+    sent = False
+
+    async def once(request, handler):
+        nonlocal sent
+        if sent:
+            raise Problem("unavailable")
+        sent = True
+        return await handler(request)
+
+    return {"middlewares": (once,)}
 
 
 async def read_bytes(response, limit=_DEFAULT_LIMIT):

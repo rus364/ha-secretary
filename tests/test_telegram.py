@@ -45,7 +45,7 @@ from custom_components.secretary.settings import (
     telegram_channel_options,
 )
 from custom_components.secretary.telegram_ui import (
-    COMMAND, DECIDE, NAV, PAGE, PREFIX, VIEW, Listing, MenuAction,
+    COMMAND, DECIDE, NAV, PAGE, PREFIX, VIEW, Listing, MenuAction, Row,
 )
 
 
@@ -4854,6 +4854,31 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
                 last = next(label for label in self.buttons() if label.endswith(" 21"))
                 await self.tap(last)
                 self.browse.assert_awaited_with("agenda", calendars[-1])
+
+    async def test_calendar_name_is_distinct_from_a_numbered_event_button(self):
+        await self.reload(accounts={"blue": {**self.profile, "calendars": ["team", "other"]}})
+        open_item = AsyncMock(return_value=())
+        self.browse.side_effect = lambda section, cal: (
+            Listing((Row("Team event", item=open_item),)) if cal == "team" else Listing()
+        )
+        telegram.register_builtin(
+            self.hass, "blue", "calendars",
+            replace(self.handler, calendar_names=lambda: {"team": "Team", "other": "1"}),
+            profile=self.entry.runtime_data.accounts["blue"],
+        )
+        await self.emit(self.message(COMMAND))
+        await self.tap("Agenda")
+        labels = [
+            button["text"] for row in self.sent[self.mid]["reply_markup"]["inline_keyboard"]
+            for button in row
+        ]
+        self.assertEqual(labels.count("1"), 1)
+        await self.tap("1")
+        self.assertIn("Team event", self.text)
+        open_item.assert_awaited_once()
+        await self.tap("Back")
+        await self.tap("1. 1")
+        self.browse.assert_awaited_with("agenda", "other")
 
     async def test_task_list_choice_is_distinct_from_the_back_button(self):
         submit = AsyncMock()

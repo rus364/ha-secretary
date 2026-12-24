@@ -19,7 +19,7 @@ from custom_components.secretary.calendar_api import GOOGLE, YANDEX, CalendarRef
 from custom_components.secretary.planner import DOMAIN, Problem
 from custom_components.secretary.providers import digest, scopes
 from custom_components.secretary.settings import telegram_channel_options
-from custom_components.secretary.telegram_ui import VIEW
+from custom_components.secretary.telegram_ui import VIEW, plain, split_button
 
 if __package__:
     from . import test_tasks as harness
@@ -1398,6 +1398,62 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
             with patch.object(calendars, "async_calendar", return_value=NS(id="c0ffee", name=name)):
                 self.assertEqual(await adapter.place(random), "blue · Calendar 1")
 
+    async def test_menu_hides_mailbox_names_and_keeps_other_names_with_at_signs(self):
+        self.blue.name = "ops!alerts@example.invalid"
+        await self.open_menu()
+        await self.tap("Agenda")
+        self.assertIn("blue · Calendar 1", self.sent[-1]["message"])
+        self.assertIn("blue · Calendar 1", self.buttons())
+        self.assertNotIn(plain(self.blue.name), self.sent[-1]["message"])
+        self.assertNotIn(self.blue.name, self.buttons())
+
+        self.blue.name = "Work@HQ"
+        await self.restart()
+        await self.open_menu()
+        await self.tap("Agenda")
+        self.assertIn(plain("Work@HQ"), self.sent[-1]["message"])
+        self.assertIn("Work@HQ", self.buttons())
+
+    async def test_menu_switches_calendars_without_refetching_inventory(self):
+        inventory = GOOGLE + "/users/me/calendarList"
+        second = GOOGLE + "/calendars/work/events"
+        unnamed = GOOGLE + "/calendars/unnamed/events"
+        self.service.options["accounts"]["blue"]["calendars"].extend(("work", "unnamed"))
+        await self.restart()
+        respond = self.blue.respond
+        role = "reader"
+
+        def calendars_and_events(method, url, headers, params, body):
+            if url == inventory:
+                status, result = respond(method, url, headers, params, body)
+                result["items"].extend((
+                    {"id": "work", "summary": "Work", "accessRole": "reader"},
+                    {"id": "unnamed", "accessRole": "reader"},
+                ))
+                return status, result
+            if url in (second, unnamed):
+                self.blue.calls.append((method, url))
+                return 200, {"accessRole": role, "items": []}
+            return respond(method, url, headers, params, body)
+
+        with patch.object(self.blue, "respond", calendars_and_events):
+            await self.open_menu()
+            await self.tap("Agenda")
+            self.assertEqual(self.blue.calls.count(("GET", inventory)), 1)
+            await self.tap("Work")
+            self.assertIn("blue · Work", self.sent[-1]["message"])
+            self.assertEqual(self.blue.calls[-1], ("GET", second))
+            await self.tap("blue · Calendar 3")
+            self.assertEqual(self.blue.calls[-1], ("GET", unnamed))
+            self.assertEqual(self.blue.calls.count(("GET", inventory)), 1)
+
+            role = "freeBusyReader"
+            adapter = self.providers["blue"].runtime_data.meetings
+            with self.assertRaisesRegex(Problem, "^denied$"):
+                await adapter.browse("agenda", "work")
+            self.assertEqual(self.blue.calls[-1], ("GET", second))
+            self.assertEqual(self.blue.calls.count(("GET", inventory)), 1)
+
     async def test_menu_reads_events_after_the_calendar_name(self):
         self.blue.existing()
         adapter = self.providers["blue"].runtime_data.meetings
@@ -2620,7 +2676,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         for screen in self.sent[first:]:
             for detail in ("blue", "Design", "Room", HOST, GUEST, "Lee"):
                 self.assertNotIn(detail, screen["message"])
-            labels = {harness.plain(row.rsplit(":", 1)[0]) for row in screen["inline_keyboard"]}
+            labels = {harness.plain(split_button(row)[0]) for row in screen["inline_keyboard"]}
             self.assertFalse(labels.intersection({"Approve", "Edit content"}))
 
         verify.side_effect = None

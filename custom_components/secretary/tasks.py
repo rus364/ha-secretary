@@ -595,13 +595,17 @@ class TaskAdapter:
                     try:
                         await self.can_propose(self.owner, source)
                     except Problem:
-                        pass
+                        can_add = False
                     else:
+                        can_add = True
+                    if can_add and source == "google":
                         writable.extend(targets)
                     rows = []
                     for target in targets[:10]:
-                        for task in await self.items(self.owner, target):
-                            rows.append((target, task))
+                        items = await self.items(self.owner, target)
+                        if can_add and source == "local" and len(items) < _LOCAL_TASK_LIMIT:
+                            writable.append(target)
+                        rows.extend((target, task) for task in items)
                     # Keep the most urgent tasks, then show them list by list.
                     rows.sort(key=lambda pair: _order(pair[1]))
                     shown = rows[:_MENU_TASKS]

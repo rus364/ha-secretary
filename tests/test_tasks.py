@@ -44,6 +44,38 @@ ITEMS = ROOT + "/lists/a%2Fb%3F/tasks"
 ITEM = ITEMS + "/i%23d"
 
 
+class TaskTransportTest(unittest.IsolatedAsyncioTestCase):
+    @unittest.skipUnless(find_spec("aiohttp"), "Requires aiohttp")
+    async def test_disconnect_does_not_transmit_delete_twice(self):
+        from aiohttp import ClientSession
+
+        requests = []
+
+        async def disconnect(reader, writer):
+            try:
+                requests.append(await reader.readuntil(b"\r\n\r\n"))
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        server = await asyncio.start_server(disconnect, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        async with server, ClientSession() as session:
+            with (
+                patch.object(task_data, "_ROOT", f"http://127.0.0.1:{port}"),
+                patch.object(task_data, "_session", return_value=session),
+                self.assertRaisesRegex(Problem, "^unavailable$"),
+            ):
+                await task_data.request(
+                    None, "test-token", task_data.path("list", "item"), revision='"v1"', delete=True,
+                )
+
+        self.assertEqual(len(requests), 1)
+        request = requests[0]
+        self.assertTrue(request.startswith(b"DELETE /lists/list/tasks/item HTTP/1.1\r\n"))
+        self.assertIn(b'If-Match: "v1"\r\n', request)
+
+
 class Response:
     def __init__(self, body, status=200):
         self.body = body
@@ -77,7 +109,7 @@ class Google:
             "deadline": {"date": {"year": 2026, "month": 2, "day": 4}},
         }
 
-    def request(self, method, url, *, headers, params, json, allow_redirects, timeout):
+    def request(self, method, url, *, headers, params, json, allow_redirects, timeout, middlewares=()):
         assert not allow_redirects and timeout > 0
         self.calls.append((method, url, params))
         if method == "GET":
@@ -445,6 +477,29 @@ class TaskTest(ProviderChat, unittest.IsolatedAsyncioTestCase):
         await self.reply("Check the window")
         draft = self.book.data["pending"][0]["proposal"]
         self.assertEqual((draft["action"], draft["destination"]), ("create", target.list_id))
+        self.assertFalse(self.google.writes)
+
+    @patch.object(tasks, "_LOCAL_TASK_LIMIT", 1)
+    async def test_menu_add_excludes_full_default_local_list(self):
+        profile = self.service.options["accounts"]["one"]
+        profile["feature_propose"]["tasks"].append(self.owner.id)
+        profile.update(local_tasks=True, default_task_list=task_data.local_list_id(profile["binding"]))
+        await self.restart()
+        local, = await self.lists("one", "local")
+        google = await self.lists()
+        await self.propose(local, action="create", title="Last local task")
+        await self.tap("Approve")
+
+        await self.menu_tasks("one")
+        self.assertIn("Last local task", self.sent[-1]["message"])
+        await self.tap("Add")
+        self.assertFalse(self.sent[-1]["force_reply"])
+        self.assertNotIn(button_label(local.label), self.buttons())
+        self.assertTrue({button_label(target.label) for target in google} <= self.buttons().keys())
+        await self.tap(button_label(google[-1].label))
+        await self.reply("New remote task")
+        proposal = self.book.data["pending"][0]["proposal"]
+        self.assertEqual((proposal["source"], proposal["destination"]), ("google", google[-1].list_id))
         self.assertFalse(self.google.writes)
 
     async def test_menu_add_keeps_all_lists_when_the_default_id_matches_both_sources(self):

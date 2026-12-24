@@ -8,7 +8,7 @@ import json
 import re
 from urllib.parse import quote
 
-from .bounded import read_json
+from .bounded import read_json, single_attempt
 from .planner import DOMAIN, Problem
 from .providers import digest
 
@@ -152,11 +152,12 @@ async def request(hass, token, path, *, params=None, body=None, revision=None, d
         if revision:
             method = "PATCH"
             headers["If-Match"] = revision
+    options = single_attempt() if delete else {}
     failure = "unavailable"
     try:
         async with _session(hass).request(
             method, _ROOT + path, headers=headers, params=params,
-            json=body, allow_redirects=False, timeout=12,
+            json=body, allow_redirects=False, timeout=12, **options,
         ) as response:
             status = response.status
             if status == 412 and "If-Match" in headers:

@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from . import accounts, calendar_api
-from .bounded import read_json
+from .bounded import read_json, single_attempt
 from .calendar_api import CalendarInfo, CalendarRef, LostCalendar
 from .planner import Problem, free, instant, literal_address, local, merge, window
 
@@ -86,18 +86,7 @@ async def _transport(
     expected = 204 if event_method == "DELETE" else (
         201 if event_method == "POST" and not google else 200
     )
-    # aiohttp may retry DELETE on a broken connection. Even a cancellation
-    # can notify guests, so allow just one actual transport call.
-    sent = False
-
-    async def once(req, handler):
-        nonlocal sent
-        if sent:
-            raise Problem("unavailable")
-        sent = True
-        return await handler(req)
-
-    options = {"middlewares": (once,)} if event_method == "DELETE" else {}
+    options = single_attempt() if event_method == "DELETE" else {}
     failure = "unavailable"
     try:
         async with asyncio.timeout(12 if event_method else 20):
