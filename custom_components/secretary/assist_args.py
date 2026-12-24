@@ -22,7 +22,7 @@ _SEARCH = {
     "profiles": ("", "offset limit"),
     "calendars": ("", "account offset limit"),
     "contact": ("query", "account calendar source confirmed_email"),
-    "agenda": ("start end", "account calendar calendars offset limit"),
+    "agenda": ("start end", "account calendar calendars query offset limit"),
     "lists": ("", "account source offset limit"),
     "tasks": ("", "account source task_list query view on offset limit"),
     "mail": ("", "account sender topic since before unread limit details"),
@@ -165,6 +165,8 @@ _DATE = "[0-9]{4}-[0-9]{2}-[0-9]{2}"
 
 def _localized(value, name, tz):
     """Read a date or a time without an offset as local time."""
+    if re.fullmatch(_DATE + " [0-9]{2}:.*", value):
+        value = value.replace(" ", "T", 1)
     if not re.fullmatch(_DATE + r"(?:T[0-9]{2}:[0-9]{2}(?::[0-9]{2})?)?", value):
         return value
     try:
@@ -265,8 +267,9 @@ def validate(tool: str, args: dict) -> dict:
         )
     elif "source" in args:
         _require(args["source"] in ("google", "local"), "Invalid value: source")
-    if variant == "tasks":
+    if variant in ("tasks", "agenda"):
         _require(len(args.get("query", "")) <= 200, "Invalid value: query")
+    if variant == "tasks":
         _require(
             ("on" in args) == (args.get("view") in ("due", "overdue")),
             "on goes with view due or overdue only",

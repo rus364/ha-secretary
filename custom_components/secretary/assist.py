@@ -16,7 +16,7 @@ from . import _providers, accounts, calendar_api, calendars, mail, meetings, peo
 from .approvals import status_key
 from .assist_args import _string, _timestamp, account_alias, validate
 from .meeting_api import zone
-from .planner import Problem, instant
+from .planner import Problem, folded, instant
 from .providers import OPERATIONS, available, digest
 from .settings import Settings
 from .telegram import all_reviews, get_reviews
@@ -763,6 +763,13 @@ class _Call:
         if "calendars" not in self.args:
             # The single-calendar form disambiguates even same-calendar copies.
             rows = [row for event in rows for row in event["sources"]]
+        if words := folded(self.args.get("query", "")).split():
+            # A hidden title must not answer guesses about its words.
+            rows = [
+                row for row in rows
+                if not any(self.hidden(copy) for copy in row.get("sources", [row]))
+                and all(word in folded(row["title"]) for word in words)
+            ]
         items = [self.agenda_item(selected, row) for row in rows[offset:offset + limit]]
         return _page(items, offset, len(rows) > offset + limit)
 

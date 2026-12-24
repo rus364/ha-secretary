@@ -63,6 +63,17 @@ class Scheduling(base.Calls):
         named = (await self.agenda(account="blue"))["items"]
         self.assertEqual([row["accounts"] for row in named], [["blue"]])
 
+    async def test_agenda_finds_events_by_words_of_visible_titles(self):
+        self.f.blue.existing()
+        self.f.green.existing()
+        self.f.green.row["summary"] = "Annual team leave"
+        for query, account in (("leave ANNUAL", "green"), ("design", "blue"), ("dentist", None)):
+            with self.subTest(query=query):
+                rows = (await self.agenda(query=query))["items"]
+                self.assertEqual([row["accounts"] for row in rows], [[account]] if account else [])
+        self.f.blue.row["visibility"] = "private"
+        self.assertEqual((await self.agenda(query="design"))["items"], [])
+
     async def test_missing_accounts_are_named_and_the_rest_is_answered(self):
         self.f.blue.existing()
         original = calendars.async_agenda
@@ -655,6 +666,8 @@ class Arguments(unittest.TestCase):
     def test_local_dates_and_times_get_the_home_zone(self):
         for start, end, expected in (
             ("2027-03-15", "2027-03-16", ("2027-03-15T00:00:00+01:00", "2027-03-16T00:00:00+01:00")),
+            ("2027-03-15 09:00", "2027-03-15 10:00:00",
+             ("2027-03-15T09:00:00+01:00", "2027-03-15T10:00:00+01:00")),
             ("2027-03-28", "2027-03-28", ("2027-03-28T00:00:00+01:00", "2027-03-29T00:00:00+02:00")),
             ("2027-03-15T09:00", "2027-03-15T10:00Z", ("2027-03-15T09:00:00+01:00", "2027-03-15T10:00Z")),
         ):

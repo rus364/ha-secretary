@@ -85,7 +85,7 @@ Supply `kind` and the fields in its row. Narrow a read with `account` or a handl
 | --- | --- | --- |
 | `profiles` | — | `offset`, `limit` |
 | `calendars` | — | `account`, `offset`, `limit` |
-| `agenda` | `start`, `end` | `account`, `calendar`, `calendars`, `offset`, `limit` |
+| `agenda` | `start`, `end` | `account`, `calendar`, `calendars`, `query`, `offset`, `limit` |
 | `contact` | `query` | `account`, `calendar`, `source`. `confirmed_email` is required for source `email` and forbidden otherwise |
 | `mail` | — | `account`, `sender`, `topic`, `since`, `before`, `unread`, `limit`, `details` |
 | `lists` | — | `account`, `source`, `offset`, `limit` |
@@ -119,7 +119,7 @@ For Yandex without a Calendar app password, enable Calendars and Contacts locall
 
 ### Agenda
 
-Agenda refreshes the selected calendars. Each item names its `accounts`. With `calendars`, it also lists its source handles in `calendars`. Copies of one invitation appear together before pagination. For multiple copies, ask which calendar to use and repeat agenda with that `account` and `calendar` to select one exact `event` and `scope`. Meeting proposals always use a single source. Private and confidential rows omit titles and event handles. Yandex marks every event as private by default. There a private event keeps its title if this account organizes it or takes part. On Google, `invitation` indicates a pending response. On Yandex it indicates attendee status only.
+Agenda refreshes the selected calendars. Each item names its `accounts`. `query` keeps events whose visible title contains all its words. With `calendars`, it also lists its source handles in `calendars`. Copies of one invitation appear together before pagination. For multiple copies, ask which calendar to use and repeat agenda with that `account` and `calendar` to select one exact `event` and `scope`. Meeting proposals always use a single source. Private and confidential rows omit titles and event handles. Yandex marks every event as private by default. There a private event keeps its title if this account organizes it or takes part. On Google, `invitation` indicates a pending response. On Yandex it indicates attendee status only.
 
 ```json
 {"kind":"agenda","account":"demo","calendar":"aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa",

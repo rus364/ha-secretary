@@ -256,7 +256,7 @@ class _Scope:
     async def agenda(self, args, values):
         groups = self.selection(args)
         chosen = "calendars" in args or "calendar" in args
-        base = _pick(values, "kind start end")
+        base = _pick(values, "kind start end query")
         paging = _pick(values, "offset limit")
         keys = [key for group in groups.values() for key in group]
         failed = {}
