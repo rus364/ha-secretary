@@ -240,6 +240,19 @@ class ContactApprovalsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCas
             await self.propose("edit", ContactChange(remove_emails=(entry,))) for entry in contact.emails[:2]
         }
         self.assertEqual(len(keys), 2)
+        # The provider can still have the old revision while the result is unknown.
+        self.reviews._book.pending[min(keys)].uncertain = True
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await self.propose("edit", ContactChange(remove_emails=(ContactValue(contact.emails[0].value),)))
+
+    async def test_pending_creates_with_different_fields_stay_separate(self):
+        name = {"given_name": "Robin", "family_name": "Fox"}
+        first = await self.propose("create", ContactChange(**name))
+        second = await self.propose("create", ContactChange(**name, display_name="Robin Fox"))
+        self.assertNotEqual(first, second)
+        self.reviews._book.pending[first].uncertain = True
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await self.propose("create", ContactChange(**name, display_name="Robin Fox"))
 
     @unittest.skipUnless(find_spec("aiohttp") and find_spec("defusedxml"), "Requires CardDAV dependencies")
     async def test_uncertain_yandex_create_blocks_the_same_generated_name(self):
@@ -257,15 +270,19 @@ class ContactApprovalsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCas
         old = self.people.card["emailAddresses"][0]["value"]
         new = old.replace(old[0], old[0].swapcase(), 1)
         removal = ContactChange(remove_emails=(ContactValue(old),))
+        same, other = (
+            ContactChange(remove_emails=(ContactValue(old),), add_emails=(ContactValue(value),))
+            for value in (new, old.upper())
+        )
         both = {"add_email": new, "remove_email": old}
+        swapped = dict(reversed(both.items()))
+        note = ContactChange(note="Synthetic")
         for change, fields in (
+            (note, both), (note, swapped), (same, both), (same, swapped), (other, both), (other, swapped),
             (removal, {"add_email": new}),
-            (ContactChange(note="First"), both),
-            (ContactChange(note="Second"), dict(reversed(both.items()))),
-            (ContactChange(remove_emails=(ContactValue(old),), add_emails=(ContactValue(new),)), both),
-            (ContactChange(remove_emails=(ContactValue(old),), add_emails=(ContactValue(new),)), dict(reversed(both.items()))),
         ):
             with self.subTest(fields=fields):
+                self.reviews._book.pending.clear()
                 key = await self.propose("edit", change)
                 await run(self.hass, NS(user_id=self.writer.id), "prepare", {
                     "action": "revise", "request": status_key(key), **fields,

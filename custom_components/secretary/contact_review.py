@@ -148,14 +148,10 @@ class ContactReview:
         except (Problem, TypeError, KeyError, AttributeError):
             raise ValueError("Invalid contact review") from None
 
-    def retry_key(self, *, create=False, slots=False):
-        """Compare what a write submits. Provider selection slots are local to a revision."""
+    def draft_key(self, *, slots):
+        """Tell separate drafts apart. Selection slots are local to a provider revision."""
         if self.change is None:
             return None
-        if create and self.after:
-            # The provider translation shows which contact a create makes, with generated names.
-            return [(key, [asdict(entry) for entry in value] if key in MULTIPLE else value)
-                    for key, value in self.after]
         patch = asdict(self.change)
         for key in ENTRY_EDITS.values():
             _, field = key.split("_", 1)
@@ -164,6 +160,21 @@ class ContactReview:
                 if not slots:
                     entry.pop("slot")
         return patch
+
+    def retry_keys(self):
+        """Describe the write by its request and its result. A match in either can be a repeated write."""
+        patch = self.draft_key(slots=False)
+        if patch is None:
+            return [None]
+        for key in ENTRY_EDITS.values():
+            action, field = key.split("_", 1)
+            if action == "remove":
+                # A label or type only helps to select the entry.
+                patch[key] = [entry_identity(field, entry["value"]) for entry in patch[key]]
+        result = [
+            (key, [asdict(entry) for entry in value] if key in MULTIPLE else value) for key, value in self.after
+        ]
+        return [patch, result] if result else [patch]
 
 
 def _spelling(field, value):
@@ -237,8 +248,11 @@ def revise_contact(review, changes):
             )
         else:
             entries = values.get(key, getattr(patch, key))
-            if not any(entry_identity(field, entry.value) == identity for entry in entries):
-                values[key] = (*entries, ContactValue(value))
+            if not any(same(field, entry.value) == same(field, value) for entry in entries):
+                # A new spelling of an added address replaces the earlier one.
+                values[key] = (
+                    *(entry for entry in entries if entry_identity(field, entry.value) != identity), ContactValue(value),
+                )
     try:
         return replace(review, change=replace(patch, **values))
     except ValueError:

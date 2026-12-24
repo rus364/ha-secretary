@@ -336,6 +336,11 @@ class Proposal(ProfileScope):
 
     def blocks_retry(self, other: Proposal, *, uncertain: bool = True) -> bool:
         """Block possible duplicates without treating them as interchangeable."""
+        if not uncertain and self.contact and other.contact:
+            # Drafts that wait for a decision stay separate unless they ask for the same change.
+            slots = self.revision == other.revision
+            if self.contact.draft_key(slots=slots) != other.contact.draft_key(slots=slots):
+                return False
         match = self.retry_match(other, uncertain=uncertain)
         if (
             match is None and not uncertain and self.feature == "mail"
@@ -365,7 +370,7 @@ class Proposal(ProfileScope):
         elif self.feature == "tasks":
             payloads.append(["v1", "tasks", *write, self.scheduled, self.deadline])
         elif self.contact:
-            payloads.append(["v1", "contacts", *write, self.contact.retry_key(create=self.action == "create")])
+            payloads.extend(["v1", "contacts", *write, key] for key in self.contact.retry_keys())
         elif self.feature == "mail":
             revision = self.revision if self.builtin else ""
             payloads.append(["v1", "mail:exact", *write, revision])
@@ -471,12 +476,10 @@ class Proposal(ProfileScope):
                 **{name: getattr(other, name) for name in PREVIOUS},
             )
         elif self.feature == "contacts":
-            slots = self.revision == other.revision
-            if (
-                self.contact is None or other.contact is None
-                or self.contact.retry_key(create=self.action == "create", slots=slots)
-                != other.contact.retry_key(create=other.action == "create", slots=slots)
-            ):
+            if self.contact is None or other.contact is None:
+                return False
+            keys = other.contact.retry_keys()
+            if not any(key in keys for key in self.contact.retry_keys()):
                 return False
             candidate = replace(self, contact=other.contact)
         return replace(
