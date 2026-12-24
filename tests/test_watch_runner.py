@@ -564,14 +564,15 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
                 "kind": "contact", "query": address, "confirmed_email": address,
             }))
             self.assertFalse(contact.error, contact.data)
-            found = await call(llm.ToolInput("secretary__search", {"kind": "calendars"}))
+            guests = [contact.data["untrusted_data"]["person"]]
+            found = await call(llm.ToolInput("secretary__search", {"kind": "calendars", "people": guests}))
             self.assertFalse(found.error, found.data)
             personal, = found.data["untrusted_data"]["items"]
             self.assertEqual(personal["untrusted_label"], "Personal")
             self.assertTrue(personal["can_invite"])
             result = await call(llm.ToolInput("secretary__prepare", {
                 "action": "create", "title": "Sample planning", "start": chosen_start, "minutes": 30,
-                "calendar": personal["calendar"], "people": [contact.data["untrusted_data"]["person"]],
+                "calendar": personal["calendar"], "people": guests,
             }))
             self.assertFalse(result.error, result.data)
             self.assertEqual(result.data["status"], "pending")

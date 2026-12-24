@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 from custom_components.secretary import (
     accounts, assist, assist_args, assist_scope, calendar_api, calendars, mail, mail_access, people,
-    planner, tasks,
+    planner, tasks, watch_reads,
 )
 from custom_components.secretary.planner import Problem
 from custom_components.secretary.providers import EMAIL, digest, scopes
@@ -405,16 +405,16 @@ class Scheduling(base.Calls):
             schedule.harness.telegram_options(other.id, schedule.harness.private_chat())["telegram_channels"]
         )
         await self.f.restart()
-        listed = await self.call("search", kind="calendars")
-        blue, green = listed["items"]
-        self.assertNotIn("cannot_invite_from", blue)
-        self.assertIs(green["can_invite"], True)
-        self.assertEqual(green["cannot_invite_from"], ["blue"])
         person = (await self.call("search", kind="contact", query="Lee"))["person"]
+        listed = await self.call("search", kind="calendars", people=[person])
+        blue, green = listed["items"]
+        self.assertIs(blue["can_invite"], True)
+        self.assertIs(green["can_propose"], True)
+        self.assertNotIn("can_invite", green)
         fields = dict(action="create", title="Review", start=START, minutes=30)
         solo = await self.call("prepare", **fields)
         self.assertEqual([choice["account"] for choice in solo["choices"]], ["blue", "green"])
-        pending = await self.call("prepare", **fields, people=[person])
+        pending = await self.call("prepare", **fields, calendar=blue["calendar"], people=[person])
         self.assertEqual(pending["status"], "pending")
         self.assertEqual(self.f.book.data["pending"][0]["proposal"]["account"], "blue")
         denied = await self.call("prepare", **fields, account="green", people=[person], error=True)
@@ -426,6 +426,8 @@ class Scheduling(base.Calls):
             "search", kind="contact", source="email", query=schedule.GUEST,
             confirmed_email=schedule.GUEST,
         )
+        listed = await self.call("search", kind="calendars", account="green", people=[literal["person"]])
+        self.assertIs(listed["items"][0]["can_invite"], True)
         pending = await self.call("prepare", **fields, account="green", people=[literal["person"]])
         self.assertEqual(pending["status"], "pending")
 
@@ -440,12 +442,12 @@ class Scheduling(base.Calls):
             schedule.harness.telegram_options(other.id, schedule.harness.private_chat())["telegram_channels"]
         )
         await self.f.restart()
-        listed = await self.call("search", kind="calendars", account="blue")
+        person = (await self.call("search", kind="contact", query="Lee", account="blue"))["person"]
+        listed = await self.call("search", kind="calendars", account="blue", people=[person])
         self.assertEqual(len(listed["items"]), 2)
         for calendar in listed["items"]:
-            self.assertIs(calendar["can_invite"], True)
-            self.assertEqual(calendar["cannot_invite_from"], ["blue"])
-        person = (await self.call("search", kind="contact", query="Lee", account="blue"))["person"]
+            self.assertIs(calendar["can_propose"], True)
+            self.assertNotIn("can_invite", calendar)
         fields = dict(action="create", title="Review", start=START, minutes=30)
         solo = await self.call("prepare", **fields)
         self.assertEqual([choice["account"] for choice in solo["choices"]], ["blue", "green"])
@@ -501,11 +503,19 @@ class Scheduling(base.Calls):
                 fields = dict(
                     action="create", title="Review", start=START, minutes=30, people=[guest["person"]],
                 )
+                listed = await self.call("search", kind="calendars", people=fields["people"])
+                offered, = [item for item in listed["items"] if item.get("can_invite")]
+                self.assertEqual(offered["account"], other)
+                pending = await self.call("prepare", **fields, calendar=offered["calendar"])
+                self.assertEqual(pending["status"], "pending")
+                await self.f.tap("Reject")
                 pending = await self.call("prepare", **fields)
                 self.assertEqual(pending["status"], "pending")
                 self.assertEqual(self.f.book.data["pending"][0]["proposal"]["account"], other)
                 await self.f.tap("Reject")
-                denied = await self.call("prepare", **fields, account=own, error=True)
+                excluded, = [item for item in listed["items"] if item["account"] == own]
+                self.assertIs(excluded["can_propose"], True)
+                denied = await self.call("prepare", **fields, calendar=excluded["calendar"], error=True)
                 self.assertEqual(denied["status"], "clarify_person")
 
     async def test_people_in_two_accounts_have_common_and_individual_coverage(self):
@@ -615,6 +625,43 @@ class Scheduling(base.Calls):
         changed = await self.call("availability", **fields, account="green", error=True)
         self.assertEqual(changed["status"], "clarify_person")
         self.assertEqual(self.f.green.busy_queries, [schedule.GUEST] * 3)
+
+    async def test_watch_retry_rechecks_the_cross_account_address_book_grant(self):
+        self.profile("blue")["feature_read"]["calendars"] = []
+        await self.f.restart()
+        owner = self.f.owner.id
+        person = (await self.call("search", kind="contact", query="Lee", account="blue", user=owner))["person"]
+        fields = dict(**SPAN, minutes=30, account="green", people=[person])
+        calls = []
+        runtime = self.f.providers["blue"].runtime_data
+        common_slots = calendars.async_common_slots
+
+        async def outage_after_lookup(hass, user, refs, guests, *args, **kwargs):
+            if guests:
+                runtime.status, runtime.granted = "unavailable", ()
+            return await common_slots(hass, user, refs, guests, *args, **kwargs)
+
+        with patch.object(calendars, "async_common_slots", side_effect=outage_after_lookup):
+            found, error = await assist.async_call(
+                self.hass, NS(user_id=owner), "availability", fields, calls=calls,
+            )
+        self.assertFalse(error, found)
+        self.assertEqual(found["accounts"], ["green"])
+        self.assertEqual(found["people_slots"], [[START, END]])
+        evidence = watch_reads.Evidence()
+        evidence.pin(calls)
+        evidence.check()
+        snapshot = json.loads(json.dumps(evidence.snapshot()))
+        contacts, = [proof for proof in snapshot["reads"] if proof["account"] == "blue"]
+        self.assertEqual((contacts["feature"], contacts["operations"], contacts["positions"]),
+                         ("contacts", ["contacts_read"], []))
+        retry = watch_reads.Evidence.restore(self.hass, owner, snapshot, sources=["availability"])
+        retry.check()
+
+        self.profile("blue")["feature_read"]["contacts"].remove(owner)
+        await self.f.restart()
+        with self.assertRaisesRegex(Problem, "no_access"):
+            retry.check()
 
     async def test_ambiguous_book_offers_redacted_full_names_and_preserves_other_matches(self):
         lookup = await self.carddav_rows()
@@ -939,7 +986,6 @@ class Scheduling(base.Calls):
         self.assertTrue(archive["read_only"])
         self.assertNotIn("can_propose", archive)
         self.assertNotIn("can_invite", archive)
-        self.assertTrue(all("cannot_invite_from" not in item for item in listed["items"]))
 
         entry = self.f.providers["blue"]
         entry.data = {**entry.data, "operations": [
@@ -952,6 +998,17 @@ class Scheduling(base.Calls):
         self.assertTrue(all("calendar" in item for item in listed["items"]))
         self.assertTrue(all("can_propose" not in item for item in listed["items"]))
         self.assertTrue(all("can_invite" not in item for item in listed["items"]))
+
+    async def test_calendar_discovery_requires_current_person_handles(self):
+        person = (await self.call("search", kind="contact", query="Lee", account="blue"))["person"]
+        foreign = await self.call("search", kind="calendars", people=[person], user=self.f.owner.id, error=True)
+        self.assertEqual(foreign["status"], "select_again")
+        choices = self.f.providers["blue"].runtime_data.assist_choices
+        choices[person] = replace(choices[person], expires=0)
+        for selection in ({}, {"account": "green"}):
+            with self.subTest(selection=selection):
+                expired = await self.call("search", kind="calendars", people=[person], error=True, **selection)
+                self.assertEqual(expired["status"], "select_again")
 
     async def test_writable_calendar_without_free_busy_is_only_offered_for_solo_events(self):
         self.add_calendar("team@example.invalid")
