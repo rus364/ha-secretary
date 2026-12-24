@@ -259,25 +259,25 @@ class Reviews:
             )
         return feature == "mail" and accounts.operation_available(entry, "mail_read")
 
-    def _tool_visible(self, request, caller, users, *, recovery=False):
+    def _tool_visible(self, request, caller, users, *, withdrawing=False):
         p = request.proposal
         if (
             caller not in users or caller not in (self._owner, request.proposer)
             or request.expires <= _now() and not request.uncertain
-            or not self._visible(request, users, recovery=recovery)
+            or not self._visible(request, users, recovery=withdrawing)
             or (caller != self._owner and (
                 not self._allowed(request, users)
-                or (p.feature != "mail" or p.action != MAIL_SEND)
+                or not withdrawing and (p.feature != "mail" or p.action != MAIL_SEND)
                 and not p.readable(self._settings, caller)
             ))
         ):
             return False
-        if not p.builtin:
+        if withdrawing or not p.builtin:
             return True
         try:
-            if self._registration(p) is None or not self._provider_available(p, p.source, recovery=recovery):
+            if self._registration(p) is None or not self._provider_available(p, p.source):
                 return False
-            if not recovery and not request.uncertain:
+            if not request.uncertain:
                 hass = self._channel.hass
                 _, entry = accounts.connection(hass, p.account)
                 if p.meeting:
@@ -321,7 +321,7 @@ class Reviews:
                 return "revision_stale", None, None
         return None
 
-    async def find_pending(self, caller, key, *, recovery=False):
+    async def find_pending(self, caller, key, *, withdrawing=False):
         request_id = next((
             r.id for r in self._book.pending.values()
             if caller in (self._owner, r.proposer) and status_key(r.id) == key
@@ -335,27 +335,29 @@ class Reviews:
             users = await self._channel.users(self._owner)
             if request.expires <= _now() and not request.uncertain:
                 raise Problem("revision_stale")
-            if not self._tool_visible(request, caller, users, recovery=recovery):
+            if not self._tool_visible(request, caller, users, withdrawing=withdrawing):
                 raise Problem("no_access")
             if request.uncertain:
                 raise Problem("uncertain")
-            return request, self._registration(request.proposal)
+            p = request.proposal
+            return request, self._channel.registration(p.account, p.feature)
 
     async def check_current_pending(self, caller, request, registration):
         async with self._lock:
             await self._current_pending(caller, request, registration)
 
-    async def _current_pending(self, caller, request, registration, *, recovery=False):
+    async def _current_pending(self, caller, request, registration, *, withdrawing=False):
         users = await self._channel.users(self._owner)
+        p = request.proposal
         if (
             self._book.pending.get(request.id) is not request or request.uncertain
-            or request.expires <= _now() or self._registration(request.proposal) is not registration
+            or request.expires <= _now() or self._channel.registration(p.account, p.feature) is not registration
         ):
             raise Problem("revision_stale")
-        if not self._tool_visible(request, caller, users, recovery=recovery):
+        if not self._tool_visible(request, caller, users, withdrawing=withdrawing):
             raise Problem("no_access")
 
-    async def revise(self, caller, request, registration, draft):
+    async def revise(self, caller, request, registration, draft) -> bool:
         async with self._lock:
             await self._current_pending(caller, request, registration)
             if not registration:
@@ -369,11 +371,11 @@ class Reviews:
                 raise Problem("unavailable")
             if request.expires <= _now():
                 raise Problem("revision_stale")
-            await self._revise(request, refreshed, report_error=True, editor=caller)
+            return await self._revise(request, refreshed, report_error=True, editor=caller)
 
     async def withdraw(self, caller, request, registration):
         async with self._lock:
-            await self._current_pending(caller, request, registration, recovery=True)
+            await self._current_pending(caller, request, registration, withdrawing=True)
             await self._reject(request)
 
     async def close(self) -> None:
@@ -864,8 +866,7 @@ class Reviews:
                 and self._book.pending.get(request.id) is request
             ):
                 if not edit_error:
-                    await self._revise(request, refreshed)
-                    return True
+                    return await self._revise(request, refreshed)
                 request = replace(request, proposal=refreshed.proposal)
             verified = refreshed is not None and refreshed.verifies(p, registration, allow_conflict=True)
             conflict = verified and refreshed.conflict
@@ -903,10 +904,9 @@ class Reviews:
                 hinted = replace(screen, text=f"{screen.text}\n\n{menu.label('review_reply_hint')}")
                 if hinted.fits():
                     screen = hinted
-        await self._send_card(request, registration, screen, verbs)
-        return True
+        return await self._send_card(request, registration, screen, verbs)
 
-    async def _send_card(self, request, registration, screen, verbs):
+    async def _send_card(self, request, registration, screen, verbs) -> bool:
         buttons = {DECIDE + secrets.token_urlsafe(18): verb for verb in verbs}
         screen.rows[:0] = [
             self._channel.menu.card_button(verb, data) for data, verb in buttons.items()
@@ -914,6 +914,8 @@ class Reviews:
         if message_id := await self._send(screen):
             self._cards[request.id] = Card(message_id, buttons, registration)
             self._remember_reply(message_id, request.id)
+            return True
+        return False
 
     def _remember_reply(self, message_id: int, request_id: str, field: str | None = None) -> None:
         self._delivered_cards.pop(message_id, None)
@@ -1392,7 +1394,7 @@ class Reviews:
 
     async def _revise(
         self, request: Request, refreshed: Refreshed, *, from_edit=False, report_error=False, editor=None,
-    ) -> None:
+    ) -> bool:
         current = refreshed.proposal
         revised = replace(request, proposal=current)
         if self._duplicate(request, current):
@@ -1414,14 +1416,14 @@ class Reviews:
             except BaseException:
                 self._book.pending[request.id] = request
                 raise
-            await self._show(revised, "changed", refreshed=refreshed)
-            return
+            return await self._show(revised, "changed", refreshed=refreshed)
         if report_error:
             raise Problem(notice)
         if from_edit:
             await self._edit_error(request, notice)
         else:
             await self._pending(notice)
+        return False
 
     async def _approve(self, request: Request) -> None:
         registration = self._registration(request.proposal)

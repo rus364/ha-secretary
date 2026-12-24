@@ -83,7 +83,7 @@ VARIANTS = {
         "", "account calendar calendars people time_zone first_hour last_hour limit"
     )},
     "prepare": _PREPARE,
-    "status": {None: ("", "request")},
+    "status": {None: ("", "request offset")},
     "watch": _WATCH,
 }
 CHOICES = {
@@ -173,6 +173,8 @@ def normalize_arguments(tool, args, tz, today):
         if value is None or variant not in REVIEW_ACTIONS and name not in allowed and (
             name in _IGNORABLE or name == "query" and variant in ("profiles", "calendars", "lists")
         ):
+            continue
+        if tool == "status" and name == "offset" and args.get("request"):
             continue
         if name in ("body", "notes", "wishes", "text", "schedule"):
             pass

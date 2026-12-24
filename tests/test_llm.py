@@ -13,7 +13,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from custom_components.secretary import accounts, assist, assist_args, review, telegram, watch
-from custom_components.secretary.approvals import Book, MAX_HISTORY
+from custom_components.secretary.approvals import Book, MAX_HISTORY, MAX_PENDING
 from custom_components.secretary.messages import ENGLISH, RUSSIAN
 from custom_components.secretary.planner import DOMAIN, Problem
 from custom_components.secretary.previews import _is_clock_time
@@ -1701,6 +1701,105 @@ class MailCalls(Calls):
         self.t.profile["features"] = ["mail"]
         await self.t.reload()
         await self.check_profile_recovery(self.f.primary, "mail", kind="mail", details=True)
+
+    async def test_send_account_names_resolve_before_proposal_permissions(self):
+        await self.f.connect("blues")
+        profiles = self.t.entry.options["accounts"]
+        profiles["blues"]["feature_propose"] = {"mail": []}
+        await self.t.reload()
+        fields = {"action": "send", "to": [inbox.AUTHOR], "subject": "Sample", "body": "Draft"}
+
+        for name in (" BLUES ", "bluesing"):
+            with self.subTest(name=name):
+                denied = await self.call("prepare", account=name, error=True, **fields)
+                self.assertEqual(denied["status"], "no_access")
+                self.assertNotIn("hint", denied)
+        ambiguous = await self.call("prepare", account="bluex", error=True, **fields)
+        self.assertEqual(ambiguous["status"], "no_access")
+        self.assertEqual(ambiguous["hint"], "Available accounts: blue, blues")
+        self.assertFalse(self.t.sent)
+
+        await self.call("prepare", account=" BLUE ", **fields)
+        pending, = self.t.store.data["pending"]
+        self.assertEqual(pending["proposal"]["account"], "blue")
+
+    async def test_pending_status_pages_through_the_full_queue_after_restart(self):
+        keys = []
+        for index in range(MAX_PENDING):
+            result = await self.call(
+                "prepare", action="send", to=[inbox.AUTHOR], subject=f"Sample {index}", body="Draft",
+            )
+            keys.append(result["request"])
+        await self.f.restart()
+
+        page = await self.call("status", user=self.t.owner.id)
+        seen = []
+        while True:
+            self.assertEqual(len(page["items"]), 5)
+            seen.extend(item["request"] for item in page["items"])
+            if "next_offset" not in page:
+                self.assertNotIn("more", page)
+                break
+            self.assertIs(page["more"], True)
+            self.assertEqual(page["next_offset"], len(seen))
+            page = await self.call("status", user=self.t.owner.id, offset=page["next_offset"])
+        self.assertEqual(seen, list(reversed(keys)))
+        oldest = page["items"][-1]
+        self.assertEqual(oldest["untrusted_values"]["subject"], "Sample 0")
+        result = await self.call("prepare", action="revise", request=oldest["request"], body="Corrected")
+        self.assertEqual(result["request"], keys[0])
+        self.assertEqual(len(self.t.store.data["pending"]), MAX_PENDING)
+
+    async def test_withdraw_uses_the_same_local_rejection_as_the_button_during_an_outage(self):
+        keys = []
+        for index in range(3):
+            result = await self.call(
+                "prepare", action="send", to=[inbox.AUTHOR], subject=f"Sample {index}", body="Draft",
+            )
+            keys.append(result["request"])
+        verify = self.f.primary.runtime_data._verify
+        verify.side_effect = Problem("unavailable")
+        await self.call("search", kind="mail", account="blue", error=True)
+        self.assertEqual(self.f.primary.runtime_data.status, "unavailable")
+        verify.reset_mock()
+        provider_calls = len(self.f.google.calls)
+
+        await self.t.tap("Reject")
+        for key, user in zip(keys[:2], (self.user, self.t.owner), strict=True):
+            result = await self.call("prepare", action="withdraw", request=key, user=user.id)
+            self.assertEqual(result["status"], "rejected")
+        self.assertEqual(self.t.store.data["pending"], [])
+        self.assertEqual([row["status"] for row in self.t.store.data["history"]], ["rejected"] * 3)
+        self.assertEqual(len(self.f.google.calls), provider_calls)
+        verify.assert_not_awaited()
+
+    async def test_revision_reports_saved_change_when_telegram_does_not_accept_card(self):
+        for language, saved, menu in (
+            ("en", "The change was saved.", "Pending requests"),
+            ("ru", "Изменение сохранено.", "Ожидают решения"),
+        ):
+            with self.subTest(language=language):
+                await self.t.reload(language=language)
+                key = (await self.call(
+                    "prepare", action="send", to=[inbox.AUTHOR], subject="Sample", body="Draft",
+                ))["request"]
+                original, = self.t.store.data["pending"]
+                approve = self.t.callback(self.t.buttons()[self.t.entry.runtime_data.message("approve", "en")])
+
+                with patch.object(telegram.api, "async_send_message", return_value=None) as send:
+                    result = await self.call("prepare", action="revise", request=key, body="Corrected")
+                send.assert_awaited_once()
+                self.assertEqual((result["status"], result["request"], result["revised"]), ("pending", key, True))
+                self.assertIs(result["card_delivered"], False)
+                self.assertIn(saved, result["message"])
+                self.assertIn(f"/secretary → {menu}", result["message"])
+                await self.t.assert_stale_alert(approve)
+                after, = self.t.store.data["pending"]
+                self.assertEqual((after["id"], after["expires"]), (original["id"], original["expires"]))
+                await self.t.open_request(after["id"])
+                self.assertIn("Corrected", self.t.text)
+                await self.call("prepare", action="withdraw", request=key)
+        self.assertFalse(self.f.google.posts)
 
     async def test_revise_mail_replaces_recipients_and_full_text(self):
         key = (await self.call(

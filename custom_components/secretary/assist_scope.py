@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 from . import _providers, accounts, meeting_api, people, task_data, watch
 from .assist import (
-    _ERRORS, _Call, _account_aliases, _arguments, _calendar_operations, _pick, _preview,
+    _ERRORS, _Call, _account_aliases, _arguments, _calendar_operations, _page, _pick, _preview,
     _profile_features, current_service,
 )
 from .approvals import status_key
@@ -140,10 +140,7 @@ class _Scope:
             raise Problem("no_access")
         self.settings = self.service.runtime_data
         if "account" in args:
-            account = self.resolve_account(
-                args["account"], send=tool == "prepare" and args["action"] == "send",
-                has_selection=bool(args.keys() & HANDLES),
-            )
+            account = self.resolve_account(args["account"], has_selection=bool(args.keys() & HANDLES))
             args, values = {**args, "account": account}, {**values, "account": account}
         method = {
             ("search", "calendars"): self.calendars, ("search", "agenda"): self.agenda,
@@ -157,8 +154,8 @@ class _Scope:
                 result = await self.change_review(values, replied_request)
             elif tool == "prepare":
                 result = await self.prepare(args, values)
-            elif tool == "status" and not values:
-                result = await self.pending_reviews(), "pending_reviews"
+            elif tool == "status" and "request" not in values:
+                result = await self.pending_reviews(values.get("offset", 0)), "pending_reviews"
             elif method:
                 result = await method(args, values), None
             else:
@@ -249,25 +246,27 @@ class _Scope:
 
     # Accounts and handles
 
-    def resolve_account(self, requested, *, send, has_selection):
-        """Keep exact aliases and resolve other spellings only among usable accounts."""
+    def resolve_account(self, requested, *, has_selection):
+        """Prefer exact names and resolve inflections among all visible profiles."""
         aliases = _account_aliases(self.settings)
         if requested in aliases:
             return requested
 
-        if send:
-            usable = self.aliases("mail", "mail_read", "mail_send", propose=True)
-        else:
-            usable = []
-            for alias, name in aliases.items():
-                try:
-                    _, entry = accounts.connection(self.hass, name)
-                except Problem:
-                    continue
-                if _profile_features(self.settings, name, entry, self.user):
-                    usable.append(alias)
+        normalized = folded(requested)
+        exact = [alias for alias in aliases if folded(alias) == normalized]
+        if len(exact) == 1:
+            return exact[0]
 
-        words = folded(requested).split()
+        visible = []
+        for alias, name in aliases.items():
+            try:
+                _, entry = accounts.connection(self.hass, name)
+            except Problem:
+                continue
+            if _profile_features(self.settings, name, entry, self.user):
+                visible.append(alias)
+
+        words = normalized.split()
 
         def matches(alias):
             parts = folded(alias).split()
@@ -279,11 +278,13 @@ class _Scope:
                     return False
             return True
 
-        found = [alias for alias in usable if matches(alias)]
+        found = [alias for alias in visible if alias in exact] if exact else [
+            alias for alias in visible if matches(alias)
+        ]
         if len(found) == 1:
             return found[0]
         code = "select_again" if has_selection else "no_access"
-        raise _hinted(code, "Available accounts: " + (", ".join(usable) or "none"))
+        raise _hinted(code, "Available accounts: " + (", ".join(visible) or "none"))
 
     def aliases(self, feature, *operations, propose=False):
         """List connected accounts where this caller may use the feature now.
@@ -864,7 +865,7 @@ class _Scope:
             result["untrusted_action"] = _preview(p.action)
         return result
 
-    async def pending_reviews(self):
+    async def pending_reviews(self, offset):
         visible_accounts = set(_account_aliases(self.settings).values())
         batches = await asyncio.gather(*(reviews.pending_for(self.user) for reviews in all_reviews(self.hass)))
         pending = [
@@ -873,15 +874,17 @@ class _Scope:
         if current_service(self.hass) is not self.service:
             raise Problem("no_access")
         pending.sort(key=lambda request: request.expires, reverse=True)
-        return {
-            "items": [self.describe_review(request) for request in pending[:_PENDING_LIMIT]],
-            **({"more": True} if len(pending) > _PENDING_LIMIT else {}),
-        }
+        stop = offset + _PENDING_LIMIT
+        items = [self.describe_review(request) for request in pending[offset:stop]]
+        page = _page(items, offset, len(pending) > stop)
+        if "next_offset" in page:
+            page["more"] = True
+        return page
 
     async def change_review(self, values, replied_request):
         key, action = values["request"], values["action"]
         for reviews in all_reviews(self.hass):
-            selected = await reviews.find_pending(self.user, key, recovery=action == "withdraw")
+            selected = await reviews.find_pending(self.user, key, withdrawing=action == "withdraw")
             if selected:
                 break
         else:
@@ -912,8 +915,8 @@ class _Scope:
             to = (changes["recipient"],) if "recipient" in changes else changes.get("to", targets.to)
             targets = Recipients.make(to, changes.get("cc", targets.cc), changes.get("bcc", targets.bcc))
             draft = replace(draft, destination=targets.display(), title=subject(draft.title), content=body(draft.content))
-        await reviews.revise(self.user, request, registration, draft)
-        return {"status": "pending", "request": key, "revised": True}, p.feature
+        delivered = await reviews.revise(self.user, request, registration, draft)
+        return _revision_result(key, delivered), p.feature
 
     async def change_meeting_review(self, reviews, request, registration, changes, key):
         draft, adapter = self.meeting_draft(request.proposal, changes)
@@ -921,7 +924,7 @@ class _Scope:
         conflict = await adapter.prepare_availability(request.proposer, draft, *snapshot)
         if conflict is None:
             try:
-                await reviews.revise(self.user, request, registration, draft)
+                delivered = await reviews.revise(self.user, request, registration, draft)
             except Problem as err:
                 if str(err) != "meeting_conflict":
                     raise
@@ -931,7 +934,7 @@ class _Scope:
                 if conflict is None:
                     return {"status": "meeting_conflict", "alternatives": []}
             else:
-                result = {"status": "pending", "request": key, "revised": True}
+                result = _revision_result(key, delivered)
                 if unchecked := reviews.unchecked_guests(request.id):
                     result["unchecked_guests"] = len(unchecked)
                 return result
@@ -1213,6 +1216,13 @@ def _common(schedules, minutes):
                 j += 1
         first = found
     return [[start.isoformat(), end.isoformat()] for start, end in first]
+
+
+def _revision_result(key, delivered):
+    result = {"status": "pending", "request": key, "revised": True}
+    if not delivered:
+        result["card_delivered"] = False
+    return result
 
 
 def _consistent(args, target):

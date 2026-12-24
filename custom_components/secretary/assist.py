@@ -951,7 +951,7 @@ def _response(settings, language, data, feature=None, *, error=False):
     if status == "ok" and feature == "pending_reviews":
         label = "pending_status"
     if status == "pending" and data.get("revised"):
-        label = "changed"
+        label = "revision_saved_without_card" if data.get("card_delivered") is False else "changed"
     data["message"] = settings.message(label, language)
     return data, error
 
