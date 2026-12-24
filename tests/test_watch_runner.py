@@ -1504,7 +1504,6 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         with patch.object(voice, "async_transcribe", side_effect=transcribe):
             await self.f.emit(self.voice_update(reply_to=prompt))
             await started.wait()
-            self.assertFalse(self.runner.chat.awaits_voice(self.owner, prompt + 1))
             await self.f.emit(self.f.reply(prompt, "Typed later.", quote=True))
             self.assertEqual(self.f.reviews._book.pending[key].proposal.content, self.f.proposal.content)
             release.set()
@@ -1513,6 +1512,32 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.f.reviews._book.pending[key].proposal.content, "Spoken correction.")
         self.entity.respond.assert_awaited_once()
         self.assertEqual(self.payload()["owner_request"], "Typed later.")
+
+    async def test_typed_reply_to_a_prompt_waits_for_an_earlier_voice_question(self):
+        key = await self.f.propose()
+        await self.tap("Edit content", self.f.mid)
+        prompt = self.f.mid
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def transcribe(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return "Spoken question."
+
+        async def respond(task, chat_log):
+            self.assertEqual(self.f.reviews._book.pending[key].proposal.content, self.f.proposal.content)
+            return "Spoken answer."
+
+        self.entity.respond.side_effect = respond
+        with patch.object(voice, "async_transcribe", side_effect=transcribe):
+            await self.f.emit(self.voice_update())
+            await started.wait()
+            await self.f.emit(self.f.reply(prompt, "Typed correction.", quote=True))
+            self.assertEqual(self.f.reviews._book.pending[key].proposal.content, self.f.proposal.content)
+            release.set()
+            await self.drain()
+        self.entity.respond.assert_awaited_once()
+        self.assertEqual(self.f.reviews._book.pending[key].proposal.content, "Typed correction.")
 
     async def test_forwarded_voice_cannot_edit_watch_or_an_account(self):
         async def respond(task, chat_log):

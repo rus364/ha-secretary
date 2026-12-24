@@ -1084,9 +1084,9 @@ class Reviews:
             return True
         if (
             incoming.reply_to is not None and not incoming.forwarded and self._channel.selected(self._owner)
-            and incoming.chat_id == self._channel.chat_id and runner and runner.chat.awaits_voice(self._owner, incoming.reply_to)
+            and incoming.chat_id == self._channel.chat_id and runner and runner.chat.awaits_voice(self._owner)
         ):
-            # The earlier voice reply to the same message comes first.
+            # The earlier voice message comes first.
             runner.chat.enqueue(self._owner, incoming, reply=True)
             return True
 

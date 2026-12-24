@@ -496,12 +496,10 @@ class WatchChat:
             incoming.forwarded or not is_bot_command(incoming.value)
         )
 
-    def awaits_voice(self, owner, message_id):
-        """Tell whether an earlier voice reply to this message is still in the queue."""
+    def awaits_voice(self, owner):
+        """Tell whether an earlier voice message is still in the queue."""
         turns = (self.current.get(owner), *(turn[0] for turn in self.queues.get(owner, ())))
-        return self.enabled(owner) and any(
-            turn and turn.voice is not None and turn.reply_to == message_id and not turn.forwarded for turn in turns
-        )
+        return self.enabled(owner) and any(turn and turn.voice is not None for turn in turns)
 
     def enqueue(self, owner, incoming, *, reply=False):
         if not self.accepts(incoming):
