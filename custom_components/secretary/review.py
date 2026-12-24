@@ -307,7 +307,10 @@ class Reviews:
                 if p.meeting:
                     for account, operations in p.meeting.contact_proof_accounts(p.account).items():
                         _, contact_entry = accounts.connection(hass, account)
-                        if not all(accounts.operation_available(contact_entry, op, recovery=recovery) for op in operations):
+                        if not all(
+                            accounts.operation_available(contact_entry, op, recovery=recovery, retry_carddav=recovery)
+                            for op in operations
+                        ):
                             return False
         except Problem:
             return False
@@ -371,7 +374,7 @@ class Reviews:
 
     async def check_current_pending(self, caller, request, registration):
         async with self._lock:
-            await self._current_pending(caller, request, registration)
+            await self._current_pending(caller, request, registration, recovery=True)
 
     async def _current_pending(self, caller, request, registration, *, withdrawing=False, recovery=False):
         users = await self._channel.users(self._owner)
@@ -393,7 +396,8 @@ class Reviews:
             if self._duplicate(request, draft):
                 raise Problem("unavailable")
             refreshed = await self._refresh(registration, edited, report_errors=True)
-            await self._current_pending(caller, request, registration)
+            # The refresh checked everything the new draft needs. A removed guest can still have an outage.
+            await self._current_pending(caller, request, registration, recovery=True)
             if refreshed is None or not await self._can_proceed(edited, registration, refreshed):
                 raise Problem("unavailable")
             if request.expires <= _now():
