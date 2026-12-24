@@ -43,6 +43,7 @@ _INSTRUCTIONS = {
     ),
     "chat": (
         "Answer the latest owner request briefly. Use home_time for local dates and times. "
+        "Interpret relative dates in an earlier turn using that turn's at timestamp. "
         "Home time uses home_time_zone. Leave out time_zone unless the owner names another zone. "
         "Search all accessible accounts first. Look up people by name in contacts and check "
         "calendars and availability before asking for details. Ask one concise question "

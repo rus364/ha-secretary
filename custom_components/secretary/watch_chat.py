@@ -113,6 +113,7 @@ class WatchChat:
         """Deliver an Assist draft and retain it as untrusted conversation context."""
         from .telegram import get_reviews
 
+        at = utcnow().astimezone(self.runner.zone).isoformat()
         await self.runner.authorize(owner)
         if caller != owner:
             if caller not in self.runner.config(owner).managers:
@@ -123,7 +124,7 @@ class WatchChat:
         except OSError:
             raise Problem("unavailable") from None
 
-        seed = {"untrusted_handoff": text, "secretary": "", "tainted": True}
+        seed = {"untrusted_handoff": text, "secretary": "", "tainted": True, "at": at}
         evicted = None
 
         def guard():
@@ -493,20 +494,21 @@ class WatchChat:
             not incoming.value.strip() or not incoming.forwarded and incoming.value.lstrip().startswith("/")
         ):
             return
+        turn = incoming, utcnow().astimezone(self.runner.zone).isoformat()
         if owner in self.queues:
             if len(self.queues[owner]) < 8:
-                self.queues[owner].append(incoming)
+                self.queues[owner].append(turn)
             else:
                 self.runner.launch(self.send_notice, owner, "watch_busy")
             return
-        self.queues[owner] = deque([incoming])
+        self.queues[owner] = deque([turn])
         self.runner.launch(self._conversation, owner)
 
     async def _conversation(self, owner):
         try:
             queue = self.queues[owner]
             while queue and self.enabled(owner):
-                await self._turn(owner, queue.popleft())
+                await self._turn(owner, *queue.popleft())
         finally:
             del self.queues[owner]
 
@@ -552,7 +554,7 @@ class WatchChat:
         await authorize()
         return text
 
-    async def _turn(self, owner, incoming):
+    async def _turn(self, owner, incoming, at):
         from .watch_model import SecretaryWatchAPI, generate
 
         evidence = watch_reads.Evidence()
@@ -606,4 +608,4 @@ class WatchChat:
                 await asyncio.gather(typing, return_exceptions=True)
             if api is not None:
                 tainted = api.edits.direct_taint or (api.edits.inherited_taint and bool(answer))
-                history.append({kind: request, "secretary": answer, "tainted": tainted})
+                history.append({kind: request, "secretary": answer, "tainted": tainted, "at": at})
