@@ -185,7 +185,7 @@ Use `details: true` only for a requested private preview or reply selection. `un
 
 ### Lists and tasks
 
-Without a selection, `tasks` reads the lists of every source, `google` and `local`, up to about 40. Rows come by date and `more` means that some are left out. Choose one `task_list` to see the rest. List titles can repeat.
+Without a selection, `tasks` reads the lists of every source, `google` and `local`, up to about 40 of each. Rows come by date and `more` means that some are left out. Choose one `task_list` to see the rest. List titles can repeat.
 
 ```json
 {"kind":"lists","account":"demo","source":"google"}

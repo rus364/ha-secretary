@@ -143,11 +143,14 @@ class Agenda(Briefing):
         self.assertEqual({found[name]["status"] for name in briefing.SECTIONS}, {"no_access"})
 
     async def test_addresses_as_nicknames_are_masked_but_differ(self):
-        names = {"lee@example.com": "blue", "pat@example.com": "green", "Home": "red"}
+        taken = assist._preview("lee@example.com") + " 1"
+        names = {
+            "lee@example.com": "blue", "pat@example.com": "green", "Home": "red", taken: "pink",
+        }
         with patch.object(assist, "_account_aliases", return_value=names):
             label = briefing._labels(self.hass)
         shown = [label(name) for name in names]
-        self.assertEqual(len(set(shown)), 3)
+        self.assertEqual(len(set(shown)), 4)
         self.assertEqual(shown[2], "Home")
         self.assertNotIn("@", "".join(shown))
 
@@ -199,11 +202,13 @@ class Tasks(Briefing):
         lists = tasks.TaskAdapter.lists
 
         async def slow(adapter, user, source):
-            await asyncio.sleep(0.15)
+            if source == "google":
+                # Most of the time goes to finding the lists.
+                await asyncio.sleep(0.2)
             return await lists(adapter, user, source)
 
         async def items(adapter, user, target):
-            if target.source == "google":
+            if adapter.name == "two":
                 await asyncio.sleep(60)
             return [NS(
                 title="Bread", done=False, scheduled="2026-03-01", deadline="", due="2026-03-01",
@@ -213,12 +218,13 @@ class Tasks(Briefing):
         with (
             patch.object(tasks.TaskAdapter, "lists", slow),
             patch.object(tasks.TaskAdapter, "items", items),
-            patch.object(briefing, "_SOURCE_SECONDS", 0.8), patch.object(briefing, "_SECONDS", 1.2),
+            patch.object(briefing, "_SOURCE_SECONDS", 1.5), patch.object(briefing, "_SECONDS", 2),
         ):
             section = (await self.read(sections=["tasks"]))["tasks"]
         self.assertEqual(section["status"], "ok")
         self.assertTrue(section["items"])
-        self.assertEqual(section["not_checked"], {"one": "unavailable", "two": "unavailable"})
+        self.assertIn("one", {row["account"] for row in section["items"]})
+        self.assertEqual(section["not_checked"], {"two": "unavailable"})
 
     async def test_lists_that_were_not_searched_are_reported(self):
         with patch.object(assist, "async_call", return_value=({"items": [], "more": True}, False)):
@@ -236,6 +242,21 @@ class Mail(Briefing):
         self.f = await self.setup_fixture(inbox.MailTest)
         self.user = self.f.t.proposer
         await self.f.grant_read()
+
+    async def test_yesterday_is_counted_in_utc_like_every_mail_search(self):
+        class Night(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                # Wednesday, 02:00 in Kolkata, is still Tuesday in UTC.
+                return datetime(2027, 3, 17, 2, tzinfo=ZoneInfo("Asia/Kolkata")).astimezone(tz)
+
+        self.hass.config.time_zone = "Asia/Kolkata"
+        with (
+            patch.object(briefing, "datetime", Night),
+            patch.object(assist, "async_call", return_value=({"status": "partial"}, True)) as call,
+        ):
+            await self.read(sections=["mail"])
+        self.assertEqual(call.await_args.args[3]["since"], "2027-03-15")
 
     async def test_recent_unread_mail(self):
         search = mail.async_search

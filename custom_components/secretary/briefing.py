@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from functools import partial
+from itertools import count
 from zoneinfo import ZoneInfo
 
 from . import accounts, assist
@@ -87,7 +88,8 @@ async def async_briefing(hass, context, days=1, sections=SECTIONS) -> dict:
         ),
         "mail": ({
             "kind": "mail", "unread": True, "details": True, "limit": 10,
-            "since": (today - timedelta(days=1)).isoformat(),
+            # Mail searches count days in UTC.
+            "since": (datetime.now(UTC).date() - timedelta(days=1)).isoformat(),
         }, _mail),
     }
     chosen = [name for name in SECTIONS if name in sections]
@@ -115,8 +117,13 @@ def _labels(hass):
     names = list(assist._account_aliases(service.runtime_data)) if service else []
     shown = {name: assist._preview(name) for name in names}
     # Masked names can be equal. A number tells such accounts apart.
-    masked = [name for name in names if shown[name] != name]
-    shown.update({name: f"{shown[name]} {n}" for n, name in enumerate(masked, 1)})
+    used = {name for name in names if shown[name] == name}
+    for name in names:
+        if name not in used:
+            shown[name] = next(
+                text for n in count(1) if (text := f"{shown[name]} {n}") not in used
+            )
+            used.add(shown[name])
     return lambda name: shown.get(name) or assist._preview(name)
 
 

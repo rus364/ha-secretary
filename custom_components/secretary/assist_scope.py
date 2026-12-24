@@ -112,12 +112,7 @@ class _Scope:
     async def one(self, tool, args, **options):
         return (await self.plain(tool, args, **options))[0]
 
-    def limit(self, share=1):
-        """Bound one step. A first step leaves a share of the time to the next ones."""
-        now = asyncio.get_running_loop().time()
-        return asyncio.timeout_at(now + max(0, self.deadline - now) * share)
-
-    async def each(self, jobs, *, strict=False, partial=False, share=1):
+    async def each(self, jobs, *, strict=False, partial=False):
         """Read independent sources together and name those that failed.
 
         An error is raised for any failure if strict, for none if partial and
@@ -125,7 +120,7 @@ class _Scope:
         """
         async def read(job):
             tool, args, options = job if type(job) is tuple else ("search", job, {})
-            async with self.limit(share):
+            async with asyncio.timeout_at(self.deadline):
                 return await self.perform(tool, args, **options)
 
         found = await asyncio.gather(*map(read, jobs.values()), return_exceptions=True)
@@ -471,7 +466,7 @@ class _Scope:
         """Combine address books. One address in several books is still one person."""
         async def look(args):
             try:
-                async with self.limit():
+                async with asyncio.timeout_at(self.deadline):
                     return await self.one("search", args)
             except TimeoutError:
                 return Problem("unavailable")
@@ -546,11 +541,11 @@ class _Scope:
             raise Problem("no_access")
         return found
 
-    async def list_page(self, sources, paging, *, partial=False, share=1):
+    async def list_page(self, sources, paging, *, partial=False):
         done, failed = await self.each({
             key: {"kind": "lists", "account": key[0], "source": key[1], **paging}
             for key in sources
-        }, partial=partial, share=share)
+        }, partial=partial)
         items = [
             {"account": alias, "source": source, **item}
             for (alias, source), page in done.items() for item in page["items"]
@@ -571,7 +566,7 @@ class _Scope:
         while sources:
             # A failure on a later page must not discard the accounts already read.
             items, done, failed = await self.list_page(
-                sources, {"offset": offset, "limit": 10}, partial=offset > 0, share=0.6,
+                sources, {"offset": offset, "limit": 10}, partial=offset > 0,
             )
             lists.update((item["task_list"], item) for item in items)
             missing.update(failed)
@@ -591,12 +586,33 @@ class _Scope:
             return await self.one("search", {**values, **target})
         if args.get("offset"):
             raise InvalidArguments("Give a task_list to continue its pages")
-        lists, missing, more = await self.all_lists(self.task_sources(args))
-        done, failed = await self.each({
-            key: ("search", {
-                **_pick(values, "kind query view on"), "limit": 10, **self.task_target(key),
-            }, {"raw": True}) for key in lists
-        }) if lists else ({}, {})
+
+        async def read(source):
+            # A source reads its tasks as soon as its lists are known.
+            lists, missing, more = await self.all_lists([source])
+            done, failed = await self.each({
+                key: ("search", {
+                    **_pick(values, "kind query view on"), "limit": 10, **self.task_target(key),
+                }, {"raw": True}) for key in lists
+            }) if lists else ({}, {})
+            missing.update((lists[key]["account"], err) for key, err in failed.items())
+            return lists, missing, more, done
+
+        sources = self.task_sources(args)
+        found = await asyncio.gather(*map(read, sources), return_exceptions=True)
+        lists, missing, more, done = {}, {}, False, {}
+        for (alias, _), result in zip(sources, found, strict=True):
+            if isinstance(result, Problem):
+                missing[alias] = result
+            elif isinstance(result, BaseException):
+                raise result
+            else:
+                lists.update(result[0])
+                missing.update(result[1])
+                more = more or result[2]
+                done.update(result[3])
+        if all(isinstance(result, Problem) for result in found):
+            raise found[0]
         rows = [
             (key, {**_pick(lists[key], "account untrusted_label"), **item})
             for key, page in done.items() for item in page["items"]
@@ -612,7 +628,6 @@ class _Scope:
         rows.sort(key=lambda row: row["deadline"] or row["scheduled"] or "9")
         limit = args.get("limit", 5)
         more = more or len(rows) > limit or any("next_offset" in page for page in done.values())
-        missing.update((lists[key]["account"], err) for key, err in failed.items())
         rows = rows[:limit]
         for row in rows:
             # Many lists would push the handles of the first ones out of the store.
