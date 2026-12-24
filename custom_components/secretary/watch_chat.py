@@ -11,8 +11,8 @@ from . import schedule, watch_reads
 from .planner import Problem
 from .telegram_bot_api import MessageRejected
 from .telegram_ui import WATCH_CALLBACK, Screen, block, exact
-from .watch import BUILTIN_TASK, append_wish
-from .watch_runner import REPORT_LIMIT, counts, output_text, utcnow
+from .watch import BUILTIN_TASK, REPORT_LIMIT, append_wish
+from .watch_runner import counts, output_text, utcnow
 
 _TOKEN = re.compile(r"([a-z]+):([0-9a-f]{32}|0)\Z")
 _REMINDERS = {"hour": "watch_hour", "eve": "watch_evening", "tom": "watch_tomorrow"}

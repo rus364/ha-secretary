@@ -13,9 +13,8 @@ from . import accounts, schedule, watch_reads
 from .planner import Problem
 from .providers import digest
 from .telegram_bot_api import MessageRejected
-from .watch import BUILTIN_TASK
+from .watch import BUILTIN_TASK, REPORT_LIMIT
 
-REPORT_LIMIT = 50
 _PENDING_REPORT_LIMIT = 20
 _FAILURE_LIMIT = 3
 _CRON_LATENESS = timedelta(hours=3)
@@ -92,6 +91,7 @@ class WatchRunner:
         self.chat = WatchChat(self)
         self.running = set()
         self.jobs = set()
+        self._settlements = {}
         self.unsubscribe = None
 
     @property
@@ -134,17 +134,18 @@ class WatchRunner:
     def report_for(self, owner, state, key):
         audience = self.audience(owner)
         return next((
-            report for reports in (state.get("reports", ()), state.get("staged_reports", ()))
-            for report in reports if report["id"] == key and report["audience"] == audience
+            report for report in state.get("reports", ())
+            if report["id"] == key and report["audience"] == audience
         ), None)
 
     def recent(self, owner, state, limit):
         audience = self.audience(owner)
-        return [
+        recent = [
             {key: report[key] for key in ("message", "reason", "sources", "at")}
-            for report in state.get("reports", ())[-limit:]
-            if report["audience"] == audience
+            for report in state.get("reports", ())
+            if report["audience"] == audience and not report.get("staged")
         ]
+        return recent[-limit:]
 
     def start(self):
         from homeassistant.helpers.event import async_track_time_interval
@@ -201,16 +202,19 @@ class WatchRunner:
             self.running.discard(owner)
 
     async def _run_owner(self, owner, clock, *, manual):
+        if not self.runtime.watch_enabled(owner):
+            await self.clear_pending_reports(owner)
+            await self.chat.flush_notices(owner)
+            return
         try:
-            await self.authorize(owner, enabled_only=manual)
+            await self.authorize(owner)
         except Problem:
             return
         if not self.channel(owner):
             return
-        if not self.config(owner, enabled_only=False).enabled:
-            await self.chat.flush_notices(owner)
-            return
         book = self.runtime.notebook(owner)
+        if not await self._flush_settlements(book):
+            return
         data = await book.async_read(caller=owner)
         if data["state"].get("pending_notices"):
             await self.chat.flush_notices(owner)
@@ -455,7 +459,7 @@ class WatchRunner:
                 today = counts(state, clock(), self.zone)
                 signature = " ".join(report["message"].casefold().split())
                 reports = [
-                    *state.get("reports", ()), *state.get("staged_reports", ()),
+                    *state.get("reports", ()),
                     *(item["report"] for item in state.get("pending_reports", ())),
                 ]
                 repeat = any(
@@ -499,14 +503,70 @@ class WatchRunner:
             pending.insert(index, delivery)
         del pending[:-_PENDING_REPORT_LIMIT]
 
-    @staticmethod
-    async def _settle_report_claim(book, update):
-        async def settle():
+    async def clear_pending_reports(self, owner):
+        self._settlements.pop(owner, None)
+        if self.runtime.paired(owner, settle_claim=True):
             try:
-                await book.async_update_checks(update, guard=None, settle_claim=True)
-            except (OSError, Problem):
-                # A detached notebook or failed write leaves the claim staged.
-                return
+                await self.runtime.notebook(owner, settle_claim=True).async_clear_pending_reports()
+            except Problem as err:
+                if str(err) != "no_access":
+                    raise
+
+    @staticmethod
+    def _finalize_report(state, report):
+        if report.pop("staged", False):
+            for reminder in state.get("reminders", ()):
+                if reminder.get("report_id") == report["id"]:
+                    reminder["reason"] = report["reason"]
+
+    @staticmethod
+    async def _save_settlement(book, update):
+        try:
+            await book.async_update_checks(update, settle_claim=True)
+        except OSError:
+            return False
+        except Problem as err:
+            # A detached pairing has no claim to settle in this runtime.
+            return str(err) != "unavailable"
+        return True
+
+    async def _flush_settlements(self, book):
+        settlements = self._settlements.get(book.owner)
+        if settlements is not None:
+            for key, update in tuple(settlements.items()):
+                if not await self._save_settlement(book, update):
+                    return False
+                del settlements[key]
+            self._settlements.pop(book.owner, None)
+        return True
+
+    async def _settle_report_claim(self, book, delivery, action, evicted, *, index=None):
+        owner, key = book.owner, delivery["report"]["id"]
+
+        def update(state, _tasks):
+            report = self.report_for(owner, state, key)
+            if report is None or not report.get("staged"):
+                return {}
+            if action == "finalize":
+                self._finalize_report(state, report)
+            else:
+                reports = state["reports"]
+                reports.remove(report)
+                if evicted or reports:
+                    state["reports"] = [*evicted, *reports][-REPORT_LIMIT:]
+                else:
+                    state.pop("reports")
+                if action == "requeue" and self.runtime.watch_enabled(owner):
+                    self._queue_report(state, delivery, index=index)
+            return {}
+
+        async def settle():
+            if not await self._save_settlement(book, update):
+                settlements = self._settlements.setdefault(owner, {})
+                settlements.pop(key, None)
+                settlements[key] = update
+                if len(settlements) > REPORT_LIMIT:
+                    del settlements[next(iter(settlements))]
 
         task = asyncio.create_task(settle())
         try:
@@ -516,7 +576,7 @@ class WatchRunner:
             await task
             raise
 
-    async def _deliver_report(self, book, delivery, clock, *, evidence, unstage, unclaim):
+    async def _deliver_report(self, book, delivery, clock, *, evidence, evicted, claimed_index):
         owner = book.owner
         report = delivery["report"]
         attempted = False
@@ -534,7 +594,7 @@ class WatchRunner:
         except asyncio.CancelledError:
             # A staged report can recover its buttons if Telegram received it.
             if not attempted:
-                await self._settle_report_claim(book, unclaim)
+                await self._settle_report_claim(book, delivery, "requeue", evicted, index=claimed_index)
             raise
         except (MessageRejected, OutsideActiveHours):
             retry = True
@@ -542,21 +602,8 @@ class WatchRunner:
             # A lost response can follow a successful delivery.
             pass
 
-        def finish(state, _tasks):
-            if not unstage(state):
-                return {}
-            if retry:
-                self._queue_report(state, delivery)
-            elif attempted:
-                reports = state.setdefault("reports", [])
-                reports.append(report)
-                del reports[:-REPORT_LIMIT]
-                for reminder in state.get("reminders", ()):
-                    if reminder.get("report_id") == report["id"]:
-                        reminder["reason"] = report["reason"]
-            return {}
-
-        await self._settle_report_claim(book, finish)
+        action = "finalize" if attempted else "discard"
+        await self._settle_report_claim(book, delivery, "requeue" if retry else action, evicted)
 
     async def _retry_reports(self, book, pending, clock):
         try:
@@ -614,26 +661,10 @@ class WatchRunner:
                 claimed_index = index
                 delivery["day"] = day
                 # Save the button data before the send can reach Telegram.
-                staged = state.setdefault("staged_reports", [])
-                staged.append(report)
-                evicted = staged[:-REPORT_LIMIT]
-                del staged[:-REPORT_LIMIT]
-            return {}
-
-        def unstage(state):
-            staged = state.get("staged_reports", ())
-            retained = [row for row in staged if row["id"] != report["id"]]
-            if len(retained) == len(staged):
-                return False
-            if evicted or retained:
-                state["staged_reports"] = [*evicted, *retained][-REPORT_LIMIT:]
-            else:
-                state.pop("staged_reports")
-            return True
-
-        def unclaim(state, _tasks):
-            if unstage(state):
-                self._queue_report(state, delivery, index=claimed_index)
+                reports = state.setdefault("reports", [])
+                reports.append({**report, "staged": True})
+                evicted = reports[:-REPORT_LIMIT]
+                del reports[:-REPORT_LIMIT]
             return {}
 
         await self.authorize(owner)
@@ -641,10 +672,12 @@ class WatchRunner:
             await book.async_update_checks(claim, guard=alive)
         except asyncio.CancelledError:
             if claimed_index is not None:
-                await self._settle_report_claim(book, unclaim)
+                await self._settle_report_claim(book, delivery, "requeue", evicted, index=claimed_index)
             raise
         if claimed_index is not None:
-            await self._deliver_report(book, delivery, clock, evidence=evidence, unstage=unstage, unclaim=unclaim)
+            await self._deliver_report(
+                book, delivery, clock, evidence=evidence, evicted=evicted, claimed_index=claimed_index,
+            )
 
     async def _failure(self, book, run, clock, evidence):
         owner = book.owner
@@ -718,9 +751,14 @@ class WatchRunner:
     async def _repeat(self, book, run):
         report = run.reminder["report"]
         owner = book.owner
+        sent = None
 
         def remove(state, tasks):
-            return run.advance(state, None) if run.current(state, tasks) else {}
+            if not run.current(state, tasks):
+                return {}
+            if sent is not None and (stored := self.report_for(owner, state, report["id"])) is not None:
+                self._finalize_report(state, stored)
+            return run.advance(state, None)
 
         def guard():
             self.alive(owner)

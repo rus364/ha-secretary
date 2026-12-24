@@ -19,6 +19,7 @@ from .settings import Settings
 
 DATA_WATCH = f"{DOMAIN}.watch"
 BUILTIN_TASK = "0" * 32
+REPORT_LIMIT = 50
 MAX_TASKS = 20
 MAX_TEXT = 500
 MAX_WISHES = 4000
@@ -146,6 +147,12 @@ class Notebook:
             for task in data["tasks"]:
                 self._load_task(task)
             state = data["state"]
+            if staged := state.pop("staged_reports", None):
+                reports = state.setdefault("reports", [])
+                retained = {report["id"] for report in reports}
+                reports.extend({**report, "staged": True} for report in staged if report["id"] not in retained)
+                # The legacy lists did not record their order relative to each other.
+                reports.sort(key=lambda report: datetime.fromisoformat(report["at"]))
             if pending := state.get("pending_reports"):
                 # Older notebooks recorded queued reports in history, too.
                 queued = {delivery["report"]["id"] for delivery in pending}
@@ -154,6 +161,8 @@ class Notebook:
                 for reminder in state.get("reminders", ()):
                     if reminder["kind"] == "check" and reminder.get("report_id") in queued:
                         reminder.pop("reason", None)
+            if "reports" in state:
+                del state["reports"][:-REPORT_LIMIT]
             return data, False
         if not create:
             return None, False
@@ -209,6 +218,15 @@ class Notebook:
             history = data["history"]
             snapshot["change_id"] = history[-1]["change_id"] if history else None
             return snapshot
+
+    async def async_clear_pending_reports(self):
+        """Discard unsent reports from an existing notebook for this pairing."""
+        async with self.lock:
+            self._check(None, False, settle_claim=True)
+            data, _ = await self._load(create=False)
+            if data is not None and "pending_reports" in data["state"]:
+                data["state"].pop("pending_reports")
+                await self._save(data, enabled_only=False, settle_claim=True)
 
     async def async_latest_change_id(self, *, caller: str, enabled_only: bool = True) -> str | None:
         """Read the ID of the latest undoable edit without creating a notebook."""
@@ -504,8 +522,14 @@ class WatchRuntime:
             return owner
         return None
 
-    def notebook(self, owner: str) -> Notebook:
-        if not self.paired(owner):
+    def watch_enabled(self, owner: str) -> bool:
+        """Use saved options even while the previous runtime drains a report claim."""
+        settings = self.settings if self.entry.options is self.options else Settings.from_options(self.entry.options)
+        config = settings.watch_for(owner)
+        return bool(config and config.enabled)
+
+    def notebook(self, owner: str, *, settle_claim=False) -> Notebook:
+        if not self.paired(owner, settle_claim=settle_claim):
             raise Problem("no_access")
         if owner not in self.books:
             self.books[owner] = Notebook(self, owner)
@@ -568,6 +592,10 @@ async def async_start(hass, entry) -> None:
     await runtime._cleanup(lambda key, owner: key not in active or (
         key == entry.entry_id and entry.options is runtime.options and owner not in owners
     ))
+    for owner in runtime.settings.telegram_channels:
+        config = runtime.settings.watch_for(owner)
+        if config is None or not config.enabled:
+            await runtime.runner.clear_pending_reports(owner)
     if runtime.settings.watch and hasattr(hass, "loop"):
         runtime.runner.start()
 

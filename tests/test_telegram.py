@@ -20,6 +20,7 @@ from custom_components.secretary import (
     review,
     telegram,
     telegram_bot_api as api,
+    watch,
 )
 from custom_components.secretary.accounts import Connection, bound, set_binding
 from custom_components.secretary.approvals import (
@@ -82,11 +83,16 @@ def private_chat():
 
 def mock_channels(test, book):
     stores = {digest(test.owner.id): book}
+    notebooks = {}
 
     def store(hass, entry_id, suffix="owners"):
         return stores.setdefault(suffix, MemoryStore())
 
+    def notebook(hass, key):
+        return notebooks.setdefault(key, MemoryStore())
+
     test.enterContext(patch.object(telegram, "_store", side_effect=store))
+    test.enterContext(patch.object(watch, "_store", side_effect=notebook))
     test.enterContext(patch.object(telegram, "_schedule_expiry", return_value=lambda: None))
     test.enterContext(patch.object(api.BotPoller, "start"))
     return stores
