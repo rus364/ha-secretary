@@ -488,6 +488,14 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
             await self.search()
         self.assertFalse(google.posts)
 
+    def test_menu_shows_the_address_of_a_sender_without_a_name(self):
+        for name, shown in (
+            ("example.invalid", "billing@example.invalid"), ("", "billing@example.invalid"),
+            ("Billing", "Billing"),
+        ):
+            hit = NS(sender="billing@example.invalid", sender_name=name)
+            self.assertEqual(mail._shown_sender(hit), shown)
+
     async def test_menu_says_that_it_lists_only_the_latest_messages(self):
         await self.grant_read()
         await self.t.assert_menu()
@@ -1148,6 +1156,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
                 {**row, "proposal": {
                     **row["proposal"], "builtin": False, "meeting": None, "previous_title": None,
                     "previous_scheduled": None, "previous_deadline": None,
+                    "previous_content": None,
                 }}
                 for row in (other, sender)
             ],

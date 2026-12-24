@@ -61,6 +61,13 @@ def _filter(messages, binding, query, subject_preview):
     return hits
 
 
+def _shown_sender(hit):
+    """The owner may see an address that has no name. Voice answers get its domain."""
+    if hit.sender_name in ("", hit.sender.rpartition("@")[2]):
+        return hit.sender
+    return hit.sender_name
+
+
 async def _hits(gate, query, section, subject_preview=None):
     messages = await gate.client.search(query, section)
     return await gate.parse(_filter, messages, gate.profile.binding, query, subject_preview)
@@ -228,7 +235,7 @@ class _Adapter:
                 Row(
                     hit.subject, hit.moment or hit.received, marked=hit.unread,
                     # Every draft has the same sender, the owner.
-                    sender=hit.sender_name or hit.sender if section == "mail" else "",
+                    sender=_shown_sender(hit) if section == "mail" else "",
                 ) for hit in hits
             ), notes=notes)
 

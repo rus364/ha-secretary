@@ -30,7 +30,7 @@ ICONS = {
 
 # Python counts these as printable, but nothing is drawn for them.
 _BLANK = re.compile(
-    "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180d\u180f\u3164\uffa0\ufe00-\ufe0d"
+    "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180d\u180f\u2800\u3164\uffa0\ufe00-\ufe0d"
     "\U000e0100-\U000e01ef]"
 )
 
@@ -498,6 +498,9 @@ class Menu:
                 lines.append(f"{self.label('content')}: {'' if p.content else '—'}".rstrip())
                 if p.content:
                     lines.append(block(p.content))
+            if p.previous_content is not None:
+                # Enough to recognize the task. The full text must not crowd out the new one.
+                add("previous_content", plain(p.previous_content, 300) or "—")
         else:
             lines.append(block(p.content))
             add("source", exact(p.source))

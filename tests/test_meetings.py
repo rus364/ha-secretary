@@ -14,7 +14,7 @@ from uuid import uuid4
 from custom_components.secretary import (
     _bind_adapters, accounts, calendars, meeting_api, meetings, people, review, telegram,
 )
-from custom_components.secretary.approvals import Handler, Outcome, Proposal, status_key
+from custom_components.secretary.approvals import PREVIOUS, Handler, Outcome, Proposal, status_key
 from custom_components.secretary.calendar_api import GOOGLE, YANDEX, CalendarRef
 from custom_components.secretary.planner import DOMAIN, Problem
 from custom_components.secretary.providers import digest, scopes
@@ -1149,7 +1149,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         await self.tap("Approve")
         saved = self.book.data["pending"][0]["proposal"]
         self.assertTrue(saved.pop("builtin"))
-        for key in ("previous_title", "previous_scheduled", "previous_deadline"):
+        for key in PREVIOUS:
             self.assertIsNone(saved.pop(key))
         del saved["meeting"]["previous_zones"], saved["meeting"]["unchecked"]
         receipt = self.receipts[entry.entry_id].data[result.request_id]
@@ -1176,7 +1176,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(pending["uncertain"])
         saved = pending["proposal"]
         self.assertTrue(saved.pop("builtin"))
-        for key in ("previous_title", "previous_scheduled", "previous_deadline"):
+        for key in PREVIOUS:
             self.assertIsNone(saved.pop(key))
         del saved["meeting"]["previous_zones"], saved["meeting"]["unchecked"]
         receipt = self.receipts[entry.entry_id].data[result.request_id]
@@ -1377,8 +1377,9 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
             ):
                 self.assertEqual(await adapter.place(made), "Calendar 2")
         # A provider without a name repeats the ID.
-        with patch.object(calendars, "async_calendar", return_value=NS(name="c0ffee")):
-            self.assertEqual(await adapter.place(random), "Calendar 1")
+        for name in ("c0ffee", " ", 42):
+            with patch.object(calendars, "async_calendar", return_value=NS(name=name)):
+                self.assertEqual(await adapter.place(random), "Calendar 1")
 
     async def test_menu_reads_events_after_the_calendar_name(self):
         self.blue.existing()
@@ -1390,6 +1391,21 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
             return "Home"
 
         with patch.object(adapter, "place", downgrade), self.assertRaises(Problem):
+            await adapter.browse("agenda", self.blue.ref.calendar)
+
+    async def test_a_failed_calendar_keeps_its_name(self):
+        adapter = self.providers["blue"].runtime_data.meetings
+        with (
+            patch.object(calendars, "async_calendar", return_value=NS(name="Family")),
+            patch.object(calendars, "async_agenda", return_value=NS(status="unavailable")),
+        ):
+            listing = await adapter.browse("agenda", self.blue.ref.calendar)
+        self.assertEqual((listing.place, listing.rows), ("Family", ()))
+        self.assertIn("Could not contact", listing.notes[0])
+        with (
+            patch.object(calendars, "async_agenda", return_value=NS(status="denied")),
+            self.assertRaises(Problem),
+        ):
             await adapter.browse("agenda", self.blue.ref.calendar)
 
     async def test_self_only_rsvp_and_browse(self):
@@ -1890,7 +1906,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         await self.stop(self.service)
         # A detached pre-marker meeting must also stay with its original adapter.
         self.assertTrue(self.book.data["pending"][0]["proposal"].pop("builtin"))
-        for key in ("previous_title", "previous_scheduled", "previous_deadline"):
+        for key in PREVIOUS:
             del self.book.data["pending"][0]["proposal"][key]
         self.service.options["telegram_channels"][self.owner.id]["nonce"] = uuid4().hex
         await self.start(self.service)

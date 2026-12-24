@@ -389,9 +389,12 @@ class TaskAdapter:
         if before == after:
             raise Problem("invalid_task")
         previous = {
-            "previous_" + key: getattr(before, key)
+            "previous_" + field: getattr(before, key)
             if before is not None and getattr(before, key) != getattr(after, key) else None
-            for key in ("title", "scheduled", "deadline")
+            for field, key in (
+                ("title", "title"), ("scheduled", "scheduled"), ("deadline", "deadline"),
+                ("content", "notes"),
+            )
         }
         return replace(p, list_title=target.label, **previous), before, after
 

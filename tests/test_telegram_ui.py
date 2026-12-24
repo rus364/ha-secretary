@@ -190,6 +190,7 @@ class TelegramScreenTest(unittest.TestCase):
         self.assertEqual(block(" \n"), '<code>" \\n"</code>')
         self.assertEqual(exact("Bu\u034fy"), '<code>"Bu\\u034fy"</code>')
         self.assertEqual(plain("Bu\u034fy"), "Bu y")
+        self.assertEqual(exact("A\u2800B"), '<code>"A\\u2800B"</code>')
         self.assertEqual(exact("Budget\ufe0f"), '<code>"Budget\\ufe0f"</code>')
         self.assertEqual(exact("№\ufe0f 1"), '<code>"№\\ufe0f 1"</code>')
         self.assertEqual(exact("Love ❤️"), "<code>Love ❤️</code>")
@@ -233,6 +234,10 @@ class TelegramScreenTest(unittest.TestCase):
         self.assertNotIn(" · now: ", shown(self.menu().detail(self.request())))
         edit = self.request(action="edit", scheduled="2027-01-05", previous_scheduled="")
         self.assertRegex(shown(self.menu().detail(edit)), r"5 January.* · now: No date")
+        edit = self.request(action="edit", content="New", previous_content="Old\n" + "x" * 400)
+        self.assertRegex(shown(self.menu().detail(edit)), r"New</pre>\nReplaces: Old x{295}…\n")
+        edit = self.request(action="edit", content="New", previous_content="")
+        self.assertIn("Replaces: —", shown(self.menu().detail(edit)))
         edit = self.request(action="edit", previous_title="")
         self.assertIn("Now called: —", shown(self.menu().detail(edit)))
 

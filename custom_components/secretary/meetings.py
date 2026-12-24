@@ -10,7 +10,7 @@ import json
 import re
 
 from . import accounts, calendar_api, calendars, meeting_api as api, people
-from .approvals import Handler, Meeting, Outcome, Proposal
+from .approvals import PREVIOUS, Handler, Meeting, Outcome, Proposal
 from .calendar_api import CalendarRef, Occurrence
 from .planner import (
     DOMAIN, MAX_WINDOW, Problem, address, instant, literal_address, provider_datetime,
@@ -628,7 +628,7 @@ class MeetingAdapter:
     def _signature(p):
         snapshot = asdict(p)
         # The meeting payload predates the shared adapter marker and some fields of tasks.
-        for key in ("builtin", "previous_title", "previous_scheduled", "previous_deadline"):
+        for key in ("builtin", *PREVIOUS):
             del snapshot[key]
         # Older receipts predate these fields. Keep their exact digest.
         for key in ("previous_zones", "unchecked"):
@@ -774,7 +774,7 @@ class MeetingAdapter:
             async with asyncio.timeout(_NAME_SECONDS):
                 name = (await calendars.async_calendar(self.hass, self.owner, via)).name
             # Providers repeat the ID if there is no name.
-            if name != via.calendar:
+            if isinstance(name, str) and name.strip() and name != via.calendar:
                 return name
         if "@" in via.calendar and not via.calendar.endswith(".calendar.google.com"):
             return via.calendar
@@ -797,6 +797,11 @@ class MeetingAdapter:
             self.current()
             if result.status == "calendar_plan":
                 return Listing(notes=(
+                    self.settings.message(result.status, self.hass.config.language),
+                ))
+            if result.status in ("unavailable", "rate_limited", "partial"):
+                # The name tells which calendar failed.
+                return Listing(place=place, notes=(
                     self.settings.message(result.status, self.hass.config.language),
                 ))
             if result.status != "ok":

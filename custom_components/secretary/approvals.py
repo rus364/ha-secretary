@@ -45,6 +45,9 @@ SECTIONS = {
     "tasks": "tasks",
 }
 
+# Fields of a proposal that hold the current values of an edited task.
+PREVIOUS = ("previous_title", "previous_scheduled", "previous_deadline", "previous_content")
+
 
 @dataclass(frozen=True, kw_only=True)
 class ProfileScope:
@@ -137,6 +140,7 @@ class Proposal(ProfileScope):
     previous_title: str | None = None
     previous_scheduled: str | None = None
     previous_deadline: str | None = None
+    previous_content: str | None = None
     meeting: Meeting | None = None
     builtin: bool | None = False  # None only for legacy tasks with unknown ownership.
 
@@ -172,7 +176,7 @@ class Proposal(ProfileScope):
             )
             or any(
                 s is not None and not isinstance(s, str)
-                for s in (self.previous_title, self.previous_scheduled, self.previous_deadline)
+                for s in (getattr(self, name) for name in PREVIOUS)
             )
             or any(
                 not isinstance(items, tuple)
@@ -236,10 +240,7 @@ class Proposal(ProfileScope):
         if self.feature != "calendars":
             yield from ("attendees", "start", "end", "time_zone", "meeting")
         if self.feature != "tasks":
-            yield from (
-                "list_title", "scheduled", "deadline",
-                "previous_title", "previous_scheduled", "previous_deadline",
-            )
+            yield from ("list_title", "scheduled", "deadline", *PREVIOUS)
 
     def fields_match_feature(self) -> bool:
         """Keep legacy snapshots loadable without authorizing mixed fields."""
@@ -396,9 +397,8 @@ class Proposal(ProfileScope):
             )
         elif self.feature == "tasks":
             candidate = replace(
-                self, list_title=other.list_title, previous_title=other.previous_title,
-                previous_scheduled=other.previous_scheduled,
-                previous_deadline=other.previous_deadline,
+                self, list_title=other.list_title,
+                **{name: getattr(other, name) for name in PREVIOUS},
             )
         return replace(
             candidate,
