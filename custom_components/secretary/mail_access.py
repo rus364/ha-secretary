@@ -33,7 +33,7 @@ class Gate:
         self.guard = None
         self.write_pending = False
         self.email = None
-        self._token_data = None
+        self._token_data = self._data = None
         if adapter and (
             adapter.runtime is not self.runtime
             or adapter.connection != self.profile.connection
@@ -59,7 +59,7 @@ class Gate:
     async def parse(self, function, *args):
         """Decode provider-controlled MIME in the executor, then recheck access."""
         result = await self.hass.async_add_executor_job(function, *args)
-        await self.check_token(mail_credential(self.entry.data))
+        await self.check_token(mail_credential(self._data or self.entry.data))
         return result
 
     def _local(self):
@@ -109,9 +109,15 @@ class Gate:
         required = {"mail_read"}
         if self.proposer is not None:
             required.add("mail_send")
+        # A read keeps its answer when another call refreshes the token. A draft
+        # or submission still ends with the credential that it started with.
+        refreshed = (
+            self.proposer is None and self._token_data is not data["token"]
+            and accounts.same_grant(self._data, data)
+        )
         if (
-            self._token_data is not data["token"]
-            or mail_credential(data) != token
+            self._token_data is not data["token"] and not refreshed
+            or mail_credential(self._data if refreshed else data) != token
             or not required.issubset(self.runtime.granted)
             or not required.issubset(permissions(data, self.email))
         ):
@@ -139,11 +145,16 @@ class Gate:
             access.provider != self.profile.provider
             or not access.credential.isascii() or not access.credential.isprintable()
             or self._token_data is not None and (
-                self._token_data is not self.entry.data["token"] or access.email != self.email
+                self._token_data is not self.entry.data["token"]
+                and not (
+                    self.proposer is None and accounts.same_grant(self._data, self.entry.data)
+                )
+                or access.email != self.email
             )
         ):
             raise Problem("no_access")
-        self._token_data = self.entry.data["token"]
+        self._data = self.entry.data
+        self._token_data = self._data["token"]
         self.email = access.email
         await self.check(access)
         return access

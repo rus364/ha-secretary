@@ -337,8 +337,9 @@ class _Source:
 class _Call:
     """Pin one invocation to its caller, settings and selected provider runtimes."""
 
-    def __init__(self, hass, context, tool, args, *, refresh=True):
+    def __init__(self, hass, context, tool, args, *, refresh=True, guests_only=False):
         self.hass, self.context, self.refresh = hass, context, refresh
+        self.guests_only = guests_only
         self.user = getattr(context, "user_id", None)
         self.service = current_service(hass)
         if self.service is None or type(self.user) is not str or not self.user:
@@ -665,6 +666,8 @@ class _Call:
                     continue
                 if info.name != calendar:
                     item["untrusted_label"] = _preview(info.name)
+                if not info.can_create:
+                    item["read_only"] = True
             elif not accounts.operation_available(entry, operation):
                 # Position-only discovery has no listing to reverify a failed connection.
                 self.primary.via = via
@@ -837,10 +840,9 @@ class _Call:
         return await self.inbox()
 
     async def openings(self, refs, guests):
-        # Revalidate the original contact proofs through the first calendar.
-        # Only that connection needs guest free/busy access.
+        # Revalidate the original contact proofs before asking for schedules.
         verified = [
-            await people.verify(self.hass, self.user, refs[0], person.binding, person.proof())
+            await people.verify(self.hass, self.user, person.via, person.binding, person.proof())
             for person in guests
         ]
         args = self.args
@@ -851,8 +853,11 @@ class _Call:
         )
 
     async def availability(self):
-        refs = list(self.read_calendars())
-        guests = self.guests(refs[0])
+        if self.guests_only:
+            # The guests' own schedules need a permitted position, not its events.
+            refs, guests = [], self.guests(self.calendar())
+        else:
+            refs, guests = list(self.read_calendars()), []
         if guests:
             self.primary.required.add("free_busy")
             self.check(recovery=True)

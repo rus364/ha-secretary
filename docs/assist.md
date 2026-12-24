@@ -35,9 +35,9 @@ This synthetic example uses the Google profile `demo` and an allowed primary cal
 
 A voice request rarely names an account or a calendar. Secretary fills in what the caller's grants and the chosen items already determine.
 
-- **Reads** without `account`, `calendar`, `calendars`, `source` or `task_list` cover every source the caller may read. Rows name their `account` or `accounts`. If a source fails, the rest is returned and `not_checked` maps each missing account to a status such as `unavailable`. If all fail, the call fails. An account the caller cannot read is never mentioned.
+- **Reads** without `account`, `calendar`, `calendars`, `source` or `task_list` cover every source the caller may read. Rows name their `account` or `accounts`. If a source fails or its last access check did, the rest is returned and `not_checked` maps each missing account to a status such as `unavailable`. If all fail, the call fails. An account the caller cannot read is never mentioned.
 - **Changes** to an existing item need only its handle. An `event`, `task` or `message` determines the account, calendar, list and scope. If the request also names a different account, the result is `select_again`.
-- **New items** use the only account that accepts the proposal. Within it they use the default calendar or list, or the only one. Otherwise the result is `choose_account`, `choose_calendar` or `choose_list` with `choices`, and nothing is queued. Secretary never picks between several targets.
+- **New items** use the only account that accepts the proposal. Within it they use the default calendar or list, or the only writable one. Otherwise the result is `choose_account`, `choose_calendar` or `choose_list` with `choices`, and nothing is queued. Secretary never picks between several targets.
 - `notification` defaults to the provider's value, `time_zone` to the Home Assistant zone.
 - A date or a time without an offset means local time. A plain date as `end` is exclusive, except that the same date in `start` and `end` means that whole day. `on` defaults to today.
 - Empty optional fields, unused paging fields and a `limit` above the maximum are ignored or reduced. Other fields that do not belong to the operation fail with `invalid_arguments` and a `hint` that names the field and never repeats its value.
@@ -95,7 +95,7 @@ Supply `kind` and the fields in its row. Narrow a read with `account` or a handl
 
 Profiles list connected accounts with at least one readable feature. Each item gives `account`, `provider` and only the `features` the current HA caller can read. An optional `hint` comes from the profile. An optional `owner` gives the active HA owner's display label. Both labels use preview sanitization and neither field conveys permissions. Match words such as “work” against the nickname and hint. A temporary outage can leave a profile visible.
 
-Calendars appear in configured order. **List calendars** allows labels. Listing alone returns no selection handle. With **Read calendar events** and no listing, only positions are available. If a label is missing or ambiguous, ask the user to confirm the configured position before using its handle.
+Calendars appear in configured order. `read_only: true` marks one that accepts no new events. **List calendars** allows labels. Listing alone returns no selection handle. With **Read calendar events** and no listing, only positions are available. If a label is missing or ambiguous, ask the user to confirm the configured position before using its handle.
 
 For Yandex without a Calendar app password, enable Calendars and Contacts locally, enter an allowed calendar ID manually and authorize **Read contacts** with a Contacts app password. The profile can show only `contacts`. Still call `kind: "calendars"` and confirm the position. A `contact_only: true` handle supports contact search only. Agenda and availability require event reads on every selected calendar.
 
@@ -136,7 +136,7 @@ Agenda refreshes the selected calendars. Each item names its `accounts`. With `c
 
 ### Contact by name or confirmed address
 
-Use one exact name or nickname (up to 254 characters). Without `source`, every readable address book is searched, both personal contacts (`contacts`) and a separately authorized Google Workspace lookup (`directory`). The person belongs to the returned `account`. The same address in several books is one person with all copies in `matches`. Different addresses return `clarify_person` with `matches` to choose from. If nobody matches, `unknown_person` can include up to five `suggestions`, names that share a whole word with the query. A suggestion selects nobody. Search again with the name the user confirms.
+Use one exact name or nickname (up to 254 characters). Without `source`, every readable address book is searched, both personal contacts (`contacts`) and a separately authorized Google Workspace lookup (`directory`). With `directory`, Yandex uses its contacts book, which includes the company directory. A `calendar` limits the lookup to its account. The person belongs to the returned `account` and `source`. The same address in several books, ignoring case, is one person with all copies in `matches`. Different addresses return `clarify_person` with `matches` to choose from. If nobody matches, `unknown_person` can include up to five `suggestions`, names that contain or continue a word of at least three letters from the query. A suggestion selects nobody. Search again with the name the user confirms.
 
 ```json
 {"kind":"contact","account":"demo","calendar":"aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa",
@@ -171,7 +171,7 @@ All filters are optional. Use an exact sender mailbox and a subject phrase of 1�
 {"status":"ok","count":1,"sampled":true}
 ```
 
-Use `details: true` only for a requested private preview or reply selection. `untrusted_sender` is the sender's display name, or the domain if there is no name. Results exclude sender addresses, message bodies, attachments and raw headers. Without `account`, `counts` gives the number per account and the newest rows come first.
+Use `details: true` only for a requested private preview or reply selection. `untrusted_sender` is the sender's display name, or the domain if there is no name. Results exclude sender addresses, message bodies, attachments and raw headers. Without `account`, `counts` gives the number per account and rows come by UTC day, latest first.
 
 ```json
 {"kind":"mail","account":"demo","topic":"Report","details":true}
@@ -185,7 +185,7 @@ Use `details: true` only for a requested private preview or reply selection. `un
 
 ### Lists and tasks
 
-Without a selection, `tasks` reads the first ten lists of every source, `google` and `local`. Rows come by date and `more` means that some are left out. Choose one `task_list` to see the rest. List titles can repeat.
+Without a selection, `tasks` reads the lists of every source, `google` and `local`, up to about 40. Rows come by date and `more` means that some are left out. Choose one `task_list` to see the rest. List titles can repeat.
 
 ```json
 {"kind":"lists","account":"demo","source":"google"}
@@ -210,7 +210,7 @@ A `query` of up to 200 characters searches titles and notes case-insensitively. 
 
 ## secretary__availability
 
-Supply `start`, `end` and `minutes`, with a [calendar selection](#secretary__search) only to narrow the search. The result names the checked `accounts`. A successful array query returns the checked handles in `calendars`. Optionally add `people`, `time_zone`, `first_hour`, `last_hour` and `limit`. Omit `people` for calendars alone or pass 1–5 distinct person handles found in one account. Only that profile needs **Check availability** for guests. Supply both hour bounds or neither, with `0 ≤ first_hour < last_hour ≤ 24`.
+Supply `start`, `end` and `minutes`, with a [calendar selection](#secretary__search) only to narrow the search. The result names the checked `accounts`. A successful array query returns the checked handles in `calendars`. Optionally add `people`, `time_zone`, `first_hour`, `last_hour` and `limit`. Omit `people` for calendars alone or pass 1–5 distinct person handles found in one account. They can come from another account than the selected calendars. Only the profile that found them needs **Check availability**. `slots` then suit the calendars and the people together. `people_slots` are openings of the people alone and are omitted if nobody's schedule is visible. Supply both hour bounds or neither, with `0 ≤ first_hour < last_hour ≤ 24`.
 
 The offsets on `start` and `end` define the search interval. You can supply both timestamps in UTC and choose a different `time_zone` for daily working hours, the 62-day limit and returned slots. Slot timestamps include the local offset at each endpoint, accounting for daylight saving changes. Without `time_zone`, Secretary uses the fixed offset of `start` throughout the interval.
 

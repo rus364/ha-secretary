@@ -43,6 +43,9 @@ async def _request(session, token, path, params, payload=None):
         if response.status == 404 and payload is None and path.startswith("messages/"):
             # Only a GET by message ID can report a vanished candidate.
             return None
+        if response.status == 204 and payload is None and path == "messages":
+            # Gmail sends no body when no message matches the selected fields.
+            return {}
         if response.status != 200:
             raise Problem("mail_error")
         data = bytearray()

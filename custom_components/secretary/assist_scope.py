@@ -9,13 +9,14 @@ several targets.
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime
+from datetime import datetime, timedelta
 import time
 from zoneinfo import ZoneInfo
 
 from . import _providers, accounts, meeting_api
 from .assist import (
-    _Call, _account_aliases, _arguments, _calendar_operations, _pick, _preview, current_service,
+    _ERRORS, _Call, _account_aliases, _arguments, _calendar_operations, _pick, _preview,
+    current_service,
 )
 from .assist_args import InvalidArguments, normalize_arguments
 from .calendar_api import CalendarRef
@@ -25,11 +26,10 @@ from .tasks import TaskList
 # A voice client gives up after about twenty seconds. Report a slow account instead.
 _SOURCE_SECONDS = 14
 _MAX_CALENDARS = 20
+_MAX_LISTS = 40
+_ALL_SLOTS = 10000
 _REUSE_SECONDS = 300
-_OUTAGES = (
-    "unavailable", "denied", "no_access", "rate_limited", "partial", "stale",
-    "contact_server", "calendar_plan", "mail_error",
-)
+_NOT_FOUND = ("unknown_person", "clarify_person", "clarify_address")
 
 
 async def run(hass, context, tool, args):
@@ -54,6 +54,9 @@ class _Scope:
     async def run(self, tool, args, values):
         if self.service is None or type(self.user) is not str or not self.user:
             raise Problem("no_access")
+        await accounts.active_user(self.hass, self.user)
+        if current_service(self.hass) is not self.service:
+            raise Problem("no_access")
         self.settings = self.service.runtime_data
         method = {
             ("search", "calendars"): self.calendars, ("search", "agenda"): self.agenda,
@@ -74,7 +77,13 @@ class _Scope:
 
     async def plain(self, tool, args, **options):
         call = _Call(self.hass, self.context, tool, args, **options)
-        result = await call.run(tool)
+        try:
+            result = await call.run(tool)
+        except Problem as err:
+            if str(err) in _NOT_FOUND:
+                # Even a miss tells something about the address book.
+                self.calls.append(call)
+            raise
         call.check()
         self.calls.append(call)
         return result
@@ -82,13 +91,14 @@ class _Scope:
     async def one(self, tool, args, **options):
         return (await self.plain(tool, args, **options))[0]
 
-    async def each(self, jobs):
+    async def each(self, jobs, *, strict=False):
         """Read independent sources together and name those that failed."""
-        async def read(args):
+        async def read(job):
+            tool, args, options = job if type(job) is tuple else ("search", job, {})
             async with asyncio.timeout(_SOURCE_SECONDS):
-                return await self.one("search", args)
+                return await self.one(tool, args, **options)
 
-        found = await asyncio.gather(*(read(args) for args in jobs.values()), return_exceptions=True)
+        found = await asyncio.gather(*map(read, jobs.values()), return_exceptions=True)
         done, failed = {}, {}
         for key, result in zip(jobs, found, strict=True):
             if isinstance(result, Problem):
@@ -99,13 +109,16 @@ class _Scope:
                 raise result
             else:
                 done[key] = result
-        if not done and failed:
+        if failed and (strict or not done):
             raise next(iter(failed.values()))
         return done, failed
 
     def failures(self, failed):
         """Name every account that is absent from the answer."""
-        missing = {**self.missing, **{alias: str(err) for alias, err in failed.items()}}
+        missing = dict(self.missing)
+        for alias, err in failed.items():
+            code = str(err)
+            missing[alias] = code if code in _ERRORS else "unavailable"
         return {"not_checked": missing} if missing else {}
 
     # Accounts and handles
@@ -117,6 +130,8 @@ class _Scope:
             profile = self.settings.accounts[name]
             users = profile.proposers(feature) if propose else profile.readers(feature)
             if feature not in profile.features or self.user not in users:
+                continue
+            if feature in ("calendars", "contacts") and not profile.calendars:
                 continue
             try:
                 _, entry = accounts.connection(self.hass, name)
@@ -134,6 +149,9 @@ class _Scope:
                 ) for op in operations
             ):
                 found.append(alias)
+            elif not propose and any(op in entry.data["operations"] for op in operations):
+                # The user chose this operation, but its last check failed.
+                self.missing[alias] = "no_access"
         return found
 
     def selected(self, args, feature, *operations):
@@ -178,6 +196,16 @@ class _Scope:
                 return key
         return call.remember("calendar", via)
 
+    def position(self, alias):
+        """Any allowed calendar gives access to the address books of its account."""
+        name = self.name(alias)
+        profile = self.settings.accounts[name]
+        if not profile.calendars:
+            raise Problem("no_access")
+        return self.handle(
+            alias, CalendarRef(name, profile.default_calendar or profile.calendars[0])
+        )
+
     def readable(self, alias, operation="calendar_read"):
         """List the allowed calendars of one account whose events this caller may read."""
         name = self.name(alias)
@@ -192,12 +220,18 @@ class _Scope:
     async def calendars(self, args, values):
         if "account" in args:
             return await self.one("search", values)
-        names = self.selected(args, "calendars")
-        jobs = {name: {"kind": "calendars", "account": name} for name in names}
-        done, failed = await self.each(jobs)
+        names = dict.fromkeys((
+            *self.aliases("calendars", "calendar_list", "calendar_read"),
+            *self.aliases("contacts", "contacts_read", "directory_read"),
+        ))
+        if not names:
+            raise Problem("no_access")
+        paging = {"offset": args.get("offset", 0), "limit": args.get("limit", 10)}
+        done, failed = await self.each({
+            name: {"kind": "calendars", "account": name, **paging} for name in names
+        })
         items = [{"account": name, **item} for name, page in done.items() for item in page["items"]]
-        more = [name for name, page in done.items() if "next_offset" in page]
-        return {"items": items, **({"more_in": more} if more else {}), **self.failures(failed)}
+        return {"items": items, **_continuation(done), **self.failures(failed)}
 
     def selection(self, args):
         """Turn an account or nothing into calendar handles, grouped by account."""
@@ -226,7 +260,7 @@ class _Scope:
         paging = _pick(values, "offset limit")
         keys = [key for group in groups.values() for key in group]
         failed = {}
-        if len(keys) == 1:
+        if len(keys) == 1 and "calendars" not in args:
             page = await self.one("search", {
                 **base, **paging, "account": next(iter(groups)), "calendar": keys[0],
             })
@@ -252,46 +286,54 @@ class _Scope:
 
     async def availability(self, args, values):
         groups = self.selection(args)
-        base = _pick(values, "start end minutes people time_zone first_hour last_hour limit")
+        chosen = "calendars" in args or "calendar" in args
+        base = {
+            **_pick(values, "start end minutes time_zone first_hour last_hour"),
+            "limit": _ALL_SLOTS,
+        }
+        jobs = {
+            alias: ("availability", {**base, "calendars": tuple(keys)}, {})
+            for alias, keys in groups.items()
+        }
         if "people" in args:
-            # Only the account that found the guests can ask for their availability.
+            # Only the account that found the guests can ask for their schedule.
             hosts = {self.owner("person", key)[0] for key in args["people"]}
             if len(hosts) != 1:
                 raise InvalidArguments("Find all people in one account")
             host, = hosts
-            if host not in groups:
-                raise InvalidArguments("Find the people in an account of the selected calendars")
-            groups = {host: groups[host], **groups}
-        chosen = "calendars" in args or "calendar" in args
-
-        async def openings(selected):
-            keys = tuple(key for alias in selected for key in groups[alias])
-            single = {"account": selected[0], "calendar": keys[0]}
-            result = await self.one("availability", {
-                **base, **(single if len(keys) == 1 else {"calendars": keys}),
-            })
-            if "calendars" not in args:
-                result.pop("calendars", None)
-            return {**result, "accounts": list(selected)}
-
-        try:
-            return {**await openings(list(groups)), **self.failures({})}
-        except Problem as err:
-            if chosen or len(groups) == 1 or str(err) not in _OUTAGES:
-                raise
-        # Find out which account is missing. The rest still gives a useful answer.
-        done, failed = await self.each({
-            alias: {
-                "kind": "agenda", "limit": 1, "calendars": tuple(group),
-                **_pick(values, "start end"),
-            } for alias, group in groups.items()
-        })
-        if not failed or "people" in args and next(iter(groups)) not in done:
-            raise Problem("unavailable")
-        return {**await openings(list(done)), **self.failures(failed)}
+            jobs[None] = ("availability", {
+                **base, "account": host, "calendar": self.position(host),
+                "people": values["people"],
+            }, {"guests_only": True})
+        done, failed = await self.each(jobs, strict=chosen)
+        guests = done.pop(None, None)
+        if None in failed:
+            raise failed[None]
+        if not done:
+            raise next(iter(failed.values()))
+        limit = args.get("limit", 5)
+        parts = [*done.values(), *([guests] if guests else [])]
+        slots = _common([part["slots"] for part in parts], args["minutes"])
+        result = {
+            "slots": slots[:limit], "more": len(slots) > limit, "accounts": list(done),
+            "checked_at": min(part["checked_at"] for part in parts),
+        }
+        if "calendars" in args:
+            result["calendars"] = args["calendars"]
+        if guests:
+            unchecked = guests.get("unchecked", [])
+            if unchecked:
+                result["unchecked"] = unchecked
+            if len(unchecked) < len(args["people"]):
+                result["people_slots"] = guests["slots"][:limit]
+        return {**result, **self.failures(failed)}
 
     async def contact(self, args, values):
         source = args.get("source")
+        if "calendar" in args:
+            # A calendar handle selects its account and nothing else.
+            target = {"account": self.owner("calendar", args["calendar"])[0]}
+            args, values = ({**fields, **_consistent(args, target)} for fields in (args, values))
         if source == "email" or "calendar" in args and source:
             return await self.one("search", self.contact_target(args, values))
         if "@" in args["query"]:
@@ -303,16 +345,16 @@ class _Scope:
             profile = self.settings.accounts[name]
             if self.user not in profile.readers("contacts") or not profile.calendars:
                 continue
-            books = [
-                kind for kind, op in (("contacts", "contacts_read"), ("directory", "directory_read"))
-                if accounts.operation_available(entry, op, recovery=True, retry_carddav=True)
-            ]
-            via = CalendarRef(name, profile.default_calendar or profile.calendars[0])
-            for kind in books if source not in books else (source,):
-                jobs[alias, kind] = {
-                    "kind": "contact", "account": alias, "calendar": self.handle(alias, via),
-                    "source": kind, "query": args["query"],
-                }
+            # The Yandex address book already includes the company directory.
+            wanted = "contacts" if source and profile.provider == "yandex" else source
+            for kind, op in (("contacts", "contacts_read"), ("directory", "directory_read")):
+                if wanted in (None, kind) and accounts.operation_available(
+                    entry, op, recovery=True, retry_carddav=True
+                ):
+                    jobs[alias, kind] = {
+                        "kind": "contact", "account": alias, "source": kind, "query": args["query"],
+                        "calendar": args.get("calendar") or self.position(alias),
+                    }
         if not jobs:
             raise Problem("no_access")
         return await self.people(jobs)
@@ -320,16 +362,11 @@ class _Scope:
     def contact_target(self, args, values):
         """A literal address or an explicit book still belongs to one account."""
         if "calendar" in args:
-            return {**values, "account": self.owner("calendar", args["calendar"])[0]}
+            return values
         names = self.selected(args, "calendars", "calendar_read")
         if len(names) != 1:
             raise Choose("choose_account", self.choices(names))
-        name = self.name(names[0])
-        profile = self.settings.accounts[name]
-        if not profile.calendars:
-            raise Problem("no_access")
-        via = CalendarRef(name, profile.default_calendar or profile.calendars[0])
-        return {**values, "account": names[0], "calendar": self.handle(names[0], via)}
+        return {**values, "account": names[0], "calendar": self.position(names[0])}
 
     async def people(self, jobs):
         """Combine address books. One address in several books is still one person."""
@@ -344,16 +381,19 @@ class _Scope:
 
         found = await asyncio.gather(*map(look, jobs.values()))
         matches, names, unclear, failed = [], {}, None, {}
-        for (alias, _), result in zip(jobs, found, strict=True):
+        for (alias, source), result in zip(jobs, found, strict=True):
             if not isinstance(result, Problem):
                 if not any(m["email"] == result["email"] and m["account"] == alias for m in matches):
-                    matches.append({"account": alias, **_pick(result, "person email")})
+                    matches.append(
+                        {"account": alias, "source": source, **_pick(result, "person email")}
+                    )
             elif str(result) == "unknown_person":
                 names.update(dict.fromkeys(map(_preview, getattr(result, "names", ()))))
             elif str(result) in ("clarify_person", "clarify_address"):
                 unclear = result
             else:
                 failed[alias] = result
+        # Books of one person often differ in capitals. The owner reviews the exact address.
         addresses = {match["email"].lower() for match in matches}
         if unclear or len(addresses) > 1:
             if not matches:
@@ -384,14 +424,19 @@ class _Scope:
             result["items"] = items[:args.get("limit", 5)]
         return {**result, **self.failures(failed)}
 
-    def task_sources(self, args):
+    def task_sources(self, args, *, propose=False):
+        """List the accounts and sources that can serve this read or proposal."""
+        names = [args["account"]] if "account" in args else self.aliases("tasks", propose=propose)
         found = []
-        for alias in self.selected(args, "tasks"):
+        for alias in names:
             name = self.name(alias)
             _, entry = accounts.connection(self.hass, name)
-            sources = ["google"] if accounts.operation_available(
-                entry, "tasks_read", recovery=True
-            ) else []
+            wanted = ("tasks_read", "tasks_write") if propose else ("tasks_read",)
+            sources = []
+            if all(accounts.operation_available(entry, op, recovery=True) for op in wanted):
+                sources.append("google")
+            elif "tasks_read" in entry.data["operations"] and args.get("source") != "local":
+                self.missing[alias] = "no_access"
             if self.settings.accounts[name].local_tasks:
                 sources.append("local")
             found.extend(
@@ -401,23 +446,37 @@ class _Scope:
             raise Problem("no_access")
         return found
 
-    async def lists(self, args, values):
-        paging = _pick(values, "offset limit")
-        if {"account", "source"} <= args.keys():
-            return await self.one("search", values)
+    async def list_page(self, sources, paging):
         done, failed = await self.each({
             key: {"kind": "lists", "account": key[0], "source": key[1], **paging}
-            for key in self.task_sources(args)
+            for key in sources
         })
         items = [
             {"account": alias, "source": source, **item}
             for (alias, source), page in done.items() for item in page["items"]
         ]
-        more = max((page.get("next_offset", 0) for page in done.values()), default=0)
-        return {
-            "items": items, **({"next_offset": more} if more else {}),
-            **self.failures({alias: err for (alias, _), err in failed.items()}),
-        }
+        return items, done, {alias: err for (alias, _), err in failed.items()}
+
+    async def lists(self, args, values):
+        if {"account", "source"} <= args.keys():
+            return await self.one("search", values)
+        items, done, failed = await self.list_page(
+            self.task_sources(args), _pick(values, "offset limit")
+        )
+        return {"items": items, **_continuation(done), **self.failures(failed)}
+
+    async def all_lists(self, sources):
+        """Follow the pages of every source. Tell whether some lists are left out."""
+        lists, missing, offset = {}, {}, 0
+        while sources:
+            items, done, failed = await self.list_page(sources, {"offset": offset, "limit": 10})
+            lists.update((item["task_list"], item) for item in items)
+            missing.update(failed)
+            offset += 10
+            sources = [key for key, page in done.items() if "next_offset" in page]
+            if len(lists) >= _MAX_LISTS:
+                break
+        return lists, missing, bool(sources)
 
     def task_target(self, key):
         alias, value = self.owner("list", key)
@@ -429,29 +488,21 @@ class _Scope:
             return await self.one("search", {**values, **target})
         if args.get("offset"):
             raise InvalidArguments("Give a task_list to continue its pages")
-        found = await self.lists(
-            {"kind": "lists", **_pick(args, "account source"), "limit": 10},
-            {"kind": "lists", **_pick(args, "account source"), "limit": 10},
-        )
-        lists = {item["task_list"]: item for item in found["items"]}
+        lists, missing, more = await self.all_lists(self.task_sources(args))
         done, failed = await self.each({
             key: {**_pick(values, "kind query view on"), "limit": 10, **self.task_target(key)}
             for key in lists
         }) if lists else ({}, {})
         rows = [
-            {**_pick({**lists[key], **self.task_target(key)}, "account untrusted_label"), **item}
+            {**_pick(lists[key], "account untrusted_label"), **item}
             for key, page in done.items() for item in page["items"]
         ]
         rows.sort(key=lambda row: row["deadline"] or row["scheduled"] or "9")
         limit = args.get("limit", 5)
-        more = len(rows) > limit or any("next_offset" in page for page in done.values())
-        missing = {
-            **found.get("not_checked", {}),
-            **{self.task_target(key)["account"]: str(err) for key, err in failed.items()},
-        }
+        more = more or len(rows) > limit or any("next_offset" in page for page in done.values())
+        missing.update((lists[key]["account"], err) for key, err in failed.items())
         return {
-            "items": rows[:limit], **({"more": True} if more else {}),
-            **({"not_checked": missing} if missing else {}),
+            "items": rows[:limit], **({"more": True} if more else {}), **self.failures(missing),
         }
 
     # Proposals
@@ -487,7 +538,9 @@ class _Scope:
             else:
                 target = await self.meeting(args, values)
         except Choose as choose:
-            return {"status": str(choose), "choices": choose.choices}, None
+            return {
+                "status": str(choose), "choices": choose.choices, **self.failures(choose.failed),
+            }, None
         return await self.plain("prepare", {**values, **_consistent(args, target)})
 
     async def meeting(self, args, values):
@@ -505,11 +558,14 @@ class _Scope:
                 if len(hosts) != 1:
                     raise InvalidArguments("Find all people in one account")
                 alias, = hosts
+                names = [alias]
                 if args.get("account", alias) != alias:
                     raise InvalidArguments("Find the people in the account of the calendar")
-            else:
-                alias = self.proposer(args, "calendars", "calendar_write")
-            calendar = await self.calendar_for(alias)
+            elif "account" in args:
+                names = [args["account"]]
+            elif not (names := self.aliases("calendars", "calendar_write", propose=True)):
+                raise Problem("no_access")
+            alias, calendar = await self.calendar_for(names)
         provider = self.settings.accounts[self.name(alias)].provider
         extra["notification"] = args.get(
             "notification", "all" if provider == "google" else "provider"
@@ -520,16 +576,37 @@ class _Scope:
             extra["start"] = instant(values["start"]).astimezone(meeting_api.zone(zone))
         return {"account": alias, "calendar": calendar, **extra}
 
-    async def calendar_for(self, alias):
-        """Use the default calendar or the only one. Never guess between several."""
-        refs = self.readable(alias)
-        profile = self.settings.accounts[self.name(alias)]
-        if profile.default_calendar:
-            refs = [via for via in refs if via.calendar == profile.default_calendar]
-        if len(refs) == 1:
-            return self.handle(alias, refs[0])
-        page = await self.one("search", {"kind": "calendars", "account": alias, "limit": 10})
-        raise Choose("choose_calendar", [{"account": alias, **item} for item in page["items"]])
+    async def calendar_for(self, names):
+        """Use the only writable or default calendar. Never guess between several."""
+        if len(names) == 1:
+            profile = self.settings.accounts[self.name(names[0])]
+            refs = self.readable(names[0])
+            if profile.default_calendar or len(refs) == 1:
+                return names[0], self.position(names[0])
+        done, failed = await self.each({
+            alias: {"kind": "calendars", "account": alias, "limit": _MAX_CALENDARS}
+            for alias in names
+        })
+        targets = {}
+        for alias, page in done.items():
+            profile = self.settings.accounts[self.name(alias)]
+            items = [
+                item for item in page["items"]
+                if "calendar" in item and not item.keys() & {"read_only", "contact_only"}
+            ]
+            if profile.default_calendar:
+                place = profile.calendars.index(profile.default_calendar) + 1
+                items = [item for item in items if item["position"] == place]
+            if items:
+                targets[alias] = items
+        if not targets:
+            raise next(iter(failed.values()), Problem("denied"))
+        if len(targets) > 1 or failed:
+            raise Choose("choose_account", self.choices(targets), failed)
+        (alias, items), = targets.items()
+        if len(items) > 1:
+            raise Choose("choose_calendar", [{"account": alias, **item} for item in items])
+        return alias, items[0]["calendar"]
 
     async def task_proposal(self, args):
         if "task" in args:
@@ -545,29 +622,53 @@ class _Scope:
             return {"account": alias, "source": source, "task_list": call.remember("list", target)}
         if "task_list" in args:
             return self.task_target(args["task_list"])
-        alias = self.proposer(args, "tasks")
-        found = await self.lists(
-            {"kind": "lists", "account": alias, **_pick(args, "source"), "limit": 10},
-            {"kind": "lists", "account": alias, **_pick(args, "source"), "limit": 10},
-        )
-        keys = [item["task_list"] for item in found["items"]]
-        default = self.settings.accounts[self.name(alias)].default_task_list
-        chosen = [key for key in keys if self.owner("list", key)[1].list_id == default]
-        if len(chosen or keys) == 1 and "not_checked" not in found:
-            return self.task_target((chosen or keys)[0])
-        if not keys:
+        sources = self.task_sources(args, propose=True)
+        names = list(dict.fromkeys(alias for alias, _ in sources))
+        if len(names) > 1:
+            raise Choose("choose_account", self.choices(names))
+        lists, failed, more = await self.all_lists(sources)
+        default = self.settings.accounts[self.name(names[0])].default_task_list
+        chosen = [key for key in lists if self.owner("list", key)[1].list_id == default]
+        if len(chosen) == 1 or len(lists) == 1 and not (failed or more):
+            return self.task_target((chosen or list(lists))[0])
+        if not lists:
             raise Problem("unavailable")
-        raise Choose("choose_list", [
-            {"account": alias, **item} for item in found["items"]
-        ])
+        raise Choose("choose_list", list(lists.values()), failed)
 
 
 class Choose(Problem):
     """Several targets fit. Return them, so the agent can ask one exact question."""
 
-    def __init__(self, code, choices):
+    def __init__(self, code, choices, failed=()):
         super().__init__(code)
         self.choices = choices
+        self.failed = dict(failed)
+
+
+def _continuation(pages):
+    """Sources advance together, so the same offset continues all of them."""
+    offset = max((page.get("next_offset", 0) for page in pages.values()), default=0)
+    return {"next_offset": offset} if offset else {}
+
+
+def _common(schedules, minutes):
+    """Intersect sorted openings. Keep those that still fit the meeting."""
+    first, *rest = (
+        [tuple(map(datetime.fromisoformat, pair)) for pair in slots] for slots in schedules
+    )
+    for other in rest:
+        found, i, j = [], 0, 0
+        while i < len(first) and j < len(other):
+            start = max(first[i][0], other[j][0])
+            end = min(first[i][1], other[j][1])
+            if end - start >= timedelta(minutes=minutes):
+                found.append((start, end))
+            if first[i][1] <= other[j][1]:
+                i += 1
+            else:
+                j += 1
+        first = found
+    return [[start.isoformat(), end.isoformat()] for start, end in first]
 
 
 def _consistent(args, target):

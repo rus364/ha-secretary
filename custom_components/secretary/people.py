@@ -49,15 +49,19 @@ class UnknownPerson(Problem):
 
 
 def _similar(query, people):
-    """Offer a few people who share a whole word of the name. Too many say nothing."""
-    words = set(folded(query).split())
+    """Offer a few people whose names contain or continue the given words."""
+    words = {word for word in folded(query).split() if len(word) > 2}
     scores = {}
     for names in people:
         for name in names:
-            shared = {w for w in words & set(folded(name).split()) if len(w) > 2}
-            if shared:
+            parts = folded(name).split()
+            score = sum(
+                2 if word in parts else any(part.startswith(word) for part in parts)
+                for word in words
+            )
+            if score:
                 best = max(names, key=lambda n: len(n.split()))
-                scores[best] = max(scores.get(best, 0), len(shared))
+                scores[best] = max(scores.get(best, 0), score)
     top = max(scores.values(), default=0)
     found = sorted(name for name, score in scores.items() if score == top)
     return tuple(found) if len(found) <= SUGGESTIONS else ()
@@ -117,6 +121,14 @@ async def _google(session, access, query, directory):
     ) as response:
         if response.status in (401, 403):
             raise Problem("no_access")
+        if directory and response.status == 400:
+            try:
+                error = (await read_json(response)).get("error")
+            except (Problem, AttributeError, TypeError, ValueError):
+                error = None
+            if isinstance(error, dict) and error.get("status") == "FAILED_PRECONDITION":
+                # A personal Google account belongs to no organization.
+                raise UnknownPerson()
         if response.status != 200:
             raise Problem("contact_server")
         page = await read_json(response)

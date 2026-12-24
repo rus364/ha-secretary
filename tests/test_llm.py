@@ -468,7 +468,15 @@ class Scheduling(Calls):
         self.assertEqual(contact["email"], schedule.GUEST)
         args = {"people": [contact["person"]], "start": START, "end": END, "minutes": 30}
         await self.call("availability", **calendar, **args, user=self.f.owner.id, error=True)
-        await self.call("availability", **await self.calendar("green"), **args, error=True)
+        # The account that found the guest answers for them next to any own calendar.
+        mixed = await self.call("availability", **await self.calendar("green"), **args)
+        self.assertEqual(mixed["accounts"], ["green"])
+        self.assertEqual(self.f.blue.busy_queries, [schedule.GUEST])
+        self.f.blue.busy_queries.clear()
+        self.assertFalse(self.f.green.busy_queries)
+        await self.call(
+            "availability", **await self.calendar("green"), **args, user=self.f.owner.id, error=True,
+        )
         self.f.blue.partial = True
         result = await self.call("availability", **calendar, **args, error=True)
         self.assertEqual(result["status"], "partial")

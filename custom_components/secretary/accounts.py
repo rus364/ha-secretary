@@ -317,6 +317,8 @@ def same_grant(before, after) -> bool:
     """HA replaces the entry data to store a refreshed token. The consent stays the same."""
     if before is after:
         return True
+    if before is None or after is None:
+        return False
     old, new = before.get("token"), after.get("token")
     if not isinstance(old, Mapping) or not isinstance(new, Mapping):
         return False

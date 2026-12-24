@@ -1,14 +1,20 @@
 """Requests without a selection, as voice agents send them."""
 
 import asyncio
+from dataclasses import replace
 from datetime import date, timedelta
 import json
+from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
-from custom_components.secretary import accounts, assist, assist_args, calendars, mail, people
+from custom_components.secretary import (
+    accounts, assist, assist_args, assist_scope, calendar_api, calendars, mail, mail_access, people,
+    tasks,
+)
 from custom_components.secretary.planner import Problem
+from custom_components.secretary.providers import scopes
 
 if __package__:
     from . import test_llm as base, test_mail as inbox, test_meetings as schedule
@@ -193,7 +199,7 @@ class Scheduling(base.Calls):
         self.assertEqual(denied["status"], "no_access")
 
     async def test_several_calendars_need_a_choice_or_the_configured_default(self):
-        self.profile("blue")["calendars"].append("team@example.invalid")
+        self.add_calendar("team@example.invalid")
         await self.f.restart()
         fields = {
             "action": "create", "title": "Dentist", "start": START, "minutes": 30, "account": "blue",
@@ -205,6 +211,188 @@ class Scheduling(base.Calls):
         self.profile("blue")["default_calendar"] = schedule.HOST
         await self.f.restart()
         self.assertEqual((await self.call("prepare", **fields))["status"], "pending")
+
+    def add_calendar(self, name, *, writable=True):
+        """Give the first account another calendar next to its primary one."""
+        self.profile("blue")["calendars"].append(name)
+        original = calendars.async_calendar
+
+        async def listed(hass, user, via):
+            if via.calendar != name:
+                return await original(hass, user, via)
+            return calendar_api.CalendarInfo(name, "Team", "writer", writable, writable)
+
+        self.enterContext(patch.object(calendars, "async_calendar", side_effect=listed))
+
+    async def test_read_only_calendars_are_no_target(self):
+        self.add_calendar("team@example.invalid", writable=False)
+        await self.f.restart()
+        listed = await self.call("search", kind="calendars", account="blue")
+        self.assertEqual([c.get("read_only", False) for c in listed["items"]], [False, True])
+        fields = {"action": "create", "title": "Dentist", "start": START, "minutes": 30}
+        pending = await self.call("prepare", **fields, account="blue")
+        self.assertEqual(pending["status"], "pending")
+        await self.f.tap("Reject")
+        self.f.green.writable = False
+        self.assertEqual((await self.call("prepare", **fields))["status"], "pending")
+        await self.f.tap("Reject")
+        self.f.blue.role = "reader"
+        denied = await self.call("prepare", **fields, error=True)
+        self.assertEqual(denied["status"], "denied")
+
+    async def test_an_unreachable_account_prevents_an_automatic_target(self):
+        fields = {"action": "create", "title": "Dentist", "start": START, "minutes": 30}
+        original = calendars.async_calendar
+
+        async def outage(hass, user, via):
+            if via.account == "green":
+                raise Problem("unavailable")
+            return await original(hass, user, via)
+
+        with patch.object(calendars, "async_calendar", side_effect=outage):
+            choice = await self.call("prepare", **fields)
+        self.assertEqual(choice["status"], "choose_account")
+        self.assertEqual(choice["choices"], [{"account": "blue"}])
+        self.assertEqual(choice["not_checked"], {"green": "unavailable"})
+        self.assertFalse(self.f.sent)
+
+    async def test_account_without_allowed_calendars_does_not_break_the_rest(self):
+        self.f.blue.existing()
+        self.profile("green")["calendars"] = []
+        await self.f.restart()
+        for found in (
+            await self.agenda(), await self.call("availability", **SPAN, minutes=30),
+            await self.call("search", kind="calendars"),
+        ):
+            self.assertNotIn("not_checked", found)
+
+    async def test_failed_check_of_a_chosen_operation_is_reported(self):
+        runtime = self.f.providers["green"].runtime_data
+        await self.agenda()
+        granted = tuple(op for op in runtime.granted if not op.startswith("calendar"))
+        with patch.object(runtime, "status", "partial"), patch.object(runtime, "granted", granted):
+            free = await self.call("availability", **SPAN, minutes=30)
+        self.assertEqual(free["not_checked"], {"green": "no_access"})
+        self.assertEqual(free["accounts"], ["blue"])
+
+    async def test_a_stalled_account_is_left_out_in_time(self):
+        original = calendars.async_common_slots
+
+        async def stall(hass, user, refs, *args, **kwargs):
+            if any(ref.account == "green" for ref in refs):
+                await asyncio.sleep(60)
+            return await original(hass, user, refs, *args, **kwargs)
+
+        with (
+            patch.object(assist_scope, "_SOURCE_SECONDS", 0.2),
+            patch.object(calendars, "async_common_slots", side_effect=stall),
+        ):
+            free = await self.call("availability", **SPAN, minutes=30)
+        self.assertEqual(free["not_checked"], {"green": "unavailable"})
+        self.assertEqual(free["slots"], [[START, END]])
+
+    async def test_guest_openings_are_told_apart_from_common_ones(self):
+        self.f.blue.existing()
+        person = (await self.call("search", kind="contact", query="Lee"))["person"]
+        args = {**SPAN, "minutes": 30, "people": [person]}
+        found = await self.call("availability", **args)
+        self.assertEqual((found["slots"], found["people_slots"]), ([], [[START, END]]))
+        self.f.blue.busy_error = "notFound"
+        hidden = await self.call("availability", **args)
+        self.assertEqual(hidden["unchecked"], [person])
+        self.assertNotIn("people_slots", hidden)
+
+    async def test_names_from_a_revoked_book_are_discarded(self):
+        self.profile("green")["feature_read"]["contacts"] = list(self.f.users)
+        original = people.async_resolve
+        missed = asyncio.Event()
+
+        async def slow(hass, user, via, *args, source, **kwargs):
+            if via.account == "green":
+                await missed.wait()
+                for _ in range(20):
+                    await asyncio.sleep(0)
+                self.f.providers["blue"].runtime_data.status = "reauth_required"
+                raise people.UnknownPerson()
+            try:
+                return await original(hass, user, via, *args, source=source, **kwargs)
+            finally:
+                missed.set()
+
+        entry = self.f.providers["green"]
+        entry.data["operations"].append("contacts_read")
+        entry.data["contacts_password"] = "synthetic"
+        entry.data["token"]["scope"] = " ".join(
+            scopes("yandex", entry.data["operations"])
+        ) + " login:email"
+        with patch.object(people, "async_resolve", side_effect=slow):
+            failed = await self.call("search", kind="contact", query="Leslie", error=True)
+        self.assertEqual(failed["status"], "no_access")
+        self.assertNotIn("Leslie", json.dumps(failed))
+
+    async def test_disabled_caller_gets_no_choices(self):
+        self.user.is_active = False
+        for args in (
+            {"action": "create", "title": "Dentist", "start": START, "minutes": 30},
+            {"action": "create_task", "title": "Milk"},
+        ):
+            denied = await self.call("prepare", **args, error=True)
+            self.assertEqual(set(denied), {"status", "message"})
+            self.assertEqual(denied["status"], "no_access")
+
+    async def test_contact_selectors_are_honoured(self):
+        green = (await self.call("search", kind="calendars", account="green"))["items"][0]["calendar"]
+        for args, status in (
+            ({"calendar": green}, "no_access"),
+            ({"calendar": green, "account": "blue"}, "select_again"),
+            ({"calendar": green, "account": "blue", "source": "contacts"}, "select_again"),
+            ({"source": "directory"}, "no_access"),
+        ):
+            with self.subTest(args=args):
+                failed = await self.call("search", kind="contact", query="Lee", **args, error=True)
+                self.assertEqual(failed["status"], status)
+        self.assertFalse(self.f.blue.searches)
+
+    async def test_personal_google_account_has_an_empty_directory(self):
+        self.f.providers["blue"].data["operations"].append("directory_read")
+        self.f.providers["blue"].data["token"]["scope"] = " ".join(
+            scopes("google", self.f.providers["blue"].data["operations"])
+        )
+        await self.f.restart()
+        respond = self.f.blue.respond
+
+        def refuse(method, url, *args):
+            if "searchDirectoryPeople" in url:
+                return 400, {"error": {"status": self.reason}}
+            return respond(method, url, *args)
+
+        with patch.object(self.f.blue, "respond", side_effect=refuse):
+            self.reason = "FAILED_PRECONDITION"
+            found = await self.call("search", kind="contact", query="Lee")
+            self.assertEqual((found["source"], found["email"]), ("contacts", schedule.GUEST))
+            self.assertNotIn("not_checked", found)
+            self.reason = "INVALID_ARGUMENT"
+            found = await self.call("search", kind="contact", query="Lee")
+            self.assertEqual(found["not_checked"], {"blue": "unavailable"})
+
+    async def test_calendar_pages_continue_across_accounts(self):
+        self.add_calendar("team@example.invalid")
+        await self.f.restart()
+        first = await self.call("search", kind="calendars", limit=1)
+        self.assertEqual([c["account"] for c in first["items"]], ["blue", "green"])
+        second = await self.call(
+            "search", kind="calendars", limit=1, offset=first["next_offset"],
+        )
+        self.assertEqual([c["untrusted_label"] for c in second["items"]], ["Team"])
+        self.assertNotIn("next_offset", second)
+
+    async def test_one_calendar_in_an_array_keeps_the_array_answer(self):
+        self.f.blue.existing()
+        key = (await self.call("search", kind="calendars", account="blue"))["items"][0]["calendar"]
+        row, = (await self.agenda(calendars=[key]))["items"]
+        self.assertEqual(row["calendars"], [key])
+        free = await self.call("availability", **SPAN, minutes=30, calendars=[key])
+        self.assertEqual(free["calendars"], [key])
 
     async def test_only_own_ordinary_yandex_events_are_not_secret(self):
         for backend, level, relation, shown in (
@@ -301,6 +489,35 @@ class TaskCalls(base.Calls):
             self.assertEqual(wrong["status"], "select_again")
         self.assertFalse(self.f.google.writes)
 
+    async def test_local_source_leaves_one_account(self):
+        pending = await self.call(
+            "prepare", action="create_task", title="Buy milk", source="local",
+        )
+        self.assertEqual(pending["status"], "pending")
+
+    async def test_every_list_page_is_searched(self):
+        for count, more in ((11, False), (60, True)):
+            original = tasks.async_lists
+
+            async def many(hass, user, account, *, source, offset, limit):
+                target, *_ = await original(hass, user, account, source=source, offset=0, limit=1)
+                rows = [replace(target, list_id=f"list-{n}", label=f"L{n}") for n in range(count)]
+                return rows[offset:offset + limit]
+
+            async def one(hass, user, target, **kwargs):
+                if target.list_id != "list-10":
+                    return []
+                return [NS(
+                    title="Last list", done=False, scheduled="", deadline="", assigned=False,
+                    source=target.source, list_id=target.list_id, task_id="t", revision="r",
+                )]
+
+            with self.subTest(count=count), patch.object(tasks, "async_lists", side_effect=many):
+                with patch.object(tasks, "async_search", side_effect=one):
+                    found = await self.call("search", kind="tasks", account="one")
+                self.assertEqual([r["untrusted_title"] for r in found["items"]], ["Last list"])
+                self.assertEqual("more" in found, more)
+
     async def test_new_task_uses_the_only_or_the_default_list(self):
         fields = {"action": "create_task", "title": "Buy milk"}
         choice = await self.call("prepare", **fields)
@@ -372,6 +589,34 @@ class MailCalls(base.Calls):
             failed = await self.call("search", kind="mail", error=True)
         self.assertEqual(failed["status"], "no_access")
 
+    async def test_token_refresh_during_a_read_keeps_the_answer(self):
+        entry = self.f.primary
+
+        def refresh(path):
+            if path.startswith("messages/"):
+                refreshed(entry)
+                entry.data["token"]["access_token"] = "synthetic-new"
+
+        self.f.google.hook = refresh
+        found = await self.call("search", kind="mail", account="blue")
+        self.assertEqual(found["count"], 1)
+
+        # A draft still ends with the credential that it started with.
+        gate = mail_access.Gate(
+            self.hass, "blue", reader=self.t.owner.id, proposer=self.user.id,
+        )
+        access = await gate.authorize()
+        refreshed(entry)
+        with self.assertRaisesRegex(Problem, "no_access"):
+            await gate.check(access)
+
+    async def test_empty_gmail_answer_means_no_messages(self):
+        self.f.google.inbox = None
+        self.f.google.statuses["messages"] = 204
+        found = await self.call("search", kind="mail", unread=True)
+        self.assertEqual((found["count"], found["counts"]), (0, {"blue": 0, "red": 0}))
+        self.assertNotIn("not_checked", found)
+
     async def test_new_mail_asks_for_the_sender_account_and_reply_does_not(self):
         fields = {"action": "send", "to": [inbox.BILLING], "subject": "Hi", "body": "Hello"}
         self.assertEqual((await self.call("prepare", **fields))["status"], "choose_account")
@@ -396,6 +641,7 @@ class Arguments(unittest.TestCase):
         )
         self.assertEqual(found, {"kind": "mail", "limit": 10, "unread": False})
         self.assertEqual(self.normal("search", kind="calendars", limit=10)["limit"], 3)
+        self.assertEqual(self.normal("search", kind="profiles", query="work"), {"kind": "profiles"})
         self.assertEqual(
             self.normal("prepare", action="edit_task", task="x", notes="", title=" "),
             {"action": "edit_task", "task": "x", "notes": ""},
@@ -423,16 +669,26 @@ class Arguments(unittest.TestCase):
         self.assertEqual(found["start"], "2027-03-15T09:00:00+09:00")
         self.assertNotIn("time_zone", found)
         self.assertEqual(self.normal("search", kind="tasks", view="due")["on"], "2027-03-10")
+        found = self.normal(
+            "search", kind="agenda", start="2027-03-15T09:00", end="2027-03-15T10:00", time_zone=" ",
+        )
+        self.assertEqual(found["start"], "2027-03-15T09:00:00+01:00")
 
     def test_hints_name_fields_and_never_values(self):
         for tool, args, hint in (
             ("search", {"kind": "agenda"}, "Missing: end, start"),
+            ("search", {}, "Missing: kind"),
+            ("prepare", {"title": "secret"}, "Missing: action"),
+            ("prepare", {"action": "secret"}, "Invalid value: action"),
+            ("prepare", {"action": "create_task", "title": "x", "scheduled": "secret"},
+             "Invalid value: scheduled"),
+            ("search", {"kind": "mail", "since": "secret"}, "Invalid value: since"),
             ("search", {"kind": "mail", "query": "secret"}, "Not used here: query"),
             ("search", {"kind": "mail", "secret": 1}, "Not used here: unknown field"),
             ("search", {"kind": "tasks", "view": "secret"}, "Invalid value: view"),
             ("prepare", {"action": "edit_task", "task": "0" * 32}, "Missing: title, notes"),
         ):
-            with self.subTest(args=args), self.assertRaises(assist_args.InvalidArguments) as caught:
+            with self.subTest(args=args), self.assertRaises(Problem) as caught:
                 assist_args.validate(tool, args)
             self.assertTrue(caught.exception.hint.startswith(hint), caught.exception.hint)
             self.assertNotIn("secret", caught.exception.hint)
@@ -442,6 +698,8 @@ class Arguments(unittest.TestCase):
         self.assertEqual(people._similar("pat reed", book), ("Pat Reed",))
         self.assertEqual(people._similar("Pat", book), ("Pat Lee", "Pat Reed"))
         self.assertEqual(people._similar("Pa", book), ())
+        self.assertEqual(people._similar("nat", [("Natalie Reed",), ("Pat Nat",)]), ("Pat Nat",))
+        self.assertEqual(people._similar("Nat Ree", [("Natalie Reed",)]), ("Natalie Reed",))
         self.assertEqual(people._similar("Pat", [(f"Pat {n}",) for n in "ABCDEF"]), ())
 
 

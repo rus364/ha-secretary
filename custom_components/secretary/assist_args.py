@@ -131,7 +131,9 @@ def normalize_arguments(tool, args, tz, today):
     allowed = {selector, *COMMON[tool].split(), *known[0].split(), *known[1].split()}
     fields = {}
     for name, value in args.items():
-        if value is None or name in _IGNORABLE and name not in allowed:
+        if value is None or name not in allowed and (
+            name in _IGNORABLE or name == "query" and variant in ("profiles", "calendars", "lists")
+        ):
             continue
         if name in ("body", "notes"):
             pass
@@ -144,13 +146,15 @@ def normalize_arguments(tool, args, tz, today):
         if name == "limit" and type(value) is int and value > 0:
             value = min(value, 3 if variant == "calendars" else NUMBERS["limit"][1])
         fields[name] = value
+    zone = args.get("time_zone")
+    zone = zone.strip() if type(zone) is str else zone
     for name in ("start", "end"):
         if type(value := fields.get(name)) is str and name in allowed:
-            fields[name] = _localized(value, args.get("time_zone"), tz)
+            fields[name] = _localized(value, zone or None, tz)
     if fields.get("start") == fields.get("end") and re.fullmatch(_DATE, str(args.get("end"))):
         # One plain day given as both ends means that whole day.
         end = datetime.fromisoformat(fields["end"]).replace(tzinfo=None) + timedelta(days=1)
-        fields["end"] = _localized(end.isoformat(), args.get("time_zone"), tz)
+        fields["end"] = _localized(end.isoformat(), zone or None, tz)
     if variant == "tasks" and fields.get("view") in ("due", "overdue"):
         fields.setdefault("on", today.isoformat())
     return fields
@@ -224,7 +228,8 @@ def validate(tool: str, args: dict) -> dict:
     selector = {"search": "kind", "prepare": "action"}.get(tool)
     variant = args.get(selector)
     if selector:
-        _string(selector, variant)
+        _require(selector in args, f"Missing: {selector}")
+        _require(type(variant) is str and variant in CHOICES[selector], f"Invalid value: {selector}")
     required, optional = VARIANTS[tool][variant]
     required = set(required.split() + COMMON[tool].split())
     allowed = required.union(optional.split())
@@ -273,14 +278,24 @@ def validate(tool: str, args: dict) -> dict:
         )
     if variant == "calendars":
         _require(args.get("limit", 3) <= 3, "Invalid value: limit")
-    try:
-        for key in ("since", "before"):
-            if key in args:
+    for key in ("since", "before"):
+        if key in args:
+            try:
                 values[key] = date.fromisoformat(args[key])
-                _require(values[key].isoformat() == args[key])
-        for key in ("on", "scheduled", "deadline"):
-            if key in args:
+            except ValueError:
+                values[key] = None
+            _require(
+                values[key] and values[key].isoformat() == args[key],
+                f"Invalid value: {key}, use YYYY-MM-DD",
+            )
+    for key in ("on", "scheduled", "deadline"):
+        if key in args:
+            try:
                 day(args[key])
+            except Problem as err:
+                err.hint = f"Invalid value: {key}, use YYYY-MM-DD"
+                raise
+    try:
         if "start" in args:
             zone = meeting_api.zone(args["time_zone"]) if "time_zone" in args else None
             values["start"] = _timestamp(args["start"], zone)
