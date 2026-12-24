@@ -13,7 +13,7 @@ from datetime import datetime, timedelta
 import time
 from zoneinfo import ZoneInfo
 
-from . import _providers, accounts, meeting_api
+from . import _providers, accounts, meeting_api, watch
 from .assist import (
     _ERRORS, _Call, _account_aliases, _arguments, _calendar_operations, _pick, _preview,
     current_service,
@@ -43,6 +43,8 @@ async def run(hass, context, tool, args, *, seconds=None, calls=None):
     collect the finished calls to check them again.
     """
     tz = ZoneInfo(hass.config.time_zone)
+    if tool == "watch":
+        return await _watch(hass, context, args, tz), "watch"
     args = normalize_arguments(tool, args, tz, datetime.now(tz).date())
     values = _arguments(tool, args)
     scope = _Scope(hass, context, tz, seconds or _SOURCE_SECONDS)
@@ -50,6 +52,23 @@ async def run(hass, context, tool, args, *, seconds=None, calls=None):
     if calls is not None:
         calls.extend(scope.calls)
     return result
+
+
+async def _watch(hass, context, args, tz):
+    user = getattr(context, "user_id", None)
+    service = current_service(hass)
+    runtime = watch.get_runtime(hass)
+    if not service or not runtime or runtime.entry is not service:
+        raise Problem("no_access")
+    book = await runtime.async_notebook_for(user)
+    if current_service(hass) is not service:
+        raise Problem("no_access")
+    values = _arguments("watch", normalize_arguments("watch", args, tz, datetime.now(tz).date()))
+    operation = values.pop("operation")
+    if operation == "list":
+        data = await book.async_read(caller=user)
+        return {"wishes": data["wishes"], "tasks": data["tasks"]}
+    return await book.async_edit(operation, caller=user, **values)
 
 
 class _Scope:

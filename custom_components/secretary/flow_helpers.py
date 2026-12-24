@@ -14,6 +14,8 @@ from .settings import (
     PROVIDERS,
     Settings,
     TelegramBotConfig,
+    WatchConfig,
+    _identifiers,
     account_options,
     telegram_channel_options,
 )
@@ -157,6 +159,7 @@ def apply_telegram_bot(
     previous = TelegramBotConfig.from_options(draft.get("telegram_bot"))
     if bot is None or previous is None or previous.bot_id != bot.bot_id:
         updated.pop("telegram_channels", None)
+        updated.pop("watch", None)
     if bot is None:
         updated.pop("telegram_bot", None)
     else:
@@ -192,7 +195,37 @@ def remove_telegram_owner(draft: Mapping[str, Any], owner_id: str) -> dict[str, 
     if owner_id not in channels:
         raise Problem("options_changed")
     del channels[owner_id]
-    return {**draft, "telegram_channels": channels}
+    updated = {**draft, "telegram_channels": channels}
+    if isinstance(watch := draft.get("watch"), Mapping) and owner_id in watch:
+        updated["watch"] = {uid: row for uid, row in watch.items() if uid != owner_id}
+    return updated
+
+
+def apply_watch_settings(draft, owner, form, users, entities):
+    """Apply one settings draft while refusing grants into two notebooks."""
+    settings = Settings.from_options(draft)
+    if owner not in users or settings.telegram_for(owner) is None:
+        raise Problem("watch_no_chat")
+    row = {key: form[key] for key in vars(WatchConfig()) if key in form}
+    row.setdefault("managers", [])
+    if row.get("entity_id") == "preferred":
+        row["entity_id"] = ""
+    config = WatchConfig.from_options(row)
+    if config is None:
+        raise Problem("watch_invalid_settings")
+    if (config.entity_id and config.entity_id not in entities) or (config.enabled and not entities):
+        raise Problem("watch_no_ai")
+    if any(uid not in users for uid in config.managers):
+        raise Problem("unknown_user")
+    rows = draft.get("watch")
+    rows = dict(rows) if isinstance(rows, Mapping) else {}
+    reserved = {owner, *settings.watch}
+    for other, prior in rows.items():
+        if other != owner and settings.telegram_for(other) is not None and isinstance(prior, Mapping):
+            reserved.update(_identifiers(prior.get("managers")))
+    if reserved.intersection(config.managers):
+        raise Problem("watch_manager_conflict")
+    return {**draft, "watch": {**rows, owner: row}}
 
 
 def parse_chat_id(raw: object) -> int:

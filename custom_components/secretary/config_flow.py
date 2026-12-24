@@ -4,6 +4,7 @@ from collections.abc import Mapping
 from copy import deepcopy
 from typing import Any
 
+import probatio
 import voluptuous as vol
 
 from homeassistant.config_entries import (
@@ -12,16 +13,18 @@ from homeassistant.config_entries import (
     ConfigFlowResult,
     OptionsFlow,
 )
+from homeassistant.components.http import KEY_HASS_USER, current_request
 from homeassistant.core import callback
 from homeassistant.data_entry_flow import section
 from homeassistant.helpers import selector
 
-from . import telegram_bot_api
+from . import telegram_bot_api, watch
 from .accounts import bound, service_entry
 from .calendars import _discover
 from .flow_helpers import (
     apply_telegram_bot,
     apply_telegram_owner,
+    apply_watch_settings,
     display_text,
     format_status_summary,
     format_telegram_summary,
@@ -42,12 +45,15 @@ from .forms import (
 )
 from .messages import LANGUAGES
 from .planner import DOMAIN, Problem
-from .settings import FEATURES, Settings, TelegramBotConfig, _short_text, account_options
+from .settings import (
+    FEATURES, WATCH_MAX_CALLS, WATCH_MAX_MESSAGES, Settings, TelegramBotConfig, WatchConfig,
+    _short_text, account_options,
+)
 from .sign_in import AccountStatusFlow, SignIn
 
 
-def _back_field():
-    return {vol.Optional("back"): selector.BooleanSelector()}
+def _back_field(optional=vol.Optional):
+    return {optional("back"): selector.BooleanSelector()}
 
 
 def _language_schema(current: str) -> vol.Schema:
@@ -127,7 +133,7 @@ class SecretaryOptionsFlow(OptionsFlow):
             connected={name: name in connected for name in settings.accounts},
         )
         items = ["manage_account"] if settings.accounts else []
-        items.extend(["telegram_menu", "language", "guides_menu"])
+        items.extend(["telegram_menu", "watch_menu", "language", "guides_menu"])
         items.append("save_and_close" if self._dirty else "close")
         return self.async_show_menu(
             step_id="init", menu_options=items, description_placeholders={"summary": summary}
@@ -617,6 +623,198 @@ class SecretaryOptionsFlow(OptionsFlow):
             return await self.async_step_telegram_menu()
         return self.async_show_form(
             step_id="telegram_remove_bot", data_schema=vol.Schema(_back_field())
+        )
+
+    def _watch_label(self, key):
+        return self._draft_settings.message(key, self.hass.config.language)
+
+    async def _watch_caller(self):
+        request = current_request.get()
+        user = request.get(KEY_HASS_USER) if request is not None else None
+        runtime = watch.get_runtime(self.hass)
+        if not user or not runtime or runtime.entry is not self.config_entry:
+            return None, None
+        try:
+            return await runtime.async_notebook_for(user.id, enabled_only=False), user.id
+        except Problem:
+            return None, None
+
+    async def async_step_watch_menu(self, user_input=None):
+        if abort := self._abort_if_changed():
+            return abort
+        items = ["watch_settings"]
+        if (await self._watch_caller())[0]:
+            items.extend(["watch_wishes", "watch_tasks"])
+        return self.async_show_menu(step_id="watch_menu", menu_options=[*items, "back"])
+
+    async def async_step_watch_settings(self, user_input=None):
+        users = await active_users(self.hass)
+        if abort := self._abort_if_changed():
+            return abort
+        settings = self._draft_settings
+        owners = {uid: label for uid, label in users.items() if settings.telegram_for(uid)}
+        if user_input and user_input.get("back"):
+            return await self.async_step_watch_menu()
+        if len(owners) == 1 or user_input and user_input.get("owner_id") in owners:
+            self._watch_owner = next(iter(owners)) if len(owners) == 1 else user_input["owner_id"]
+            return await self.async_step_watch_settings_edit()
+        fields = _back_field(probatio.Optional)
+        if owners:
+            fields[probatio.Optional("owner_id")] = choices(owners)
+        return self.async_show_form(
+            step_id="watch_settings", data_schema=probatio.Schema(fields),
+            description_placeholders={"notice": self._watch_label(
+                "watch_select_owner" if owners else "watch_no_chat"
+            )},
+        )
+
+    async def async_step_watch_settings_edit(self, user_input=None):
+        users = await active_users(self.hass)
+        if abort := self._abort_if_changed():
+            return abort
+        owner = getattr(self, "_watch_owner", None)
+        settings = self._draft_settings
+        if owner not in users or settings.telegram_for(owner) is None:
+            return await self.async_step_watch_settings()
+        current = settings.watch_for(owner) or WatchConfig()
+        entities = self.hass.states.async_entity_ids("ai_task")
+        if user_input and user_input.get("back"):
+            return await self.async_step_watch_menu()
+        errors = {}
+        if user_input is not None:
+            try:
+                self._draft = apply_watch_settings(self._draft, owner, user_input, users, entities)
+            except Problem as err:
+                errors["base"] = str(err)
+            else:
+                return await self.async_step_watch_menu()
+        ai_choices = {"preferred": self._watch_label("watch_preferred"), **{eid: eid for eid in entities}}
+        entity = current.entity_id if current.entity_id in entities else "preferred"
+        bounds = {
+            "first_hour": (0, 23), "last_hour": (1, 24),
+            "messages": (1, WATCH_MAX_MESSAGES), "calls": (1, WATCH_MAX_CALLS),
+        }
+        fields = probatio.Schema({
+            probatio.Required("enabled", default=current.enabled): selector.BooleanSelector(),
+            probatio.Required("entity_id", default=entity): choices(ai_choices),
+            **{
+                probatio.Required(key, default=getattr(current, key)):
+                    probatio.All(int, probatio.Range(min=low, max=high))
+                for key, (low, high) in bounds.items()
+            },
+            probatio.Optional("managers", default=[uid for uid in current.managers if uid in users]):
+                choices({uid: name for uid, name in users.items() if uid != owner}, multiple=True, compact=True),
+            **_back_field(probatio.Optional),
+        })
+        return self.async_show_form(
+            step_id="watch_settings_edit", data_schema=fields, errors=errors,
+            description_placeholders={
+                "owner": display_text(users[owner]),
+                "notice": self._watch_label("watch_ai_ready" if entities else "watch_no_ai"),
+            },
+        )
+
+    async def async_step_watch_wishes(self, user_input=None):
+        if abort := self._abort_if_changed():
+            return abort
+        book, caller = await self._watch_caller()
+        if not book or user_input and user_input.get("back"):
+            return await self.async_step_watch_menu()
+        errors = {}
+        try:
+            if user_input is not None:
+                await book.async_edit(
+                    "set_wishes", wishes=user_input.get("wishes", ""), caller=caller, enabled_only=False,
+                )
+                return await self.async_step_watch_menu()
+            wishes = (await book.async_read(caller=caller, enabled_only=False))["wishes"]
+        except Problem as err:
+            if str(err) == "no_access":
+                return await self.async_step_watch_menu()
+            errors["base"] = "watch_unavailable" if str(err) == "unavailable" else str(err)
+            wishes = (user_input or {}).get("wishes", "")
+        fields = probatio.Schema({
+            probatio.Optional("wishes"): selector.TextSelector(selector.TextSelectorConfig(multiline=True)),
+            **_back_field(probatio.Optional),
+        })
+        return self.async_show_form(
+            step_id="watch_wishes", errors=errors,
+            data_schema=self.add_suggested_values_to_schema(fields, {"wishes": wishes}),
+        )
+
+    async def async_step_watch_tasks(self, user_input=None):
+        if abort := self._abort_if_changed():
+            return abort
+        book, caller = await self._watch_caller()
+        if not book or user_input and user_input.get("back"):
+            return await self.async_step_watch_menu()
+        try:
+            tasks = (await book.async_read(caller=caller, enabled_only=False))["tasks"]
+        except Problem as err:
+            if str(err) == "no_access":
+                return await self.async_step_watch_menu()
+            return self.async_abort(reason="watch_unavailable")
+        if user_input is not None:
+            self._watch_task = next((task for task in tasks if task["id"] == user_input.get("task")), None)
+            if self._watch_task is not None or user_input.get("task") == "new":
+                self._watch_book = book
+                return await self.async_step_watch_task()
+        labels = {"new": self._watch_label("watch_add_task")}
+        for task in tasks:
+            title = self._watch_label("watch_general_check") if task["builtin"] else task["text"]
+            title = " ".join(title.splitlines())[:100]
+            label = f"{title} · {task['schedule']}"
+            if task["paused"]:
+                label = f"{label} · {self._watch_label('watch_paused')}"
+            labels[task["id"]] = label
+        return self.async_show_form(
+            step_id="watch_tasks",
+            data_schema=probatio.Schema({
+                probatio.Required("task", default="new"): choices(labels),
+                **_back_field(probatio.Optional),
+            }),
+        )
+
+    async def async_step_watch_task(self, user_input=None):
+        if abort := self._abort_if_changed():
+            return abort
+        book, caller = await self._watch_caller()
+        if not book or book is not getattr(self, "_watch_book", None) or (user_input and user_input.get("back")):
+            return await self.async_step_watch_tasks()
+        task = self._watch_task
+        errors = {}
+        if user_input is not None:
+            fields = {
+                key: user_input[key] for key in ("text", "schedule", "paused")
+                if key in user_input and (task is None or user_input[key] != task[key])
+            }
+            try:
+                if task is None:
+                    await book.async_edit("add", caller=caller, enabled_only=False, **fields)
+                elif user_input.get("remove") or fields:
+                    operation = "remove" if user_input.get("remove") else "change"
+                    await book.async_edit(operation, task=task["id"], caller=caller, enabled_only=False, **fields)
+            except Problem as err:
+                if str(err) == "no_access":
+                    return await self.async_step_watch_tasks()
+                errors["base"] = "watch_unavailable" if str(err) == "unavailable" else str(err)
+            else:
+                return await self.async_step_watch_tasks()
+        fields = {
+            probatio.Optional("schedule"): selector.TextSelector(),
+            probatio.Optional("paused", default=task["paused"] if task else False): selector.BooleanSelector(),
+            **_back_field(probatio.Optional),
+        }
+        if task is None or not task["builtin"]:
+            fields = {probatio.Optional("text"): selector.TextSelector(
+                selector.TextSelectorConfig(multiline=True)
+            ), **fields}
+            if task:
+                fields[probatio.Optional("remove")] = selector.BooleanSelector()
+        suggested = {key: value for key, value in (user_input or task or {}).items() if key in fields}
+        return self.async_show_form(
+            step_id="watch_task", errors=errors,
+            data_schema=self.add_suggested_values_to_schema(probatio.Schema(fields), suggested),
         )
 
     async def async_step_guides_menu(self, user_input=None):

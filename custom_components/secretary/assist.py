@@ -40,6 +40,8 @@ _ERRORS = {
     "invalid_task", "stale_task", "unsupported_tasks", "mail_stale", "mail_content",
     "mail_filter", "too_long", "no_access", "uncertain", "yandex_organizer",
     "calendar_plan", "choose_account",
+    "invalid_schedule", "invalid_wishes", "invalid_watch_text", "watch_builtin_task",
+    "watch_no_undo", "watch_task_limit", "watch_task_missing",
 }
 
 
@@ -1027,6 +1029,8 @@ def _response(settings, language, data, feature=None, *, error=False):
         label = "invitation_conflict"
     if status == "applied" and feature == "calendars":
         label = "meeting_applied"
+    if status == "ok" and feature == "watch":
+        label = "watch_ok"
     data["message"] = settings.message(label, language)
     return data, error
 
@@ -1043,7 +1047,9 @@ async def async_call(hass, context, tool, args, **options) -> tuple[dict, bool]:
             settings = service.runtime_data
         async with asyncio.timeout(90):
             data, feature = await assist_scope.run(hass, context, tool, args, **options)
-        if len(json.dumps(data, ensure_ascii=False).encode()) <= 12000:
+        # A watch list returns the entire notebook, including Unicode text.
+        limit = 65000 if feature == "watch" else 12000
+        if len(json.dumps(data, ensure_ascii=False).encode()) <= limit:
             return _response(settings, language, data, feature)
         code = "partial"
     except Problem as err:

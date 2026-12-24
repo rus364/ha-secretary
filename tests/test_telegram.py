@@ -2006,7 +2006,9 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             self.hass.async_add_executor_job = AsyncMock(side_effect=asyncio.to_thread)
             await async_remove_entry(self.hass, self.entry)
         self.assertEqual(load.await_count, 2)  # Failed discovery, then verification.
-        self.hass.async_add_executor_job.assert_awaited_once()
+        self.hass.async_add_executor_job.assert_any_await(
+            telegram._stored_owners, str(directory), self.entry.entry_id,
+        )
         self.assertNotIn(self.owner.id, str(logs.output))
         self.assertEqual(set(self.stores), {"owners", *keys})
         self.assertTrue(all(store.data is None for store in self.stores.values()))

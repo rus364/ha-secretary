@@ -10,9 +10,46 @@ from custom_components.secretary import async_setup_entry, async_unload_entry
 from custom_components.secretary.planner import Problem
 from custom_components.secretary.settings import (
     Settings,
+    WatchConfig,
     account_options,
     TelegramBotConfig,
 )
+
+if __package__:
+    from .test_watch import paired_options
+else:
+    from test_watch import paired_options
+
+
+class WatchSettingsTest(unittest.TestCase):
+    def test_defaults_are_off_and_invalid_rows_are_dropped(self):
+        options = paired_options("valid", "hours", "limit", "entity", "managers", "flag")
+        options["watch"] = {
+            "valid": {}, "hours": {"first_hour": 22, "last_hour": 8},
+            "limit": {"calls": 0}, "entity": {"entity_id": "conversation.demo"},
+            "managers": {"managers": ["demo", 42]}, "flag": {"enabled": 1},
+            "unpaired": {"enabled": True},
+        }
+        settings = Settings.from_options(options)
+        self.assertEqual(settings.watch, {"valid": WatchConfig()})
+        self.assertFalse(settings.watch_enabled())
+        self.assertIsNone(settings.watch_owner_for("valid"))
+        self.assertEqual(settings.watch_owner_for("valid", enabled_only=False), "valid")
+
+    def test_owner_priority_and_disputed_managers(self):
+        options = paired_options("first", "second", "third")
+        options["watch"] = {
+            "first": {"enabled": True, "managers": ["shared", "third", "voice"]},
+            "second": {"enabled": False, "managers": ["shared"]},
+            "third": {"enabled": False},
+        }
+        settings = Settings.from_options(options)
+        self.assertTrue(settings.watch_enabled())
+        self.assertEqual(settings.watch_owner_for("voice"), "first")
+        for access in (True, False):
+            self.assertIsNone(settings.watch_owner_for("shared", enabled_only=access))
+        self.assertEqual(settings.watch_owner_for("third", enabled_only=False), "third")
+        self.assertIsNone(settings.watch_owner_for("third"))
 
 
 class LifecycleTest(unittest.IsolatedAsyncioTestCase):

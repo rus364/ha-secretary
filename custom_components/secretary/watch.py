@@ -1,0 +1,338 @@
+"""Private, durable notebooks for Secretary's proactive checks."""
+
+from __future__ import annotations
+
+import asyncio
+from copy import deepcopy
+from datetime import UTC, datetime, timedelta
+import logging
+from pathlib import Path
+import re
+from uuid import uuid4
+from zoneinfo import ZoneInfo
+
+from . import accounts, schedule
+from .planner import DOMAIN, Problem
+from .providers import digest
+
+DATA_WATCH = f"{DOMAIN}.watch"
+BUILTIN_TASK = "0" * 32
+MAX_TASKS = 20
+MAX_TEXT = 500
+MAX_WISHES = 4000
+_HISTORY = 10
+_LOGGER = logging.getLogger(__name__)
+_STORE_KEY = re.compile(
+    rf"{re.escape(DATA_WATCH)}\.([a-zA-Z0-9_-]+)\.([0-9a-f]{{64}})(?:\.corrupt\.[0-9T:.+-]+)?"
+)
+
+
+def checked_text(field: str, value: object) -> str:
+    """Validate notebook text without echoing personal content in errors."""
+    limit = MAX_WISHES if field == "wishes" else MAX_TEXT
+    if isinstance(value, str) and len(value) <= limit:
+        value = value.replace("\r\n", "\n")
+        if all(char == "\n" or char.isprintable() for char in value):
+            cleaned = value.strip()
+            if cleaned or field == "wishes":
+                return cleaned
+    raise Problem("invalid_wishes" if field == "wishes" else "invalid_watch_text")
+
+
+def _store(hass, key):
+    from homeassistant.helpers.storage import Store
+
+    return Store(hass, 1, key, private=True, atomic_writes=True)
+
+
+def _upcoming(text: str, zone: str) -> str | None:
+    run = schedule.upcoming(text, datetime.now(UTC), ZoneInfo(zone))
+    return run.isoformat() if run is not None else None
+
+
+def _files(directory: str) -> dict[str, tuple[str, str]]:
+    try:
+        return {
+            path.name: (match[1], match[2]) for path in Path(directory).iterdir()
+            if (match := _STORE_KEY.fullmatch(path.name)) and path.is_file()
+        }
+    except FileNotFoundError:
+        return {}
+
+
+async def _stored(hass) -> dict[str, tuple[str, str]]:
+    if not hasattr(getattr(hass, "config", None), "path") or not hasattr(hass, "async_add_executor_job"):
+        return {}
+    return await hass.async_add_executor_job(_files, hass.config.path(".storage"))
+
+
+async def _remove_matching(hass, matches):
+    keys = {key for key, (entry, owner) in (await _stored(hass)).items() if matches(entry, owner)}
+    failed = False
+    for key in sorted(keys):
+        try:
+            await _store(hass, key).async_remove()
+        except OSError:
+            failed = True
+    if failed or keys and keys.intersection(await _stored(hass)):
+        raise Problem("unavailable")
+
+
+class Notebook:
+    """One lock serializes reads, edits, undo and check progress for an owner."""
+
+    def __init__(self, runtime: WatchRuntime, owner: str) -> None:
+        self.runtime = runtime
+        self.owner = owner
+        self.lock = asyncio.Lock()
+        self.key = f"{DATA_WATCH}.{runtime.entry.entry_id}.{digest(owner)}"
+
+    def _check(self, caller: str | None, enabled_only: bool) -> None:
+        if not self.runtime.paired(self.owner) or (
+            caller is not None and self.runtime.owner_for(caller, enabled_only=enabled_only) != self.owner
+        ):
+            raise Problem("no_access")
+
+    async def _next_run(self, text: str, paused: bool) -> str | None:
+        if paused:
+            return None
+        hass = self.runtime.hass
+        return await hass.async_add_executor_job(_upcoming, text, hass.config.time_zone)
+
+    async def _load(self):
+        data = await _store(self.runtime.hass, self.key).async_load()
+        if data is not None:
+            return data, False
+        text = "every 30m"
+        builtin = {
+            "id": BUILTIN_TASK, "text": "Check the accounts", "schedule": text,
+            "paused": False, "builtin": True, "next_run": await self._next_run(text, False),
+        }
+        return {"wishes": "", "tasks": [builtin], "state": {}, "history": []}, True
+
+    async def _save(self, data, caller=None, enabled_only=True):
+        async def persist():
+            hass = self.runtime.hass
+            self._check(caller, enabled_only)
+            await _store(hass, self.key).async_save(data)
+            # Core logs write failures without raising. Check the committed copy.
+            if await _store(hass, self.key).async_load() != data:
+                raise Problem("unavailable")
+
+        task = asyncio.create_task(persist())
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # Keep the lock until an in-flight atomic write finishes.
+            await task
+            raise
+
+    async def async_read(self, *, caller: str | None = None, enabled_only: bool = True) -> dict:
+        """Read a detached snapshot, including the checks' private state."""
+        async with self.lock:
+            self._check(caller, enabled_only)
+            data, new = await self._load()
+            self._check(caller, enabled_only)
+            if new:
+                await self._save(data, caller, enabled_only)
+                self._check(caller, enabled_only)
+            return {key: deepcopy(data[key]) for key in ("wishes", "tasks", "state")}
+
+    async def async_edit(
+        self, operation: str, *, caller: str | None = None, enabled_only: bool = True,
+        change_id: str | None = None, **fields,
+    ) -> dict:
+        """Commit a notebook edit and return a record for notification or undo."""
+        async with self.lock:
+            self._check(caller, enabled_only)
+            data, new = await self._load()
+            self._check(caller, enabled_only)
+            history = data["history"]
+            result = {"operation": operation, "change_id": None}
+            if operation == "undo":
+                if not history or change_id is not None and change_id != history[-1]["change_id"]:
+                    raise Problem("watch_no_undo")
+                data.update(history.pop()["before"])
+            else:
+                previous = {key: deepcopy(data[key]) for key in ("wishes", "tasks")}
+                result.update(await self._edit(data, operation, fields))
+                self._check(caller, enabled_only)
+                if all(data[key] == value for key, value in previous.items()):
+                    if new:
+                        await self._save(data, caller, enabled_only)
+                        self._check(caller, enabled_only)
+                    return result
+                result["change_id"] = uuid4().hex
+                history.append({"change_id": result["change_id"], "before": previous})
+                del history[:-_HISTORY]
+            await self._save(data, caller, enabled_only)
+            self._check(caller, enabled_only)
+            return deepcopy(result)
+
+    async def _edit(self, data, operation, fields):
+        if operation == "set_wishes":
+            data["wishes"] = checked_text("wishes", fields.get("wishes"))
+            return {}
+        tasks = data["tasks"]
+        if operation == "add":
+            if len(tasks) >= MAX_TASKS:
+                raise Problem("watch_task_limit")
+            task = {"id": uuid4().hex, "builtin": False}
+        else:
+            task = next((task for task in tasks if task["id"] == fields.get("task")), None)
+            if task is None:
+                raise Problem("watch_task_missing")
+        if operation == "remove":
+            if task["builtin"]:
+                raise Problem("watch_builtin_task")
+            tasks.remove(task)
+            return {"task": task}
+        if operation not in ("add", "change"):
+            raise Problem("invalid_arguments")
+
+        text = (
+            checked_text("text", fields.get("text"))
+            if operation == "add" or "text" in fields else task["text"]
+        )
+        if task["builtin"] and text != task["text"]:
+            raise Problem("watch_builtin_task")
+        spec = task.get("schedule")
+        if "schedule" in fields:
+            spec = await self.runtime.hass.async_add_executor_job(schedule.parse, fields["schedule"])
+        paused = fields.get("paused", task.get("paused", False))
+        if spec is None or type(paused) is not bool:
+            raise Problem("invalid_arguments")
+        if (text, spec, paused) != (task.get("text"), task.get("schedule"), task.get("paused")):
+            task.update(text=text, schedule=spec, paused=paused, next_run=await self._next_run(spec, paused))
+        if operation == "add":
+            tasks.append(task)
+        return {"task": task}
+
+    async def async_update_checks(self, update):
+        """Update check state and next runs together without recording a notebook edit.
+
+        The synchronous callback receives the state and current task snapshots. It
+        returns a mapping of task IDs to their new UTC datetimes or None. It may
+        leave a task's schedule progress untouched by omitting its ID.
+        """
+        async with self.lock:
+            self._check(None, True)
+            data, _ = await self._load()
+            self._check(None, True)
+            runs = update(data["state"], deepcopy(data["tasks"]))
+            for task in data["tasks"]:
+                if task["id"] in runs:
+                    run = runs[task["id"]]
+                    if run is not None and run.utcoffset() != timedelta(0):
+                        raise ValueError("Check progress requires UTC timestamps")
+                    task["next_run"] = run.isoformat() if run is not None else None
+            await self._save(data)
+
+
+class WatchRuntime:
+    """Share notebooks while the service is using this saved options snapshot."""
+
+    def __init__(self, hass, entry) -> None:
+        self.hass, self.entry = hass, entry
+        self.options, self.settings = entry.options, entry.runtime_data
+        self.users = {}
+        self.books: dict[str, Notebook] = {}
+        self.closed = False
+        self.unsubscribe = None
+
+    def _active(self, user: str) -> bool:
+        account = self.users.get(user)
+        return bool(account and account.is_active and not account.system_generated)
+
+    def paired(self, owner: str) -> bool:
+        return (
+            not self.closed and not getattr(self.hass, "is_stopping", False)
+            and self.entry.options is self.options and self._active(owner)
+            and self.settings.telegram_for(owner) is not None
+        )
+
+    def owner_for(self, user: str | None, *, enabled_only: bool = True) -> str | None:
+        owner = self.settings.watch_owner_for(user, enabled_only=enabled_only)
+        if owner is not None and self._active(user) and self.paired(owner):
+            return owner
+        return None
+
+    def notebook(self, owner: str) -> Notebook:
+        if not self.paired(owner):
+            raise Problem("no_access")
+        if owner not in self.books:
+            self.books[owner] = Notebook(self, owner)
+        return self.books[owner]
+
+    async def async_notebook_for(self, caller: str | None, *, enabled_only: bool = True) -> Notebook:
+        owner = self.owner_for(caller, enabled_only=enabled_only)
+        if owner is None:
+            raise Problem("no_access")
+        await accounts.active_user(self.hass, caller)
+        if caller != owner:
+            await accounts.active_user(self.hass, owner)
+        if owner != self.owner_for(caller, enabled_only=enabled_only):
+            raise Problem("no_access")
+        return self.notebook(owner)
+
+    async def user_removed(self, event):
+        user = event.data.get("user_id")
+        if (
+            self.closed or not isinstance(user, str) or user not in self.users
+            or await self.hass.auth.async_get_user(user) is not None
+        ):
+            return
+        self.users.pop(user, None)
+        if self.closed or self.settings.telegram_for(user) is None:
+            return
+        # Drain edits already in progress before deleting the owner's files.
+        book = self.books.get(user) or Notebook(self, user)
+        async with book.lock:
+            await self._cleanup(lambda entry, owner: (entry, owner) == (self.entry.entry_id, digest(user)))
+
+    async def _cleanup(self, matches):
+        try:
+            await _remove_matching(self.hass, matches)
+        except (OSError, Problem):
+            _LOGGER.warning("Secretary could not remove all detached watch notebooks")
+
+
+def get_runtime(hass) -> WatchRuntime | None:
+    return hass.data.get(DATA_WATCH)
+
+
+async def async_start(hass, entry) -> None:
+    runtime = WatchRuntime(hass, entry)
+    hass.data[DATA_WATCH] = runtime
+    if (auth := getattr(hass, "auth", None)) is not None and hasattr(auth, "async_get_users"):
+        runtime.users = {user.id: user for user in await auth.async_get_users()}
+    if (bus := getattr(hass, "bus", None)) is not None:
+        from homeassistant.auth import EVENT_USER_REMOVED
+
+        runtime.unsubscribe = bus.async_listen(EVENT_USER_REMOVED, runtime.user_removed)
+    active = {entry.entry_id, *(
+        other.entry_id for other in hass.config_entries.async_entries(DOMAIN)
+        if getattr(other, "unique_id", None) == DOMAIN
+    )}
+    owners = {
+        digest(owner) for owner in runtime.settings.telegram_channels
+        if owner in runtime.users and runtime.settings.telegram_for(owner) is not None
+    }
+    await runtime._cleanup(lambda key, owner: key not in active or (
+        key == entry.entry_id and entry.options is runtime.options and owner not in owners
+    ))
+
+
+async def async_stop(hass) -> None:
+    if (runtime := hass.data.pop(DATA_WATCH, None)) is None:
+        return
+    runtime.closed = True
+    if runtime.unsubscribe:
+        runtime.unsubscribe()
+    for book in runtime.books.values():
+        async with book.lock:
+            pass
+
+
+async def async_remove(hass, entry_id: str) -> None:
+    await _remove_matching(hass, lambda entry, owner: entry == entry_id)

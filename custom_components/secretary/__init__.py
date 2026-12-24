@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING
 
 from . import meetings
@@ -105,6 +106,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
                 await async_start(hass, entry)
             if entry.options is options:
+                from . import watch
+
+                await watch.async_start(hass, entry)
+            if entry.options is options:
                 # Include providers loaded during either await. No further awaits
                 # before installing the single service options listener.
                 for provider in _providers(hass, entry):
@@ -121,6 +126,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             raise
         if not await _async_unload_platforms(hass, entry):
             return False
+        from . import watch
+
+        await watch.async_stop(hass)
 
     # Both the options flow and accounts.set_binding replace the service options.
     # Core serializes reloads and drains this entry before starting its successor.
@@ -175,8 +183,10 @@ async def _async_unload_platforms(hass: HomeAssistant, entry: ConfigEntry) -> bo
 
 
 async def _async_stop_service(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    from . import watch
     from .telegram import async_stop
 
+    await watch.async_stop(hass)
     await async_stop(hass)
     for child in _providers(hass, entry):
         child.runtime_data.detach_adapters()
@@ -201,9 +211,15 @@ async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
     """Detach one connection, or remove all children and the service's queue."""
     await remove(hass, entry)
     if entry.unique_id == DOMAIN:
+        from . import watch
         from .telegram import async_remove
 
-        await async_remove(hass, entry.entry_id, entry)
+        for result in await asyncio.gather(
+            async_remove(hass, entry.entry_id, entry), watch.async_remove(hass, entry.entry_id),
+            return_exceptions=True,
+        ):
+            if isinstance(result, BaseException):
+                raise result
     elif "operations" in entry.data:
         from .task_data import store
 
