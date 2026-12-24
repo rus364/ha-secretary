@@ -17,6 +17,8 @@ When [Telegram conversation](watch.md#reports-and-conversation) is enabled, repl
 
 If Telegram does not confirm delivery of the revised card, reopen the saved request from **Pending requests**.
 
+If a provider check fails during a revision, the saved request stays pending. Ask for the correction again to retry the check when the provider is back.
+
 Current **Edit** prompts apply supported formats directly, and Telegram conversation handles plain-language time and guest replies and replies to older prompts for pending requests.
 
 ## Recovery and retention
@@ -25,7 +27,7 @@ Secretary stores the bot configuration and each owner's confirmed private bindin
 
 Requests expire 24 hours after creation, including time spent deferred. Each owner queue holds up to 20 open or unresolved requests, including retained attempts after a chat change. Completion, rejection and ordinary expiry remove the full proposal from the queue. Uncertain attempts remain blocked until reconciled.
 
-For meetings, mail and tasks, keep the private `request` key returned by [Assist](assist.md#secretary__status). It differs from the Telegram request ID. Only the original requester can use it, even in a new conversation after restart. The requester and owner must remain active with the required grants. The same account and chat must remain bound and the feature and target must still be available. The Telegram owner cannot use someone else's key. Status reveals only the outcome and a localized message. Only the owner can use **Check result** in Telegram.
+For meetings, mail and tasks, keep the private `request` key returned by [Assist](assist.md#secretary__status). It differs from the Telegram request ID. The original requester and the profile owner can use a pending key to revise or withdraw the request. Only the original requester can use the exact key to check the outcome, even in a new conversation after restart. That status check returns the outcome and a localized message. The requester and owner must remain active with the required grants. The same account and chat must remain bound and the feature and target must still be available. Only the owner can use **Check result** in Telegram.
 
 The last 20 decisions retain the account and connection identifiers, feature, target calendar or task source where applicable, action, time and outcome. For built-in requests a digest ties the Assist key to the caller. Older records without that proof and decisions outside the retained history are unavailable to Assist. A missing result does not establish whether a write happened.
 
