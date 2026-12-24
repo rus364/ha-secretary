@@ -601,6 +601,34 @@
         "pair": "One-time code (recommended)",
         "manual": "Enter chat ID manually"
       }
+    },
+    "briefing_section": {
+      "options": {
+        "agenda": "Agenda",
+        "tasks": "Tasks",
+        "mail": "Mail"
+      }
+    }
+  },
+  "services": {
+    "briefing": {
+      "name": "Get daily briefing",
+      "description": "Returns today's events, tasks that are due or overdue and recent unread mail for the user who runs it. The answer covers only accounts this user may read.",
+      "fields": {
+        "days": {
+          "name": "Days",
+          "description": "How many days to cover, starting today."
+        },
+        "sections": {
+          "name": "Sections",
+          "description": "What to include. Everything if empty."
+        }
+      }
+    }
+  },
+  "exceptions": {
+    "briefing_user": {
+      "message": "Secretary needs to know whose data to read. Start the script by voice or from a signed-in Home Assistant user, not from an automation trigger."
     }
   }
 }
