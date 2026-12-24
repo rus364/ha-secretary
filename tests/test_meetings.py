@@ -10,6 +10,7 @@ from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from custom_components.secretary import (
     _bind_adapters, accounts, calendars, meeting_api, meetings, people, review, telegram,
@@ -535,6 +536,36 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(self.green.busy_queries), {GUEST})
         self.assertFalse(self.blue.writes)
 
+    async def test_card_edits_keep_cross_account_proofs(self):
+        added = "added@example.invalid"
+        self.green.expected_guests.add(added)
+        person = await self.resolve("Lee")
+        await self.prepare(self.green, person=person)
+        proof = (*person.proof(), "blue")
+        for button, text in (
+            ("Title", "Sample planning"), ("Time and duration", "45"), ("Location", "Sample room"), ("Add guest", added),
+        ):
+            await self.tap("Edit")
+            await self.tap(button)
+            await self.reply(text)
+            draft = Proposal.load(self.book.data["pending"][0]["proposal"])
+            self.assertIn(proof, draft.meeting.proofs)
+            self.assertTrue(draft.dispatchable())
+        self.assertEqual((draft.title, draft.content), ("Sample planning", "Sample room"))
+        self.assertEqual(draft.attendees, (added, GUEST))
+        self.assertEqual(draft.meeting.contact_proof_accounts(draft.account), {"blue": {"contacts_read"}})
+
+        # The contact account's grant still decides after the edits.
+        contacts, self.blue.contacts = self.blue.contacts, []
+        await self.tap("Approve")
+        self.assertFalse(self.green.writes)
+        self.blue.contacts = contacts
+        await self.open_request(self.book.data["pending"][0]["id"])
+        await self.tap("Approve")
+        (_, _, _, body, _), = self.green.writes
+        self.assertEqual([row["email"] for row in body["participants"]], [added, GUEST])
+        self.assertFalse(self.blue.writes)
+
     async def test_cross_account_revocation_during_dispatch_blocks_the_invitation(self):
         entry = self.providers["blue"]
         data = entry.data
@@ -678,10 +709,17 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         for backend in (self.blue, self.green):
             with self.subTest(provider=backend.ref.account):
                 self.calendar_only(backend)
-                prepared = await self.prepare_solo(backend)
-                await self.tap("Edit content")
+                prepared = await self.prepare_solo(backend, location="Original office")
+                approve = self.decision("Approve")
+                await self.tap("Edit")
+                await self.tap("Clear location")
+                self.assertEqual(self.book.data["pending"][0]["proposal"]["content"], "")
+                await self.tap("Edit")
+                self.assertNotIn("Clear location", self.buttons())
+                await self.tap("Location")
                 await self.reply_edit(self.sent[-1]["message_id"])
                 self.assertIn("New office", self.sent[-1]["message"])
+                await self.assert_stale_alert(*approve)
                 self.assertFalse(backend.writes)
                 await self.tap("Approve")
                 (_, _, _, body, _), = backend.writes
@@ -689,6 +727,168 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await meetings.async_status(
                     self.hass, self.writer.id, backend.ref, prepared.request_id,
                 ), "applied")
+
+    async def test_meeting_title_and_time_edits_keep_the_draft_until_approved(self):
+        tz = ZoneInfo("Europe/Istanbul")
+        start = START.astimezone(tz)
+        prepared = await self.prepare_solo(
+            self.blue, start=start, time_zone=str(tz), minutes=30,
+        )
+        approve = self.decision("Approve")
+        await self.tap("Edit")
+        old_title = self.decision("Title")
+        self.assertEqual(set(self.buttons()), {"Title", "Time and duration", "Location", "Add guest", "Back"})
+        await self.tap("Back")
+        await self.assert_stale_alert(*old_title)
+        await self.tap("Edit")
+        await self.tap("Title")
+        self.assertTrue(self.sent[-1]["force_reply"])
+        await self.reply("  Updated <appointment>  ")
+        self.assertIn("Updated &lt;appointment&gt;", self.sent[-1]["message"])
+        self.assertIn("Details changed. Review again.", self.sent[-1]["message"])
+        next_day = start.date() + timedelta(days=1)
+        for value, expected, minutes in (
+            ("60", start, 60),
+            ("10:30 45", start.replace(hour=10, minute=30), 45),
+            ("09:00–10:30", start.replace(hour=9), 90),
+            (f"{next_day} 11:00 20", start.replace(hour=11) + timedelta(days=1), 20),
+            (f"{next_day} 09:00-10:30", start.replace(hour=9) + timedelta(days=1), 90),
+        ):
+            with self.subTest(value=value):
+                await self.tap("Edit")
+                await self.tap("Time and duration")
+                await self.reply(value)
+                saved = Proposal.load(self.book.data["pending"][0]["proposal"])
+                self.assertEqual(
+                    (saved.start, saved.end, saved.title),
+                    (expected.isoformat(), (expected + timedelta(minutes=minutes)).isoformat(),
+                     "Updated <appointment>"),
+                )
+        await self.assert_stale_alert(*approve)
+        self.assertFalse(self.blue.writes)
+        await self.tap("Approve")
+        (_, _, _, body, _), = self.blue.writes
+        self.assertEqual(body["summary"], "Updated <appointment>")
+        self.assertEqual(body["start"]["dateTime"], saved.start)
+        self.assertEqual(body["end"]["dateTime"], saved.end)
+        self.assertEqual(await meetings.async_status(
+            self.hass, self.writer.id, self.blue.ref, prepared.request_id,
+        ), "applied")
+
+    async def test_invalid_meeting_times_and_conflicts_preserve_the_draft(self):
+        prepared = await self.prepare_solo(
+            self.blue, start=END, time_zone="America/New_York",
+        )
+        original, = self.book.data["pending"]
+        local_start = START.astimezone(ZoneInfo("America/New_York"))
+        self.blue.existing()
+        for field, value, error in (
+            ("Title", " ", "Enter a title"),
+            ("Title", "line\nbreak", "Enter a title"),
+            ("Title", "x" * 1025, "Enter a title"),
+            ("Location", "&" * 1000, "The complete text does not fit"),
+            ("Time and duration", "0", "Enter 1 to 1440 minutes"),
+            ("Time and duration", "1441", "Enter 1 to 1440 minutes"),
+            ("Time and duration", "25:00 30", "Enter 1 to 1440 minutes"),
+            ("Time and duration", "12:00-11:00", "Enter 1 to 1440 minutes"),
+            ("Time and duration", "2027-03-14 02:30 60", "Enter 1 to 1440 minutes"),
+            ("Time and duration", "2027-11-07 01:30 15", "Enter 1 to 1440 minutes"),
+            ("Time and duration", "2027-11-07 00:30-01:30", "Enter 1 to 1440 minutes"),
+            ("Time and duration", f"{local_start:%H:%M} 30", "Time is busy."),
+        ):
+            with self.subTest(value=value):
+                await self.open_request(prepared.request_id)
+                await self.tap("Edit")
+                await self.tap(field)
+                await self.reply(value)
+                self.assertIn(error, self.sent[-1]["message"])
+                self.assertEqual(self.book.data["pending"], [original])
+                self.assertFalse(self.blue.writes)
+        await self.open_request(prepared.request_id)
+        self.assertIn("Approve", self.buttons())
+
+    async def test_guest_edits_check_availability_and_bind_yandex_organizer(self):
+        for backend in (self.blue, self.green):
+            with self.subTest(provider=backend.ref.account):
+                prepared = await self.prepare_solo(backend)
+                original, = self.book.data["pending"]
+                for address, error in (
+                    ("Name <bad@example.invalid>", "Check the email address"),
+                    (HOST.upper(), "The organizer is already part of the meeting."),
+                ):
+                    await self.open_request(prepared.request_id)
+                    await self.tap("Edit")
+                    await self.tap("Add guest")
+                    await self.reply(address)
+                    self.assertIn(error, self.sent[-1]["message"])
+                    self.assertEqual(self.book.data["pending"], [original])
+                if backend.google:
+                    await self.open_request(prepared.request_id)
+                    await self.tap("Edit")
+                    await self.tap("Add guest")
+                    backend.busy = True
+                    await self.reply(GUEST)
+                    self.assertIn("Time is busy.", self.sent[-1]["message"])
+                    self.assertEqual(self.book.data["pending"], [original])
+                    backend.busy = False
+                    backend.busy_error = "notFound"
+                await self.open_request(prepared.request_id)
+                await self.tap("Edit")
+                await self.tap("Add guest")
+                await self.reply("pat..reed@example.invalid")
+                self.assertIn("Check the email address and try again.", self.sent[-1]["message"])
+                self.assertEqual(self.book.data["pending"], [original])
+                await self.open_request(prepared.request_id)
+                await self.tap("Edit")
+                await self.tap("Add guest")
+                await self.reply(GUEST_DOMAIN)
+                saved = Proposal.load(self.book.data["pending"][0]["proposal"])
+                self.assertEqual(saved.attendees, (GUEST,))
+                self.assertEqual(saved.meeting.proofs, ((GUEST, "email", GUEST, ""),))
+                self.assertIn(GUEST, backend.busy_queries)
+                organizer = self.providers[backend.ref.account].runtime_data.calendar_organizer
+                self.assertEqual(saved.revision, "new" if backend.google else organizer)
+                if not backend.google:
+                    self.assertTrue(organizer)
+                self.assertEqual(saved.meeting.unchecked, (GUEST,) if backend.google else ())
+                await self.tap("Edit")
+                await self.tap("Add guest")
+                await self.reply(GUEST.lower())
+                self.assertIn("already on the guest list", self.sent[-1]["message"])
+                self.assertEqual(Proposal.load(self.book.data["pending"][0]["proposal"]), saved)
+                await self.open_request(prepared.request_id)
+                await self.tap("Edit")
+                await self.tap("Clear guests")
+                self.assertEqual(self.book.data["pending"], [original])
+                self.assertIn("Create calendar event", self.sent[-1]["message"])
+                self.assertFalse(backend.writes)
+                await self.tap("Approve")
+                self.assertEqual(len(backend.writes), 1)
+                self.assertFalse(backend.notifications)
+
+    async def test_guest_edit_sorts_proofs_and_enforces_the_limit_before_approval(self):
+        backend = self.green
+        guests = tuple(f"guest{i:02}@example.invalid" for i in range(24))
+        first = "First@example.invalid"
+        backend.expected_guests.update((*guests, first))
+        prepared = await self.prepare_addresses(backend, *guests)
+        await self.tap("Edit")
+        await self.tap("Add guest")
+        await self.reply(first)
+        saved, = self.book.data["pending"]
+        draft = Proposal.load(saved["proposal"])
+        self.assertEqual(draft.attendees, (first, *guests))
+        self.assertEqual(tuple(proof[0] for proof in draft.meeting.proofs), draft.attendees)
+        await self.tap("Edit")
+        await self.tap("Add guest")
+        await self.reply("extra@example.invalid")
+        self.assertIn("A meeting can have up to 25 guests.", self.sent[-1]["message"])
+        self.assertEqual(self.book.data["pending"], [saved])
+        self.assertFalse(backend.writes)
+        await self.open_request(prepared.request_id)
+        await self.tap("Approve")
+        (_, _, _, body, _), = backend.writes
+        self.assertEqual([row["email"] for row in body["participants"]], list(draft.attendees))
 
     async def test_recent_solo_and_invitation_decisions_keep_their_labels_after_restart(self):
         for backend, lang, cases in (
@@ -2133,7 +2333,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         self.assertIn("Unavailable", self.sent[-1]["message"])
         for detail in ("Design", "Room", HOST, GUEST, "Lee", "Leslie Reed", START.isoformat()):
             self.assertNotIn(detail, self.sent[-1]["message"])
-        self.assertFalse(self.buttons().keys() & {"Approve", "Edit content", "Check result"})
+        self.assertFalse(self.buttons().keys() & {"Approve", "Edit", "Check result"})
         self.decision("Reject")
         self.decision("Decide later")
 
@@ -2609,7 +2809,8 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
 
     async def test_contact_edit_and_reopen_revalidate_identity(self):
         result = await self.prepare(self.blue, person=await self.resolve("Lee"))
-        await self.tap("Edit content")
+        await self.tap("Edit")
+        await self.tap("Location")
         prompt = self.sent[-1]["message_id"]
         self.blue.searches.clear()
         await self.reply_edit(prompt)
@@ -2728,8 +2929,9 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         runtime = entry.runtime_data
         result = await self.prepare(self.blue, person=await self.resolve("Lee"))
         approve = self.decision("Approve")
-        edit = self.decision("Edit content")
+        edit = self.decision("Edit")
         await self.click(*edit)
+        await self.tap("Location")
         prompt = self.sent[-1]["message_id"]
         await self.open_pending()
         link = self.decision("1. Calendars")
@@ -2761,7 +2963,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         self.blue.search_error = None
         await self.click(*link)
         self.assertIn(GUEST, self.sent[-1]["message"])
-        current_edit = self.decision("Edit content")
+        current_edit = self.decision("Edit")
         for stale in (approve, edit, reject):
             await self.click(*stale)
         await self.reply_edit(prompt)
@@ -2899,7 +3101,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
             for detail in ("blue", "Design", "Room", HOST, GUEST, "Lee"):
                 self.assertNotIn(detail, screen["message"])
             labels = {harness.plain(split_button(row)[0]) for row in screen["inline_keyboard"]}
-            self.assertFalse(labels.intersection({"Approve", "Edit content"}))
+            self.assertFalse(labels.intersection({"Approve", "Edit"}))
 
         verify.side_effect = None
         await self.tap("Check result")
@@ -2981,7 +3183,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         ), "applied")
         for detail in (
             "Planning", "Studio", HOST, GUEST, person.query, person.fingerprint,
-            data["token"]["access_token"], "Approve", "Edit content",
+            data["token"]["access_token"], "Approve", "Edit",
         ):
             self.assertNotIn(detail, json.dumps(self.sent[first:]))
         self.assertEqual(len(self.blue.searches), searches)

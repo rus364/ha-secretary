@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 from custom_components.secretary import telegram_ui
 from custom_components.secretary.approvals import Decision, Proposal, Request
+from custom_components.secretary.messages import ENGLISH, RUSSIAN
 from custom_components.secretary.settings import Settings
 from custom_components.secretary.telegram_ui import (
     Listing, Menu, Row, block, exact, plain,
@@ -45,6 +46,22 @@ class TelegramScreenTest(unittest.TestCase):
         )
         self.assertTrue(screen.fits())
         return shown(screen)
+
+    def test_edit_buttons_and_tomorrow_shortcut_use_localized_labels(self):
+        self.assertEqual(ENGLISH.keys(), RUSSIAN.keys())
+        for language, labels in (
+            ("en", ("✏️ Edit", "✏️ Edit content", "Time and duration", "Tomorrow", "tomorrow")),
+            ("ru", ("✏️ Изменить", "✏️ Изменить текст", "Время и длительность", "Завтра", "завтра")),
+        ):
+            with self.subTest(language=language):
+                menu = self.menu(language)
+                for key, label in zip(("edit_fields", "edit", "edit_time"), labels[:3], strict=True):
+                    self.assertEqual(menu.card_button(key, "sec:dtest"), f"{label}:sec:dtest")
+                self.assertEqual(menu.label("menu_tomorrow"), labels[3])
+                self.assertEqual(menu.label("tomorrow"), labels[4])
+                for key in ENGLISH:
+                    if key.startswith("edit_") or key == "menu_tomorrow":
+                        self.assertNotIn("—", menu.label(key))
 
     def test_mail_names_the_sender_subject_day_and_unread_messages(self):
         rows = (

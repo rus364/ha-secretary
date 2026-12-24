@@ -29,7 +29,7 @@ PAGE = CALLBACK + "p"
 ICONS = {
     "secretary": "🗓", "pending": "📥", "recent": "🕘",
     "agenda": "📅", "invitations": "🤝", "drafts": "📝", "mail": "✉️", "tasks": "☑️", "watch_title": "🔔",
-    "approve": "✅", "reject": "❌", "edit": "✏️", "defer": "⏳", "check": "🔎",
+    "approve": "✅", "reject": "❌", "edit": "✏️", "edit_fields": "✏️", "defer": "⏳", "check": "🔎",
 }
 
 
@@ -263,6 +263,10 @@ class Menu:
     def titled(self, key: str) -> str:
         """Icons help to find a section or a decision at a glance."""
         return f"{ICONS[key]} {self.label(key)}"
+
+    def card_button(self, key: str, callback: str) -> str:
+        label = self.titled(key) if key in ICONS else self.label(key)
+        return f"{label}:{callback}"
 
     def button(self, key: str) -> str:
         data = COMMAND if key == "secretary" else PREFIX + key

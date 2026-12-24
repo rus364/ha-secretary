@@ -568,7 +568,7 @@ class TaskAdapter:
 
         return (
             MenuAction("menu_finish", complete),
-            MenuAction("tomorrow", partial(shortcut, days=1)),
+            MenuAction("menu_tomorrow", partial(shortcut, days=1)),
             MenuAction("menu_next_week", partial(shortcut, days=7)),
             MenuAction("menu_choose_day", postpone, "menu_day_prompt"),
             *rename_or_delete,

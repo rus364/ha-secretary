@@ -574,7 +574,7 @@ class TaskTest(ProviderChat, unittest.IsolatedAsyncioTestCase):
         await self.tap("Approve")
         before_midnight = datetime(2026, 2, 2, 20, 59, tzinfo=UTC)
         after_midnight = before_midnight + timedelta(minutes=2)
-        for label, expected in (("tomorrow", "2026-02-04"), ("Next week", "2026-02-10")):
+        for label, expected in (("Tomorrow", "2026-02-04"), ("Next week", "2026-02-10")):
             await self.menu_tasks("home")
             with patch.object(tasks, "datetime", wraps=datetime) as clock:
                 clock.now.side_effect = lambda zone: before_midnight.astimezone(zone)
@@ -593,6 +593,19 @@ class TaskTest(ProviderChat, unittest.IsolatedAsyncioTestCase):
             await self.tap("Next week")
         self.assertFalse(self.book.data["pending"])
         self.assertIn("Check the task fields", self.sent[-1]["message"])
+
+        self.service.options["language"] = "ru"
+        await self.restart()
+        await self.open_menu()
+        await self.tap("Задачи")
+        await self.tap("home")
+        await self.tap("1")
+        self.assertIn("Завтра", self.buttons())
+        self.assertNotIn("завтра", self.buttons())
+        with patch.object(tasks, "datetime", wraps=datetime) as clock:
+            clock.now.side_effect = lambda zone: after_midnight.astimezone(zone)
+            await self.tap("Завтра")
+        self.assertEqual(self.book.data["pending"][0]["proposal"]["deadline"], "2026-02-04")
 
     async def test_delete_rejection_stays_distinct_from_later_provider_deletion(self):
         target = (await self.lists())[-1]
@@ -634,7 +647,7 @@ class TaskTest(ProviderChat, unittest.IsolatedAsyncioTestCase):
         await self.tap("1")
         self.assertIn("Untitled task", self.sent[-1]["message"])
         self.assertIn("Edit title", self.buttons())
-        for unavailable in ("Finish", "tomorrow", "Next week", "Choose a date"):
+        for unavailable in ("Finish", "Tomorrow", "Next week", "Choose a date"):
             self.assertNotIn(unavailable, self.buttons())
         await self.tap("Delete")
         self.assertEqual(self.book.data["pending"][0]["proposal"]["title"], "")
@@ -653,7 +666,7 @@ class TaskTest(ProviderChat, unittest.IsolatedAsyncioTestCase):
         await self.menu_tasks("one")
         await self.tap("1")
         self.assertIn("Delete", self.buttons())
-        for unavailable in ("Finish", "tomorrow", "Next week", "Choose a date"):
+        for unavailable in ("Finish", "Tomorrow", "Next week", "Choose a date"):
             self.assertNotIn(unavailable, self.buttons())
         await self.tap("Edit title")
         await self.reply("Window")
@@ -813,17 +826,58 @@ class TaskTest(ProviderChat, unittest.IsolatedAsyncioTestCase):
                                  deadline="2026-03-03", scheduled="2026-03-01")
         await self.restart()
         await self.open_request(key)
-        await self.tap("Edit content")
+        await self.tap("Edit")
+        await self.tap("Title")
+        await self.reply("Revised title")
+        await self.tap("Edit")
+        await self.tap("Notes")
         await self.reply("Revised")
         self.assertFalse(self.google.writes)
         for value in ("Revised", "Deadline: Tuesday, 3 March 2026\n", "Scheduled day: Sunday, 1 March 2026\n"):
             self.assertIn(value, self.sent[-1]["message"])
         await self.tap("Approve")
         created, = await self.search(target)
-        self.assertEqual((created.title, created.notes_preview), ("New", "Revised"))
+        self.assertEqual((created.title, created.notes_preview), ("Revised title", "Revised"))
         self.assertEqual(created.deadline, "2026-03-03")
         self.assertEqual(len(self.google.writes), 1)
         self.assertFalse(self.book.data["pending"])
+
+    async def test_edit_task_fields_recheck_the_revision_and_keep_the_previous_values(self):
+        _, target = await self.lists()
+        task, = await self.search(target)
+        key = await self.propose(
+            target, action="edit", task_id=task.task_id, revision=task.revision, title="Draft title",
+        )
+        approve = self.decision("Approve")
+        original, = self.book.data["pending"]
+        for kind, value in (("Title", " "), ("Notes", "x" * 8193)):
+            await self.open_request(key)
+            await self.tap("Edit")
+            await self.tap(kind)
+            await self.reply(value)
+            self.assertIn("Check the task fields", self.sent[-1]["message"])
+            self.assertEqual(self.book.data["pending"], [original])
+
+        await self.open_request(key)
+        await self.tap("Edit")
+        await self.tap("Title")
+        await self.reply("Revised title")
+        await self.tap("Edit")
+        await self.tap("Notes")
+        await self.reply("Revised notes")
+        current, = self.book.data["pending"]
+        draft = current["proposal"]
+        self.assertEqual((draft["title"], draft["content"]), ("Revised title", "Revised notes"))
+        self.assertEqual((draft["previous_title"], draft["previous_content"]), (task.title, "Window"))
+        await self.assert_stale_alert(*approve)
+
+        await self.tap("Edit")
+        await self.tap("Title")
+        self.google.row["etag"] = '"changed"'
+        await self.reply("Stale change")
+        self.assertIn("Unavailable", self.sent[-1]["message"])
+        self.assertEqual(self.book.data["pending"], [current])
+        self.assertFalse(self.google.writes)
 
     async def test_task_dispatch_requires_reserved_key_and_exact_snapshot(self):
         _, target = await self.lists()

@@ -11,7 +11,7 @@ import secrets
 import time
 from typing import TYPE_CHECKING, Never
 
-from . import accounts, watch
+from . import accounts, task_data, watch
 from .approvals import (
     LIFETIME,
     MAX_PENDING,
@@ -25,7 +25,7 @@ from .approvals import (
     decision_key,
     status_key,
 )
-from .mail_model import MAIL_SEND, body
+from .mail_model import MAIL_SEND, body, subject
 from .messages import ENGLISH, RUSSIAN
 from .planner import Problem
 from .providers import digest
@@ -37,10 +37,33 @@ if TYPE_CHECKING:
     from .telegram import Telegram
     from .telegram_bot_api import Incoming
 
+_FIELD_PROMPTS = {
+    "edit_title", "edit_time", "edit_location", "edit_add_guest",
+    "edit_notes", "edit_subject", "edit_body",
+}
 _PROMPT_TEXTS = {
     language[key] for language in (ENGLISH, RUSSIAN)
-    for key in ("edit_prompt", "menu_title_prompt", "menu_day_prompt")
+    for key in (
+        "edit_prompt", "menu_title_prompt", "menu_day_prompt",
+        *(field + "_prompt" for field in _FIELD_PROMPTS),
+    )
 }
+
+
+def _edit_fields(p: Proposal) -> tuple[str, ...]:
+    if not p.builtin:
+        return ()
+    if p.meeting and p.action == "create":
+        return (
+            "edit_title", "edit_time", "edit_location",
+            *(("edit_clear_location",) if p.content else ()),
+            "edit_add_guest", *(("edit_clear_guests",) if p.attendees else ()),
+        )
+    if p.feature == "tasks" and p.action in ("create", "edit"):
+        return "edit_title", "edit_notes"
+    if p.feature == "mail" and p.action == MAIL_SEND and not p.resource:
+        return "edit_subject", "edit_body"
+    return ()
 
 
 def _now() -> int:
@@ -90,6 +113,7 @@ class Prompt:
     registration: Registration
     request: Request | None = None
     action: MenuAction | None = None
+    field: str = ""
 
 
 class _Dispatch:
@@ -353,7 +377,7 @@ class Reviews:
         return dispatch.proposer, check
 
     async def _refresh(
-        self, registration: Registration, request: Request
+        self, registration: Registration, request: Request, *, editing=False
     ) -> Refreshed | None:
         """Require an authoritative snapshot with verified conflicts and revision."""
         proposal = request.proposal
@@ -361,6 +385,10 @@ class Reviews:
         self._dispatch = dispatch
         try:
             current = await registration.handler.refresh(proposal)
+        except Problem as err:
+            if editing and proposal.meeting and str(err) == "meeting_conflict":
+                raise
+            return None
         except Exception:
             return None
         finally:
@@ -703,10 +731,14 @@ class Reviews:
             ):
                 verbs = ("approve", "reject", "defer")
             elif p.builtin is not None:
-                verbs = ("approve", "reject", "edit", "defer")
+                edit = "edit_fields" if _edit_fields(p) else "edit"
+                verbs = ("approve", "reject", edit, "defer")
+        await self._send_card(request, registration, screen, verbs)
+
+    async def _send_card(self, request, registration, screen, verbs):
         buttons = {DECIDE + secrets.token_urlsafe(18): verb for verb in verbs}
         screen.rows[:0] = [
-            f"{menu.titled(verb)}:{data}" for data, verb in buttons.items()
+            self._channel.menu.card_button(verb, data) for data, verb in buttons.items()
         ]
         if message_id := await self._send(screen):
             self._cards[request.id] = Card(message_id, buttons, registration)
@@ -959,17 +991,26 @@ class Reviews:
                 await self._pending("rejected")
             elif verb == "edit":
                 await self._prompt(request)
+            elif verb == "edit_fields":
+                await self._pick_field(request)
+            elif verb == "edit_back":
+                await self._show(request)
+            elif verb in _FIELD_PROMPTS:
+                await self._prompt(request, verb)
+            elif verb in ("edit_clear_guests", "edit_clear_location"):
+                await self._edit_field(request, verb, "")
             elif verb == "approve":
                 await self._approve(request)
             return
         if incoming.callback_id:
             await self._channel.answer(incoming.callback_id, stale=True)
 
-    async def _prompt(self, request: Request) -> None:
-        registration = self._registration(request.proposal)
+    async def _pick_field(self, request: Request) -> None:
+        p = request.proposal
+        registration = self._registration(p)
         if not registration:
             return
-        if request.proposal.meeting:
+        if p.meeting:
             refreshed = await self._refresh(registration, request)
             if (
                 not refreshed or not await self._can_proceed(request, registration, refreshed)
@@ -977,8 +1018,20 @@ class Reviews:
             ):
                 await self._pending("unavailable")
                 return
+        await self._send_card(
+            request, registration, Screen(self._channel.menu.label("edit_choose")),
+            (*_edit_fields(p), "edit_back"),
+        )
+
+    async def _prompt(self, request: Request, field: str = "") -> None:
+        registration = self._registration(request.proposal)
+        if not registration:
+            return
         p = request.proposal
-        await self._send_prompt("edit_prompt", p.account, p.feature, registration, request=request)
+        await self._send_prompt(
+            (field or "edit") + "_prompt", p.account, p.feature, registration,
+            request=request, field=field,
+        )
 
     async def _send_prompt(self, label, account, feature, registration, **details):
         prompt = Screen(self._channel.menu.label(label), force_reply=True)
@@ -991,7 +1044,7 @@ class Reviews:
         if prompt is not None and prompt.message_id == incoming.reply_to:
             self._text_prompt = None
             if self._channel.registration(prompt.account, prompt.feature) is prompt.registration:
-                if not incoming.value.strip():
+                if not prompt.field and not incoming.value.strip():
                     await self._menu_error(Problem("menu_empty_reply"))
                     return None
                 if prompt.action:
@@ -1004,7 +1057,10 @@ class Reviews:
                     request and self._book.pending.get(request.id) is request
                     and self._visible(request, users, recovery=False)
                 ):
-                    await self._edit(request, incoming.value)
+                    if prompt.field:
+                        await self._edit_field(request, prompt.field, incoming.value)
+                    else:
+                        await self._edit(request, incoming.value)
                     return None
         await self._menu_error(Problem("menu_stale_reply"))
         return None
@@ -1044,19 +1100,68 @@ class Reviews:
                     await self._pending("mail_content")
                     return
             draft = replace(request.proposal, content=content)
-            if draft.feature == "mail" and self._duplicate(request, draft):
-                await self._pending("unavailable")
-                return
-            edited = replace(request, proposal=draft)
-            refreshed = await self._refresh(registration, edited)
-            if (
-                refreshed is not None
-                and refreshed.proposal.content == content
-                and await self._can_proceed(edited, registration, refreshed)
-                and request.expires > _now()
+            await self._apply_edit(request, registration, draft, "content")
+            return
+        await self._pending("unavailable")
+
+    def _field_draft(self, p: Proposal, field: str, text: str) -> Proposal:
+        if p.meeting:
+            _, entry = accounts.connection(self._channel.hass, p.account)
+            adapter = entry.runtime_data.meetings
+            if adapter is None:
+                raise Problem("unavailable")
+            return adapter.edit_draft(p, field.removeprefix("edit_"), text)
+        if field == "edit_subject":
+            return replace(p, title=subject(text))
+        if field == "edit_body":
+            return replace(p, content=body(text))
+        draft = replace(p, title=text) if field == "edit_title" else replace(p, content=text)
+        if not text.strip() and field == "edit_notes":
+            raise Problem("menu_empty_reply")
+        task_data.validate_fields(draft.title, draft.content, draft.scheduled, draft.deadline)
+        return draft
+
+    async def _edit_field(self, request: Request, field: str, text: str) -> None:
+        p = request.proposal
+        registration = self._registration(p)
+        if not registration or field not in _edit_fields(p):
+            await self._pending("unavailable")
+            return
+        try:
+            draft = self._field_draft(p, field, text)
+        except Problem as err:
+            key = str(err)
+            if key not in (
+                "edit_bad_title", "edit_bad_time", "edit_guest_duplicate", "edit_guest_limit",
+                "edit_guest_self", "invalid_email", "invalid_task", "mail_content",
+                "menu_empty_reply", "yandex_organizer",
             ):
-                await self._revise(request, refreshed)
+                key = "unavailable"
+            await self._pending(key)
+            return
+        attr = "title" if field in ("edit_title", "edit_subject") else "content"
+        await self._apply_edit(request, registration, draft, attr, editing=True)
+
+    async def _apply_edit(self, request, registration, draft, attr, *, editing=False):
+        if draft.feature == "mail" and self._duplicate(request, draft):
+            await self._pending("unavailable")
+            return
+        edited = replace(request, proposal=draft)
+        try:
+            refreshed = await self._refresh(registration, edited, editing=editing)
+        except Problem:
+            if await self._can_proceed(edited, registration) and request.expires > _now():
+                await self._pending("meeting_conflict")
                 return
+            refreshed = None
+        if (
+            refreshed is not None
+            and getattr(refreshed.proposal, attr) == getattr(draft, attr)
+            and await self._can_proceed(edited, registration, refreshed)
+            and request.expires > _now()
+        ):
+            await self._revise(request, refreshed)
+            return
         await self._pending("unavailable")
 
     def _duplicate(self, request: Request, current: Proposal) -> bool:
