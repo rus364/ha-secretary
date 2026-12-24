@@ -6,7 +6,7 @@ import re
 
 from .contact_fields import (
     MAX_ENTRIES, MULTIPLE, NAME_PARTS, SINGLE, ContactChange, ContactKey, ContactReceipt, ContactValue,
-    entry_identity, entry_value, note_text, text,
+    entry_identity, entry_value, format_name, note_text, text,
 )
 from .planner import Problem
 from .providers import digest
@@ -154,9 +154,11 @@ class ContactReview:
             return None
         patch = asdict(self.change)
         for key in ENTRY_EDITS.values():
-            _, field = key.split("_", 1)
+            action, field = key.split("_", 1)
             entries = [{
                 "value": _spelling(field, entry.value), "types": entry.types,
+                # The label selects an entry to remove. It is not written with a new one.
+                **({"label": entry.label} if action == "remove" else {}),
             } for entry in getattr(self.change, key)]
             if create:
                 # Repeated entries are sent once.
@@ -167,6 +169,15 @@ class ContactReview:
             patch[key] = entries
         if create:
             patch.update({name: patch[name] or None for name in SINGLE})
+            # An address book fills an omitted display name from these values.
+            generated = format_name((patch["family_name"] or "", patch["given_name"] or "", "", "", "")) or next(
+                filter(None, (
+                    patch["organization"], patch["nickname"],
+                    *(entry["value"] for field in MULTIPLE for entry in patch[f"add_{field}"]),
+                )), None,
+            )
+            if patch["display_name"] == generated:
+                patch["display_name"] = None
         return patch
 
 
@@ -228,10 +239,12 @@ def revise_contact(review, changes):
         identity = entry_identity(field, value)
         # Replacing an address can change only its spelling, so an addition cancels an exact removal.
         same = _spelling if action == "add" else entry_identity
-        entries = values.get(other, getattr(patch, other))
-        kept = tuple(entry for entry in entries if same(field, entry.value) != same(field, value))
-        if kept != entries:
-            values[other] = kept
+        # The other half of a replacement in this revision stays, whatever the field order.
+        cancelled = [entry for entry in getattr(patch, other) if same(field, entry.value) == same(field, value)]
+        if cancelled:
+            values[other] = tuple(
+                entry for entry in values.get(other, getattr(patch, other)) if entry not in cancelled
+            )
         else:
             entries = values.get(key, getattr(patch, key))
             if not any(entry_identity(field, entry.value) == identity for entry in entries):

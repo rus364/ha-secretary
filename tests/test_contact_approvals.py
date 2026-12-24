@@ -13,6 +13,7 @@ from custom_components.secretary import accounts, contact_data, contacts, telegr
 from custom_components.secretary.approvals import Book, Proposal, status_key
 from custom_components.secretary.assist_scope import run
 from custom_components.secretary.contact_fields import ContactChange, ContactKey, ContactValue
+from custom_components.secretary.contact_review import ContactReview
 from custom_components.secretary.planner import DOMAIN, Problem
 from custom_components.secretary.providers import GOOGLE, digest
 from custom_components.secretary.telegram_ui import Screen
@@ -213,6 +214,7 @@ class ContactApprovalsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCas
         for change in (
             ContactChange(add_emails=(email,)),
             ContactChange(add_emails=(email, email), nickname=""),
+            ContactChange(add_emails=(email,), display_name=email.value),
         ):
             with self.subTest(change=change), self.assertRaisesRegex(Problem, "uncertain"):
                 await self.propose("create", change)
@@ -233,16 +235,35 @@ class ContactApprovalsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCas
         await self.tap("Approve")
         self.assertNotIn("emailAddresses", self.people.writes[0][1])
 
+    def test_retry_key_separates_removals_and_ignores_a_generated_display_name(self):
+        def key(create=False, **fields):
+            return ContactReview(ContactChange(**fields)).retry_key(create=create)
+
+        home, work = (ContactValue("robin@example.invalid", label=label) for label in ("Home", "Work"))
+        self.assertNotEqual(key(remove_emails=(home,)), key(remove_emails=(work,)))
+        name = {"given_name": "Robin", "family_name": "Fox"}
+        self.assertEqual(key(True, **name), key(True, **name, display_name="Robin Fox"))
+        self.assertNotEqual(key(True, **name), key(True, **name, display_name="Fox"))
+        self.assertNotEqual(key(**name), key(**name, display_name="Robin Fox"))
+
     async def test_draft_can_replace_only_the_case_of_an_address(self):
         old = self.people.card["emailAddresses"][0]["value"]
-        key = await self.propose("edit", ContactChange(remove_emails=(ContactValue(old),)))
         new = old.replace(old[0], old[0].swapcase(), 1)
-        await run(self.hass, NS(user_id=self.writer.id), "prepare", {
-            "action": "revise", "request": status_key(key), "add_email": new,
-        })
-        change = self.reviews._book.pending[key].proposal.contact.change
-        self.assertEqual([entry.value for entry in change.remove_emails], [old])
-        self.assertEqual([entry.value for entry in change.add_emails], [new])
+        removal = ContactChange(remove_emails=(ContactValue(old),))
+        both = {"add_email": new, "remove_email": old}
+        for change, fields in (
+            (removal, {"add_email": new}),
+            (ContactChange(note="First"), both),
+            (ContactChange(note="Second"), dict(reversed(both.items()))),
+        ):
+            with self.subTest(fields=fields):
+                key = await self.propose("edit", change)
+                await run(self.hass, NS(user_id=self.writer.id), "prepare", {
+                    "action": "revise", "request": status_key(key), **fields,
+                })
+                change = self.reviews._book.pending[key].proposal.contact.change
+                self.assertEqual([entry.value for entry in change.remove_emails], [old])
+                self.assertEqual([entry.value for entry in change.add_emails], [new])
         await self.tap("Approve")
         self.assertIn(new, [row["value"] for row in self.people.writes[0][1]["emailAddresses"]])
 
