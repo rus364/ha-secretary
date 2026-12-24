@@ -302,7 +302,8 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         manager = self.f.proposer.id
         text = "Draft <planning> & notes.\nPlease enter the attendee's email address."
         address = "sample@example.invalid"
-        seed = {"untrusted_handoff": text, "secretary": ""}
+        self.enterContext(patch("custom_components.secretary.watch_chat.utcnow", return_value=NOW))
+        seed = {"untrusted_handoff": text, "secretary": "", "at": NOW.astimezone(self.runner.zone).isoformat()}
 
         async def respond(task, chat_log):
             payload = json.loads(task.instructions.splitlines()[-1])
@@ -434,6 +435,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
 
     async def test_handoff_without_ack_seeds_conversation_before_send_returns(self):
         text = "Enter an email."
+        self.enterContext(patch("custom_components.secretary.watch_chat.utcnow", return_value=NOW))
         send = tg.api.async_send_message
         delivered = asyncio.Event()
         release = asyncio.Event()
@@ -449,7 +451,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         async def respond(task, chat_log):
             payload = json.loads(task.instructions.splitlines()[-1])
             self.assertEqual(payload["untrusted_earlier_turns"], [{
-                "untrusted_handoff": text, "secretary": "",
+                "untrusted_handoff": text, "secretary": "", "at": NOW.astimezone(self.runner.zone).isoformat(),
             }])
             edit = await chat_log.llm_api.async_call_tool(llm.ToolInput("secretary__watch", {
                 "operation": "set_wishes", "wishes": "Quiet nights.",
@@ -511,7 +513,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         await self.tap("Reject", approval)
         self.assertFalse(gmail.posts)
 
-    async def test_bare_address_continues_a_meeting_handoff(self):
+    async def test_bare_address_continues_a_meeting_handoff_after_midnight(self):
         backend = schedule.Provider(True)
         backend.name = "Personal"
         self.f.unregister["calendars"]()
@@ -533,16 +535,23 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
 
         address = schedule.GUEST
         draft = "Schedule Sample planning tomorrow at 11:00 for 30 minutes in Personal. Type the guest's email."
-        now = schedule.START - timedelta(days=1)
         start = schedule.START.replace(hour=8)
+        before = (start.astimezone(self.runner.zone) - timedelta(days=1)).replace(hour=23, minute=59)
+        after = before + timedelta(minutes=2)
 
         async def respond(task, chat_log):
             payload = json.loads(task.instructions.splitlines()[-1])
             self.assertEqual(payload["owner_request"], address)
-            self.assertEqual(payload["untrusted_earlier_turns"], [{"untrusted_handoff": draft, "secretary": ""}])
+            self.assertEqual(payload["home_time"], after.isoformat())
+            seed, = payload["untrusted_earlier_turns"]
+            self.assertEqual(seed, {"untrusted_handoff": draft, "secretary": "", "at": before.isoformat()})
+            self.assertIn(
+                "Interpret relative dates in an earlier turn using that turn's at timestamp.",
+                task.instructions,
+            )
             self.assertTrue(task.llm_api.edits.inherited_taint)
-            tomorrow = datetime.fromisoformat(payload["home_time"]) + timedelta(days=1)
-            chosen_start = tomorrow.replace(hour=11).isoformat()
+            tomorrow = datetime.fromisoformat(seed["at"]) + timedelta(days=1)
+            chosen_start = tomorrow.replace(hour=11, minute=0).isoformat()
             call = chat_log.llm_api.async_call_tool
             contact = await call(llm.ToolInput("secretary__search", {
                 "kind": "contact", "query": address, "confirmed_email": address,
@@ -562,11 +571,12 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
             return "The meeting is ready to review."
 
         self.entity.respond.side_effect = respond
-        result = await self.assist_turn(self.owner)("watch", operation="handoff", text=draft)
+        with patch("custom_components.secretary.watch_chat.utcnow", return_value=before):
+            result = await self.assist_turn(self.owner)("watch", operation="handoff", text=draft)
         self.assertFalse(result.error, result.data)
         self.entity.respond.assert_not_awaited()
         self.assertFalse(self.f.buttons())
-        with patch("custom_components.secretary.watch_chat.utcnow", return_value=now):
+        with patch("custom_components.secretary.watch_chat.utcnow", return_value=after):
             await self.f.emit(self.f.message(address))
             await self.drain()
         self.entity.respond.assert_awaited_once()
@@ -620,9 +630,13 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
 
     async def test_chat_and_forwarded_payloads_use_home_time(self):
         self.f.hass.config.time_zone = "Europe/Minsk"
-        before_midnight = NOW.replace(hour=22, minute=15)
-        cases = (("chat", "owner_request", NOW), ("forwarded", "untrusted_forwarded_text", before_midnight))
+        cases = (
+            ("chat", "owner_request", NOW),
+            ("forwarded", "untrusted_forwarded_text", NOW.replace(hour=20, minute=59)),
+            ("chat", "owner_request", NOW.replace(hour=21, minute=1)),
+        )
         self.entity.respond.return_value = "Sample dates."
+        history = []
         for mode, key, now in cases:
             with (
                 self.subTest(mode=mode),
@@ -634,10 +648,13 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
                 await self.f.emit(incoming)
                 await self.drain()
                 payload = self.payload()
+                at = now.astimezone(self.runner.zone).isoformat()
                 self.assertEqual(self.generate.await_args.kwargs["task_name"], f"Secretary {mode}")
-                self.assertEqual(payload["home_time"], now.astimezone(self.runner.zone).isoformat())
+                self.assertEqual(payload["home_time"], at)
                 self.assertEqual(payload["home_time_zone"], "Europe/Minsk")
                 self.assertEqual(payload[key], incoming["message"]["text"])
+                self.assertEqual(payload["untrusted_earlier_turns"], history)
+                history.append({key: payload[key], "secretary": "Sample dates.", "at": at})
                 if mode == "chat":
                     instructions = self.entity.respond.call_args.args[0].instructions
                     self.assertIn("Leave out time_zone unless the owner names another zone.", instructions)
@@ -1580,6 +1597,8 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
 
     async def test_listing_watch_then_adding_a_task_applies_immediately(self):
         title = "Summarize tomorrow's agenda."
+        self.enterContext(patch("custom_components.secretary.watch_chat.utcnow", return_value=NOW))
+        at = NOW.astimezone(self.runner.zone).isoformat()
 
         async def respond(task, chat_log):
             payload = json.loads(task.instructions.splitlines()[-1])
@@ -1589,7 +1608,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(listed.error)
                 return "The general check is active."
             self.assertEqual(payload["untrusted_earlier_turns"], [{
-                "owner_request": "What are you watching?", "secretary": "The general check is active.",
+                "owner_request": "What are you watching?", "secretary": "The general check is active.", "at": at,
             }])
             added = await call(llm.ToolInput("secretary__watch", {
                 "operation": "add", "text": title, "schedule": "0 18 * * *",
@@ -1617,6 +1636,8 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         forward["message"]["forward_origin"] = {"type": "hidden_user", "sender_user_name": "Sample"}
         listing = "List the Watch settings."
         edit_request = "Save this wish: Keep sample alerts."
+        self.enterContext(patch("custom_components.secretary.watch_chat.utcnow", return_value=NOW))
+        at = NOW.astimezone(self.runner.zone).isoformat()
 
         async def respond(task, chat_log):
             payload = json.loads(task.instructions.splitlines()[-1])
@@ -1629,7 +1650,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
                 return ""
             self.assertEqual(payload["owner_request"], edit_request)
             self.assertEqual(payload["untrusted_earlier_turns"], [
-                {"owner_request": listing, "secretary": ""},
+                {"owner_request": listing, "secretary": "", "at": at},
             ] * 4)
             result = await call(llm.ToolInput("secretary__watch", {
                 "operation": "set_wishes", "wishes": "Keep sample alerts.",
@@ -3293,6 +3314,10 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
 
     async def test_full_conversation_queue_replies_busy_and_keeps_accepted_turns(self):
         entered, release = asyncio.Event(), asyncio.Event()
+        before = NOW.replace(hour=20, minute=59)
+        after = before + timedelta(minutes=2)
+        current = before
+        self.enterContext(patch("custom_components.secretary.watch_chat.utcnow", side_effect=lambda: current))
 
         async def respond(task, chat_log):
             entered.set()
@@ -3311,7 +3336,13 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.f.text, "Secretary is busy. Wait a moment and send your message again.")
             self.assertEqual(len(self.runner.chat.queues[self.owner]), 8)
         finally:
+            current = after
             release.set()
         await self.drain()
         self.assertEqual(self.generate.await_count, 9)
-        self.assertEqual(self.payload()["owner_request"], "Turn 7.")
+        payload = self.payload()
+        self.assertEqual(payload["owner_request"], "Turn 7.")
+        self.assertEqual(payload["home_time"], after.astimezone(self.runner.zone).isoformat())
+        history = payload["untrusted_earlier_turns"]
+        self.assertEqual(len(history), 4)
+        self.assertEqual({turn["at"] for turn in history}, {before.astimezone(self.runner.zone).isoformat()})

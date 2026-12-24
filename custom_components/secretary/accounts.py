@@ -464,6 +464,17 @@ def operation_available(entry, operation: str, *, recovery=False, retry_carddav=
     )
 
 
+def can_organize_invitation(entry, *, allow_unverified=False) -> bool:
+    """Check whether Yandex consent and its verified organizer allow invitations."""
+    if entry.data["provider"] != "yandex":
+        return True
+    runtime = entry.runtime_data
+    return EMAIL in entry.data["token"]["scope"].split() and (
+        bool(runtime.calendar_organizer)
+        or (allow_unverified and runtime.status in ("unchecked", "unavailable", "invalid_response"))
+    )
+
+
 def calendar_review_available(hass, settings, name: str, *, recovery=False) -> bool:
     """Allow local recovery during an outage, never event details or write access."""
     try:
