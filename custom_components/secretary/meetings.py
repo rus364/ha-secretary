@@ -18,7 +18,7 @@ from .mail_model import mailbox
 from .planner import (
     DOMAIN, MAX_WINDOW, Problem, address, instant, literal_address, local, provider_datetime,
 )
-from .providers import EMAIL, digest, organizer_key, permissions, uses_caldav
+from .providers import digest, organizer_key, permissions, uses_caldav
 from .settings import Account
 from .telegram import get_reviews, register_builtin
 from .telegram_ui import Listing, Menu, MenuAction, Row, button_label
@@ -408,9 +408,9 @@ class MeetingAdapter:
         """Bind Yandex invitations to the verified account address."""
         if self.google or p.action != "create" or not p.attendees:
             return p
-        proof = self.runtime.calendar_organizer
-        if not proof or EMAIL not in self.entry.data["token"]["scope"].split():
+        if not accounts.can_organize_invitation(self.entry):
             raise Problem("yandex_organizer")
+        proof = self.runtime.calendar_organizer
         if any(organizer_key(p.binding, guest) == proof for guest in p.attendees):
             raise Problem("clarify_person")
         return p if p.revision == proof else replace(p, revision=proof)

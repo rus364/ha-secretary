@@ -812,7 +812,9 @@ class _Scope:
                     names = eligible
                 if not names:
                     raise Problem("no_access")
-            alias, calendar = await self.calendar_for(names)
+            alias, calendar = await self.calendar_for(
+                names, invite=bool(guests) and "account" not in args,
+            )
         provider = self.settings.accounts[self.name(alias)].provider
         extra["notification"] = args.get(
             "notification", "all" if provider == "google" else "provider"
@@ -823,8 +825,17 @@ class _Scope:
             extra["start"] = instant(values["start"]).astimezone(meeting_api.zone(zone))
         return {"account": alias, "calendar": calendar, **extra}
 
-    async def calendar_for(self, names):
+    async def calendar_for(self, names, *, invite=False):
         """Use the only writable or default calendar. Never guess between several."""
+        entries = {}
+        if invite:
+            for alias in names:
+                _, entry = accounts.connection(self.hass, self.name(alias))
+                if accounts.can_organize_invitation(entry, allow_unverified=True):
+                    entries[alias] = entry
+            names = list(entries)
+            if not names:
+                raise Problem("yandex_organizer")
         if len(names) == 1:
             profile = self.settings.accounts[self.name(names[0])]
             if len(self.readable(names[0])) == 1:
@@ -835,6 +846,10 @@ class _Scope:
                     "offset": profile.calendars.index(profile.default_calendar),
                 }))["items"]
                 if _writable(default):
+                    if invite and not accounts.can_organize_invitation(
+                        entries[names[0]], allow_unverified=True
+                    ):
+                        raise Problem("yandex_organizer")
                     return names[0], default["calendar"]
         done, failed = await self.each({
             alias: {
@@ -843,9 +858,15 @@ class _Scope:
             } for alias in names
         })
         targets, defaults, unsure = {}, {}, set()
+        missing_organizer = False
         for alias, page in done.items():
             profile = self.settings.accounts[self.name(alias)]
             items = [item for item in page["items"] if _writable(item)]
+            if items and invite and not accounts.can_organize_invitation(
+                entries[alias], allow_unverified=True
+            ):
+                missing_organizer = True
+                continue
             if profile.default_calendar:
                 place = profile.calendars.index(profile.default_calendar) + 1
                 # Another calendar never replaces a default that takes no events.
@@ -857,7 +878,8 @@ class _Scope:
             if items:
                 targets[alias] = items
         if not targets:
-            raise next(iter(failed.values()), Problem("denied"))
+            reason = "yandex_organizer" if missing_organizer else "denied"
+            raise next(iter(failed.values()), Problem(reason))
         if len(targets) > 1 or failed:
             choices = self.choices(targets)
             for choice in choices:
