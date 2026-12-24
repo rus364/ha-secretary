@@ -15,6 +15,8 @@ With **Watch** enabled, an ordinary message starts a private conversation. Secre
 
 When [Telegram conversation](watch.md#reports-and-conversation) is enabled, reply to a pending card with the correction. Try “Move it to eleven” or paste the full new mail body. Secretary checks the revision and sends one fresh card for the same request and expiry. Use its **Approve** button. The old buttons expire. You can also name a pending request in chat or Assist. Say “Withdraw that request” to reject it. After a restart, name the request so Secretary can find it in the pending list.
 
+If Telegram does not confirm delivery of the revised card, reopen the saved request from **Pending requests**.
+
 Current **Edit** prompts apply supported formats directly, and Telegram conversation handles plain-language time and guest replies and replies to older prompts for pending requests.
 
 ## Recovery and retention

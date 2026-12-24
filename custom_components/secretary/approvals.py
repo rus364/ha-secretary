@@ -47,6 +47,11 @@ SECTIONS = {
 
 # Fields of a proposal that hold the current values of an edited task.
 PREVIOUS = ("previous_title", "previous_scheduled", "previous_deadline", "previous_content")
+TASK_REQUESTER_FIELDS = {"title": "title", "notes": "content"}
+_REQUESTER_FIELDS = {
+    "requester_mail_fields": ("to", "cc", "bcc", "subject", "body", "recipient"),
+    "requester_task_fields": TASK_REQUESTER_FIELDS,
+}
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -507,6 +512,7 @@ class Request:
     uncertain: bool = False
     # Older drafts have no proof of which fields the requester wrote.
     requester_mail_fields: tuple[str, ...] | None = None
+    requester_task_fields: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -553,17 +559,16 @@ class Book:
     def load(cls, data: dict[str, Any]) -> Book:
         book = cls()
         for row in data["pending"]:
-            fields = row.get("requester_mail_fields")
-            if fields is not None and (
-                not isinstance(fields, (tuple, list)) or not all(
-                    name in ("to", "cc", "bcc", "subject", "body", "recipient") for name in fields
-                )
-            ):
-                raise ValueError("Invalid draft field authorship")
-            request = Request(**{
-                **row, "proposal": Proposal.load(row["proposal"]),
-                "requester_mail_fields": tuple(fields) if fields is not None else None,
-            })
+            saved = {**row, "proposal": Proposal.load(row["proposal"])}
+            for key, allowed in _REQUESTER_FIELDS.items():
+                fields = row.get(key)
+                if fields is not None:
+                    if not isinstance(fields, (tuple, list)) or not all(
+                        isinstance(name, str) and name in allowed for name in fields
+                    ):
+                        raise ValueError("Invalid draft field authorship")
+                    saved[key] = tuple(fields)
+            request = Request(**saved)
             book.pending[request.id] = request
         book.history = [Decision(**d) for d in data["history"][:MAX_HISTORY]]
         book.unresolved = {
@@ -613,7 +618,7 @@ class Book:
         return {
             "pending": [
                 {key: value for key, value in asdict(r).items()
-                 if key != "requester_mail_fields" or value is not None}
+                 if key not in _REQUESTER_FIELDS or value is not None}
                 for r in self.pending.values()
             ],
             "history": [asdict(d) for d in self.history],

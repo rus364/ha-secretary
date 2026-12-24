@@ -429,7 +429,7 @@ Use the `request` from a Telegram card reply, a previous result or the pending l
 | `reply` | `recipient` (must match the original sender), `body`, `cc`, `bcc` |
 | `create_task`, `edit_task` | `title`, `notes`, `scheduled`, `deadline` |
 
-Use `""` to clear location, notes or a date. Use `[]` to clear guests or copies. A supplied list replaces the group. In `people`, reuse an exact address from this request to keep a guest. Use a person handle to add a guest, including after confirming a new literal address. A time without an offset uses the draft's time zone. An empty calendar, notification or time zone restores its usual default.
+Use `""` to clear location, notes or a date. Use `[]` to clear guests or copies. A supplied list replaces the group. In `people`, reuse an exact address from this request to keep a guest. Use a person handle to add a guest, including after confirming a new literal address. When `time_zone` is omitted, a local time uses the draft's time zone and an offset time is converted to that zone. An empty calendar, notification or time zone restores its usual default.
 
 ```json
 {"action":"revise","request":"33333333333333333333333333333333","start":"2027-03-15T11:00"}
@@ -444,7 +444,9 @@ Secretary checks the revision and issues a fresh card for the same request. If T
 
 ## secretary__status
 
-Pass `{}` to list the newest five visible pending requests. Pass `next_offset` as `offset` to continue when `more` is true. Each item includes the request key, action, account, status, expiry and current editable fields in `untrusted_values`. The requester can see their own requests, and the profile owner can see requests for their profile. Current grants still apply. For mail, the owner sees the review fields and other requesters see the fields they supplied. Drafts created before this feature may have no saved authorship.
+Pass `{}` to list the newest five visible pending requests. Pass `next_offset` as `offset` to continue when `more` is true. Each item includes the request key, action, account, status and expiry. Drafts that can be changed include the current editable fields in `untrusted_values`. The requester can see their own requests, and the profile owner can see requests for their profile. Current grants still apply. For mail and tasks, the owner sees the review fields and other requesters see the fields they supplied and the previews their read grants allow. A mail reply may include its original subject in `untrusted_subject`. Older drafts may have no saved authorship.
+
+An item with `status: withdraw_only` has a usable withdrawal key and no draft values.
 
 Pass only the exact `request` key from preparation (32 lowercase hexadecimal characters). This example continues the approved invitation from the walkthrough in a new conversation.
 

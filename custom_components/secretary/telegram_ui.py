@@ -26,11 +26,16 @@ NAV = CALLBACK + "n"
 VIEW = PREFIX + "view_"
 DECIDE = CALLBACK + "d"
 PAGE = CALLBACK + "p"
+_BOT_COMMAND = re.compile(r"/[A-Za-z0-9_]{1,32}(?:@[A-Za-z0-9_]+)?(?=\s|$)")
 ICONS = {
     "secretary": "🗓", "pending": "📥", "recent": "🕘",
     "agenda": "📅", "invitations": "🤝", "drafts": "📝", "mail": "✉️", "tasks": "☑️", "watch_title": "🔔",
     "approve": "✅", "reject": "❌", "edit": "✏️", "edit_fields": "✏️", "defer": "⏳", "check": "🔎",
 }
+
+
+def is_bot_command(value: str) -> bool:
+    return _BOT_COMMAND.match(value.lstrip()) is not None
 
 
 # Python counts these as printable, but nothing is drawn for them.

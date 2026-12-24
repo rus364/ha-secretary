@@ -14,7 +14,7 @@ from time import monotonic
 from .bounded import read_json
 from .planner import DOMAIN, Problem
 from .settings import TelegramBotConfig, _positive
-from .telegram_ui import CALLBACK, COMMAND, PREFIX, split_button
+from .telegram_ui import CALLBACK, COMMAND, PREFIX, is_bot_command, split_button
 
 _LOGGER = logging.getLogger(__name__)
 _PAIRING = f"{DOMAIN}.pairing"
@@ -266,7 +266,9 @@ def parse_update(update: dict, *, allow_text: bool = False, bot_id: int | None =
                     ),
                     date=date,
                 )
-            if allow_text and value.strip() and (forwarded or not value.lstrip().startswith(("/", "sec-code "))):
+            if allow_text and value.strip() and (
+                forwarded or (not is_bot_command(value) and not value.lstrip().startswith("sec-code "))
+            ):
                 return Incoming(chat, value, forwarded=forwarded, date=date)
     return None
 

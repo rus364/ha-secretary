@@ -31,6 +31,8 @@ Write a normal message in the paired chat to ask a question, set a standing task
 
 Reply to a pending approval card with a correction or the full replacement mail text. You can also name the pending request in a new message. Secretary checks the change and sends a fresh card for the same request. Use **Approve** on that card to apply it. A message can withdraw a pending request. Forwarded text can only be discussed. Conversation also handles plain-language time and guest replies to **Edit** prompts, and replies to older prompts still refer to the pending request.
 
+You can answer a question about a linked request in your next message without replying to the card again.
+
 Secretary sends its own notice when the notebook changes through Telegram, Assist or another manager's Settings edit. It keeps up to ten undelivered notices and retries them in edit order on the next tick or when you open `/secretary`, even with Watch off. The notice for the latest undoable change includes an **Undo** button, which still works with Watch off. The Watch screen shows the undelivered change while it can be undone. The owner's own Settings edits appear in Settings.
 
 Reports, wishes and check progress are stored privately in Home Assistant. A restart clears conversational context and keeps reports, counters, schedules and reminders. Keep the HA Store, backups, Telegram history and any provider traces private.

@@ -16,6 +16,7 @@ from .approvals import (
     LIFETIME,
     MAX_PENDING,
     SECTIONS,
+    TASK_REQUESTER_FIELDS,
     Book,
     BUILTIN_ACTIONS,
     Handler,
@@ -33,12 +34,15 @@ from .planner import EditFormatError, Problem
 from .providers import digest
 from .settings import Settings
 from .telegram_menu import Page, Pages, Submission
-from .telegram_ui import COMMAND, DECIDE, NAV, PAGE, PREFIX, VIEW, WATCH_CALLBACK, MenuAction, Screen, split_button
+from .telegram_ui import (
+    COMMAND, DECIDE, NAV, PAGE, PREFIX, VIEW, WATCH_CALLBACK, MenuAction, Screen, is_bot_command, split_button,
+)
 
 if TYPE_CHECKING:
     from .telegram import Telegram
     from .telegram_bot_api import Incoming
 
+_REVISION_CARD_SECONDS = 15
 _FIELD_PROMPTS = {
     "edit_title", "edit_time", "edit_location", "edit_add_guest",
     "edit_notes", "edit_subject", "edit_body",
@@ -302,24 +306,40 @@ class Reviews:
             return False
         return True
 
-    async def pending_for(self, caller) -> tuple[Request, ...]:
+    def _tool_review_status(self, request, caller, users):
+        if self._tool_visible(request, caller, users):
+            return "uncertain" if request.uncertain else "pending"
+        if not request.uncertain and self._tool_visible(request, caller, users, withdrawing=True):
+            return "withdraw_only"
+        return "revision_stale"
+
+    async def pending_for(self, caller) -> tuple[tuple[str, Request], ...]:
         async with self._lock:
             users = await self._channel.users(self._owner)
             return tuple(
-                request for request in reversed(self._book.pending.values())
-                if not request.uncertain and self._tool_visible(request, caller, users)
+                (status, request) for request in reversed(self._book.pending.values())
+                if not request.uncertain
+                if (status := self._tool_review_status(request, caller, users)) != "revision_stale"
             )
 
-    async def replied_request(self, caller, message_id) -> tuple[str, Request | None, str | None] | None:
+    async def replied_request(
+        self, caller, message_id=None, *, handle=None,
+    ) -> tuple[str, Request | None, str | None] | None:
         async with self._lock:
-            if target := self._delivered_cards.get(message_id):
+            if handle is not None:
+                request = next((r for r in self._book.pending.values() if status_key(r.id) == handle), None)
+                field = None
+            elif target := self._delivered_cards.get(message_id):
                 key, field = target
-                users = await self._channel.users(self._owner)
                 request = self._book.pending.get(key)
-                if request and self._tool_visible(request, caller, users):
-                    return ("uncertain", request, None) if request.uncertain else ("pending", request, field)
-                return "revision_stale", None, None
-        return None
+            else:
+                return None
+            if request is not None:
+                users = await self._channel.users(self._owner)
+                status = self._tool_review_status(request, caller, users)
+                if status != "revision_stale":
+                    return status, request, field if status == "pending" else None
+            return "revision_stale", None, None
 
     async def find_pending(self, caller, key, *, withdrawing=False):
         request_id = next((
@@ -357,7 +377,7 @@ class Reviews:
         if not self._tool_visible(request, caller, users, withdrawing=withdrawing):
             raise Problem("no_access")
 
-    async def revise(self, caller, request, registration, draft) -> bool:
+    async def revise(self, caller, request, registration, draft, *, changes=(), on_saved=None) -> bool:
         async with self._lock:
             await self._current_pending(caller, request, registration)
             if not registration:
@@ -371,7 +391,9 @@ class Reviews:
                 raise Problem("unavailable")
             if request.expires <= _now():
                 raise Problem("revision_stale")
-            return await self._revise(request, refreshed, report_error=True, editor=caller)
+            return await self._revise(
+                request, refreshed, report_error=True, editor=caller, task_fields=changes, on_saved=on_saved,
+            )
 
     async def withdraw(self, caller, request, registration):
         async with self._lock:
@@ -757,7 +779,7 @@ class Reviews:
         request = self._book.pending.get(key)
         return request.proposal.meeting.unchecked if request else ()
 
-    async def propose(self, proposer: str, proposal: Proposal, *, expected=None) -> str:
+    async def propose(self, proposer: str, proposal: Proposal, *, expected=None, task_fields=()) -> str:
         """Persist a proposal from a trusted HA caller. Never execute at intake."""
         async with self._lock:
             request, registration = await self._intake(proposer, proposal, expected)
@@ -779,15 +801,20 @@ class Reviews:
                     or prior.proposal.account != current.account
                 ):
                     raise Problem("unavailable")
-                if prior.proposal == current:
+                new_task_fields = set(task_fields).difference(prior.requester_task_fields or ())
+                if prior.proposal == current and not new_task_fields:
                     await self._show(prior, refreshed=refreshed)
                 else:
-                    await self._revise(prior, refreshed)
+                    await self._revise(
+                        prior, refreshed, editor=proposer if task_fields else None, task_fields=task_fields,
+                    )
                 return prior.id
             if len(self._book.pending) + len(self._book.unresolved) >= MAX_PENDING:
                 raise Problem("unavailable")
             if current.builtin and current.feature == "mail":
                 request.requester_mail_fields = tuple(draft_values(current))
+            if task_fields:
+                request.requester_task_fields = task_fields
             self._book.pending[request.id] = request
             await self._channel.save(self._book)
             await self._show(request, refreshed=refreshed)
@@ -1059,6 +1086,8 @@ class Reviews:
             try:
                 if incoming.reply_to is not None:
                     watch_enabled = runner and runner.chat.enabled(self._owner)
+                    if watch_enabled and not incoming.forwarded and is_bot_command(incoming.value):
+                        return True
                     target = self._delivered_cards.get(incoming.reply_to)
                     prompt_reply = (
                         incoming.reply_to in self._prompt_messages
@@ -1394,6 +1423,7 @@ class Reviews:
 
     async def _revise(
         self, request: Request, refreshed: Refreshed, *, from_edit=False, report_error=False, editor=None,
+        task_fields=(), on_saved=None,
     ) -> bool:
         current = refreshed.proposal
         revised = replace(request, proposal=current)
@@ -1410,12 +1440,28 @@ class Reviews:
                     name for name, value in draft_values(current).items()
                     if (name in known if previous[name] == value else author == request.proposer)
                 )
+            elif current.builtin and current.feature == "tasks":
+                known = request.requester_task_fields or ()
+                revised.requester_task_fields = tuple(
+                    name for name, attr in TASK_REQUESTER_FIELDS.items()
+                    if (name in known and getattr(request.proposal, attr) == getattr(current, attr))
+                    or (editor == request.proposer and name in task_fields)
+                ) or None
             self._book.pending[request.id] = revised
             try:
                 await self._channel.save(self._book)
             except BaseException:
                 self._book.pending[request.id] = request
                 raise
+            # The caller can report the saved draft even if its deadline interrupts delivery.
+            if on_saved is not None:
+                on_saved()
+            if report_error:
+                try:
+                    async with asyncio.timeout(_REVISION_CARD_SECONDS):
+                        return await self._show(revised, "changed", refreshed=refreshed)
+                except TimeoutError:
+                    return False
             return await self._show(revised, "changed", refreshed=refreshed)
         if report_error:
             raise Problem(notice)

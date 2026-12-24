@@ -20,6 +20,7 @@ from .settings import Settings
 from .telegram import all_reviews, get_reviews
 
 _CHOICE_SECONDS = 900
+_CALL_SECONDS = 90
 _MAX_CHOICES = 512
 _ERRORS = {
     "invalid_arguments", "select_again", "choose_calendar", "clarify_person",
@@ -963,11 +964,18 @@ async def async_call(hass, context, tool, args, **options) -> tuple[dict, bool]:
     settings = Settings.from_options({})
     language = getattr(hass.config, "language", "en")
     code, hint = "unavailable", ""
+    saved = None
+
+    def revision_saved(result, feature):
+        nonlocal saved
+        saved = result, feature
+
+    deadline = asyncio.timeout(_CALL_SECONDS)
     try:
         if service := current_service(hass):
             settings = service.runtime_data
-        async with asyncio.timeout(90):
-            data, feature = await assist_scope.run(hass, context, tool, args, **options)
+        async with deadline:
+            data, feature = await assist_scope.run(hass, context, tool, args, revision_saved=revision_saved, **options)
         # A watch list returns the entire notebook, including Unicode text.
         limit = 65000 if feature in ("watch", "pending_reviews") else 12000
         if len(json.dumps(data, ensure_ascii=False).encode()) <= limit:
@@ -979,6 +987,9 @@ async def async_call(hass, context, tool, args, **options) -> tuple[dict, bool]:
         elif str(err) == "detached":
             code = "no_access"
         hint = getattr(err, "hint", "")
+    except TimeoutError:
+        if saved is not None and deadline.expired():
+            return _response(settings, language, *saved)
     except Exception:
         # Provider and parsing errors can contain correspondence or credentials.
         pass

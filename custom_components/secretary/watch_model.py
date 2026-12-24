@@ -67,6 +67,8 @@ _INSTRUCTIONS = {
         "To change a card use prepare with action revise and the replied_request handle, or list pending "
         "requests with status if the handle is missing. Replace a complete corrected mail body as written, "
         "and ask one question if the change is unclear. "
+        "Use the linked request only if the owner is still talking about it. Keep request handles private. "
+        "If that request is stale, tell the owner it is no longer available. "
         "Use prompt_field to interpret a reply to an edit prompt. For add_guest, keep existing guests "
         "unless the owner asks to remove them. "
         "Use the existing request for a correction and tell the owner to tap '{approve}' on the card "
@@ -109,6 +111,9 @@ class SecretaryWatchAPI(llm.API):
         super().__init__(hass=runner.hass, id="secretary_watch", name="Secretary Watch")
         self.runner, self.owner, self.mode, self.evidence = runner, owner, mode, evidence
         self.replied_request = replied_request
+        self.linked_review = payload.get("replied_request", {}).get("request")
+        self.prepared_reviews = set()
+        self.review_keys = {self.linked_review} if self.linked_review else set()
         at = payload.get("home_time")
         self.today = datetime.fromisoformat(at).date() if at else None
         self.edits = WatchEditTurn(
@@ -141,6 +146,14 @@ class SecretaryWatchAPI(llm.API):
         if operation in _READS:
             self.evidence.tool_result(operation, args, data)
             return {"untrusted_data": data}, error
+        if not error and operation == "prepare" and (key := data.get("request")):
+            self.review_keys.add(key)
+            if data["status"] == "pending":
+                self.prepared_reviews.add(key)
+        if not error and operation == "status":
+            self.review_keys.update(item["request"] for item in data.get("items", ()))
+            if key := args.get("request"):
+                self.review_keys.add(key)
         return data, error
 
 

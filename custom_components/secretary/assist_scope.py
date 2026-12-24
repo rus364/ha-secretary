@@ -25,7 +25,7 @@ from .assist_args import (
     normalize_arguments,
 )
 from .calendar_api import CalendarRef
-from .mail_model import Recipients, body, draft_targets, draft_values, subject
+from .mail_model import MAIL_REPLY, Recipients, body, draft_targets, draft_values, subject
 from .meetings import _duration
 from .planner import Problem, address, folded, instant, merge, provider_datetime
 from .providers import organizer_key
@@ -48,7 +48,7 @@ _PENDING_LIMIT = 5
 
 async def run(
     hass, context, tool, args, *, seconds=None, calls=None, watch_read=False, watch_edit=None,
-    watch_handoff=None, replied_request=None, today=None,
+    watch_handoff=None, replied_request=None, revision_saved=None, today=None,
 ):
     """Run one validated request. Return its data and feature like a plain call.
 
@@ -64,14 +64,14 @@ async def run(
     args = normalize_arguments(tool, args, tz, today or datetime.now(tz).date())
     values = _arguments(tool, args)
     scope = _Scope(hass, context, tz, seconds or _SOURCE_SECONDS, watch_read=watch_read)
-    result = await scope.run(tool, args, values, replied_request=replied_request)
+    result = await scope.run(tool, args, values, replied_request=replied_request, revision_saved=revision_saved)
     if calls is not None:
         calls.extend(scope.calls)
     return result
 
 
-async def replied_review(hass, context, message_id):
-    """Resolve a delivered card or edit prompt to the current private draft."""
+async def replied_review(hass, context, message_id=None, *, handle=None):
+    """Resolve the card, edit prompt or previous turn to the current private draft."""
     reviews = get_reviews(hass, owner_id=context.user_id)
     if reviews is None:
         return {}, None
@@ -79,7 +79,7 @@ async def replied_review(hass, context, message_id):
     scope = _Scope(hass, context, tz, _SOURCE_SECONDS)
     if scope.service is None:
         return {}, None
-    linked = await reviews.replied_request(context.user_id, message_id)
+    linked = await reviews.replied_request(context.user_id, message_id, handle=handle)
     if linked is None:
         return {}, None
     status, request, field = linked
@@ -133,7 +133,7 @@ class _Scope:
         self.missing = {}
         self.watch_read = watch_read
 
-    async def run(self, tool, args, values, *, replied_request=None):
+    async def run(self, tool, args, values, *, replied_request=None, revision_saved=None):
         if self.service is None or type(self.user) is not str or not self.user:
             raise Problem("no_access")
         await accounts.active_user(self.hass, self.user)
@@ -152,7 +152,7 @@ class _Scope:
         }.get((tool, args.get("kind")))
         try:
             if tool == "prepare" and values["action"] in REVIEW_ACTIONS:
-                result = await self.change_review(values, replied_request)
+                result = await self.change_review(values, replied_request, revision_saved)
             elif tool == "prepare":
                 result = await self.prepare(args, values)
             elif tool == "status" and "request" not in values:
@@ -839,6 +839,14 @@ class _Scope:
     def describe_review(self, request, status="pending"):
         p = request.proposal
         action = request_action(p)
+        owner = self.user == self.settings.owner_for(p.account)
+        result = {
+            "request": status_key(request.id), "action": action, "account": self.alias(p.account),
+            "status": status, "expires": datetime.fromtimestamp(request.expires, self.tz).isoformat(),
+        }
+        if status == "withdraw_only":
+            result["message"] = self.settings.message(status, getattr(self.hass.config, "language", "en"))
+            return result
         fields = REVISION_FIELDS.get(action, {}) if status == "pending" else {}
         values = {field: getattr(p, attr) for field, attr in fields.items() if attr}
         if fields and p.meeting:
@@ -851,15 +859,17 @@ class _Scope:
         elif fields and p.feature == "mail":
             values = {
                 name: value for name, value in draft_values(p).items()
-                if name in fields and (
-                    self.user == self.settings.owner_for(p.account) or name in (request.requester_mail_fields or ())
-                )
+                if name in fields and (owner or name in (request.requester_mail_fields or ()))
             }
-        result = {
-            "request": status_key(request.id), "action": action, "account": self.alias(p.account),
-            "status": status, "expires": datetime.fromtimestamp(request.expires, self.tz).isoformat(),
-            "untrusted_values": values,
-        }
+            if p.action == MAIL_REPLY and (owner or p.readable(self.settings, self.user)):
+                result["untrusted_subject"] = p.title if owner else _preview(p.title)
+        elif fields and p.feature == "tasks" and not owner:
+            supplied = request.requester_task_fields or ()
+            if "notes" not in supplied:
+                values.pop("notes", None)
+            if "title" not in supplied:
+                values["title"] = _preview(p.title)
+        result["untrusted_values"] = values
         if status == "pending" and p.builtin and p.feature != "mail" and "title" not in values:
             result["untrusted_title"] = _preview(p.title)
         if status == "pending" and action == "custom":
@@ -870,19 +880,20 @@ class _Scope:
         visible_accounts = set(_account_aliases(self.settings).values())
         batches = await asyncio.gather(*(reviews.pending_for(self.user) for reviews in all_reviews(self.hass)))
         pending = [
-            request for batch in batches for request in batch if request.proposal.account in visible_accounts
+            (status, request) for batch in batches for status, request in batch
+            if request.proposal.account in visible_accounts
         ]
         if current_service(self.hass) is not self.service:
             raise Problem("no_access")
-        pending.sort(key=lambda request: request.expires, reverse=True)
+        pending.sort(key=lambda item: item[1].expires, reverse=True)
         stop = offset + _PENDING_LIMIT
-        items = [self.describe_review(request) for request in pending[offset:stop]]
+        items = [self.describe_review(request, status) for status, request in pending[offset:stop]]
         page = _page(items, offset, len(pending) > stop)
         if "next_offset" in page:
             page["more"] = True
         return page
 
-    async def change_review(self, values, replied_request):
+    async def change_review(self, values, replied_request, revision_saved):
         key, action = values["request"], values["action"]
         for reviews in all_reviews(self.hass):
             selected = await reviews.find_pending(self.user, key, withdrawing=action == "withdraw")
@@ -904,9 +915,14 @@ class _Scope:
         changes = {name: value for name, value in values.items() if name not in ("request", "action")}
         if extra := sorted(changes.keys() - fields.keys()):
             raise InvalidArguments("Not used here: " + ", ".join(extra))
+
+        def on_saved():
+            if revision_saved is not None:
+                revision_saved(_revision_result(key, False), p.feature)
+
         draft = replace(p, **{fields[name]: value for name, value in changes.items() if fields[name]})
         if p.meeting:
-            return await self.change_meeting_review(reviews, request, registration, changes, key), p.feature
+            return await self.change_meeting_review(reviews, request, registration, changes, key, on_saved), p.feature
         elif p.feature == "tasks":
             task_data.validate_fields(draft.title, draft.content, draft.scheduled, draft.deadline)
             _, entry = accounts.connection(self.hass, p.account)
@@ -916,16 +932,16 @@ class _Scope:
             to = (changes["recipient"],) if "recipient" in changes else changes.get("to", targets.to)
             targets = Recipients.make(to, changes.get("cc", targets.cc), changes.get("bcc", targets.bcc))
             draft = replace(draft, destination=targets.display(), title=subject(draft.title), content=body(draft.content))
-        delivered = await reviews.revise(self.user, request, registration, draft)
+        delivered = await reviews.revise(self.user, request, registration, draft, changes=changes, on_saved=on_saved)
         return _revision_result(key, delivered), p.feature
 
-    async def change_meeting_review(self, reviews, request, registration, changes, key):
+    async def change_meeting_review(self, reviews, request, registration, changes, key, on_saved):
         draft, adapter = self.meeting_draft(request.proposal, changes)
         draft, *snapshot = await adapter.prepare_snapshot(request.proposer, draft)
         conflict = await adapter.prepare_availability(request.proposer, draft, *snapshot)
         if conflict is None:
             try:
-                delivered = await reviews.revise(self.user, request, registration, draft)
+                delivered = await reviews.revise(self.user, request, registration, draft, on_saved=on_saved)
             except Problem as err:
                 if str(err) != "meeting_conflict":
                     raise
@@ -966,7 +982,7 @@ class _Scope:
         minutes = changes.get("minutes", _duration(start, provider_datetime(p.end)))
         if "start" in changes:
             value = _localized(changes["start"], name, self.tz, "start")
-            start = _timestamp(value, zone, "start")
+            start = _timestamp(value, zone if changes.get("time_zone") else None, "start")
         proofs = p.meeting.proofs
         if "people" in changes:
             existing = {proof[0]: proof for proof in proofs}

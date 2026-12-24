@@ -325,6 +325,33 @@ class Scheduling(Calls):
         self.assertEqual(failed["status"], "no_access")
         self.assertFalse(self.f.blue.writes)
 
+    async def test_revision_interprets_offsets_like_a_new_event(self):
+        calendar = await self.calendar()
+        fields = self.solo_fields(calendar)
+        fields.pop("time_zone")
+        fields["start"] = schedule.START.astimezone(ZoneInfo("Europe/Paris")).isoformat()
+        key = (await self.call("prepare", **fields))["request"]
+        original, = self.f.book.data["pending"]
+        self.assertEqual(original["proposal"]["start"], START)
+
+        moved = schedule.START + timedelta(hours=2)
+        offset_start = moved.astimezone(ZoneInfo("Europe/Paris")).isoformat()
+        await self.call("prepare", action="revise", request=key, start=offset_start)
+        revised, = self.f.book.data["pending"]
+        self.assertEqual(revised["proposal"]["start"], moved.isoformat())
+        self.assertEqual(revised["proposal"]["time_zone"], "UTC")
+        failed = await self.call(
+            "prepare", action="revise", request=key, start=offset_start, time_zone="UTC", error=True,
+        )
+        self.assertEqual(failed["status"], "bad_interval")
+        self.assertEqual(self.f.book.data["pending"], [revised])
+
+        await self.call("prepare", action="revise", request=key, start=offset_start, time_zone="Europe/Paris")
+        local = moved.replace(tzinfo=None).isoformat()
+        await self.call("prepare", action="revise", request=key, start=local)
+        revised, = self.f.book.data["pending"]
+        self.assertEqual(revised["proposal"]["start"], moved.replace(tzinfo=ZoneInfo("Europe/Paris")).isoformat())
+
     async def test_revise_new_event_can_move_to_another_allowed_calendar(self):
         secondary = "secondary@example.invalid"
         self.f.service.options["accounts"]["blue"]["calendars"].append(secondary)
@@ -1617,6 +1644,37 @@ class TaskCalls(Calls):
                 self.assertEqual(proposal["deadline"], expected["deadline"])
                 await self.f.tap("Reject")
 
+    async def test_task_revision_keeps_owner_filled_notes_private_across_restart(self):
+        self.f.google.row["title"] = "Open for desk@example.invalid"
+        fields, _ = await self.select()
+        key = (await self.call("prepare", action="edit_task", **fields, deadline="2027-03-21"))["request"]
+        for restart in (False, True):
+            if restart:
+                row, = self.f.book.data["pending"]
+                row.pop("requester_task_fields", None)
+                await self.f.restart()
+            requester, = (await self.call("status"))["items"]
+            owner, = (await self.call("status", user=self.f.owner.id))["items"]
+            self.assertEqual(requester["untrusted_values"], {
+                "title": "Open for [redacted]", "scheduled": "2026-02-02", "deadline": "2027-03-21",
+            })
+            self.assertEqual(owner["untrusted_values"]["notes"], "Window")
+
+        # Supplying the same notes is still explicit authorship.
+        await self.call("prepare", action="revise", request=key, notes="Window")
+        await self.call("prepare", action="revise", request=key, deadline="2027-03-22", user=self.f.owner.id)
+        await self.f.restart()
+        requester, = (await self.call("status"))["items"]
+        self.assertEqual(requester["untrusted_values"]["notes"], "Window")
+
+        await self.call("prepare", action="revise", request=key, notes="Owner correction", user=self.f.owner.id)
+        requester, = (await self.call("status"))["items"]
+        self.assertNotIn("notes", requester["untrusted_values"])
+        await self.call("prepare", action="revise", request=key, notes="Requester correction")
+        requester, = (await self.call("status"))["items"]
+        self.assertEqual(requester["untrusted_values"]["notes"], "Requester correction")
+        self.assertFalse(self.f.google.writes)
+
     async def test_revise_new_and_existing_tasks_after_restart_and_withdraw(self):
         dates = {"scheduled": "2027-03-20", "deadline": "2027-03-21"}
         original = {"title": "Draft task", "notes": "Draft notes", **dates}
@@ -1764,6 +1822,17 @@ class MailCalls(Calls):
         verify.reset_mock()
         provider_calls = len(self.f.google.calls)
 
+        for user in (self.user, self.t.owner):
+            items = (await self.call("status", user=user.id))["items"]
+            self.assertEqual({item["request"] for item in items}, set(keys))
+            for item in items:
+                self.assertEqual(item["status"], "withdraw_only")
+                self.assertIn("withdraw", item["message"])
+                self.assertNotIn("untrusted_values", item)
+                self.assertNotIn("Sample", json.dumps(item))
+        unavailable = await self.call("prepare", action="revise", request=keys[0], body="New", error=True)
+        self.assertEqual(unavailable["status"], "no_access")
+
         await self.t.tap("Reject")
         for key, user in zip(keys[:2], (self.user, self.t.owner), strict=True):
             result = await self.call("prepare", action="withdraw", request=key, user=user.id)
@@ -1801,6 +1870,36 @@ class MailCalls(Calls):
                 await self.call("prepare", action="withdraw", request=key)
         self.assertFalse(self.f.google.posts)
 
+    async def test_revision_delivery_and_outer_timeouts_both_report_the_saved_change(self):
+        for outer, delivery in ((1, 0.02), (0.15, 1)):
+            with self.subTest(outer=outer, delivery=delivery):
+                key = (await self.call(
+                    "prepare", action="send", to=[inbox.AUTHOR], subject="Sample", body="Draft",
+                ))["request"]
+                original, = self.t.store.data["pending"]
+                approve = self.t.callback(self.t.buttons()["Approve"])
+
+                async def slow_send(*args, **kwargs):
+                    saved, = self.t.store.data["pending"]
+                    self.assertEqual(saved["proposal"]["content"], "Corrected")
+                    await asyncio.Event().wait()
+
+                with (
+                    patch.object(assist, "_CALL_SECONDS", outer),
+                    patch.object(review, "_REVISION_CARD_SECONDS", delivery),
+                    patch.object(telegram.api, "async_send_message", side_effect=slow_send) as send,
+                ):
+                    result = await asyncio.wait_for(
+                        self.call("prepare", action="revise", request=key, body="Corrected"), 2,
+                    )
+                send.assert_awaited_once()
+                self.assertEqual((result["status"], result["request"], result["revised"]), ("pending", key, True))
+                self.assertIs(result["card_delivered"], False)
+                await self.t.assert_stale_alert(approve)
+                saved, = self.t.store.data["pending"]
+                self.assertEqual((saved["id"], saved["expires"]), (original["id"], original["expires"]))
+                await self.call("prepare", action="withdraw", request=key)
+
     async def test_revise_mail_replaces_recipients_and_full_text(self):
         key = (await self.call(
             "prepare", action="send", to=[inbox.AUTHOR], cc=[inbox.COPY], subject="Original", body="Draft",
@@ -1831,6 +1930,22 @@ class MailCalls(Calls):
         after, = self.t.store.data["pending"]
         self.assertEqual((after["id"], after["expires"]), (original["id"], original["expires"]))
         self.assertFalse(self.f.google.posts)
+
+    async def test_pending_reply_subject_uses_the_same_visibility_as_mail_search(self):
+        self.f.google.inbox = inbox.received(Subject="Planning with desk@example.invalid")
+        row, = (await self.call("search", kind="mail", details=True))["items"]
+        await self.call("prepare", action="reply", message=row["message"], recipient=inbox.AUTHOR, body="Draft")
+        requester, = (await self.call("status"))["items"]
+        owner, = (await self.call("status", user=self.t.owner.id))["items"]
+        self.assertEqual(requester["untrusted_subject"], row["untrusted_subject"])
+        self.assertEqual(owner["untrusted_subject"], "Planning with desk@example.invalid")
+        self.assertNotIn("subject", requester["untrusted_values"])
+
+        self.t.profile["feature_read"]["mail"].remove(self.user.id)
+        await self.f.restart()
+        requester, = (await self.call("status"))["items"]
+        self.assertEqual(requester["status"], "withdraw_only")
+        self.assertNotIn("untrusted_subject", requester)
 
     async def test_revise_mail_reply_keeps_the_verified_parent_and_sender(self):
         rows = await self.call("search", kind="mail", details=True)
