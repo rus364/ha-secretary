@@ -14,8 +14,7 @@ from uuid import uuid4
 
 from . import _providers, accounts, calendar_api, calendars, mail, meetings, people, tasks
 from .approvals import status_key
-from .assist_args import _string, _timestamp, account_alias, validate
-from .meeting_api import zone
+from .assist_args import _string, _timestamp, account_alias, named_zone, validate
 from .planner import Problem, folded, instant
 from .providers import OPERATIONS, available, digest
 from .settings import Settings
@@ -262,8 +261,7 @@ def _arguments(tool, args):
     # clock as the planner, even when the interval crosses a DST transition.
     if any(type(args.get(key)) is not str for key in ("time_zone", "start", "end")):
         return validate(tool, args)
-    _string("time_zone", args["time_zone"])
-    tz = zone(args["time_zone"])
+    tz = named_zone(args["time_zone"])
     fields = args.copy()
     try:
         for key in ("start", "end"):
@@ -343,7 +341,7 @@ class _Call:
         self.hass, self.context = hass, context
         # Several raw reads are combined before anything gets a handle.
         self.raw, self.events, self.guests_only = raw, events, guests_only
-        self.guards = []
+        self.roles = []
         self.user = getattr(context, "user_id", None)
         self.service = current_service(hass)
         if self.service is None or type(self.user) is not str or not self.user:
@@ -400,6 +398,9 @@ class _Call:
             or self.service.runtime_data is not self.settings
             or self.service.options is not self.options
         ):
+            raise Problem("no_access")
+        if any(runtime.calendar_roles.get(name) is not role for runtime, name, role in self.roles):
+            # Another read has found that this calendar is no longer shared.
             raise Problem("no_access")
         for source in self.sources:
             if (
@@ -458,7 +459,13 @@ class _Call:
             # bindings, but release only the coverage error during recovery.
             await self.users(local_only=True)
             raise Problem(result.status)
-        guards = self.guards = [
+        if isinstance(result, calendars.Result):
+            self.roles = [
+                (source.runtime, calendar, source.runtime.calendar_roles.get(calendar))
+                for source in self.sources if "calendar_read" in source.required
+                for calendar in (self.calendar(source).calendar,)
+            ]
+        guards = [
             accounts.calendar_review_guard(self.hass, source.account, self.calendar(source).calendar)
             for source in self.sources if "calendar_read" in source.required
         ]

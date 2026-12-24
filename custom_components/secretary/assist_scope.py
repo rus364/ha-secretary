@@ -26,11 +26,13 @@ from .telegram import get_reviews
 
 # A voice client gives up after about twenty seconds. Report a slow account instead.
 _SOURCE_SECONDS = 14
-_MAX_CALENDARS = 20
 _MAX_LISTS = 40
 _ALL_SLOTS = 10000
 _REUSE_SECONDS = 300
-_OUTAGES = ("unavailable", "rate_limited", "partial", "stale", "denied", "no_access", "calendar_plan")
+_OUTAGES = (
+    "unavailable", "rate_limited", "partial", "stale", "denied", "no_access",
+    "calendar_plan", "contact_server", "invalid_response",
+)
 _NOT_FOUND = ("unknown_person", "clarify_person", "clarify_address")
 
 
@@ -126,8 +128,6 @@ class _Scope:
                 try:
                     # This account may have lost its access while a slower one was read.
                     call.check(recovery=True)
-                    if call.raw and any(not unchanged() for unchanged in call.guards):
-                        raise Problem("no_access")
                 except Problem as err:
                     self.calls.remove(call)
                     failed[key] = err
@@ -136,6 +136,17 @@ class _Scope:
         if failed and not partial and (strict or not done):
             raise next(iter(failed.values()))
         return done, failed
+
+    def lost(self):
+        """Forget the calls of accounts that lost access since. Their rows must go too."""
+        names = set()
+        for call in self.calls:
+            try:
+                call.check(recovery=True)
+            except Problem:
+                names.add(call.args["account"])
+        self.calls = [call for call in self.calls if call.args["account"] not in names]
+        return names
 
     def failures(self, failed):
         """Name every account that is absent from the answer."""
@@ -211,6 +222,8 @@ class _Scope:
                 choice and choice.user == self.user and choice.kind == kind
                 and choice.expires > time.monotonic()
             ):
+                # Handles issued for this request push out the oldest ones, never this one.
+                entry.runtime_data.assist_choices[key] = entry.runtime_data.assist_choices.pop(key)
                 return self.alias(entry.data["profile"]), choice.value
         raise Problem("select_again")
 
@@ -288,8 +301,6 @@ class _Scope:
             alias: [self.handle(alias, via) for via in self.readable(alias)]
             for alias in self.selected(args, "calendars", "calendar_read")
         }
-        if sum(map(len, groups.values())) > _MAX_CALENDARS:
-            raise Problem("choose_calendar")
         if not any(groups.values()):
             raise Problem("no_access")
         return {alias: keys for alias, keys in groups.items() if keys}
@@ -300,33 +311,32 @@ class _Scope:
         base = _pick(values, "kind start end query")
         paging = _pick(values, "offset limit")
         keys = [key for group in groups.values() for key in group]
+        accounts_of = {key: alias for alias, group in groups.items() for key in group}
         failed = {}
         if len(keys) == 1 and "calendars" not in args:
             page = await self.one("search", {
                 **base, **paging, "account": next(iter(groups)), "calendar": keys[0],
             })
-        elif chosen or len(groups) == 1:
+        elif chosen:
             page = await self.one("search", {**base, **paging, "calendars": tuple(keys)})
         else:
-            # Read the accounts side by side, then merge copies without another request.
+            # One lost calendar must not hide the others. Copies merge without another request.
             done, failed = await self.each({
-                alias: ("search", {**base, "calendars": tuple(group)}, {"raw": True})
-                for alias, group in groups.items()
+                key: ("search", {**base, "calendars": (key,)}, {"raw": True}) for key in keys
             })
-            keys = tuple(key for alias in done for key in groups[alias])
+            keys = tuple(done)
             events = merge([
                 copy for page in done.values() for row in page["events"] for copy in row["sources"]
             ], self.tz)
             page = await self.one(
                 "search", {**base, **paging, "calendars": keys}, events=events,
             )
-        accounts_of = {key: alias for alias, group in groups.items() for key in group}
         for item in page["items"]:
             copies = item.get("calendars", keys[:1])
             item["accounts"] = list(dict.fromkeys(accounts_of[key] for key in copies))
             if not chosen and len(copies) == 1:
                 item.pop("calendars", None)
-        return {**page, **self.failures(failed)}
+        return {**page, **self.failures({accounts_of[key]: err for key, err in failed.items()})}
 
     async def availability(self, args, values):
         groups = self.selection(args)
@@ -335,9 +345,10 @@ class _Scope:
             **_pick(values, "start end minutes time_zone first_hour last_hour"),
             "limit": _ALL_SLOTS,
         }
+        keys = tuple(key for group in groups.values() for key in group)
         jobs = {
-            alias: ("availability", {**base, "calendars": tuple(keys)}, {})
-            for alias, keys in groups.items()
+            part[0]: ("availability", {**base, "calendars": part}, {})
+            for part in ([keys] if chosen else [(key,) for key in keys])
         }
         if "people" in args:
             # Only the account that found the guests can ask for their schedule.
@@ -360,7 +371,10 @@ class _Scope:
         parts = [*done.values(), *([guests] if guests else [])]
         slots = _common([part["slots"] for part in parts], args["minutes"])
         result = {
-            "slots": slots[:limit], "more": len(slots) > limit, "accounts": list(done),
+            "slots": slots[:limit], "more": len(slots) > limit,
+            "accounts": [
+                alias for alias, group in groups.items() if chosen or done.keys() >= set(group)
+            ],
             "checked_at": min(part["checked_at"] for part in parts),
         }
         if "calendars" in args:
@@ -374,7 +388,9 @@ class _Scope:
                 result["unchecked"] = unchecked
             if len(unchecked) < len(args["people"]):
                 result["people_slots"] = guests["slots"][:limit]
-        return {**result, **self.failures(failed)}
+        return {**result, **self.failures({
+            alias: failed[key] for alias, group in groups.items() for key in group if key in failed
+        })}
 
     async def contact(self, args, values):
         source = args.get("source")
@@ -553,6 +569,11 @@ class _Scope:
             {**_pick(lists[key], "account untrusted_label"), **item}
             for key, page in done.items() for item in page["items"]
         ]
+        if lost := self.lost():
+            missing.update(dict.fromkeys(lost, Problem("no_access")))
+            if all(item["account"] in lost for item in lists.values()):
+                raise Problem("no_access")
+            rows = [row for row in rows if row["account"] not in lost]
         rows.sort(key=lambda row: row["deadline"] or row["scheduled"] or "9")
         limit = args.get("limit", 5)
         more = more or len(rows) > limit or any("next_offset" in page for page in done.values())
@@ -619,8 +640,15 @@ class _Scope:
                     raise InvalidArguments("Find the people in the account of the calendar")
             elif "account" in args:
                 names = [args["account"]]
-            elif not (names := self.aliases("calendars", "calendar_write", propose=True)):
-                raise Problem("no_access")
+            else:
+                # The review shows the calendar by name, so a proposal needs the listing as well.
+                listed = self.aliases("calendars", "calendar_list", propose=True)
+                names = [
+                    alias for alias in self.aliases("calendars", "calendar_write", propose=True)
+                    if alias in listed
+                ]
+                if not names:
+                    raise Problem("no_access")
             alias, calendar = await self.calendar_for(names)
         provider = self.settings.accounts[self.name(alias)].provider
         extra["notification"] = args.get(

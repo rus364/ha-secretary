@@ -159,6 +159,53 @@ class Scheduling(base.Calls):
             failed = await self.call("search", kind="agenda", **SPAN, error=True)
         self.assertEqual(failed["status"], "no_access")
 
+    async def test_openings_need_every_role_until_the_end(self):
+        original = calendars.async_common_slots
+        blue = self.f.providers["blue"].runtime_data
+
+        async def revoke(hass, user, refs, *args, **kwargs):
+            result = await original(hass, user, refs, *args, **kwargs)
+            if refs[0].account == "green":
+                await asyncio.sleep(0.05)
+                blue.calendar_roles.clear()
+            return result
+
+        with patch.object(calendars, "async_common_slots", side_effect=revoke):
+            found = await self.call("availability", **SPAN, minutes=30)
+        self.assertEqual((found["accounts"], found["not_checked"]), (["green"], {"blue": "no_access"}))
+
+    async def test_one_lost_calendar_does_not_hide_the_others(self):
+        self.f.blue.existing()
+        self.add_calendar("team@example.invalid")
+        for number in range(25):
+            self.add_calendar(f"more-{number}@example.invalid")
+        await self.f.restart()
+        agenda, slots = calendars.async_agenda, calendars.async_common_slots
+
+        def only_primary(original):
+            async def read(hass, user, refs, *args, **kwargs):
+                if any(ref.calendar == "team@example.invalid" for ref in refs):
+                    return calendars.Result("denied")
+                if any(ref.calendar.startswith("more-") for ref in refs):
+                    return calendars.Result(
+                        "ok", schedule.START, events=(),
+                        slots=((START, END),) if original is slots else (),
+                    )
+                return await original(hass, user, refs, *args, **kwargs)
+            return read
+
+        with (
+            patch.object(calendars, "async_agenda", side_effect=only_primary(agenda)),
+            patch.object(calendars, "async_common_slots", side_effect=only_primary(slots)),
+        ):
+            for account in ({}, {"account": "blue"}):
+                found = await self.agenda(**account)
+                self.assertEqual([row["untrusted_title"] for row in found["items"]], ["Design"])
+                self.assertEqual(found["not_checked"], {"blue": "denied"})
+            free = await self.call("availability", **SPAN, minutes=30)
+        self.assertEqual((free["slots"], free["accounts"]), ([], ["green"]))
+        self.assertEqual(free["not_checked"], {"blue": "denied"})
+
     async def test_availability_covers_every_account(self):
         free = await self.call("availability", **SPAN, minutes=30)
         self.assertEqual((free["slots"], free["accounts"]), ([[START, END]], ["blue", "green"]))
@@ -294,6 +341,16 @@ class Scheduling(base.Calls):
         pending = await self.call("prepare", **fields, calendar=chosen)
         self.assertEqual(pending["status"], "pending")
 
+    async def test_an_account_without_the_calendar_list_is_no_target(self):
+        entry = self.f.providers["green"]
+        entry.data["operations"] = [
+            op for op in entry.data["operations"] if op != "calendar_list"
+        ]
+        pending = await self.call(
+            "prepare", action="create", title="Dentist", start=START, minutes=30,
+        )
+        self.assertEqual(pending["status"], "pending")
+
     async def test_an_unreachable_account_prevents_an_automatic_target(self):
         fields = {"action": "create", "title": "Dentist", "start": START, "minutes": 30}
         original = calendars.async_calendar
@@ -359,6 +416,9 @@ class Scheduling(base.Calls):
         ):
             found = await self.call("availability", **args, calendars=chosen)
         self.assertEqual((found["slots"], found["people_status"]), ([[START, END]], "calendar_plan"))
+        with patch.object(people, "verify", side_effect=Problem("contact_server")):
+            found = await self.call("availability", **args)
+        self.assertEqual((found["slots"], found["unchecked"]), ([[START, END]], [person]))
         with patch.object(self.f.providers["green"].runtime_data, "retry_at", float("inf")):
             failed = await self.call("availability", **args, calendars=chosen, error=True)
         self.assertEqual(failed["status"], "rate_limited")
@@ -663,6 +723,35 @@ class TaskCalls(base.Calls):
                 self.assertEqual([r["untrusted_title"] for r in found["items"]], ["Last list"])
                 self.assertEqual("more" in found, more)
 
+    async def test_account_lost_after_its_lists_is_left_out(self):
+        original = tasks.async_search
+        runtime = self.f.providers["two"].runtime_data
+
+        async def lose(hass, user, target, **kwargs):
+            if target.account == "two":
+                runtime.status = "reauth_required"
+                raise Problem("no_access")
+            return await original(hass, user, target, **kwargs)
+
+        with patch.object(tasks, "async_search", side_effect=lose):
+            found = await self.call("search", kind="tasks", limit=10)
+            self.assertEqual({row["account"] for row in found["items"]}, {"one"})
+            self.assertEqual(found["not_checked"], {"two": "no_access"})
+            runtime.status = "ready"
+            failed = await self.call("search", kind="tasks", account="two", error=True)
+        self.assertEqual(failed["status"], "no_access")
+
+    async def test_a_proposal_never_pushes_out_its_own_task(self):
+        found = await self.call("search", kind="tasks", account="one")
+        task = found["items"][0]["task"]
+        await self.call("search", kind="tasks", account="one")
+        choices = self.f.providers["one"].runtime_data.assist_choices
+        while next(iter(choices)) != task:
+            choices.pop(next(iter(choices))).cleanup.cancel()
+        with patch.object(assist, "_MAX_CHOICES", len(choices)):
+            pending = await self.call("prepare", action="complete_task", task=task)
+        self.assertEqual(pending["status"], "pending")
+
     async def test_returned_tasks_stay_usable_among_many_lists(self):
         original = tasks.async_lists
 
@@ -922,6 +1011,11 @@ class Arguments(unittest.TestCase):
                 with self.subTest(args=args), self.assertRaises(Problem) as caught:
                     assist._arguments("availability", args)
                 self.assertTrue(caught.exception.hint.startswith(f"Invalid value: {field}"))
+        for zone in ("x" * 129, "Invalid/Zone", 5):
+            args = {"start": START, "end": END, "minutes": 30, "time_zone": zone}
+            with self.subTest(zone=zone), self.assertRaises(Problem) as caught:
+                assist._arguments("availability", args)
+            self.assertTrue(caught.exception.hint.startswith("Invalid value: time_zone"))
 
     def test_similar_names_share_a_whole_word_and_stay_few(self):
         book = [("Pat Lee",), ("Pat Reed", "Patty"), ("Lee Wong",)]

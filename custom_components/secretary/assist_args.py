@@ -237,6 +237,15 @@ def _timestamp(value, zone, field):
     return stamp
 
 
+def named_zone(name):
+    hint = "Invalid value: time_zone, use an IANA name such as Europe/Paris"
+    try:
+        _string("time_zone", name)
+        return meeting_api.zone(name)
+    except Problem as err:
+        raise _hinted(str(err), hint) from None
+
+
 def validate(tool: str, args: dict) -> dict:
     """Bound depth, width and scalar sizes before parsing or calling an adapter."""
     _require(tool in COMMON and type(args) is dict and len(args) <= 16)
@@ -315,7 +324,7 @@ def validate(tool: str, args: dict) -> dict:
                 raise
     try:
         if "start" in args:
-            zone = meeting_api.zone(args["time_zone"]) if "time_zone" in args else None
+            zone = named_zone(args["time_zone"]) if "time_zone" in args else None
             values["start"] = _timestamp(args["start"], zone, "start")
             if "end" in args:
                 values["end"] = _timestamp(args["end"], zone, "end")

@@ -35,7 +35,7 @@ This synthetic example uses the Google profile `demo` and an allowed primary cal
 
 A voice request rarely names an account or a calendar. Secretary fills in what the caller's grants and the chosen items already determine.
 
-- **Reads** without `account`, `calendar`, `calendars`, `source` or `task_list` cover every source the caller may read. Rows name their `account` or `accounts`. If a source fails or its last access check did, the rest is returned and `not_checked` maps each missing account to a status such as `unavailable`. If all fail, the call fails. An account the caller cannot read is never mentioned.
+- **Reads** without `account`, `calendar`, `calendars`, `source` or `task_list` cover every source the caller may read. Rows name their `account` or `accounts`. If a source fails or its last access check did, the rest is returned and `not_checked` maps each account with a gap to a status such as `unavailable`. One lost calendar does not hide the others of its account. If all fail, the call fails. An account the caller cannot read is never mentioned.
 - **Changes** to an existing item need only its handle. An `event`, `task` or `message` determines the account, calendar, list and scope. If the request also names a different account, the result is `select_again`.
 - **New items** use the only account that accepts the proposal and whose owner has a paired chat. Within it they use the default calendar or list, or the only writable one. Otherwise the result is `choose_account`, `choose_calendar` or `choose_list` with `choices`, and nothing is queued. Secretary never picks between several targets.
 - `notification` defaults to the provider's value, `time_zone` to the Home Assistant zone.
@@ -79,7 +79,7 @@ Each example shows the input object followed by result data. Every result also h
 
 ## secretary__search
 
-Supply `kind` and the fields in its row. Narrow a read with `account` or a handle only when the user names one. For agenda and availability choose `account`, one `calendar` or a `calendars` array of 1–5 handles for distinct calendars. The array can span readable accounts. Omit `account` and `calendar` with the array. Without a choice, up to 20 allowed calendars are read.
+Supply `kind` and the fields in its row. Narrow a read with `account` or a handle only when the user names one. For agenda and availability choose `account`, one `calendar` or a `calendars` array of 1–5 handles for distinct calendars. The array can span readable accounts. Omit `account` and `calendar` with the array. Without a choice, all allowed calendars are read. A blank optional field, `[]` included, counts as omitted.
 
 | `kind` | Required besides `kind` | Optional |
 | --- | --- | --- |
