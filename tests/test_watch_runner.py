@@ -3342,7 +3342,9 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.generate.await_count, 9)
         payload = self.payload()
         self.assertEqual(payload["owner_request"], "Turn 7.")
-        self.assertEqual(payload["home_time"], after.astimezone(self.runner.zone).isoformat())
+        arrived = before.astimezone(self.runner.zone)
+        self.assertNotEqual(arrived.date(), after.astimezone(self.runner.zone).date())
+        self.assertEqual(payload["home_time"], arrived.isoformat())
         history = payload["untrusted_earlier_turns"]
         self.assertEqual(len(history), 4)
-        self.assertEqual({turn["at"] for turn in history}, {before.astimezone(self.runner.zone).isoformat()})
+        self.assertEqual({turn["at"] for turn in history}, {arrived.isoformat()})

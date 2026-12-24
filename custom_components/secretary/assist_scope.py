@@ -790,31 +790,7 @@ class _Scope:
             calendar = args["calendar"]
             alias = self.owner("calendar", calendar)[0]
         else:
-            if "account" in args:
-                names = [args["account"]]
-            else:
-                # The review shows the calendar by name, so a proposal needs the listing as well.
-                operations = ["calendar_list", "calendar_read", "calendar_write"]
-                if guests:
-                    operations.append("free_busy")
-                names = self.aliases("calendars", *operations, propose=True)
-                if guests:
-                    sources = {guest.via.account for guest in guests if guest.source != "email"}
-                    eligible = []
-                    for name in names:
-                        account = self.name(name)
-                        owner = self.settings.owner_for(account)
-                        if all(
-                            self.settings.can_read(source, owner, "contacts")
-                            for source in sources
-                        ):
-                            eligible.append(name)
-                    names = eligible
-                if not names:
-                    raise Problem("no_access")
-            alias, calendar = await self.calendar_for(
-                names, invite=bool(guests) and "account" not in args,
-            )
+            alias, calendar = await self.meeting_calendar(args.get("account"), guests)
         provider = self.settings.accounts[self.name(alias)].provider
         extra["notification"] = args.get(
             "notification", "all" if provider == "google" else "provider"
@@ -824,6 +800,48 @@ class _Scope:
             extra["time_zone"] = zone
             extra["start"] = instant(values["start"]).astimezone(meeting_api.zone(zone))
         return {"account": alias, "calendar": calendar, **extra}
+
+    async def meeting_calendar(self, named, guests):
+        if named and not guests:
+            return await self.calendar_for([named])
+        # The review uses the calendar name, so a proposal needs the listing as well.
+        operations = ["calendar_list", "calendar_read", "calendar_write"]
+        if guests:
+            operations.append("free_busy")
+        names = self.aliases("calendars", *operations, propose=True)
+        sources = {guest.via.account for guest in guests if guest.source != "email"}
+        eligible = [
+            name for name in names
+            if all(
+                self.settings.can_read(source, self.settings.owner_for(self.name(name)), "contacts")
+                for source in sources
+            )
+        ]
+        if not named:
+            if not eligible:
+                raise Problem("no_access")
+            return await self.calendar_for(eligible, invite=bool(guests))
+        try:
+            if named not in eligible:
+                error = Problem("no_access")
+                error.hint = (
+                    "The calendar owner needs read access to each guest's address book."
+                    if named in names else
+                    "The selected account needs calendar proposal access and Check availability."
+                )
+                raise error
+            return await self.calendar_for([named], invite=True)
+        except Problem as err:
+            if str(err) in ("no_access", "yandex_organizer") and any(
+                name != named and accounts.can_organize_invitation(
+                    accounts.connection(self.hass, self.name(name))[1], allow_unverified=True,
+                )
+                for name in eligible
+            ):
+                err.hint = (
+                    f"{getattr(err, 'hint', '')} Search for another account that can accept the invitation."
+                ).strip()
+            raise
 
     async def calendar_for(self, names, *, invite=False):
         """Use the only writable or default calendar. Never guess between several."""
@@ -838,7 +856,9 @@ class _Scope:
                 raise Problem("yandex_organizer")
         if len(names) == 1:
             profile = self.settings.accounts[self.name(names[0])]
-            if len(self.readable(names[0])) == 1:
+            if len(self.readable(names[0])) == 1 and (
+                not invite or accounts.can_organize_invitation(entries[names[0]])
+            ):
                 return names[0], self.position(names[0])
             if profile.default_calendar:
                 default, = (await self.one("search", {
