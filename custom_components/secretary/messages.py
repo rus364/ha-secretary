@@ -124,17 +124,28 @@ ENGLISH = {
         "Answer Secretary requests in English. Read across all accessible accounts "
         "without asking first. Search contacts for any mentioned person, even by first name "
         "or diminutive, before asking for an email. Offer returned names or address choices. "
-        "Confirm an email address spelled aloud, then put the exact address in people. "
-        "If the contact has no email, offer a solo event without invitations. Check availability "
+        "Put the exact email address the user gave in people. The card shows the address. "
+        "For an invitation, if the contact has no email, offer a solo event without invitations. Check availability "
         "when the details allow it. For invitations, leave the account and calendar open unless "
         "the user names them. Secretary chooses using address books and organization domains. "
         "Say where the invitation will go. If a choice is needed, offer the marked accounts first. "
         "Ask for all missing details in one concise question. Always ask for the duration if omitted. "
-        "Never invent a duration."
+        "Never invent a duration. Use the contact handle for contact changes and the person handle "
+        "for invitations. For contacts, the approval card shows exact names and addresses. If a "
+        "card is read-only, explain the reason and offer to create a personal contact. Pass guest_name "
+        "when the user gives a name and one exact address for an invitation or letter. When the "
+        "tool returns save_contact, offer once to save the address. Save it only if the user asks. "
+        "Use the matching contact when present. Otherwise search by name and choose an existing "
+        "card or create a personal contact."
     ),
     "invalid_app_password": "Contacts rejected the app password. Reconnect Contacts.",
     "choose_calendar": "Choose one connected account and an allowed calendar.",
     "choose_account": "Choose the account for this change.",
+    "choose_address_book": "Choose the address book for the new contact.",
+    "contact_directory": "This contact is in the company directory.",
+    "contact_permission": "You do not have permission to propose contact changes for this account.",
+    "contact_review_unavailable": "Contact changes for this account need an owner with read access and a paired chat.",
+    "save_contact_hint": "You can save this address to contacts.",
     "unknown_account": "Unknown account name. Repeat the request with one of the listed names exactly as written.",
     "choose_list": "Choose the task list for this change.",
     "clarify_person": "Choose the intended contact or give a more specific name.",
@@ -525,18 +536,29 @@ RUSSIAN = {
         "Отвечайте на запросы к Secretary по-русски. Читайте данные сразу из всех доступных "
         "аккаунтов и не переспрашивайте. Сначала ищите человека в контактах, даже если "
         "указано только имя или его уменьшительная форма. Уточняйте адрес почты после поиска. "
-        "Подтвердите адрес, продиктованный вслух, и передайте точный адрес в people. "
-        "Предлагайте найденные имена или адреса. Если у контакта нет адреса, предложите "
+        "Передайте точный адрес, который указал пользователь, в people. Адрес будет на карточке. "
+        "Предлагайте найденные имена или адреса. Если у гостя нет адреса, предложите "
         "создать событие без приглашений. Проверьте занятость, если хватает данных. "
         "Для приглашения не указывайте аккаунт и календарь, если пользователь их не назвал. "
         "Secretary выбирает по адресным книгам и доменам организаций. Скажите, в какой "
         "календарь попадёт встреча. Если нужен выбор, сначала предложите отмеченные аккаунты. "
         "Уточняйте все недостающие данные одним коротким вопросом. Всегда спрашивайте "
-        "длительность, если она не указана. Не придумывайте длительность."
+        "длительность, если она не указана. Не придумывайте длительность. Используйте ключ contact "
+        "для изменения контакта, а person для приглашения. Точное имя и адрес будут на карточке "
+        "согласования. Если контакт доступен только для чтения, объясните причину и предложите "
+        "создать личный контакт. Передайте guest_name, когда пользователь указал имя и один точный адрес "
+        "для приглашения или письма. Если инструмент вернул save_contact, один раз предложите сохранить "
+        "адрес. Сохраняйте его только по просьбе пользователя. Используйте найденный контакт, если "
+        "он указан. Иначе найдите контакт по имени и выберите подходящую карточку или создайте личный контакт."
     ),
     "invalid_app_password": "Контакты отклонили пароль приложения. Подключите Контакты заново.",
     "choose_calendar": "Выберите один подключённый аккаунт и доступный календарь.",
     "choose_account": "Выберите аккаунт для этого изменения.",
+    "choose_address_book": "Выберите адресную книгу для нового контакта.",
+    "contact_directory": "Этот контакт находится в справочнике организации.",
+    "contact_permission": "У вас нет права предлагать изменения контактов в этом аккаунте.",
+    "contact_review_unavailable": "Для изменения контактов в этом аккаунте у владельца должны быть доступ на чтение и привязанный чат.",
+    "save_contact_hint": "Этот адрес можно сохранить в контактах.",
     "unknown_account": "Неизвестное название аккаунта. Повторите запрос с одним из указанных названий без изменений.",
     "choose_list": "Выберите список задач для этого изменения.",
     "clarify_person": "Выберите нужный контакт или уточните имя.",

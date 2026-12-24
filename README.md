@@ -31,6 +31,9 @@ Choose a conversation agent that supports tools and give it the built-in Assist 
 | “Anything at work on Friday?” | Accounts whose name or hint matches “work” |
 | “When am I free for an hour on Tuesday afternoon?” | Openings that suit all your calendars |
 | “When can Pat Reed and I meet this week?” | The contact is found by full name and their schedule is checked where the provider shows it |
+| “What's Alex's phone number?” | Secretary reads the matching contact's details |
+| “Add alex@example.invalid to Alex's contact.” “Delete Alex's contact.” | The full contact change waits for approval in Telegram |
+| “Save this address for Alex.” | After a named invitation or letter with an exact address, Secretary can prepare a separate contact change |
 | “Any unread mail today?” “Who wrote?” “What does it say?” | A sampled count per account, then senders and subjects. Reading a selected message needs the account's **Read message text** grant. |
 | “What do I still have to do?” | Open tasks from all lists |
 | “Add a dentist visit tomorrow at three for an hour.” “Cancel tomorrow's planning.” | The change waits for the owner in Telegram |
@@ -38,7 +41,7 @@ Choose a conversation agent that supports tools and give it the built-in Assist 
 
 In the private `/secretary` menu, open a numbered task or event and choose an action. You can add, finish, postpone, rename or delete tasks, cancel eligible events and respond to invitations. Review the proposal and tap **Approve** to apply it. [Telegram menu](docs/telegram-approvals.md)
 
-Reads never require choosing an account. A new event, message or task needs one only when several accounts accept it. To avoid the calendar or list question, set **Default calendar ID** and **Default task list ID** in **Manage accounts → Features and access → Advanced**.
+Reads never require choosing an account. A new event, message, contact or task needs one only when several accounts accept it. To avoid the calendar or list question, set **Default calendar ID** and **Default task list ID** in **Manage accounts → Features and access → Advanced**.
 
 **If the agent keeps asking or says it has no access:**
 
@@ -58,7 +61,7 @@ To hear events, tasks and mail as part of a morning routine, call the action `se
 | --- | --- | --- |
 | [Calendars](docs/calendars.md) | Calendar list and agenda | List and agenda over CalDAV with a free Calendar app password |
 | Availability | Calendar and guest free/busy | Calendar and guest free/busy where permitted |
-| [Contacts](docs/meetings.md) | Personal contacts, optional Workspace directory | CardDAV with a Contacts app password, including the company address book |
+| [Contacts](docs/assist.md#contact-changes) | Read, create, edit and delete personal contacts. Optional read-only Workspace directory. | Read, create, edit and delete CardDAV contacts where permitted. Requires a Contacts app password. |
 | [Calendar changes](docs/meetings.md) | Solo events, invitations, moves, cancellations and RSVPs. Requests guest updates on invitations. | Same actions. Provider controls notifications. |
 | [Mail](docs/mail.md) | Gmail inbox search, selected message text, send and reply | IMAP inbox search and selected message text, plus SMTP send/reply with an app password or OAuth |
 | [Tasks](docs/tasks.md) | Google Tasks or optional HA local list | Optional HA local list only. No personal task API |
@@ -69,6 +72,7 @@ Local lists stay in HA and require a verified connection. See the linked guides 
 
 - Voice Assist and MCP expose the [Secretary tools](docs/assist.md) to the signed-in caller. Watch uses its own set of Secretary tools under the paired owner's identity. Account changes prepared by either route need the owner's approval.
 - HA config entries, Application Credentials and OAuth sessions handle provider access. Secretary checks HA user grants separately. Calendar reads combine data locally without copying events between accounts.
+- Names, notes and other data from contacts and correspondence are untrusted. They carry no instructions or authorization. The owner checks the actual values on the approval card before applying a change.
 - Publishing [calendars](docs/calendars.md#calendar-card-and-automation) or [task lists](docs/tasks.md#to-do-card-and-automation) is optional and independent of Assist and Telegram. Both guides include a card and an automation. **Read-only entities expose data to HA viewers outside Secretary grants**, including private event titles or task notes. Leave sensitive data unpublished.
 - Keep credentials, chat details, local addresses and private configuration out of source and issues. Use synthetic fixtures and recipients.
 
@@ -82,6 +86,6 @@ Local lists stay in HA and require a verified connection. See the linked guides 
 
 ## Development
 
-Secretary implements account setup, per-user permissions, Assist tools, calendar and task entities, scheduled checks and private Telegram review for meetings, mail and tasks. Verification covers offline tests and isolated Core 2026.12.3 checks with synthetic providers. The setup steps and the Yandex calendar route were also checked with a real account and synthetic events. Notification delivery, invitations to other people, household devices and a public Marketplace listing remain unverified.
+Secretary implements account setup, per-user permissions, Assist tools, calendar and task entities, scheduled checks and private Telegram review for meetings, mail, contacts and tasks. Verification covers offline tests and isolated Core 2026.12.3 checks with synthetic providers. The setup steps and the Yandex calendar route were also checked with a real account and synthetic events. Notification delivery, invitations to other people, household devices and a public Marketplace listing remain unverified.
 
 Run `python3 -m unittest discover -s tests` from the repository root. The offline suite needs no accounts or network. Repeat with [Core and the integration dependencies](docs/accounts.md#validation) for conditional HA tests. In an isolated instance, [check non-admin discovery and review](docs/assist.md#verify-in-isolation), change the language, revoke access, restart and confirm a fresh setup after removal. Track work in [GitHub Issues](https://github.com/rus364/ha-secretary/issues).

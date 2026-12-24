@@ -559,10 +559,7 @@ class MeetingAdapter:
                     verified.append(await people.verify(self.hass, user, via, p.binding, proof))
                 else:
                     account = proof[4]
-                    profile = self.settings.accounts[account]
-                    if not profile.calendars:
-                        raise Problem("no_access")
-                    contact_via = CalendarRef(account, profile.default_calendar or profile.calendars[0])
+                    contact_via = CalendarRef(account, "")
                     binding = contact_grants[account][2]["binding"]
                     verified.append(await people.verify(
                         self.hass, user, via, binding, proof[:4], contact_via=contact_via,

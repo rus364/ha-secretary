@@ -20,11 +20,12 @@ from .assist import (
 )
 from .approvals import status_key
 from .assist_args import (
-    HANDLES, REVIEW_ACTIONS, REVISION_FIELDS, InvalidArguments, _hinted, _localized, _timestamp,
+    CONTACT_ACTIONS, CONTACT_ALIASES, HANDLES, REVIEW_ACTIONS, REVISION_FIELDS, InvalidArguments,
+    _hinted, _localized, _timestamp,
     account_alias, normalize_arguments,
 )
 from .calendar_api import CalendarRef
-from .contact_review import revise_contact, visible_values
+from .contact_review import ENTRY_EDITS, revise_contact, visible_values
 from .mail_model import MAIL_REPLY, Recipients, body, draft_targets, draft_values, subject
 from .meetings import _duration
 from .planner import Problem, address, folded, instant, literal_address, merge, provider_datetime
@@ -149,7 +150,13 @@ class _Scope:
             raise Problem("no_access")
         self.settings = self.service.runtime_data
         if "account" in args:
-            account = self.resolve_account(args["account"], has_selection=bool(args.keys() & HANDLES))
+            contact = args.get("action") in CONTACT_ACTIONS or (
+                args.get("kind") == "contact" and args.get("source") != "email"
+            )
+            account = self.resolve_account(
+                args["account"], has_selection=bool(args.keys() & HANDLES),
+                feature="contacts" if contact else None,
+            )
             args, values = {**args, "account": account}, {**values, "account": account}
         method = {
             ("search", "calendars"): self.calendars, ("search", "agenda"): self.agenda,
@@ -255,7 +262,7 @@ class _Scope:
 
     # Accounts and handles
 
-    def resolve_account(self, requested, *, has_selection):
+    def resolve_account(self, requested, *, has_selection, feature=None):
         """Prefer exact names, then look for a unique inflection or profile hint."""
         aliases = _account_aliases(self.settings)
         if requested in aliases:
@@ -272,7 +279,8 @@ class _Scope:
                 _, entry = accounts.connection(self.hass, name)
             except Problem:
                 continue
-            if _profile_features(self.settings, name, entry, self.user):
+            features = _profile_features(self.settings, name, entry, self.user)
+            if features and (feature is None or feature in features):
                 visible.append(alias)
                 hints[alias] = folded(self.settings.accounts[name].hint)
 
@@ -323,7 +331,7 @@ class _Scope:
                 self.user not in profile.readers(feature) or (proposer and proposer not in profile.readers(feature))
             ):
                 continue
-            if feature in ("calendars", "contacts") and not profile.calendars:
+            if feature == "calendars" and not profile.calendars:
                 continue
             if propose and not self.reviewed(name, feature):
                 continue
@@ -654,7 +662,7 @@ class _Scope:
             name = self.name(alias)
             _, entry = accounts.connection(self.hass, name)
             profile = self.settings.accounts[name]
-            if self.user not in profile.readers("contacts") or not profile.calendars:
+            if self.user not in profile.readers("contacts"):
                 continue
             # The Yandex address book already includes the company directory.
             wanted = "contacts" if source and profile.provider == "yandex" else source
@@ -667,7 +675,7 @@ class _Scope:
                 else:
                     jobs[alias, kind] = {
                         "kind": "contact", "account": alias, "source": kind, "query": args["query"],
-                        "calendar": args.get("calendar") or self.position(alias),
+                        **_pick(args, "calendar details"),
                     }
         if not jobs:
             raise Problem("no_access")
@@ -700,10 +708,10 @@ class _Scope:
                 return err
 
         found = await asyncio.gather(*map(look, jobs.values()))
-        matches, choices, failed = [], [], {}
+        matches, choices, cards, failed = [], [], [], {}
         address_sets = set()
         exact_names, similar_names = {}, {}
-        unclear, missed, no_email = None, False, False
+        unclear, missed, no_email, incomplete = None, False, False, False
         lost = {}
         for call in self.calls:
             try:
@@ -722,22 +730,34 @@ class _Scope:
         for (alias, source), result in zip(jobs, found, strict=True):
             result = lost.get((alias, source), result)
             if not isinstance(result, Problem):
+                cards.extend({"account": alias, "source": source, **row} for row in result.get("contacts", ()))
+                incomplete |= result.get("contact_partial", False)
                 if offered := result.get("choices"):
                     if result["status"] == "clarify_person":
                         exact_names.update(dict.fromkeys(result["suggestions"]))
                     else:
                         address_sets.add(frozenset(choice["email"].casefold() for choice in offered))
                     choices.extend({"account": alias, "source": source, **choice} for choice in offered)
-                else:
+                elif "person" in result:
                     matches.append(
-                        {"account": alias, "source": source, **_pick(result, "person email untrusted_name")}
+                        {"account": alias, "source": source, **_pick(
+                            result, "person email untrusted_name contact editable reason",
+                        )}
                     )
+                elif result["status"] == "unknown_person":
+                    missed = True
+                    no_email |= result.get("no_email", False)
+                    similar_names.update(dict.fromkeys(result.get("suggestions", ())))
+                else:
+                    unclear = Problem(result["status"])
+                    exact_names.update(dict.fromkeys(result.get("suggestions", ())))
             elif str(result) == "unknown_person":
                 missed = True
                 no_email |= getattr(result, "no_email", False)
                 similar_names.update(dict.fromkeys(map(_preview, getattr(result, "names", ()))))
             elif str(result) in ("clarify_person", "clarify_address"):
                 unclear = result
+                incomplete |= getattr(result, "incomplete", False)
                 exact_names.update(dict.fromkeys(map(_preview, getattr(result, "names", ()))))
             else:
                 failed[alias] = result
@@ -751,25 +771,30 @@ class _Scope:
         matches = unique
         names = exact_names | similar_names
         suggestions = {"suggestions": list(names)[:people.SUGGESTIONS]} if names else {}
+        extras = {
+            **({"contacts": cards} if cards else {}), **self.failures(failed),
+            **({"contact_partial": True} if incomplete else {}),
+        }
         # Books of one person often differ in capitals. The owner reviews the exact address.
         addresses = {match["email"].lower() for match in matches}
         if unclear or exact_names or len(addresses) > 1 or len(address_sets) > 1 or matches and choices:
-            if not (matches or choices or suggestions):
+            if not (matches or choices or suggestions or cards):
                 raise unclear
             return {
-                "status": "clarify_person", **({"matches": matches} if matches else {}),
-                **({"choices": choices} if choices else {}), **suggestions, **self.failures(failed),
+                "status": str(unclear) if unclear and not (matches or choices or exact_names) else "clarify_person",
+                **({"matches": matches} if matches else {}),
+                **({"choices": choices} if choices else {}), **suggestions, **extras,
             }
         if choices:
-            return {"status": "clarify_address", "choices": choices, **self.failures(failed)}
+            return {"status": "clarify_address", "choices": choices, **extras}
         if matches:
             rest = {"matches": matches} if len(matches) > 1 else {}
-            return {**matches[0], **rest, **self.failures(failed)}
+            return {**matches[0], **rest, **extras}
         if not missed:
             raise next(iter(failed.values()))
         return {
             "status": "unknown_person", **({"no_email": True} if no_email else {}),
-            **suggestions, **self.failures(failed),
+            **suggestions, **extras,
         }
 
     def merge_people(self, rows):
@@ -1037,6 +1062,15 @@ class _Scope:
         changes = {name: value for name, value in values.items() if name not in ("request", "action")}
         if p.meeting and p.action != "create" and changes.keys() & {"calendar", "account"}:
             raise Problem("meeting_fixed_account")
+        if p.contact and fields:
+            for synonym in changes.keys() & {"title", "notes"}:
+                field = CONTACT_ALIASES[synonym]
+                raise InvalidArguments(f"Use {field} for this contact field")
+            for singular, plural in ENTRY_EDITS.items():
+                if plural in changes:
+                    if singular in changes:
+                        raise InvalidArguments(f"Use only {plural} for this contact field")
+                    changes[singular] = changes.pop(plural)
         if extra := sorted(changes.keys() - fields.keys()):
             raise InvalidArguments("Not used here: " + ", ".join(extra))
 
@@ -1192,6 +1226,8 @@ class _Scope:
     async def prepare(self, args, values):
         action = args["action"]
         notes = {}
+        if action in CONTACT_ACTIONS:
+            return await self.contact_proposal(args, values)
         if action == "send":
             target = {"account": self.proposer(args, "mail", "mail_read", "mail_send")}
         elif action == "reply":
@@ -1201,7 +1237,94 @@ class _Scope:
         else:
             target, notes = await self.meeting(args, values)
         data, feature = await self.plain("prepare", {**values, **_consistent(args, target)})
+        if data["status"] == "pending" and (hint := await self.save_contact_hint(args)):
+            data["save_contact"] = hint
         return {**data, **notes}, feature
+
+    async def contact_proposal(self, args, values):
+        action = args["action"]
+        if action == "create_contact":
+            alias, target = await self.contact_destination(args)
+        else:
+            alias, selected = self.owner("contact", args["contact"])
+            _consistent(args, {"account": alias})
+            fields = {"account": alias, "kind": "contact", "source": selected.source}
+            call = _Call(self.hass, self.context, "search", fields)
+            target = await call.contact_selection(args["contact"], delete=action == "delete_contact")
+            self.calls.append(call)
+            if isinstance(target, dict):
+                return target, "contacts"
+        return await self.plain("prepare", {**values, "account": alias}, contact_target=target)
+
+    async def contact_destination(self, args):
+        if key := args.get("address_book"):
+            alias, book = self.owner("address_book", key)
+            _consistent(args, {"account": alias})
+            return alias, book
+        names = (
+            [args["account"]] if "account" in args
+            else self.aliases("contacts", "contacts_read", "contacts_write", propose=True)
+        )
+        if not names:
+            raise Problem("no_access")
+
+        async def books(alias):
+            call = _Call(self.hass, self.context, "search", {
+                "account": alias, "kind": "contact", "source": "contacts",
+            })
+            async with asyncio.timeout_at(self.deadline):
+                found = await call.contact_books()
+            self.calls.append(call)
+            return found
+
+        results = await asyncio.gather(*map(books, names), return_exceptions=True)
+        found = {alias: books for alias, books in zip(names, results, strict=True) if isinstance(books, tuple) and books}
+        if len(found) > 1:
+            raise Choose("choose_account", self.choices(found))
+        if not found:
+            if len(names) == 1 and isinstance(results[0], Problem):
+                raise results[0]
+            if any(isinstance(result, Exception) for result in results):
+                raise Problem("unavailable")
+            raise Problem("contact_read_only")
+        alias, books = next(iter(found.items()))
+        if len(books) == 1:
+            return alias, books[0]
+        raise Choose("choose_address_book", [
+            {"account": alias, "address_book": self.remember(alias, "address_book", book),
+             "untrusted_name": _preview(book.name), "position": position}
+            for position, book in enumerate(books, 1)
+        ])
+
+    async def save_contact_hint(self, args):
+        name = args.get("guest_name")
+        if not name:
+            return None
+        recipients = args.get("people", args.get("to", (args.get("recipient", ""),)))
+        addresses = [literal_address(value) for value in recipients if "@" in value]
+        if len(addresses) != 1:
+            return None
+        hint = {
+            "name": name, "email": addresses[0],
+            "message": self.settings.message("save_contact_hint", getattr(self.hass.config, "language", "en")),
+        }
+        # The card is already queued. An optional lookup cannot change its result.
+        if self.deadline - asyncio.get_running_loop().time() < 1:
+            return hint
+        try:
+            async with asyncio.timeout_at(self.deadline):
+                scope = _Scope(self.hass, self.context, self.tz, _SOURCE_SECONDS)
+                fields = {"kind": "contact", "query": name}
+                result, _ = await scope.run("search", fields, fields)
+        except (Problem, TimeoutError):
+            return hint
+        exact = [row for row in result.get("contacts", ()) if row["exact"]]
+        if len(exact) == 1 and not (result.get("not_checked") or result.get("contact_partial")):
+            match = exact[0]
+            if any(email.casefold() == hint["email"].casefold() for email in match["emails"]):
+                return None
+            hint.update(_pick(match, "contact editable reason"))
+        return hint
 
     async def meeting(self, args, values):
         extra = {}

@@ -2460,12 +2460,12 @@ class Contracts(unittest.TestCase):
             (ENGLISH, (
                 "without asking first", "marked accounts first", "first name", "diminutive", "before asking for an email",
                 "without invitations", "leave the account and calendar open", "availability", "one concise question",
-                "duration if omitted", "Confirm an email address spelled aloud", "in people",
+                "duration if omitted", "exact email address the user gave", "in people",
             )),
             (RUSSIAN, (
                 "не переспрашивайте", "отмеченные аккаунты", "уменьшительная форма", "после поиска",
                 "без приглашений", "не указывайте аккаунт и календарь", "одним коротким вопросом",
-                "длительность, если она не указана", "продиктованный вслух", "в people",
+                "длительность, если она не указана", "точный адрес, который указал пользователь", "в people",
             )),
         ):
             for fragment in fragments:

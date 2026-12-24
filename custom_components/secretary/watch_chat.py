@@ -594,4 +594,6 @@ class WatchChat:
                     turn["linked_review"], = api.prepared_reviews
                 elif not api.prepared_reviews and api.linked_review:
                     turn["linked_review"] = api.linked_review
+                if api.save_contact:
+                    turn["save_contact"] = api.save_contact
                 history.append(turn)

@@ -53,6 +53,11 @@ _INSTRUCTIONS = {
         "If you cannot find a contact's email, offer both creating a solo event without invitations "
         "and typing the address here. An email address the owner typed in this chat is confirmed, and "
         "so is one in a handoff draft the owner continues. Put typed guest addresses directly in people. "
+        "Use contact handles for contact changes. If a contact is read-only, give the reason and "
+        "offer a new personal contact. Pass guest_name when the owner gives a name and one exact "
+        "address for an invitation or letter. If prepare returns save_contact, offer once to save the address. "
+        "Save it only on request as a separate contact proposal, using the matching contact if available. "
+        "Otherwise search by name and choose the matching card or create a personal contact. "
         "When the owner continues a handoff draft, use its details and ask only for what is still "
         "missing. After a fresh card, add only information missing from it. If availability shows a "
         "conflict at the exact time the owner gave, still prepare the proposal. "
@@ -115,6 +120,7 @@ class SecretaryWatchAPI(llm.API):
         self.replied_request = replied_request
         self.linked_review = payload.get("replied_request", {}).get("request")
         self.prepared_reviews = set()
+        self.save_contact = None
         self.review_keys = {self.linked_review} if self.linked_review else set()
         at = payload.get("home_time")
         self.today = datetime.fromisoformat(at).date() if at else None
@@ -152,6 +158,7 @@ class SecretaryWatchAPI(llm.API):
             self.review_keys.add(key)
             if data["status"] == "pending":
                 self.prepared_reviews.add(key)
+                self.save_contact = data.get("save_contact", self.save_contact)
         if not error and operation == "status":
             self.review_keys.update(item["request"] for item in data.get("items", ()))
             if key := args.get("request"):

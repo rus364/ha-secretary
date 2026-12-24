@@ -10,10 +10,14 @@ import json
 import time
 from uuid import uuid4
 
-from . import _providers, accounts, calendar_api, calendars, mail, meetings, people, tasks
+from . import (
+    _providers, accounts, calendar_api, calendars, contact_data, contact_google, contacts,
+    mail, meetings, people, tasks,
+)
 from .approvals import status_key
-from .assist_args import InvalidArguments, _timestamp, account_alias, named_zone, validate
-from .planner import Problem, folded, instant
+from .assist_args import CONTACT_FIELDS, InvalidArguments, _timestamp, account_alias, named_zone, validate
+from .contact_fields import SINGLE, ContactBook, ContactChange, ContactKey, ContactValue
+from .planner import Problem, folded, instant, literal_address
 from .previews import _preview
 from .providers import OPERATIONS, available, digest
 from .settings import Settings
@@ -33,6 +37,7 @@ _ERRORS = {
     "watch_no_undo", "watch_task_limit", "watch_task_missing", "watch_edit_limit",
     "watch_handoff_limit",
     "revision_stale", "meeting_other_owner", "meeting_fixed_account",
+    "invalid_contact", "stale_contact", "contact_read_only", "contact_card_format",
 }
 
 
@@ -114,9 +119,9 @@ def _profile_features(settings, account, entry, user):
     features = {
         OPERATIONS[op].feature for op in available(profile)
         if not OPERATIONS[op].write
-        and OPERATIONS[op].feature not in ("calendars", "contacts")
+        and OPERATIONS[op].feature != "calendars"
         and settings.can_read(account, user, OPERATIONS[op].feature)
-        and accounts.operation_available(entry, op, recovery=True)
+        and accounts.operation_available(entry, op, recovery=True, retry_carddav=op == "contacts_read")
     }
     features.update(
         OPERATIONS[op].feature for op in _calendar_operations(entry, profile, user, recovery=True)
@@ -140,6 +145,39 @@ class _Choice:
     value: object
     cleanup: asyncio.TimerHandle
     contact_only: bool = False
+
+
+@dataclass(frozen=True, repr=False)
+class _ContactSelection:
+    key: ContactKey
+    source: str
+    name: str
+    emails: tuple[str, ...]
+    directory: dict | None = None
+
+
+def _personal_fields(name, emails, card):
+    values = {
+        field: value for field in SINGLE
+        if card and field not in card.unreadable and (value := getattr(card, field))
+    }
+    if card:
+        name = card.display_name or " ".join(filter(None, (card.given_name, card.family_name))) or name
+        if "emails" not in card.unreadable:
+            emails = [entry.value for entry in card.emails]
+    if name:
+        values.setdefault("display_name", name[:512])
+    saved = []
+    for email in emails:
+        try:
+            saved.append(literal_address(email))
+        except Problem:
+            continue
+    if saved:
+        values["add_emails"] = list(dict.fromkeys(saved))
+    if card and card.phones:
+        values["add_phones"] = [entry.value for entry in card.phones]
+    return {"action": "create_contact", "untrusted_values": values}
 
 
 def _person_choice(entries, key, user):
@@ -177,13 +215,14 @@ class _Call:
 
     def __init__(
         self, hass, context, tool, args, *, raw=False, events=None, guests_only=False, watch_read=False,
-        proposal_user=None,
+        proposal_user=None, contact_target=None,
     ):
         self.hass, self.context = hass, context
         # Several raw reads are combined before anything gets a handle.
         self.raw, self.events, self.guests_only = raw, events, guests_only
         self.watch_read = watch_read
         self.proposal_user = proposal_user
+        self.contact_target = contact_target
         self.roles = []
         self.user = getattr(context, "user_id", None)
         self.service = current_service(hass)
@@ -231,7 +270,8 @@ class _Call:
         elif kind == "profiles":
             self.feature = "profiles"
         elif (
-            kind == "contact" and args["source"] in ("contacts", "directory")
+            action.endswith("_contact")
+            or kind == "contact" and args["source"] in ("contacts", "directory")
             or kind == "calendars" and self.user not in self.primary.profile.readers("calendars")
         ):
             self.feature = "contacts"
@@ -602,43 +642,155 @@ class _Call:
         return _page(items, offset, len(allowed) > offset + limit)
 
     async def contact(self):
-        via = self.calendar()
         args = self.args
         source = args["source"]
+        via = self.calendar() if self.primary.key else calendar_api.CalendarRef(self.account, "")
+        cards = [] if source != "email" else None
         if self.feature == "contacts":
             operation = "contacts_read" if source == "contacts" else "directory_read"
             self.primary.required.add(operation)
             self.check(recovery=True)
         binding = self.primary.entry.data["binding"]
+        options = {} if cards is None else {
+            "cards": cards, "card_fields": args.get("details", False) or (
+                source == "contacts" and self.can_edit_contacts()
+            ),
+        }
         try:
             person = await self.checked(
                 people.async_resolve(
                     self.hass, self.user, via, args["query"], source=source,
-                    confirmed_email=args.get("confirmed_email"),
+                    confirmed_email=args.get("confirmed_email"), **options,
                 ),
             )
-        except (people.ClarifyAddress, people.ClarifyPerson) as err:
-            if not err.choices:
+        except (people.ClarifyAddress, people.ClarifyPerson, people.UnknownPerson) as err:
+            if not cards and not getattr(err, "choices", ()):
                 raise
             if isinstance(err, people.ClarifyAddress):
                 choices = ((email, fingerprint, err.name) for email, fingerprint in err.choices)
                 suggestions = {}
             else:
-                choices = err.choices
+                choices = getattr(err, "choices", ())
                 suggestions = {"suggestions": list(map(_preview, err.names))}
-            return {"status": str(err), **suggestions, "choices": [
-                {
-                    "email": email, "untrusted_name": _preview(name),
-                    "person": self.remember("person", people.Person(
-                        self.user, via, binding, email, source, args["query"], fingerprint, name=name,
-                    )),
-                }
-                for email, fingerprint, name in choices
-            ]}
+            rows = await self.contact_rows(cards, source, binding)
+            return {
+                "status": str(err), **suggestions, "contacts": list(rows.values()),
+                **({"no_email": True} if getattr(err, "no_email", False) else {}),
+                **({"contact_partial": True} if getattr(err, "incomplete", False) else {}),
+                "choices": [
+                    {
+                        **_pick(rows.get(fingerprint, {}), "contact editable reason"),
+                        "email": email, "untrusted_name": _preview(name),
+                        "person": self.remember("person", people.Person(
+                            self.user, via, binding, email, source, args["query"], fingerprint, name=name,
+                        )),
+                    }
+                    for email, fingerprint, name in choices
+                ],
+            }
+        rows = await self.contact_rows(cards or (), source, binding)
         return {
+            **({"contacts": list(rows.values())} if rows else {}),
+            **_pick(rows.get(person.fingerprint, {}), "contact editable reason"),
             "person": self.remember("person", person), "email": person.email,
             **({"untrusted_name": _preview(person.name)} if source != "email" else {}),
         }
+
+    def can_edit_contacts(self):
+        return self.contact_account_reason() is None
+
+    def contact_account_reason(self):
+        if self.user not in self.primary.profile.proposers("contacts"):
+            return "contact_permission"
+        if not accounts.operation_available(
+            self.primary.entry, "contacts_write", recovery=True, retry_carddav=True,
+        ):
+            return "contact_read_only"
+        if not self.can_propose("contacts", None):
+            return "contact_review_unavailable"
+        return None
+
+    def contact_reason(self, source, editable):
+        if source == "directory":
+            return "contact_directory"
+        if reason := self.contact_account_reason():
+            return reason
+        return "contact_read_only" if editable == "no" else None
+
+    def label(self, name):
+        return self.settings.message(name, getattr(self.hass.config, "language", "en"))
+
+    async def contact_rows(self, cards, source, binding):
+        # A Google search supplies its own card fields. CardDAV returns the name and email
+        # index with the rights of each book, so only details need another request.
+        details = self.args.get("details", False)
+        writable = source == "contacts" and self.can_edit_contacts()
+        rows = {}
+        for match in cards:
+            key = ContactKey(binding, match.resource)
+            card, editable = None, match.editable
+            if match.google is not None:
+                book = ContactBook(ContactKey(binding, ""), "", "yes" if writable else "no")
+                card = contact_data.google_card(key, book, contact_google.GoogleContact(match.google))
+            elif details:
+                try:
+                    card = await self.checked(contact_data.async_read_contact(
+                        self.hass, self.user, self.account, key,
+                    ), "contacts_read")
+                except Problem as err:
+                    if str(err) not in ("stale_contact", "contact_card_format"):
+                        raise
+                    editable = "no"
+            if card is not None:
+                editable = card.editable
+            reason = self.contact_reason(source, editable)
+            directory = _personal_fields(match.name, match.emails, card) if source == "directory" else None
+            rows[match.fingerprint] = {
+                "contact": self.remember("contact", _ContactSelection(
+                    key, source, match.name, match.emails, directory,
+                )),
+                "exact": match.exact, "editable": reason is None,
+                "untrusted_name": _preview(match.name),
+                **({"emails": list(match.emails)} if match.exact else {}),
+                **({"reason": self.label(reason)} if reason else {}),
+                **({
+                    "untrusted_" + field: (
+                        [entry.value for entry in card.phones] if field == "phones" else getattr(card, field)
+                    )
+                    for field in ("phones", "organization", "job_title", "note")
+                    if field not in card.unreadable
+                } if details and card else {}),
+            }
+        return rows
+
+    async def contact_selection(self, key, *, delete):
+        await self.users()
+        selected = self.selected("contact", key)
+        if selected.key.binding != self.primary.entry.data["binding"]:
+            raise Problem("select_again")
+        source = selected.source
+        self.primary.required.add("directory_read" if source == "directory" else "contacts_read")
+        self.check(recovery=True)
+        card = None if source == "directory" else await self.checked(contact_data.async_read_contact(
+            self.hass, self.user, self.account, selected.key,
+        ), "contacts_read")
+        editable = card and (card.deletable if delete else card.editable)
+        if reason := self.contact_reason(source, editable):
+            return {
+                "status": "contact_read_only", "reason": self.label(reason),
+                "create_contact": selected.directory or _personal_fields(selected.name, selected.emails, card),
+            }
+        return card
+
+    async def contact_books(self):
+        await self.users()
+        if not self.can_edit_contacts():
+            raise Problem("no_access")
+        return tuple(
+            book for book in await self.checked(contact_data.async_contact_books(
+                self.hass, self.user, self.account,
+            ), "contacts_read") if book.editable != "no"
+        )
 
     def hidden(self, row):
         """Keep private titles silent, except for the user's own ordinary Yandex events."""
@@ -923,6 +1075,22 @@ class _Call:
             )
         return self.pending(await self.checked(call, "mail_read", "mail_send"))
 
+    async def prepare_contact(self):
+        self.require("contacts")
+        args = self.args
+        action = args["action"].removesuffix("_contact")
+        target = self.contact_target
+        fields = _pick(args, " ".join(CONTACT_FIELDS))
+        change = ContactChange(**{
+            field: value if field in SINGLE else tuple(ContactValue(item) for item in value)
+            for field, value in fields.items()
+        }) if action != "delete" else None
+        key = await self.checked(contacts.async_propose_contact(
+            self.hass, self.user, self.account, target.key, action=action, change=change,
+            revision="" if action == "create" else target.revision,
+        ), "contacts_read", "contacts_write")
+        return {**self.pending(key), "account": args["account"]}
+
     @staticmethod
     def pending(key):
         return {"status": "pending", "request": status_key(key)}
@@ -933,6 +1101,7 @@ class _Call:
             "mail": self.prepare_mail,
             "tasks": self.prepare_task,
             "calendars": self.prepare_meeting,
+            "contacts": self.prepare_contact,
         }[feature]
         try:
             result = await prepare()

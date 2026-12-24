@@ -22,8 +22,8 @@ _FIELDS = {
     "emailAddresses": {"emails": "value"},
     "phoneNumbers": {"phones": "value"},
 }
-_MASK = "names,nicknames,emailAddresses,phoneNumbers,organizations,biographies,metadata"
-_DELETE_MASK = _MASK + (
+CONTACT_MASK = "names,nicknames,emailAddresses,phoneNumbers,organizations,biographies,metadata"
+_DELETE_MASK = CONTACT_MASK + (
     ",addresses,ageRanges,birthdays,calendarUrls,clientData,coverPhotos,events,externalIds,"
     "genders,imClients,interests,locales,locations,memberships,miscKeywords,occupations,"
     "photos,relations,sipAddresses,skills,urls,userDefined"
@@ -165,7 +165,7 @@ async def request(session, token, resource, *, method="GET", fields=None, source
     params, body = {}, None
     write = method != "GET"
     if method in ("GET", "POST", "PATCH"):
-        params["personFields"] = _DELETE_MASK if full else _MASK
+        params["personFields"] = _DELETE_MASK if full else CONTACT_MASK
         if full:
             params["sources"] = "READ_SOURCE_TYPE_CONTACT"
     if method == "POST":

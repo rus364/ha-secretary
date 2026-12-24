@@ -7,8 +7,8 @@ import re
 from unicodedata import normalize
 
 from . import meeting_api, schedule, watch
-from .contact_fields import SINGLE, note_text, text
-from .contact_review import EDIT_FIELDS
+from .contact_fields import MAX_ENTRIES, SINGLE, entry_value, note_text, text
+from .contact_review import EDIT_FIELDS, ENTRY_EDITS
 from .mail_model import mailbox
 from .planner import Problem, literal_address, window
 from .task_data import day
@@ -25,7 +25,7 @@ COMMON = {
 _SEARCH = {
     "profiles": ("", "offset limit"),
     "calendars": ("", "account offset limit people"),
-    "contact": ("query", "account calendar source confirmed_email"),
+    "contact": ("query", "account calendar source confirmed_email details"),
     "agenda": ("start end", "account calendar calendars query offset limit"),
     "lists": ("", "account source offset limit"),
     "tasks": ("", "account source task_list query view on offset limit"),
@@ -37,6 +37,15 @@ _MEETING_FIELDS = {
     "start": "start", "minutes": None, "time_zone": "time_zone", "notification": None,
 }
 _TASK_FIELDS = {"title": "title", "notes": "content", "scheduled": "scheduled", "deadline": "deadline"}
+CONTACT_ARRAYS = tuple(ENTRY_EDITS.values())
+CONTACT_ADD = tuple(name for name in CONTACT_ARRAYS if name.startswith("add_"))
+CONTACT_FIELDS = (*SINGLE, *CONTACT_ARRAYS)
+CONTACT_ALIASES = {
+    **ENTRY_EDITS, "name": "display_name", "company": "organization",
+    "email": "add_emails", "emails": "add_emails", "phone": "add_phones", "phones": "add_phones",
+    "first_name": "given_name", "last_name": "family_name", "title": "job_title", "notes": "note",
+}
+CONTACT_ACTIONS = ("create_contact", "edit_contact", "delete_contact")
 REVISION_FIELDS = {
     "create": {
         **_MEETING_FIELDS, "title": "title", "location": "content",
@@ -54,20 +63,23 @@ _REVISABLE = frozenset().union(*REVISION_FIELDS.values())
 REVIEW_ACTIONS = ("revise", "withdraw")
 _PREPARE = {
     "create": (
-        "title start minutes", "account calendar notification time_zone location people",
+        "title start minutes", "account calendar notification time_zone location people guest_name",
     ),
     "reschedule": (
         "event start minutes", "account calendar notification scope time_zone",
     ),
     **{action: ("event", "account calendar notification scope")
        for action in ("cancel", *meeting_api.RESPONSES)},
-    "send": ("to subject body", "account cc bcc"),
-    "reply": ("message recipient body", "account cc bcc"),
+    "send": ("to subject body", "account cc bcc guest_name"),
+    "reply": ("message recipient body", "account cc bcc guest_name"),
     "create_task": ("title", "account source task_list notes scheduled deadline"),
     "edit_task": ("task", "account source task_list title notes scheduled deadline"),
     "complete_task": ("task", "account source task_list"),
     "delete_task": ("task", "account source task_list"),
-    "revise": ("request", " ".join(sorted(_REVISABLE))),
+    "create_contact": ("", " ".join(("account", "address_book", *SINGLE, *CONTACT_ADD))),
+    "edit_contact": ("contact", " ".join(("account", *CONTACT_FIELDS))),
+    "delete_contact": ("contact", "account"),
+    "revise": ("request", " ".join(sorted(_REVISABLE.union(CONTACT_ARRAYS)))),
     "withdraw": ("request", ""),
 }
 _WATCH = {
@@ -106,7 +118,7 @@ NUMBERS = {
 FLAGS = ("details", "unread", "paused")
 HANDLE_LISTS = ("people", "calendars")
 ARRAYS = ("to", "cc", "bcc", *HANDLE_LISTS)
-HANDLES = ("calendar", "event", "task_list", "task", "message", "request")
+HANDLES = ("calendar", "event", "task_list", "task", "message", "request", "contact", "address_book")
 LENGTHS = {
     "account": 128, "query": 254, "topic": 80, "subject": 200,
     "body": 3200, "title": 1024, "notes": 8192, "location": 1024,
@@ -136,12 +148,14 @@ def fields(tool):
     names = set(COMMON[tool].split())
     for required, optional in VARIANTS[tool].values():
         names.update(required.split(), optional.split())
+    if tool == "prepare":
+        names.update(CONTACT_ALIASES)
     return sorted(names)
 
 
 # Paging and preview switches never change what a request means.
 _IGNORABLE = ("limit", "offset", "details", "time_zone")
-_CLEARABLE = ("location", "notes", "scheduled", "deadline")
+_CLEARABLE = ("location", "notes", "scheduled", "deadline", *SINGLE)
 _REVISION_DEFAULTS = ("calendar", "time_zone", "notification")
 
 
@@ -174,13 +188,20 @@ def normalize_arguments(tool, args, tz, today):
     allowed = {selector, *COMMON[tool].split(), *known[0].split(), *known[1].split()}
     fields = {}
     for name, value in args.items():
+        if variant in CONTACT_ACTIONS or variant == "revise" and name not in _REVISABLE:
+            canonical = CONTACT_ALIASES.get(name, name)
+            if canonical != name and canonical in args and value is not None:
+                raise InvalidArguments(f"Use only {canonical} for this contact field")
+            if canonical in fields and value is not None:
+                raise InvalidArguments(f"Use only {canonical} for this contact field")
+            name = canonical
         if value is None or variant not in REVIEW_ACTIONS and name not in allowed and (
             name in _IGNORABLE or name == "query" and variant in ("profiles", "calendars", "lists")
         ):
             continue
         if tool == "status" and name == "offset" and args.get("request"):
             continue
-        if name in ("body", "notes", "wishes", "text", "schedule", *EDIT_FIELDS):
+        if name in ("body", "notes", "wishes", "text", "schedule", *EDIT_FIELDS, *CONTACT_ARRAYS):
             pass
         elif type(value) is str:
             value = value.strip()
@@ -192,7 +213,7 @@ def normalize_arguments(tool, args, tz, today):
             or tool == "watch" and name in ("wishes", "text", "schedule") and name in allowed
         ):
             continue
-        if value == [] and name in ARRAYS and variant not in REVIEW_ACTIONS:
+        if value == [] and name in (*ARRAYS, *CONTACT_ARRAYS) and variant not in REVIEW_ACTIONS:
             continue
         if name == "limit" and type(value) is int and value > 0:
             value = min(value, 3 if variant == "calendars" else NUMBERS["limit"][1])
@@ -262,12 +283,23 @@ def _string(name, value):
 
 def _value(name, value, variant):
     """Check one field alone and return its immutable form."""
-    if variant == "revise" and name in EDIT_FIELDS:
+    if (variant == "revise" and name in EDIT_FIELDS) or (variant in CONTACT_ACTIONS and name in SINGLE):
         if name == "note":
             return note_text(value)
         value = text(value)
         _require(name in SINGLE or bool(value.strip()))
         return value
+    if name in CONTACT_ARRAYS:
+        items = [value] if type(value) is str else value
+        _require(type(items) is list and 1 <= len(items) <= MAX_ENTRIES)
+        field = name.split("_", 1)[1]
+        entries = []
+        for item in items:
+            item = text(item)
+            _require(bool(item.strip()))
+            entries.append(entry_value(field, item) if name.startswith("add_") else item)
+        _require(len(set(entries)) == len(entries))
+        return tuple(entries)
     if variant == "revise" and value == "" and name in (*_CLEARABLE, *_REVISION_DEFAULTS):
         return value
     if name in ("wishes", "text"):
@@ -364,15 +396,26 @@ def validate(tool: str, args: dict) -> dict:
         ))
         if variant == "create" and args.keys() & {"to", "cc", "query", "email", "confirmed_email"}:
             problems.append("Put guest addresses or person handles in people")
+        if variant in CONTACT_ACTIONS:
+            if variant == "create_contact" and any(name.startswith("remove_") for name in extra):
+                problems.append("Use add_emails or add_phones to put entries on a new contact")
+            elif variant == "delete_contact":
+                problems.append("Use contact to select the card, or edit_contact to change fields")
+            else:
+                problems.append("Use given_name, family_name, display_name, nickname, organization, "
+                                "job_title, note, add_emails, add_phones, remove_emails or remove_phones")
     _require(not problems, ". ".join(problems))
     values = {}
     for name, value in args.items():
         try:
             values[name] = _value(name, value, variant)
         except Problem as err:
-            if str(err) != "invalid_arguments":
+            if str(err) != "invalid_arguments" and name not in CONTACT_FIELDS:
                 raise
-            raise InvalidArguments(f"Invalid value: {name}") from None
+            hint = f"Invalid value: {name}"
+            if name in CONTACT_ARRAYS:
+                hint += f". Use {name} with one value or a list of valid values"
+            raise InvalidArguments(hint) from None
 
     if variant == "agenda" or tool == "availability":
         _require(
@@ -400,8 +443,11 @@ def validate(tool: str, args: dict) -> dict:
             args.keys() & {"title", "notes", "scheduled", "deadline"},
             "Missing: title, notes, scheduled or deadline",
         )
+    if variant in ("create_contact", "edit_contact"):
+        _require(args.keys() & set(CONTACT_FIELDS),
+                 "Supply contact fields such as display_name, add_emails or add_phones")
     if variant == "revise":
-        _require(args.keys() & _REVISABLE, "Supply at least one field to change")
+        _require(args.keys() & _REVISABLE.union(CONTACT_ARRAYS), "Supply at least one field to change")
         if args.get("time_zone"):
             named_zone(args["time_zone"])
     if tool == "watch" and variant == "change":

@@ -31,6 +31,10 @@ Write a normal message in the paired chat to ask a question, set a standing task
 
 To invite someone, give their name or type their exact email address, along with the meeting time and duration. Leave out the calendar to use the account where the guest was found. When there is a choice, Secretary uses the guests' shared address books and organization domains, then asks about any remaining choices and missing details together. It names the account, calendar and guest addresses on the approval card. You can specify an account or calendar, such as your work calendar. [Invitation choice rules](assist.md#meetings-and-invitation-replies)
 
+Ask for a contact's details, add a personal contact, change its fields or delete it in the paired chat. For example, say “Add alex@example.invalid to Alex's contact” or “Clear Alex's job title.” With several eligible accounts, Secretary asks which one to use. For a read-only contact, it explains why and offers to create a personal copy. Each change has one approval card with the full values.
+
+After preparing an invitation or letter with an address you typed for a named person, Secretary offers once to save it. Reply “Save this address for Alex” to prepare a separate contact card. This also works when Alex's existing contact has no email address. [Contact changes](assist.md#contact-changes)
+
 Reply to a pending approval card with a correction or the full replacement mail text. For a new meeting, try “Move it to my work calendar.” You can also name the pending request in a new message. Secretary checks the change and sends a fresh card for the same request. Use **Approve** on that card to apply it. A message can withdraw a pending request. Forwarded text can only be discussed. Conversation also handles plain-language time and guest replies to **Edit** prompts, and replies to older prompts still refer to the pending request.
 
 You can answer a question about a linked request in your next message without replying to the card again.

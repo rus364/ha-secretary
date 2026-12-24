@@ -51,6 +51,12 @@ class _Snapshot:
     data: object
 
 
+def google_card(key, book, saved):
+    """Use the same normalization for lookup results and exact reads."""
+    editable = book.editable if saved.source is not None else "no"
+    return ContactCard(key, saved.revision, book, editable, deletable=editable, **saved.fields())
+
+
 def _applied(receipt, snapshot):
     if snapshot is None:
         return ContactResult("applied")
@@ -197,12 +203,7 @@ class _ContactAccess:
             if contact_google.returned_key(payload) != key.resource:
                 raise Problem("stale_contact")
             saved = contact_google.GoogleContact(payload)
-            book = self._google_book()
-            editable = book.editable if saved.source is not None else "no"
-            card = ContactCard(
-                key, saved.revision, book, editable, deletable=editable, **saved.fields(),
-            )
-            return _Snapshot(card, saved)
+            return _Snapshot(google_card(key, self._google_book(), saved), saved)
 
         from .yandex import contact_request, strong_etag
 

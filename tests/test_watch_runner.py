@@ -513,7 +513,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         await self.tap("Reject", approval)
         self.assertFalse(gmail.posts)
 
-    async def calendar_provider(self, *, contacts=False, second_account=False):
+    async def calendar_provider(self, *, contacts=False, second_account=False, write_contacts=False):
         backend = schedule.Provider(True)
         backend.name = "Personal"
         self.f.unregister["calendars"]()
@@ -524,6 +524,8 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
             self.f.profile["features"].append("contacts")
             self.f.profile["feature_read"]["contacts"] = [self.owner]
             operations.append("contacts_read")
+        if write_contacts:
+            operations.append("contacts_write")
         providers = [(backend, self.f.profile, operations)]
         if second_account:
             home = schedule.Provider(False)
@@ -534,7 +536,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
                 "feature_propose": {"calendars": [self.owner]},
             }
             self.f.entry.options["accounts"][home.ref.account] = profile
-            providers.append((home, profile, [op for op in operations if op != "contacts_read"]))
+            providers.append((home, profile, [op for op in operations if not op.startswith("contacts_")]))
         await self.f.reload()
         sessions = {}
         for calendar, profile, ops in providers:
@@ -557,6 +559,62 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
 
         self.enterContext(patch.object(calendars, "_session", return_value=NS(request=request)))
         return (backend, home) if second_account else backend
+
+    async def test_chat_saves_a_typed_invitation_address_to_a_contact_without_email(self):
+        from custom_components.secretary import contact_data
+
+        if __package__:
+            from .test_contact_approvals import People
+        else:
+            from test_contact_approvals import People
+
+        backend = await self.calendar_provider(contacts=True, write_contacts=True)
+        people = People()
+        people.card.pop("emailAddresses")
+        backend.contacts = [people.card]
+        self.enterContext(patch.object(contact_data, "_session", return_value=people))
+        address = schedule.GUEST
+
+        async def respond(task, chat_log):
+            payload = json.loads(task.instructions.splitlines()[-1])
+            call = chat_log.llm_api.async_call_tool
+            if payload["owner_request"] == "Save this address for Robin.":
+                first, = payload["untrusted_earlier_turns"]
+                hint = first["save_contact"]
+                self.assertEqual(hint["email"], address)
+                self.assertTrue(hint["editable"])
+                result = await call(llm.ToolInput("secretary__prepare", {
+                    "action": "edit_contact", "contact": hint["contact"], "add_emails": hint["email"],
+                }))
+                self.assertFalse(result.error, result.data)
+                self.assertEqual(result.data["status"], "pending")
+                self.assertNotIn("save_contact", result.data)
+                return "The contact change is ready for review."
+            result = await call(llm.ToolInput("secretary__prepare", {
+                "action": "create", "title": "Planning", "start": schedule.START.isoformat(),
+                "minutes": 30, "people": [address], "guest_name": "Robin",
+            }))
+            self.assertFalse(result.error, result.data)
+            self.assertEqual(result.data["status"], "pending")
+            self.assertIn("save_contact", result.data)
+            return "The invitation is ready. Save the address for Robin?"
+
+        self.entity.respond.side_effect = respond
+        await self.f.emit(self.f.message(f"Invite Robin at {address} to Planning for 30 minutes."))
+        await self.drain()
+        self.assertEqual(self.f.text, "The invitation is ready. Save the address for Robin?")
+        await self.f.emit(self.f.message("Save this address for Robin."))
+        await self.drain()
+        self.assertEqual(self.f.text, "The contact change is ready for review.")
+        pending = (await self.f.store.async_load())["pending"]
+        self.assertCountEqual([request["proposal"]["feature"] for request in pending], ["calendars", "contacts"])
+        cards = [mid for mid in self.f.sent if "Approve" in self.f.buttons(mid)]
+        self.assertEqual(len(cards), 2)
+        self.assertIn(address, self.f.sent[cards[-1]]["text"])
+        self.assertFalse(people.writes)
+        await self.tap("Approve", cards[-1])
+        self.assertEqual([value["value"] for value in people.card["emailAddresses"]], [address])
+        self.assertFalse(backend.writes)
 
     async def test_bare_address_continues_a_meeting_handoff_after_midnight(self):
         backend = await self.calendar_provider()

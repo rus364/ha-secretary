@@ -323,11 +323,12 @@ async def contact_request(session, user, password, url, *, method="GET", body=No
 
 
 async def contacts(
-    session, user, password, query, *, authorize=None, cache=None, everyone=None,
+    session, user, password, query, *, authorize=None, cache=None, everyone=None, candidates=None,
 ):
     """Return one row per card with this exact name. Card URLs are only identity evidence.
 
-    When given, the everyone list receives the readable names of all cards.
+    When given, the everyone list receives the readable names of all cards, and the
+    candidates list receives every card with its update and delete capabilities.
 
     The cache keeps cards of one connection in memory between lookups.
     """
@@ -337,7 +338,8 @@ async def contacts(
 
     cache = {} if cache is None else cache
     async with asyncio.timeout(40):
-        books = [book.url for book in await address_books(session, user, password, check)]
+        listed = await address_books(session, user, password, check, details=candidates is not None)
+        books = [book.url for book in listed]
         reads = [
             asyncio.ensure_future(
                 _book(session, user, password, url, cache, check)
@@ -353,13 +355,16 @@ async def contacts(
         cache.update(zip(books, loaded, strict=True))
         wanted = folded(query)
         found = []
-        for cards in loaded:
-            for key, (_, names, emails) in cards.items():
+        for book, cards in zip(listed, loaded, strict=True):
+            for key, (tag, names, emails) in cards.items():
                 # An unreadable name can be anyone, so a single match proves nothing.
                 if names is None:
                     raise Problem("contact_server")
                 if everyone is not None:
                     everyone.append(names)
+                if candidates is not None:
+                    editable = book.editable() if strong_etag(tag) else "no"
+                    candidates.append((key, names, emails, editable))
                 if any(folded(name) == wanted for name in names):
                     if emails is None:
                         raise Problem("contact_server")

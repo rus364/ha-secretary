@@ -224,40 +224,43 @@ def visible_values(change, known):
 
 def revise_contact(review, changes):
     patch = review.change
-    values = {}
-    for name, value in changes.items():
-        if name in SINGLE:
-            values[name] = value
-            continue
-        key = ENTRY_EDITS[name]
+    values = {name: value for name, value in changes.items() if name in SINGLE}
+    entries_by_field = {
+        ENTRY_EDITS[name]: (value,) if isinstance(value, str) else value
+        for name, value in changes.items() if name not in SINGLE
+    }
+    for key, entries in entries_by_field.items():
         action, field = key.split("_", 1)
         other = ("remove_" if action == "add" else "add_") + field
-        identity = entry_identity(field, value)
-        # Replacing an address can change only its spelling, so an addition cancels an exact removal.
-        same = _spelling if action == "add" else entry_identity
-        cancelled = [entry for entry in getattr(patch, other) if same(field, entry.value) == same(field, value)]
-        # Both halves of a replacement in one revision stay, whatever the field order.
-        half = changes.get(("remove_" if action == "add" else "add_") + name.split("_", 1)[1])
-        if half is not None and _spelling(field, half) != _spelling(field, value) and (
-            entry_identity(field, half) == identity
-        ):
-            cancelled = []
-        if cancelled:
-            values[other] = tuple(
-                entry for entry in values.get(other, getattr(patch, other)) if entry not in cancelled
-            )
-        else:
-            entries = list(values.get(key, getattr(patch, key)))
-            matches = [index for index, entry in enumerate(entries) if entry_identity(field, entry.value) == identity]
-            if not matches:
-                entries.append(ContactValue(value))
-            elif action == "add":
-                # The latest spelling replaces the earlier ones and keeps the type.
-                entries[matches[0]] = replace(entries[matches[0]], value=value)
-                for index in reversed(matches[1:]):
-                    del entries[index]
-            values[key] = tuple(entries)
+        for value in entries:
+            _revise_entry(patch, values, entries_by_field, key, other, action, field, value)
     try:
         return replace(review, change=replace(patch, **values))
     except ValueError:
         raise Problem("too_long") from None
+
+
+def _revise_entry(patch, values, updates, key, other, action, field, value):
+    opposite = values.get(other, getattr(patch, other))
+    identity = entry_identity(field, value)
+    # Both halves of an explicit change in spelling stay, whatever the field order.
+    replacement = any(
+        entry_identity(field, half) == identity and _spelling(field, half) != _spelling(field, value)
+        for half in updates.get(other, ())
+    )
+    if not replacement:
+        same = _spelling if action == "add" else entry_identity
+        remaining = tuple(entry for entry in opposite if same(field, entry.value) != same(field, value))
+        if remaining != opposite:
+            values[other] = remaining
+            return
+    entries = list(values.get(key, getattr(patch, key)))
+    matches = [index for index, entry in enumerate(entries) if entry_identity(field, entry.value) == identity]
+    if not matches:
+        entries.append(ContactValue(value))
+    elif action == "add":
+        # The latest spelling replaces the earlier ones and keeps the type.
+        entries[matches[0]] = replace(entries[matches[0]], value=value)
+        for index in reversed(matches[1:]):
+            del entries[index]
+    values[key] = tuple(entries)

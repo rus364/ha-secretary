@@ -11,6 +11,7 @@ from unicodedata import normalize
 from . import accounts, calendars
 from .bounded import read_json
 from .calendar_api import CalendarRef, _complete, _items
+from .contact_google import CONTACT_MASK
 from .planner import Problem, folded, literal_address
 from .providers import digest
 
@@ -72,6 +73,19 @@ class Person:
         return proof
 
 
+@dataclass(frozen=True, repr=False)
+class ContactMatch:
+    """A provider result that can identify a card independently of an address."""
+
+    resource: str
+    name: str
+    emails: tuple[str, ...]
+    exact: bool
+    fingerprint: str
+    editable: str
+    google: dict | None = None
+
+
 def book_available(hass, settings, account, binding, source, *users, recovery=False):
     if not all(settings.can_read(account, user, "contacts") for user in users):
         return False
@@ -102,10 +116,11 @@ class UnknownPerson(Problem):
 
 
 class ClarifyPerson(Problem):
-    def __init__(self, names: tuple[str, ...], choices: tuple[tuple[str, str, str], ...] = ()):
+    def __init__(self, names: tuple[str, ...], choices: tuple[tuple[str, str, str], ...] = (), *, incomplete=False):
         super().__init__("clarify_person")
         self.names = names
         self.choices = choices
+        self.incomplete = incomplete
 
 
 class ClarifyAddress(Problem):
@@ -163,7 +178,7 @@ def _match(query, rows, *, selected_email=None, selected_fingerprint=None):
         })
         name = _display_name(names)
         if values:
-            matches.append((name, values, digest(json.dumps([key, labels, values]))))
+            matches.append((name, values, _fingerprint(key, labels, values)))
         else:
             without_email.append(name)
     if selected_fingerprint is not None:
@@ -195,7 +210,33 @@ def _match(query, rows, *, selected_email=None, selected_fingerprint=None):
     )
 
 
-def _google_rows(page, directory, query):
+def _fingerprint(key, labels, emails):
+    return digest(json.dumps([key, labels, emails]))
+
+
+def _card_matches(query, rows, payloads, *, suggestions=(), exact=True):
+    wanted = folded(query)
+    for key, names, emails, editable in rows:
+        if not names:
+            continue
+        labels = sorted({_fold(name) for name in names})
+        name = _display_name(names)
+        matched = exact and wanted in map(folded, labels)
+        if matched or name in suggestions:
+            values = set()
+            for value in emails or ():
+                try:
+                    if not isinstance(value, str) or value.strip():
+                        values.add(literal_address(value))
+                except Problem:
+                    if matched:
+                        raise
+            values = sorted(values)
+            yield ContactMatch(key, name, tuple(values), matched, _fingerprint(key, labels, values),
+                               editable, payloads.get(key))
+
+
+def _google_rows(page, directory, query, *, payloads=None, candidates=None):
     _complete(page)
     field = "people" if directory else "results"
     items = _items(page, field) if field in page else []
@@ -220,6 +261,9 @@ def _google_rows(page, directory, query):
             key = person["resourceName"]
         except (KeyError, TypeError):
             raise Problem("contact_server") from None
+        if payloads is not None:
+            payloads[key] = person
+            candidates.append((key, names, emails, "unknown"))
         if not incomplete:
             yield key, names, emails
             continue
@@ -233,11 +277,11 @@ def _google_rows(page, directory, query):
             display_names = [name["displayName"] for name in labels if "displayName" in name]
             (exact if matched else other)[_display_name(display_names or names)] = None
     if incomplete:
-        raise ClarifyPerson(tuple(exact | other)[:SUGGESTIONS])
+        raise ClarifyPerson(tuple(exact | other)[:SUGGESTIONS], incomplete=True)
 
 
-async def _google(session, access, query, directory):
-    params = {"readMask": _MASK, "pageSize": 30, "query": query}
+async def _google(session, access, query, directory, *, mask=_MASK):
+    params = {"readMask": mask, "pageSize": 30, "query": query}
     if directory:
         params["sources"] = "DIRECTORY_SOURCE_TYPE_DOMAIN_PROFILE"
     url = _PEOPLE + ("searchDirectoryPeople" if directory else "searchContacts")
@@ -263,14 +307,14 @@ async def _google(session, access, query, directory):
 
 
 def _profile(hass, user_id, via, *, feature="calendars"):
-    if not isinstance(via, CalendarRef) or not via.account or not via.calendar:
+    if not isinstance(via, CalendarRef) or not via.account or (feature != "contacts" and not via.calendar):
         raise Problem("choose_calendar")
     service, entry = accounts.connection(hass, via.account)
     settings = service.runtime_data
     calendar = via.calendar
     if feature == "contacts":
         profile = settings.accounts.get(via.account)
-        if not profile or not profile.includes("calendars", calendar):
+        if not profile or (calendar and not profile.includes("calendars", calendar)):
             raise Problem("no_access")
         calendar = None
     if not settings.can_read(via.account, user_id, feature, calendar=calendar):
@@ -281,7 +325,8 @@ def _profile(hass, user_id, via, *, feature="calendars"):
 async def async_resolve(
     hass, user_id: str, via: CalendarRef, query: str, *,
     source: str = "contacts", confirmed_email: str | None = None, selected_email: str | None = None,
-    selected_fingerprint: str | None = None,
+    selected_fingerprint: str | None = None, cards: list[ContactMatch] | None = None,
+    card_fields: bool = False,
 ) -> Person:
     """Resolve one exact name or alias, or a separately confirmed literal address."""
     feature = "contacts" if source in ("contacts", "directory") else "calendars"
@@ -330,15 +375,20 @@ async def async_resolve(
         async with asyncio.timeout(45):
             grant = await access()
             session = calendars._session(hass)
+            payloads, candidates = {}, []
+            collect = {"payloads": payloads, "candidates": candidates} if cards is not None else {}
+            mask = {"mask": CONTACT_MASK} if card_fields else {}
             if grant.provider == "google":
                 if not directory:
                     await _google(session, grant, "", False)
                     grant = await access()
-                page = await _google(session, grant, query, directory)
+                page = await _google(session, grant, query, directory, **mask)
                 try:
-                    rows = list(_google_rows(page, directory, query))
-                except ClarifyPerson:
+                    rows = list(_google_rows(page, directory, query, **collect))
+                except ClarifyPerson as err:
                     await current()
+                    if cards is not None:
+                        cards.extend(_card_matches(query, candidates, payloads, suggestions=err.names))
                     raise
                 everyone = [names for _, names, _ in rows]
                 if not directory and not rows:
@@ -348,10 +398,10 @@ async def async_resolve(
                         try:
                             stem = word[:max(4, len(word) - 3)]
                             async with asyncio.timeout(_STEM_TIMEOUT):
-                                page = await _google(session, grant, stem, False)
-                            everyone = [names for _, names, _ in _google_rows(page, False, stem)]
+                                page = await _google(session, grant, stem, False, **mask)
+                            everyone = [names for _, names, _ in _google_rows(page, False, stem, **collect)]
                         except Exception:
-                            pass  # Fallback results can only offer names.
+                            pass  # Fallback results cannot prove a guest address.
             elif grant.provider == "yandex" and not directory:
                 from .yandex import contacts
 
@@ -359,12 +409,17 @@ async def async_resolve(
                 rows = await contacts(
                     session, grant.email, grant.credential, query,
                     authorize=current, cache=runtime.contact_cards, everyone=everyone,
+                    **({"candidates": candidates} if cards is not None else {}),
                 )
             else:
                 raise Problem("no_access")
             await current()
-            if not rows or not any(folded(query) in map(folded, names) for _, names, _ in rows):
-                raise UnknownPerson(_similar(query, everyone))
+            exact = any(folded(query) in map(folded, names) for _, names, _ in rows)
+            suggestions = () if exact else _similar(query, everyone)
+            if cards is not None:
+                cards.extend(_card_matches(query, candidates, payloads, suggestions=suggestions, exact=exact))
+            if not exact:
+                raise UnknownPerson(suggestions)
             email, fingerprint, name = _match(
                 query, rows, selected_email=selected_email, selected_fingerprint=selected_fingerprint,
             )
