@@ -547,7 +547,7 @@
       },
       "watch_settings_edit": {
         "title": "Check settings",
-        "description": "Owner {owner}. Choose **Save & close** in the main menu to apply these settings.\n\n{notice}",
+        "description": "Owner {owner}. Choose **Save & close** in the main menu to apply these settings. Open **Watch** in /secretary to see check status.\n\n{notice}",
         "data": {
           "enabled": "Enable scheduled checks",
           "entity_id": "AI Task entity",

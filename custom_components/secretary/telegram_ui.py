@@ -20,13 +20,14 @@ from .settings import Settings
 COMMAND = "/secretary"
 PREFIX = COMMAND + "_"
 CALLBACK = "sec:"
+WATCH_CALLBACK = CALLBACK + "w:"
 NAV = CALLBACK + "n"
 VIEW = PREFIX + "view_"
 DECIDE = CALLBACK + "d"
 PAGE = CALLBACK + "p"
 ICONS = {
     "secretary": "🗓", "pending": "📥", "recent": "🕘",
-    "agenda": "📅", "invitations": "🤝", "drafts": "📝", "mail": "✉️", "tasks": "☑️",
+    "agenda": "📅", "invitations": "🤝", "drafts": "📝", "mail": "✉️", "tasks": "☑️", "watch_title": "🔔",
     "approve": "✅", "reject": "❌", "edit": "✏️", "defer": "⏳", "check": "🔎",
 }
 
@@ -151,7 +152,7 @@ class Screen:
 def split_button(button: str) -> tuple[str, str]:
     """Split the callback suffix independently of punctuation in the label."""
     label, sep, token = button.rpartition(":" + CALLBACK)
-    if sep and ":" not in token:
+    if sep and (":" not in token or token.startswith("w:")):
         return label, CALLBACK + token
     label, token = button.rsplit(":", 1)
     return label, token

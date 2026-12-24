@@ -53,6 +53,16 @@ def interval(text: str) -> timedelta | None:
     return None
 
 
+def moment(text: str, tz: tzinfo) -> datetime | None:
+    """Resolve a single local moment, even after it became due."""
+    if _MOMENT.fullmatch(text):
+        try:
+            return datetime.fromisoformat(text).replace(tzinfo=tz).astimezone(UTC)
+        except OverflowError:
+            raise _invalid("Use a date and time that can be represented in the home time zone") from None
+    return None
+
+
 def parse(text: str) -> str:
     """Validate and canonicalize an interval, local moment or cron expression."""
     if not isinstance(text, str) or len(text) > MAX_LENGTH or not text.isprintable():
@@ -93,9 +103,8 @@ def upcoming(text: str, after: datetime, tz: tzinfo) -> datetime | None:
     try:
         if gap := interval(text):
             return after + gap
-        if _MOMENT.fullmatch(text):
-            moment = datetime.fromisoformat(text).replace(tzinfo=tz).astimezone(UTC)
-            return moment if moment > after else None
+        if when := moment(text, tz):
+            return when if when > after else None
 
         # CronSim can catch up skipped wall times and can return a past instant
         # when started in the repeated hour. Use elapsed UTC time for both checks.

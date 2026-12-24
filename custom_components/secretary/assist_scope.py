@@ -36,18 +36,19 @@ _OUTAGES = (
 _NOT_FOUND = ("unknown_person", "clarify_person", "clarify_address")
 
 
-async def run(hass, context, tool, args, *, seconds=None, calls=None):
+async def run(hass, context, tool, args, *, seconds=None, calls=None, watch_read=False):
     """Run one validated request. Return its data and feature like a plain call.
 
     A caller that holds the answer back can shorten the time for each source and
-    collect the finished calls to check them again.
+    collect the finished calls to check them again. The Watch snapshot accepts
+    an empty section without grants and keeps private identities for digests.
     """
     tz = ZoneInfo(hass.config.time_zone)
     if tool == "watch":
         return await _watch(hass, context, args, tz), "watch"
     args = normalize_arguments(tool, args, tz, datetime.now(tz).date())
     values = _arguments(tool, args)
-    scope = _Scope(hass, context, tz, seconds or _SOURCE_SECONDS)
+    scope = _Scope(hass, context, tz, seconds or _SOURCE_SECONDS, watch_read=watch_read)
     result = await scope.run(tool, args, values)
     if calls is not None:
         calls.extend(scope.calls)
@@ -68,13 +69,18 @@ async def _watch(hass, context, args, tz):
     if operation == "list":
         data = await book.async_read(caller=user)
         return {"wishes": data["wishes"], "tasks": data["tasks"]}
+    if operation == "recent":
+        if user != book.owner:
+            raise Problem("no_access")
+        data = await book.async_read(caller=user)
+        return {"reports": runtime.runner.recent(user, data["state"], 20)}
     return await book.async_edit(operation, caller=user, **values)
 
 
 class _Scope:
     """Resolve names and handles for one caller, then combine plain calls."""
 
-    def __init__(self, hass, context, tz, seconds):
+    def __init__(self, hass, context, tz, seconds, *, watch_read=False):
         self.hass, self.context, self.tz = hass, context, tz
         # All steps of a request share the time that a voice client waits.
         self.deadline = asyncio.get_running_loop().time() + seconds
@@ -82,6 +88,7 @@ class _Scope:
         self.service = current_service(hass)
         self.calls = []
         self.missing = {}
+        self.watch_read = watch_read
 
     async def run(self, tool, args, values):
         if self.service is None or type(self.user) is not str or not self.user:
@@ -114,7 +121,7 @@ class _Scope:
         return result
 
     async def perform(self, tool, args, **options):
-        call = _Call(self.hass, self.context, tool, args, **options)
+        call = _Call(self.hass, self.context, tool, args, watch_read=self.watch_read, **options)
         try:
             result = await call.run(tool)
         except Problem as err:
@@ -244,6 +251,8 @@ class _Scope:
         if "account" in args:
             return [args["account"]]
         if not (found := self.aliases(feature, *operations)):
+            if self.watch_read:
+                return []
             raise Problem("no_access")
         return found
 
@@ -340,6 +349,8 @@ class _Scope:
             for alias in self.selected(args, "calendars", "calendar_read")
         }
         if not any(groups.values()):
+            if self.watch_read:
+                return {}
             raise Problem("no_access")
         return {alias: keys for alias, keys in groups.items() if keys}
 
@@ -352,6 +363,8 @@ class _Scope:
 
     async def agenda(self, args, values):
         groups = self.selection(args)
+        if not groups:
+            return {"items": [], **self.failures({})}
         chosen = "calendars" in args or "calendar" in args
         base = _pick(values, "kind start end query")
         paging = _pick(values, "offset limit")
@@ -536,7 +549,10 @@ class _Scope:
                 {"account": name, **item} for name, page in done.items() for item in page["items"]
             ]
             items.sort(key=lambda item: item["received"], reverse=True)
-            result["items"] = items[:args.get("limit", 5)]
+            if self.watch_read:
+                for item in items:
+                    item["_watch_identity"] = self.owner("mail", item["message"])
+            result["items"] = items if self.watch_read else items[:args.get("limit", 5)]
         return {**result, **self.failures(failed)}
 
     async def message(self, args, values):
@@ -562,7 +578,7 @@ class _Scope:
             found.extend(
                 (alias, source) for source in sources if args.get("source", source) == source
             )
-        if not found:
+        if not found and not self.watch_read:
             raise Problem("no_access")
         return found
 
@@ -636,7 +652,7 @@ class _Scope:
                 missing.update(result[1])
                 more = more or result[2]
                 done.update(result[3])
-        if all(isinstance(result, Problem) for result in found):
+        if found and all(isinstance(result, Problem) for result in found):
             raise found[0]
         rows = [
             (key, {**_pick(lists[key], "account untrusted_label"), **item})
@@ -653,11 +669,15 @@ class _Scope:
         rows.sort(key=lambda row: row["deadline"] or row["scheduled"] or "9")
         limit = args.get("limit", 5)
         more = more or len(rows) > limit or any("next_offset" in page for page in done.values())
-        rows = rows[:limit]
+        if not self.watch_read:
+            rows = rows[:limit]
         for row in rows:
             # Many lists would push the handles of the first ones out of the store.
             if "task" in row:
-                row["task"] = self.remember(row["account"], "task", row["task"])
+                if self.watch_read:
+                    row["_watch_identity"] = row.pop("task")[:3]
+                else:
+                    row["task"] = self.remember(row["account"], "task", row["task"])
         return {
             "items": rows, **({"more": True} if more else {}), **self.failures(missing),
         }

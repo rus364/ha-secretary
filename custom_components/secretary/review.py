@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import partial
@@ -10,7 +11,7 @@ import secrets
 import time
 from typing import TYPE_CHECKING, Never
 
-from . import accounts
+from . import accounts, watch
 from .approvals import (
     LIFETIME,
     MAX_PENDING,
@@ -25,15 +26,21 @@ from .approvals import (
     status_key,
 )
 from .mail_model import MAIL_SEND, body
+from .messages import ENGLISH, RUSSIAN
 from .planner import Problem
 from .providers import digest
 from .settings import Settings
 from .telegram_menu import Page, Pages, Submission
-from .telegram_ui import COMMAND, DECIDE, NAV, PAGE, PREFIX, VIEW, MenuAction, Screen, split_button
+from .telegram_ui import COMMAND, DECIDE, NAV, PAGE, PREFIX, VIEW, WATCH_CALLBACK, MenuAction, Screen, split_button
 
 if TYPE_CHECKING:
     from .telegram import Telegram
     from .telegram_bot_api import Incoming
+
+_PROMPT_TEXTS = {
+    language[key] for language in (ENGLISH, RUSSIAN)
+    for key in ("edit_prompt", "menu_title_prompt", "menu_day_prompt")
+}
 
 
 def _now() -> int:
@@ -118,6 +125,7 @@ class Reviews:
         self._cards: dict[str, Card] = {}
         self._pages = Pages(channel, self._send, self._retire_buttons, self._menu_action)
         self._text_prompt: Prompt | None = None
+        self._prompt_messages: deque[int] = deque(maxlen=32)
         self._reply_to: int | None = None
         self._lock = lock
         self._dispatch: _Dispatch | None = None
@@ -721,6 +729,9 @@ class Reviews:
     def _stale_section(self, value: str) -> bool:
         if value in (COMMAND, PREFIX + "pending", PREFIX + "recent"):
             return False
+        if value == PREFIX + "watch_title":
+            runner = self._watch_runner()
+            return runner is None or not runner.chat.enabled(self._owner)
         feature = SECTIONS.get(value[len(PREFIX):])
         return not feature or not any(self._pages.targets(feature))
 
@@ -741,6 +752,8 @@ class Reviews:
         if self._channel.closed:
             return self._channel.active_snapshot(self._owner)
         if not self._channel.selected(self._owner) or incoming.value in self._inflight:
+            return False
+        if incoming.value.startswith(WATCH_CALLBACK):
             return False
         logical = self._screens.get(incoming.message_id, {}).get(incoming.value)
         if logical is None:
@@ -769,10 +782,33 @@ class Reviews:
         )
         return True
 
+    def _watch_runner(self):
+        runtime = watch.get_runtime(self._channel.hass)
+        if runtime is not None and runtime.entry is self._channel.entry:
+            return runtime.runner
+        return None
+
     async def receive(self, incoming: Incoming) -> bool:
         """Only a superseded registry can retry. A failed owner Store is terminal."""
         if self.is_known_stale(incoming):
             return await self.answer_stale(incoming)
+        runner = self._watch_runner()
+        if incoming.callback_id and incoming.value.startswith(WATCH_CALLBACK):
+            if not self._channel.selected(self._owner):
+                return await self.answer_stale(incoming)
+            if incoming.chat_id != self._channel.chat_id:
+                return True
+            if runner is None:
+                return await self.answer_stale(incoming)
+            runner.launch(runner.chat.callback, self._owner, incoming)
+            return True
+        if incoming.callback_id is None and incoming.reply_to is None and incoming.value != COMMAND:
+            if not self._channel.selected(self._owner):
+                return self._channel.closed
+            if incoming.chat_id == self._channel.chat_id and runner and runner.chat.enabled(self._owner):
+                runner.chat.enqueue(self._owner, incoming)
+            return True
+        converse = False
         async with self._lock:
             if not self._channel.selected(self._owner):
                 # A Store write may have failed while this callback waited for the lock.
@@ -796,14 +832,23 @@ class Reviews:
             submit = None
             try:
                 if incoming.reply_to is not None:
-                    submit = await self._receive_reply(incoming, users)
+                    if (
+                        runner and runner.chat.enabled(self._owner)
+                        and incoming.reply_to not in self._prompt_messages
+                        and incoming.reply_text not in _PROMPT_TEXTS
+                    ):
+                        converse = True
+                    else:
+                        submit = await self._receive_reply(incoming, users)
                 elif incoming.callback_id is not None or incoming.value == COMMAND:
                     self._text_prompt = None
                     submit = await self._handle(incoming, users)
             finally:
                 self._reply_to = None
         # Intake owns the queue lock. A menu capability is consumed before intake starts.
-        if submit is not None:
+        if converse:
+            runner.chat.enqueue(self._owner, incoming)
+        elif submit is not None:
             await submit()
         return True
 
@@ -835,7 +880,12 @@ class Reviews:
                 key for key, feature in SECTIONS.items()
                 if any(self._pages.targets(feature))
             ]
+            if (runner := self._watch_runner()) and runner.chat.enabled(self._owner):
+                sections.append("watch_title")
             await self._send(menu.home(sections))
+        elif value == PREFIX + "watch_title":
+            if runner := self._watch_runner():
+                runner.launch(runner.chat.show, self._owner)
         elif value == PREFIX + "pending":
             await self._pending()
         elif value == PREFIX + "recent":
@@ -928,6 +978,7 @@ class Reviews:
         prompt = Screen(self._channel.menu.label(label), force_reply=True)
         if message_id := await self._send(prompt):
             self._text_prompt = Prompt(message_id, account, feature, registration, **details)
+            self._prompt_messages.append(message_id)
 
     async def _receive_reply(self, incoming, users) -> Submission | None:
         prompt = self._text_prompt

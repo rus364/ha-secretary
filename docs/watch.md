@@ -1,0 +1,34 @@
+# Watch and talk to Secretary
+
+## Set up Watch
+
+1. [Pair a private Telegram chat](telegram-approvals.md#set-up-and-review) for the active Home Assistant owner. Grant the owner access to the accounts and features to check. Grant **Read message text** separately for inbox text previews. [Message text grants and limits](mail.md#read-a-selected-message)
+2. Add an AI Task provider that supports generated data, structured results and tools. In **Secretary → Configure → Scheduled checks → Check settings**, select that entity or the Home Assistant preferred entity. Select a model and provider you trust with the account data involved.
+3. Enable scheduled checks, choose active hours and daily limits, and select **Save & close**. Reopen **Scheduled checks** to edit wishes and standing tasks. For example, add “Tell me the first event on tomorrow's agenda” with `0 18 * * *`.
+4. In Telegram, send `/secretary` and open **Watch**. Check the wishes preview, task schedules, next runs and today's model and message counts. **Pause checks** pauses the built-in account check. **Check now** requests a general check even outside active hours or while paused. Daily limits still apply.
+
+## What runs and when
+
+The built-in check starts with a 30-minute interval. It reads the unread inbox sample, today's and tomorrow's agenda, and tasks due today or earlier using the owner's existing Assist grants. The inbox sample covers up to ten candidates per account. The task read uses the Assist list and per-list bounds. Secretary remembers item digests and removes them from the comparison window when the items disappear. It skips the model when it finds no changes and no follow-up is due.
+
+Intervals wait for active hours and run once after downtime. Cron and one-time tasks use the Home Assistant time zone and can run outside active hours. A cron run over three hours late is skipped. A one-time run remains due when late. Standing tasks can ask for a short report or ask Secretary to stay silent under specified conditions.
+
+The selected model receives new or changed material, the owner's separate wishes and up to 20 recent reports. When allowed by the mail grant, the material can include a bounded preview of each sampled unread message. Account text is marked as untrusted. The model can search and check availability with the owner's grants. Those tools apply the same read limits as Assist.
+
+The provider may charge for model calls, including calls that return silence or fail. Limits restart at midnight in the Home Assistant time zone. The message limit applies to general checks. Scheduled tasks, reminders and direct replies do not count toward it. The model call limit applies to checks, standing tasks and feedback. Direct replies are exempt. The Watch screen shows when the call limit is reached. After a check failure, Secretary waits for the next run. It reports three consecutive failures once and clears the warning after a successful check. If Telegram delivery cannot be confirmed, a proactive report is recorded before sending to avoid duplicating the notification.
+
+## Reports and conversation
+
+- **Why?** shows the saved reason and source categories.
+- **Later** offers one hour, this evening or tomorrow morning. Evening is 18:00 local time and morning is 08:00. If evening has started, the reminder is due on the next tick. Secretary saves the reminder and resends the report without calling the model.
+- **Not interesting** asks the model to adjust wishes. Secretary shows the change and offers **Undo**. Only the latest notebook edit can be undone.
+
+Report buttons survive restarts for the last 50 reports in the current pairing. The owner can also ask Assist what Secretary found recently. [Assist notebook tool](assist.md#secretary__watch)
+
+Write a normal message in the paired chat to ask a question, set a standing task or correct a preference. Secretary uses the current request, a few recent turns and the text of a quoted Telegram message when present. Replies to approval prompts still go to the approval flow. A proposed account change needs a fresh Telegram approval. Secretary sends its own notice when the notebook changes through Telegram, Assist or another manager's Settings edit. The owner's own Settings edits appear in Settings.
+
+Reports, wishes and check progress are stored privately in Home Assistant. A restart clears conversational context and keeps reports, counters, schedules and reminders. Keep the HA Store, backups, Telegram history and any provider traces private.
+
+## Verify in isolation
+
+Run the offline suite from the repository root with `python3 -m unittest discover -s tests`. To run the Watch AI Task cases, repeat with Core 2026.12.3, the Secretary manifest requirements and the requirements from Core's Conversation manifest installed. The Watch cases use a synthetic AI Task entity and mocked Telegram and provider connections.

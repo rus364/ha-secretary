@@ -132,10 +132,11 @@ class _Source:
 class _Call:
     """Pin one invocation to its caller, settings and selected provider runtimes."""
 
-    def __init__(self, hass, context, tool, args, *, raw=False, events=None, guests_only=False):
+    def __init__(self, hass, context, tool, args, *, raw=False, events=None, guests_only=False, watch_read=False):
         self.hass, self.context = hass, context
         # Several raw reads are combined before anything gets a handle.
         self.raw, self.events, self.guests_only = raw, events, guests_only
+        self.watch_read = watch_read
         self.roles = []
         self.user = getattr(context, "user_id", None)
         self.service = current_service(hass)
@@ -551,6 +552,12 @@ class _Call:
             return item
         item["untrusted_title"] = _preview(row["title"])
         item["invitation"] = any(r["invitation"] for r in copies)
+        if self.watch_read:
+            item["_watch_identity"] = tuple(sorted(
+                (copy["account"], copy["calendar"], copy["id"], calendar_api.source_instance(copy) or "")
+                for copy in copies
+            ))
+            return item
         if len(copies) != 1:
             # Ask for a single-calendar agenda before targeting one of these copies.
             return item
@@ -589,6 +596,8 @@ class _Call:
                 if not any(self.hidden(copy) for copy in row.get("sources", [row]))
                 and all(word in folded(_preview(row["title"])) for word in words)
             ]
+        if self.watch_read:
+            return {"items": [self.agenda_item(selected, row) for row in rows]}
         items = [self.agenda_item(selected, row) for row in rows[offset:offset + limit]]
         return _page(items, offset, len(rows) > offset + limit)
 

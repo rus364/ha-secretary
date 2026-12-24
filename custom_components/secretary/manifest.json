@@ -9,6 +9,7 @@
     "application_credentials",
     "http"
   ],
+  "after_dependencies": ["ai_task"],
   "documentation": "https://github.com/rus364/ha-secretary/blob/main/docs/setup.md",
   "integration_type": "service",
   "iot_class": "cloud_polling",

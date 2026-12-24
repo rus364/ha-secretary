@@ -667,7 +667,9 @@ class SecretaryOptionsFlow(OptionsFlow):
         book, caller = await self._watch_caller()
         if book and change_id is not None:
             try:
-                await book.async_edit("undo", caller=caller, enabled_only=False, change_id=change_id)
+                await book.async_edit(
+                    "undo", caller=caller, enabled_only=False, change_id=change_id, notify=caller != book.owner,
+                )
             except Problem as err:
                 if str(err) not in ("no_access", "watch_no_undo"):
                     return self.async_abort(reason="watch_unavailable")
@@ -751,6 +753,7 @@ class SecretaryOptionsFlow(OptionsFlow):
             if user_input is not None:
                 await book.async_edit(
                     "set_wishes", wishes=user_input.get("wishes", ""), caller=caller, enabled_only=False,
+                    notify=caller != book.owner,
                 )
                 return await self.async_step_watch_menu()
             wishes = (await book.async_read(caller=caller, enabled_only=False))["wishes"]
@@ -816,10 +819,15 @@ class SecretaryOptionsFlow(OptionsFlow):
             }
             try:
                 if task is None:
-                    await book.async_edit("add", caller=caller, enabled_only=False, **fields)
+                    await book.async_edit(
+                        "add", caller=caller, enabled_only=False, notify=caller != book.owner, **fields,
+                    )
                 elif user_input.get("remove") or fields:
                     operation = "remove" if user_input.get("remove") else "change"
-                    await book.async_edit(operation, task=task["id"], caller=caller, enabled_only=False, **fields)
+                    await book.async_edit(
+                        operation, task=task["id"], caller=caller, enabled_only=False,
+                        notify=caller != book.owner, **fields,
+                    )
             except Problem as err:
                 if str(err) == "no_access":
                     return await self.async_step_watch_tasks()

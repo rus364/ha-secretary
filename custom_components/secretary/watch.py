@@ -46,7 +46,8 @@ def _store(hass, key):
 
 
 def _upcoming(text: str, zone: str) -> str | None:
-    run = schedule.upcoming(text, datetime.now(UTC), ZoneInfo(zone))
+    tz = ZoneInfo(zone)
+    run = schedule.moment(text, tz) or schedule.upcoming(text, datetime.now(UTC), tz)
     return run.isoformat() if run is not None else None
 
 
@@ -110,10 +111,12 @@ class Notebook:
         }
         return {"wishes": "", "tasks": [builtin], "state": {}, "history": []}, True
 
-    async def _save(self, data, caller=None, enabled_only=True):
+    async def _save(self, data, caller=None, enabled_only=True, guard=None):
         async def persist():
             hass = self.runtime.hass
             self._check(caller, enabled_only)
+            if guard:
+                guard()
             await _store(hass, self.key).async_save(data)
             # Core logs write failures without raising. Check the committed copy.
             if await _store(hass, self.key).async_load() != data:
@@ -149,7 +152,8 @@ class Notebook:
 
     async def async_edit(
         self, operation: str, *, caller: str | None = None, enabled_only: bool = True,
-        change_id: str | None = None, **fields,
+        change_id: str | None = None, notify: bool = True, expected_wishes: str | None = None,
+        expected_audience: str | None = None, guard=None, **fields,
     ) -> dict:
         """Commit a notebook edit and return a record for notification or undo."""
         async with self.lock:
@@ -158,8 +162,12 @@ class Notebook:
             self._check(caller, enabled_only)
             history = data["history"]
             result = {"operation": operation, "change_id": None}
+            previous = {key: deepcopy(data[key]) for key in ("wishes", "tasks")}
             if operation == "undo":
-                if not history or change_id is not None and change_id != history[-1]["change_id"]:
+                if (
+                    not history or change_id is not None and change_id != history[-1]["change_id"]
+                    or expected_audience is not None and expected_audience != history[-1].get("audience")
+                ):
                     raise Problem("watch_no_undo")
                 before = history.pop()["before"]
                 current_runs = {
@@ -170,7 +178,8 @@ class Notebook:
                     task["next_run"] = current_runs.get(key, task["next_run"])
                 data.update(before)
             else:
-                previous = {key: deepcopy(data[key]) for key in ("wishes", "tasks")}
+                if expected_wishes is not None and expected_wishes != data["wishes"]:
+                    raise Problem("stale")
                 result.update(await self._edit(data, operation, fields))
                 self._check(caller, enabled_only)
                 if all(data[key] == value for key, value in previous.items()):
@@ -179,11 +188,16 @@ class Notebook:
                         self._check(caller, enabled_only)
                     return result
                 result["change_id"] = uuid4().hex
-                history.append({"change_id": result["change_id"], "before": previous})
+                history.append({
+                    "change_id": result["change_id"], "before": previous,
+                    "audience": self.runtime.runner.audience(self.owner),
+                })
                 del history[:-_HISTORY]
-            await self._save(data, caller, enabled_only)
+            await self._save(data, caller, enabled_only, guard=guard)
             self._check(caller, enabled_only)
-            return deepcopy(result)
+        if notify:
+            await self.runtime.runner.notify_edit(self.owner, result, previous, data)
+        return deepcopy(result)
 
     async def _edit(self, data, operation, fields):
         if operation == "set_wishes":
@@ -225,7 +239,7 @@ class Notebook:
             tasks.append(task)
         return {"task": task}
 
-    async def async_update_checks(self, update):
+    async def async_update_checks(self, update, *, guard=None):
         """Update check state and next runs together without recording a notebook edit.
 
         The synchronous callback receives the state and current task snapshots. It
@@ -233,9 +247,11 @@ class Notebook:
         leave a task's schedule progress untouched by omitting its ID.
         """
         async with self.lock:
-            self._check(None, True)
+            self._check(self.owner, True)
             data, _ = await self._load()
-            self._check(None, True)
+            self._check(self.owner, True)
+            if guard:
+                guard()
             runs = update(data["state"], deepcopy(data["tasks"]))
             for task in data["tasks"]:
                 if task["id"] in runs:
@@ -243,19 +259,22 @@ class Notebook:
                     if run is not None and run.utcoffset() != timedelta(0):
                         raise ValueError("Check progress requires UTC timestamps")
                     task["next_run"] = run.isoformat() if run is not None else None
-            await self._save(data)
+            await self._save(data, self.owner, guard=guard)
 
 
 class WatchRuntime:
     """Share notebooks while the service is using this saved options snapshot."""
 
     def __init__(self, hass, entry) -> None:
+        from .watch_runner import WatchRunner
+
         self.hass, self.entry = hass, entry
         self.options, self.settings = entry.options, entry.runtime_data
         self.users = {}
         self.books: dict[str, Notebook] = {}
         self.closed = False
         self.unsubscribe = None
+        self.runner = WatchRunner(self)
 
     def _active(self, user: str) -> bool:
         account = self.users.get(user)
@@ -264,7 +283,9 @@ class WatchRuntime:
     def paired(self, owner: str) -> bool:
         return (
             not self.closed and not getattr(self.hass, "is_stopping", False)
-            and self.entry.options is self.options and self._active(owner)
+            and self.entry.options is self.options and self.entry.runtime_data is self.settings
+            and accounts.service_entry(self.hass) is self.entry
+            and self._active(owner)
             and self.settings.telegram_for(owner) is not None
         )
 
@@ -338,6 +359,8 @@ async def async_start(hass, entry) -> None:
     await runtime._cleanup(lambda key, owner: key not in active or (
         key == entry.entry_id and entry.options is runtime.options and owner not in owners
     ))
+    if runtime.settings.watch_enabled() and hasattr(hass, "loop"):
+        runtime.runner.start()
 
 
 async def async_stop(hass) -> None:
@@ -346,6 +369,7 @@ async def async_stop(hass) -> None:
     runtime.closed = True
     if runtime.unsubscribe:
         runtime.unsubscribe()
+    await runtime.runner.stop()
     for book in runtime.books.values():
         async with book.lock:
             pass

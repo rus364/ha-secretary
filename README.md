@@ -19,7 +19,7 @@ Restart Home Assistant and refresh the browser. Open **Settings → Devices & se
 4. Open **Configure** on the Secretary service any time to manage accounts, Telegram and language. Use **Save & close** to apply drafts or **Done** to close when there are no pending changes. **Setup guides** covers Google, Yandex, Telegram and household approvals, and Assist and shared devices.
 5. For changes, create a dedicated bot with BotFather and enter its token under **Telegram bot and approval owners** in Secretary. The built-in bot uses long polling and registers `/secretary`. Pair each HA owner to a separate private chat with `/start <code>` or a verified manual chat ID. Give the owner read access to the feature under review. Each owner gets a separate queue, with in-place menu updates and stale-button alerts. [Set up the bot and review a request](docs/telegram-approvals.md).
 6. On a shared speaker or kiosk, grant the device's HA identity only the features it needs. A question covers every account that identity can read. [Talk to Secretary](#talk-to-secretary).
-7. Open **Scheduled checks** to keep an owner's wishes and standing tasks with schedules. The owner needs a paired private Telegram chat. [Notebook setup and Assist commands](docs/assist.md#secretary__watch).
+7. Open **Scheduled checks** to enable Watch for an owner with a paired private Telegram chat. Choose an AI Task entity, set active hours and daily limits, and add wishes or standing tasks. Open **Watch** in `/secretary` to see check status. [Set up Watch](docs/watch.md)
 
 ## Talk to Secretary
 
@@ -66,7 +66,7 @@ Local lists stay in HA and require a verified connection. See the linked guides 
 
 ## Integration boundaries
 
-- Use an Assist conversation agent with the built-in Assist API. The [four tools and voice walkthrough](docs/assist.md) cover search, availability, preparation and caller-only status, including MCP access. No tool can approve or execute a proposal.
+- Voice Assist and MCP expose the [Secretary tools](docs/assist.md) to the signed-in caller. Watch uses its own set of Secretary tools under the paired owner's identity. Account changes prepared by either route need the owner's approval.
 - HA config entries, Application Credentials and OAuth sessions handle provider access. Secretary checks HA user grants separately. Calendar reads combine data locally without copying events between accounts.
 - Publishing [calendars](docs/calendars.md#calendar-card-and-automation) or [task lists](docs/tasks.md#to-do-card-and-automation) is optional and independent of Assist and Telegram. Both guides include a card and an automation. **Read-only entities expose data to HA viewers outside Secretary grants**, including private event titles or task notes. Leave sensitive data unpublished.
 - Keep credentials, chat details, local addresses and private configuration out of source and issues. Use synthetic fixtures and recipients.
@@ -81,6 +81,6 @@ Local lists stay in HA and require a verified connection. See the linked guides 
 
 ## Development
 
-Secretary implements account setup, per-user permissions, Assist tools, calendar and task entities, and private Telegram review for meetings, mail and tasks. Verification covers offline tests and isolated Core 2026.12.3 checks with synthetic providers. The setup steps and the Yandex calendar route were also checked with a real account and synthetic events. Notification delivery, invitations to other people, household devices and a public Marketplace listing remain unverified.
+Secretary implements account setup, per-user permissions, Assist tools, calendar and task entities, scheduled checks and private Telegram review for meetings, mail and tasks. Verification covers offline tests and isolated Core 2026.12.3 checks with synthetic providers. The setup steps and the Yandex calendar route were also checked with a real account and synthetic events. Notification delivery, invitations to other people, household devices and a public Marketplace listing remain unverified.
 
 Run `python3 -m unittest discover -s tests` from the repository root. The offline suite needs no accounts or network. Repeat with [Core and the integration dependencies](docs/accounts.md#validation) for conditional HA tests. In an isolated instance, [check non-admin discovery and review](docs/assist.md#verify-in-isolation), change the language, revoke access, restart and confirm a fresh setup after removal. Track work in [GitHub Issues](https://github.com/rus364/ha-secretary/issues).

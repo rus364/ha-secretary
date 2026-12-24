@@ -78,6 +78,20 @@ class Scheduling(base.Calls):
         self.f.blue.row.update(summary="Design", visibility="private")
         self.assertEqual((await self.agenda(query="design"))["items"], [])
 
+    async def test_watch_snapshot_keeps_the_agenda_window_without_action_handles(self):
+        self.f.blue.existing()
+        self.f.green.existing()
+        self.f.green.row["summary"] = "Another event"
+        result, _ = await assist_scope.run(
+            self.f.hass, NS(user_id=self.f.owner.id), "search",
+            {"kind": "agenda", **SPAN, "limit": 1}, watch_read=True,
+        )
+        self.assertEqual({item["untrusted_title"] for item in result["items"]}, {"Design", "Another event"})
+        self.assertTrue(all("_watch_identity" in item and "event" not in item for item in result["items"]))
+        public = await self.agenda(limit=1)
+        self.assertEqual(len(public["items"]), 1)
+        self.assertTrue(all("_watch_identity" not in item for item in public["items"]))
+
     async def test_missing_accounts_are_named_and_the_rest_is_answered(self):
         self.f.blue.existing()
         original = calendars.async_agenda

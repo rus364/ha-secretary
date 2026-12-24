@@ -188,9 +188,10 @@ class Incoming:
     message_id: int | None = None
     callback_id: str | None = None
     reply_to: int | None = None
+    reply_text: str | None = None
 
 
-def parse_update(update: dict) -> Incoming | None:
+def parse_update(update: dict, *, allow_text: bool = False) -> Incoming | None:
     """Recognize the same private commands, edits and callbacks for replay and delivery."""
     chat = update_chat(update)
     if chat is None:
@@ -211,7 +212,13 @@ def parse_update(update: dict) -> Incoming | None:
                 return Incoming(chat, COMMAND)
             reply = update["message"].get("reply_to_message")
             if isinstance(reply, dict) and _positive(reply.get("message_id")):
-                return Incoming(chat, value, reply_to=reply["message_id"])
+                quoted = reply.get("text")
+                return Incoming(
+                    chat, value, reply_to=reply["message_id"],
+                    reply_text=quoted if isinstance(quoted, str) else None,
+                )
+            if allow_text and value.strip() and not value.lstrip().startswith(("/", "sec-code ")):
+                return Incoming(chat, value)
     return None
 
 

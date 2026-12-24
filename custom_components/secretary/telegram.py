@@ -18,7 +18,7 @@ from .planner import DOMAIN, Problem
 from .providers import digest
 from .review import Reviews
 from .settings import Account, Settings, TelegramBinding
-from .telegram_ui import Menu, Screen
+from .telegram_ui import WATCH_CALLBACK, Menu, Screen
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -93,6 +93,16 @@ def get_reviews(
 def all_reviews(hass: HomeAssistant) -> tuple[Reviews, ...]:
     runtime = hass.data.get(_SERVICE)
     return tuple(runtime.reviews.values()) if runtime else ()
+
+
+def watch_channel(hass, owner):
+    """Use the paired destination independently of approval Store health."""
+    runtime = hass.data.get(_SERVICE)
+    if runtime:
+        if reviews := runtime.reviews.get(owner):
+            return reviews._channel
+        return runtime.unavailable_channels.get(owner)
+    return None
 
 
 def _store_prefix(entry_id: str) -> str:
@@ -189,7 +199,7 @@ class _Runtime:
         self.poller = poller
 
     def _route(self, update: dict) -> tuple[Reviews, api.Incoming] | None:
-        if incoming := api.parse_update(update):
+        if incoming := api.parse_update(update, allow_text=self.settings.watch_enabled()):
             reviews = self.reviews.get(self.owners.get(incoming.chat_id))
             if reviews:
                 return reviews, incoming
@@ -211,6 +221,13 @@ class _Runtime:
         users = await channel.users(channel.owner)
         if not users:
             return channel.closed or channel.selected(channel.owner)
+        if incoming.value.startswith(WATCH_CALLBACK):
+            from .watch import get_runtime
+
+            runtime = get_runtime(channel.hass)
+            if runtime and runtime.entry is channel.entry:
+                runtime.runner.launch(runtime.runner.chat.callback, channel.owner, incoming)
+                return True
         await channel.answer(incoming.callback_id, stale=True)
         return True
 
@@ -387,7 +404,7 @@ class Telegram:
         return sent if self.selected(self.owner) else None
 
     async def answer(
-        self, callback_id: str, *, stale: bool = False, allow_closed: bool = False,
+        self, callback_id: str, *, stale: bool = False, allow_closed: bool = False, label=None,
     ) -> None:
         active = (
             self.active_snapshot(self.owner) if stale and allow_closed else self.selected(self.owner)
@@ -395,7 +412,7 @@ class Telegram:
         if active:
             await api.async_answer_callback_query(
                 self.hass, self.bot.token, callback_id,
-                self.menu.label("telegram_stale" if stale else "secretary"), show_alert=stale,
+                self.menu.label(label or ("telegram_stale" if stale else "secretary")), show_alert=stale,
             )
 
     async def save(
