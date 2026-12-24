@@ -2,13 +2,14 @@
 
 import asyncio
 import re
+from dataclasses import dataclass
 from urllib.parse import urljoin, urlsplit
 from xml.sax.saxutils import escape
 
 from aiohttp import BasicAuth, ClientTimeout
 from defusedxml.ElementTree import fromstring
 
-from .bounded import read_bytes
+from .bounded import read_bytes, single_attempt
 from .planner import Problem, folded
 
 DAV = "https://carddav.yandex.ru/"
@@ -34,7 +35,8 @@ def safe_path(base, href):
     return target
 
 
-async def _dav(session, user, password, method, url, body, depth="0", *, missing=False):
+async def _dav(session, user, password, method, url, body, depth="0", *, missing=False,
+               optional=()):
     try:
         async with session.request(
             method, safe_path(DAV, url), data=body.encode(),
@@ -50,7 +52,16 @@ async def _dav(session, user, password, method, url, body, depth="0", *, missing
             if root.tag != "{DAV:}multistatus" or root.find(".//{DAV:}error") is not None:
                 raise Problem("contact_server")
             allowed = ("200", "404") if missing else ("200",)
+            optional_status = {
+                status for propstat in root.iter("{DAV:}propstat")
+                if (props := propstat.find("{DAV:}prop")) is not None and len(props)
+                and all(prop.tag in optional for prop in props)
+                for status in propstat.findall("{DAV:}status")
+                if (status.text or "").split()[1:2] == ["404"]
+            }
             for status in root.iter("{DAV:}status"):
+                if status in optional_status:
+                    continue
                 if "".join((status.text or "").split()[1:2]) not in allowed:
                     raise Problem("contact_server")
             return root
@@ -198,6 +209,109 @@ async def _book(session, user, password, url, cache, check):
     return cards
 
 
+@dataclass(frozen=True, repr=False)
+class Book:
+    url: str
+    name: str
+    privileges: frozenset[str] | None
+
+    def editable(self, action="update"):
+        if self.privileges is None:
+            return "unknown"
+        required = "bind" if action == "create" else "write-content"
+        return "yes" if self.privileges & {"all", "write", required} else "no"
+
+
+async def address_books(session, user, password, check, *, details=False):
+    await check()
+    principal = await _discover(session, user, password, DAV, "current-user-principal")
+    await check()
+    home = await _discover(session, user, password, principal, "c:addressbook-home-set")
+    await check()
+    extra = "<current-user-privilege-set/><displayname/>" if details else ""
+    xml = await _dav(
+        session, user, password, "PROPFIND", home,
+        f'<propfind xmlns="DAV:"><prop><resourcetype/>{extra}</prop></propfind>', "1",
+        optional=("{DAV:}current-user-privilege-set", "{DAV:}displayname") if details else (),
+    )
+    books = []
+    for item in xml.findall("{DAV:}response"):
+        if item.find(f".//{{{CARDS}}}addressbook") is None:
+            continue
+        url = safe_path(home, item.findtext("{DAV:}href"))
+        privileges = None
+        label = ""
+        for propstat in item.findall("{DAV:}propstat"):
+            if (propstat.findtext("{DAV:}status") or "").split()[1:2] != ["200"]:
+                continue
+            prop = propstat.find("{DAV:}prop")
+            if prop is None:
+                continue
+            if (reported := prop.find("{DAV:}current-user-privilege-set")) is not None:
+                privileges = frozenset(
+                    privilege.tag.removeprefix("{DAV:}")
+                    for grant in reported.findall("{DAV:}privilege")
+                    for privilege in grant if privilege.tag.startswith("{DAV:}")
+                )
+            label = prop.findtext("{DAV:}displayname") or label
+        books.append(Book(url, label, privileges))
+    if not 1 <= len(books) <= 10:
+        raise Problem("contact_server")
+    return books
+
+
+def strong_etag(value):
+    return isinstance(value, str) and re.fullmatch(r'"[!#-~]{0,510}"', value) is not None
+
+
+async def contact_request(session, user, password, url, *, method="GET", body=None,
+                          revision=None, create=False):
+    """Read raw vCard bytes or issue one conditional mutation."""
+    url = safe_path(DAV, url)
+    write = method != "GET"
+    headers = {"Accept": "text/vcard"}
+    if body is not None:
+        headers["Content-Type"] = "text/vcard; charset=utf-8"
+    if create:
+        headers["If-None-Match"] = "*"
+    elif write:
+        if not strong_etag(revision):
+            raise Problem("contact_read_only")
+        headers["If-Match"] = revision
+    try:
+        async with session.request(
+            method, url, data=body, headers=headers, allow_redirects=False,
+            auth=BasicAuth(user, password, encoding="utf-8"), timeout=ClientTimeout(total=15),
+            **(single_attempt() if write else {}),
+        ) as response:
+            status = response.status
+            if status == 404:
+                if write:
+                    raise Problem("stale_contact")
+                return None
+            if status == 401:
+                raise Problem("no_access")
+            if status in (403, 405) and write:
+                raise Problem("contact_read_only")
+            if status == 403:
+                raise Problem("no_access")
+            if status == 412 and write:
+                raise Problem("stale_contact")
+            if not 200 <= status < 300:
+                raise Problem(
+                    "contact_uncertain" if write and (status == 408 or status >= 500) else "contact_server"
+                )
+            if write:
+                return None
+            return (await read_bytes(response, LIMIT)).decode("utf-8"), response.headers.get("ETag")
+    except Problem as err:
+        if not write or str(err) != "unavailable":
+            raise
+        raise Problem("contact_uncertain") from None
+    except Exception:
+        raise Problem("contact_uncertain" if write else "contact_server") from None
+
+
 async def contacts(
     session, user, password, query, *, authorize=None, cache=None, everyone=None,
 ):
@@ -213,22 +327,7 @@ async def contacts(
 
     cache = {} if cache is None else cache
     async with asyncio.timeout(40):
-        await check()
-        principal = await _discover(session, user, password, DAV, "current-user-principal")
-        await check()
-        home = await _discover(session, user, password, principal, "c:addressbook-home-set")
-        await check()
-        xml = await _dav(
-            session, user, password, "PROPFIND", home,
-            '<propfind xmlns="DAV:"><prop><resourcetype/></prop></propfind>', "1",
-        )
-        books = [
-            safe_path(home, item.findtext("{DAV:}href"))
-            for item in xml.findall("{DAV:}response")
-            if item.find(f".//{{{CARDS}}}addressbook") is not None
-        ]
-        if not 1 <= len(books) <= 10:
-            raise Problem("contact_server")
+        books = [book.url for book in await address_books(session, user, password, check)]
         reads = [
             asyncio.ensure_future(
                 _book(session, user, password, url, cache, check)

@@ -17,6 +17,7 @@ from custom_components.secretary.accounts import (
     async_check_proposal,
     async_read_access,
     bound,
+    operation_available,
     set_binding,
     summary,
 )
@@ -262,15 +263,17 @@ class AccountTest(unittest.IsolatedAsyncioTestCase):
             provider="yandex", identity=uid, features=["contacts", "calendars"]
         )
         entry.data.update(
-            provider="yandex", operations=["contacts_read", "calendar_read"],
+            provider="yandex", operations=["contacts_read", "contacts_write", "calendar_read"],
             contacts_password=uuid4().hex, contacts_user=digest(email),
         )
-        entry.data["token"]["scope"] = "calendar:events.read"
+        entry.data["token"]["scope"] = "login:email calendar:events.read"
+        self.assertTrue(operation_available(entry, "contacts_write"))
         entry.runtime_data._verify = AsyncMock(return_value=email)
         entry.runtime_data._check_card = AsyncMock(side_effect=Problem("invalid_app_password"))
         allowed, _ = await entry.runtime_data.check(self.hass, entry)
         self.assertEqual(allowed, ["calendar_read"])
         self.assertEqual(entry.runtime_data.status, "partial")
+        self.assertFalse(operation_available(entry, "contacts_write"))
         entry.async_start_reauth.assert_not_called()
 
     async def test_transient_failure_is_retryable_and_redacted(self):

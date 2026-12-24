@@ -1,0 +1,403 @@
+"""Trusted, account-bound contact reads, approved writes and read-only recovery."""
+
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from typing import Literal
+from urllib.parse import unquote, urlsplit
+from uuid import uuid4
+
+from . import accounts, contact_google
+from .calendars import _session
+from .contact_fields import ContactBook, ContactCard, ContactChange, ContactKey, ContactValue, text
+from .planner import Problem
+from .providers import digest
+from .settings import Settings
+from .vcard import VCard
+
+__all__ = (
+    "ContactBook", "ContactCard", "ContactChange", "ContactKey", "ContactReceipt",
+    "ContactResult", "ContactValue", "async_contact_books", "async_read_contact",
+    "async_create_contact", "async_update_contact", "async_delete_contact",
+    "async_reconcile_contact",
+)
+
+_GOOGLE_BOOK = "google-contacts"
+
+
+@dataclass(frozen=True, repr=False)
+class ContactReceipt:
+    """Private verification evidence for a single attempt."""
+
+    key: ContactKey
+    provider: str
+    action: Literal["create", "update", "delete"]
+    revision: str = ""
+    fingerprint: str | tuple[tuple[str, str], ...] = ""
+    source_id: str = ""
+
+
+@dataclass(frozen=True, repr=False)
+class ContactResult:
+    state: Literal["applied", "unchanged", "uncertain"]
+    card: ContactCard | None = None
+    receipt: ContactReceipt | None = None
+
+
+@dataclass(repr=False)
+class _Snapshot:
+    card: ContactCard
+    data: object
+
+
+def _card_path(book_url, key):
+    from .yandex import DAV, safe_path
+
+    path = safe_path(DAV, key)
+    parent = book_url.rstrip("/") + "/"
+    name = unquote(path.removeprefix(parent))
+    if (
+        path != key or not path.startswith(parent) or not name or name in (".", "..")
+        or any(char in name for char in "/\\%?#") or not name.isprintable()
+        or urlsplit(path).path.endswith("/")
+    ):
+        raise Problem("invalid_contact")
+    return path
+
+
+class _ContactAccess:
+    def __init__(self, hass, user_id, account):
+        self.hass, self.user_id, self.account = hass, user_id, account
+        self.service, self.entry = accounts.connection(hass, account)
+        self.runtime = self.entry.runtime_data
+        self.options = self.service.options
+        self.data = self.entry.data
+        self.binding = self.data["binding"]
+        self.provider = self.data["provider"]
+        self.session = _session(hass)
+        self.access = None
+
+    def key(self, key):
+        text(key, 2048)
+        if not key:
+            raise Problem("invalid_contact")
+        return ContactKey(self.binding, key)
+
+    def bound_key(self, key):
+        if not isinstance(key, ContactKey) or self.key(key.resource) != key:
+            raise Problem("no_access")
+        return key.resource
+
+    async def current(self, *, write=False):
+        await accounts.active_user(self.hass, self.user_id)
+        service, entry = accounts.connection(self.hass, self.account)
+        if (
+            service is not self.service or entry is not self.entry
+            or entry.runtime_data is not self.runtime or service.options is not self.options
+            or not accounts.same_grant(self.data, entry.data)
+            or not Settings.from_options(service.options).can_read(self.account, self.user_id, "contacts")
+        ):
+            raise Problem("no_access")
+        if self.access is not None and not accounts.operation_available(entry, "contacts_read"):
+            raise Problem("no_access")
+        if write and not accounts.operation_available(entry, "contacts_write"):
+            raise Problem("no_access")
+
+    async def start(self, *, write=False):
+        await self.current()
+        self.access = await accounts.async_read_access(
+            self.hass, self.account, "contacts_read", self.user_id
+        )
+        await self.current(write=write)
+        if self.access.provider != self.provider:
+            raise Problem("no_access")
+
+    def _google_book(self):
+        editable = "yes" if accounts.operation_available(self.entry, "contacts_write") else "no"
+        return ContactBook(self.key(_GOOGLE_BOOK), "", editable)
+
+    def _yandex_book(self, book):
+        try:
+            name = text(book.name)
+        except Problem:
+            name = ""
+        return ContactBook(self.key(book.url), name, book.editable("create"))
+
+    async def books(self):
+        from .yandex import address_books
+
+        return await address_books(
+            self.session, self.access.email, self.access.credential, self.current, details=True
+        )
+
+    async def destination(self, target):
+        resource = self.bound_key(target)
+        if self.provider == "google":
+            if resource == _GOOGLE_BOOK:
+                return None
+            raise Problem("invalid_contact")
+        for book in await self.books():
+            if book.url == resource:
+                return book
+        raise Problem("invalid_contact")
+
+    async def card_book(self, key):
+        self.bound_key(key)
+        if self.provider == "yandex":
+            candidates = [
+                book for book in await self.books()
+                if key.resource.startswith(book.url.rstrip("/") + "/")
+            ]
+            if candidates:
+                book = max(candidates, key=lambda target: len(target.url))
+                _card_path(book.url, key.resource)
+                return book
+            raise Problem("invalid_contact")
+        contact_google.resource_key(key.resource)
+        return None
+
+    async def read(self, key, book):
+        await self.current()
+        if self.provider == "google":
+            payload = await contact_google.request(self.session, self.access.credential, key.resource)
+            await self.current()
+            if payload is None:
+                return None
+            if contact_google.returned_key(payload) != key.resource:
+                raise Problem("stale_contact")
+            saved = contact_google.GoogleContact(payload)
+            editable = "yes" if saved.source is not None else "no"
+            card = ContactCard(
+                key, saved.revision, self._google_book(), editable, **saved.fields(),
+            )
+            return _Snapshot(card, saved)
+
+        from .yandex import contact_request, strong_etag
+
+        payload = await contact_request(
+            self.session, self.access.email, self.access.credential, _card_path(book.url, key.resource)
+        )
+        await self.current()
+        if payload is None:
+            return None
+        source, etag = payload
+        saved = VCard(source)
+        revision = etag if strong_etag(etag) else digest(source)
+        card = ContactCard(
+            key, revision, self._yandex_book(book),
+            book.editable() if strong_etag(etag) else "no",
+            **saved.fields(),
+        )
+        return _Snapshot(card, saved)
+
+    def cache(self, key, book, snapshot):
+        if self.provider != "yandex":
+            return
+        from .yandex import _card
+
+        # In-flight lookups own the previous mapping. Keep their completed batches
+        # and let them finish without allowing them to replace this entry.
+        cache = self.runtime.contact_cards
+        cards = dict(cache.get(book.url, {}))
+        if snapshot is None:
+            cards.pop(key.resource, None)
+        else:
+            cards[key.resource] = (snapshot.card.revision, *_card(snapshot.data.source))
+        self.runtime.contact_cards = {**cache, book.url: cards}
+
+    async def verify(self, receipt, book):
+        saved = await self.read(receipt.key, book)
+        if receipt.action == "delete":
+            applied = saved is None or (
+                self.provider == "google" and not saved.data.contact_sources
+            )
+            return applied, None
+        if saved is None or saved.card.revision == receipt.revision:
+            return False, None
+        if self.provider == "google":
+            applied = saved.data.matches(receipt.fingerprint)
+            if applied and receipt.source_id:
+                applied = saved.data.source["id"] == receipt.source_id
+        else:
+            applied = digest(saved.data.canonical()) == receipt.fingerprint
+        return applied, saved
+
+    async def send(self, receipt, book, body, source, authorize):
+        await self.current(write=True)
+        authorize()
+        try:
+            if self.provider == "google":
+                method = {"create": "POST", "update": "PATCH", "delete": "DELETE"}[receipt.action]
+                reply = await contact_google.request(
+                    self.session, self.access.credential, receipt.key.resource,
+                    method=method, fields=body, source=source,
+                )
+            else:
+                from .yandex import contact_request
+
+                await contact_request(
+                    self.session, self.access.email, self.access.credential, receipt.key.resource,
+                    method="DELETE" if receipt.action == "delete" else "PUT",
+                    body=body, revision=receipt.revision, create=receipt.action == "create",
+                )
+        except Problem as err:
+            if str(err) != "contact_uncertain":
+                raise
+            self.cache(receipt.key, book, None)
+            return ContactResult("uncertain", receipt=receipt)
+
+        try:
+            if self.provider == "google" and receipt.action != "delete":
+                receipt = replace(receipt, key=self.key(contact_google.returned_key(reply)))
+            applied, snapshot = await self.verify(receipt, book)
+        except Problem:
+            applied, snapshot = False, None
+        self.cache(receipt.key, book, snapshot if applied else None)
+        if not applied:
+            return ContactResult("uncertain", receipt=receipt)
+        return ContactResult("applied", snapshot.card if snapshot else None)
+
+
+async def async_contact_books(hass, user_id: str, account: str) -> tuple[ContactBook, ...]:
+    """List destinations and their create capabilities under a current read grant."""
+    access = _ContactAccess(hass, user_id, account)
+    await access.start()
+    if access.provider == "google":
+        return (access._google_book(),)
+    books = await access.books()
+    await access.current()
+    return tuple(access._yandex_book(book) for book in books)
+
+
+async def async_read_contact(hass, user_id: str, account: str, key: ContactKey) -> ContactCard:
+    """Read a normalized card for a provider resource selected on this binding."""
+    access = _ContactAccess(hass, user_id, account)
+    access.bound_key(key)
+    await access.start()
+    snapshot = await access.read(key, await access.card_book(key))
+    if snapshot is None:
+        raise Problem("stale_contact")
+    return snapshot.card
+
+
+async def async_create_contact(
+    hass, user_id: str, account: str, book: ContactKey, change: ContactChange, *,
+    authorize: Callable[[], None],
+) -> ContactResult:
+    """Create once. The trusted approval adapter supplies its execution guard."""
+    if not isinstance(change, ContactChange):
+        raise Problem("invalid_contact")
+    access = _ContactAccess(hass, user_id, account)
+    access.bound_key(book)
+    authorize()
+    async with access.runtime.contact_lock:
+        await access.start(write=True)
+        destination = await access.destination(book)
+        if access.provider == "google":
+            body = contact_google.GoogleContact({}).edit(change)
+            if not body:
+                raise Problem("invalid_contact")
+            receipt = ContactReceipt(
+                access.key(_GOOGLE_BOOK), access.provider, "create",
+                fingerprint=contact_google.fingerprints(body),
+            )
+        else:
+            if destination.editable("create") == "no":
+                raise Problem("contact_read_only")
+            uid = str(uuid4())
+            card = VCard.new(uid)
+            edited = card.edit(change)
+            if edited == card.source:
+                raise Problem("invalid_contact")
+            body = _vcard_payload(edited)
+            key = access.key(destination.url.rstrip("/") + "/" + uid + ".vcf")
+            _card_path(destination.url, key.resource)
+            receipt = ContactReceipt(
+                key, access.provider, "create", fingerprint=digest(VCard(edited).canonical()),
+            )
+        return await access.send(receipt, destination, body, None, authorize)
+
+
+def _vcard_payload(edited):
+    from .yandex import LIMIT
+
+    body = edited.encode("utf-8")
+    if len(body) > LIMIT:
+        raise Problem("invalid_contact")
+    return body
+
+
+async def _change_contact(hass, user_id, account, key, revision, change, authorize):
+    access = _ContactAccess(hass, user_id, account)
+    access.bound_key(key)
+    authorize()
+    async with access.runtime.contact_lock:
+        await access.start(write=True)
+        book = await access.card_book(key)
+        before = await access.read(key, book)
+        if before is None or before.card.revision != revision:
+            raise Problem("stale_contact")
+        if before.card.editable == "no":
+            raise Problem("contact_read_only")
+        body, source, fingerprint, source_id = None, None, "", ""
+        if change is None:
+            action = "delete"
+        else:
+            action = "update"
+            if access.provider == "google":
+                body = before.data.edit(change)
+                if not body:
+                    return ContactResult("unchanged", before.card)
+                source = before.data.source
+                source_id = source["id"]
+                fingerprint = contact_google.fingerprints(body)
+            else:
+                edited = before.data.edit(change)
+                if before.data.source == edited:
+                    return ContactResult("unchanged", before.card)
+                body = _vcard_payload(edited)
+                fingerprint = digest(VCard(edited).canonical())
+        receipt = ContactReceipt(key, access.provider, action, revision, fingerprint, source_id)
+        return await access.send(receipt, book, body, source, authorize)
+
+
+async def async_update_contact(
+    hass, user_id: str, account: str, key: ContactKey, revision: str, change: ContactChange, *,
+    authorize: Callable[[], None],
+) -> ContactResult:
+    """Apply a nonempty patch once after checking the selected revision and approval."""
+    if not isinstance(change, ContactChange):
+        raise Problem("invalid_contact")
+    return await _change_contact(hass, user_id, account, key, revision, change, authorize)
+
+
+async def async_delete_contact(
+    hass, user_id: str, account: str, key: ContactKey, revision: str, *,
+    authorize: Callable[[], None],
+) -> ContactResult:
+    """Delete once after checking the selected revision and approval."""
+    return await _change_contact(hass, user_id, account, key, revision, None, authorize)
+
+
+async def async_reconcile_contact(
+    hass, user_id: str, account: str, receipt: ContactReceipt,
+) -> ContactResult:
+    """Check an uncertain attempt using reads alone."""
+    access = _ContactAccess(hass, user_id, account)
+    access.bound_key(receipt.key)
+    if receipt.provider != access.provider:
+        raise Problem("no_access")
+    async with access.runtime.contact_lock:
+        await access.start()
+        if receipt.key.resource == _GOOGLE_BOOK:
+            return ContactResult("uncertain", receipt=receipt)
+        try:
+            book = await access.card_book(receipt.key)
+            applied, snapshot = await access.verify(receipt, book)
+        except Problem as err:
+            if str(err) in ("no_access", "detached"):
+                raise
+            applied, snapshot = False, None
+        if not applied:
+            return ContactResult("uncertain", receipt=receipt)
+        access.cache(receipt.key, book, snapshot)
+        return ContactResult("applied", snapshot.card if snapshot else None)

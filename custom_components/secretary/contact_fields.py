@@ -1,0 +1,133 @@
+"""Bounded private contact cards and changes shared by both providers."""
+
+from dataclasses import dataclass, fields
+import re
+from typing import Literal
+
+from .planner import Problem, literal_address
+
+Editable = Literal["yes", "no", "unknown"]
+SINGLE = ("given_name", "family_name", "nickname", "organization", "job_title", "note")
+MULTIPLE = ("emails", "phones")
+MAX_ENTRIES = 100
+
+
+def text(value, limit=512):
+    if not isinstance(value, str) or len(value) > limit or (value and not value.isprintable()):
+        raise Problem("invalid_contact")
+    return value
+
+
+@dataclass(frozen=True, repr=False)
+class ContactKey:
+    binding: str
+    resource: str
+
+
+@dataclass(frozen=True, repr=False)
+class ContactBook:
+    key: ContactKey
+    name: str
+    editable: Editable
+
+
+@dataclass(frozen=True, repr=False)
+class ContactValue:
+    value: str
+    label: str = ""
+    types: tuple[str, ...] = ()
+    slot: int | None = None
+
+    def __post_init__(self):
+        if not text(self.value) or not isinstance(self.types, tuple) or len(self.types) > 20:
+            raise Problem("invalid_contact")
+        text(self.label, 128)
+        for kind in self.types:
+            if not text(kind, 128):
+                raise Problem("invalid_contact")
+
+
+@dataclass(frozen=True, repr=False)
+class ContactCard:
+    key: ContactKey
+    revision: str
+    book: ContactBook
+    editable: Editable
+    given_name: str = ""
+    family_name: str = ""
+    nickname: str = ""
+    organization: str = ""
+    job_title: str = ""
+    note: str = ""
+    emails: tuple[ContactValue, ...] = ()
+    phones: tuple[ContactValue, ...] = ()
+    unreadable: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True, repr=False)
+class ContactChange:
+    """None keeps a single field, and an empty string clears it."""
+
+    given_name: str | None = None
+    family_name: str | None = None
+    nickname: str | None = None
+    organization: str | None = None
+    job_title: str | None = None
+    note: str | None = None
+    add_emails: tuple[ContactValue, ...] = ()
+    remove_emails: tuple[ContactValue, ...] = ()
+    add_phones: tuple[ContactValue, ...] = ()
+    remove_phones: tuple[ContactValue, ...] = ()
+
+    def __post_init__(self):
+        if all(getattr(self, item.name) is None or getattr(self, item.name) == ()
+               for item in fields(self)):
+            raise Problem("invalid_contact")
+        for field in SINGLE:
+            if (value := getattr(self, field)) is not None:
+                text(value, 4096 if field == "note" else 512)
+        for field in MULTIPLE:
+            for action in ("add", "remove"):
+                entries = getattr(self, f"{action}_{field}")
+                if (
+                    not isinstance(entries, tuple) or len(entries) > MAX_ENTRIES
+                    or any(not isinstance(entry, ContactValue) for entry in entries)
+                ):
+                    raise Problem("invalid_contact")
+            for entry in getattr(self, f"add_{field}"):
+                if entry.label or entry.slot is not None or len(entry.types) > 1 or any(
+                    not re.fullmatch(r"[A-Za-z0-9-]{1,40}", kind) for kind in entry.types
+                ):
+                    raise Problem("invalid_contact")
+                if field == "emails":
+                    literal_address(entry.value)
+                elif not entry.value.strip():
+                    raise Problem("invalid_contact")
+
+    def singles(self):
+        return {key: getattr(self, key) for key in SINGLE if getattr(self, key) is not None}
+
+    def changes_entries(self, field):
+        return bool(getattr(self, f"add_{field}") or getattr(self, f"remove_{field}"))
+
+    def entries(self, field, existing):
+        """Keep original entries in order and append only genuinely new values."""
+        kept = list(existing)
+        for entry in getattr(self, f"remove_{field}"):
+            if entry not in kept:
+                raise Problem("stale_contact")
+            kept.remove(entry)
+        seen = {_comparison(field, entry.value) for entry in kept}
+        for entry in getattr(self, f"add_{field}"):
+            value = literal_address(entry.value) if field == "emails" else entry.value
+            identity = _comparison(field, value)
+            if identity not in seen:
+                seen.add(identity)
+                kept.append(ContactValue(value, types=entry.types))
+        if len(kept) > MAX_ENTRIES:
+            raise Problem("invalid_contact")
+        return kept
+
+
+def _comparison(field, value):
+    return value.casefold() if field == "emails" else value.removeprefix("tel:")

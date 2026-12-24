@@ -1,0 +1,249 @@
+"""Google People API transport and field-level contact changes."""
+
+import json
+import re
+
+from .bounded import read_json, single_attempt
+from .contact_fields import MAX_ENTRIES, ContactValue, text
+from .planner import Problem
+from .providers import digest
+
+_BASE = "https://people.googleapis.com/v1/"
+_FIELDS = {
+    "names": {"given_name": "givenName", "family_name": "familyName"},
+    "nicknames": {"nickname": "value"},
+    "organizations": {"organization": "name", "job_title": "title"},
+    "biographies": {"note": "value"},
+    "emailAddresses": {"emails": "value"},
+    "phoneNumbers": {"phones": "value"},
+}
+_MASK = "names,nicknames,emailAddresses,phoneNumbers,organizations,biographies,metadata"
+_OUTPUT = {
+    "names": {"displayName", "displayNameLastFirst"},
+    "emailAddresses": {"formattedType"},
+    "phoneNumbers": {"formattedType", "canonicalForm"},
+    "organizations": {"formattedType"},
+}
+
+
+def resource_key(value):
+    if not isinstance(value, str) or not re.fullmatch(r"people/[A-Za-z0-9_-]{1,250}", value):
+        raise Problem("invalid_contact")
+    return value
+
+
+async def request(session, token, resource, *, method="GET", fields=None, source=None):
+    params, body = {}, None
+    write = method != "GET"
+    if method in ("GET", "POST", "PATCH"):
+        params["personFields"] = _MASK
+    if method == "POST":
+        endpoint = "people:createContact"
+        body = fields
+    else:
+        endpoint = resource_key(resource)
+    if method == "PATCH":
+        endpoint += ":updateContact"
+        params["updatePersonFields"] = ",".join(fields)
+        body = {"resourceName": resource, "metadata": {"sources": [source]}, **fields}
+    if method == "DELETE":
+        endpoint += ":deleteContact"
+    try:
+        async with session.request(
+            method, _BASE + endpoint, params=params, json=body,
+            headers={"Authorization": "Bearer " + token}, allow_redirects=False, timeout=15,
+            **(single_attempt() if write else {}),
+        ) as response:
+            status = response.status
+            if status in (401, 403):
+                raise Problem("no_access")
+            if status == 404:
+                if write:
+                    raise Problem("stale_contact")
+                return None
+            if status == 400 and method == "PATCH":
+                payload = await read_json(response)
+                error = payload.get("error", {})
+                if error.get("status") == "FAILED_PRECONDITION" or any(
+                    item.get("reason") == "failedPrecondition" for item in error.get("errors", [])
+                ):
+                    raise Problem("stale_contact")
+            if not 200 <= status < 300:
+                raise Problem(
+                    "contact_uncertain" if write and (status == 408 or status >= 500) else "contact_server"
+                )
+            if method == "DELETE":
+                return None
+            payload = await read_json(response)
+            if not isinstance(payload, dict):
+                raise Problem("contact_uncertain" if write else "invalid_response")
+            return payload
+    except Problem as err:
+        if write and str(err) in ("partial", "unavailable"):
+            raise Problem("contact_uncertain") from None
+        raise
+    except Exception:
+        raise Problem("contact_uncertain" if write else "contact_server") from None
+
+
+def returned_key(payload):
+    return resource_key(payload.get("resourceName"))
+
+
+def _rows(value):
+    if not isinstance(value, list) or len(value) > MAX_ENTRIES or any(
+        not isinstance(row, dict) for row in value
+    ):
+        raise Problem("contact_card_format")
+    return value
+
+
+def _metadata(row):
+    result = row.get("metadata", {})
+    if not isinstance(result, dict):
+        raise Problem("contact_card_format")
+    return result
+
+
+def _projection(field, row):
+    """Retain writable attributes, including source primary where supplied."""
+    result = {
+        key: value for key, value in row.items()
+        if key != "metadata" and key not in _OUTPUT.get(field, ())
+    }
+    if _metadata(row).get("sourcePrimary"):
+        result["metadata"] = {"sourcePrimary": True}
+    return result
+
+
+def _fingerprint(field, rows):
+    values = [_projection(field, row) for row in rows]
+    for row in values:
+        row.pop("metadata", None)
+        if field == "biographies" and row.get("contentType") == "TEXT_PLAIN":
+            row.pop("contentType")
+        if field == "nicknames" and row.get("type") == "DEFAULT":
+            row.pop("type")
+    return digest(json.dumps(values, sort_keys=True, ensure_ascii=True))
+
+
+def fingerprints(fields):
+    return tuple((key, _fingerprint(key, rows)) for key, rows in fields.items())
+
+
+class GoogleContact:
+    def __init__(self, person):
+        self.person = person
+        metadata = _metadata(person)
+        self.sources = _rows(metadata.get("sources", []))
+        self.contact_sources = [row for row in self.sources if row.get("type") == "CONTACT"]
+        self.source = None
+        if len(self.contact_sources) == 1:
+            source = self.contact_sources[0]
+            identifier, etag = source.get("id"), source.get("etag")
+            if identifier and etag:
+                self.source = {"type": "CONTACT", "id": text(identifier), "etag": text(etag)}
+
+    @property
+    def revision(self):
+        if self.source is not None:
+            return self.source["etag"]
+        return digest(json.dumps(self.person, sort_keys=True))
+
+    def _values(self, field):
+        rows = _rows(self.person.get(field, []))
+        if not self.contact_sources:
+            return rows
+        values = []
+        for row in rows:
+            source = _metadata(row).get("source")
+            if not isinstance(source, dict) or not source.get("type"):
+                # Without row provenance, a replacement could discard another value.
+                raise Problem("contact_card_format")
+            if source.get("type") == "CONTACT":
+                if self.source is not None and source.get("id") != self.source["id"]:
+                    raise Problem("contact_card_format")
+                values.append(row)
+        return values
+
+    @staticmethod
+    def _primary(field, rows):
+        if field in ("names", "biographies") and len(rows) > 1:
+            raise Problem("contact_card_format")
+        return next((i for i, row in enumerate(rows) if _metadata(row).get("sourcePrimary")), 0)
+
+    @staticmethod
+    def _entries(rows):
+        return tuple(
+            ContactValue(row["value"], row.get("formattedType", row.get("type", "")),
+                         (row["type"],) if row.get("type") else (), i)
+            for i, row in enumerate(rows)
+        )
+
+    def fields(self):
+        result, unreadable = {}, set()
+        for field, keys in _FIELDS.items():
+            try:
+                rows = self._values(field)
+                if field in ("emailAddresses", "phoneNumbers"):
+                    result[next(iter(keys))] = self._entries(rows)
+                else:
+                    row = rows[self._primary(field, rows)] if rows else {}
+                    result.update({
+                        key: text(row.get(attribute, ""), 4096 if key == "note" else 512)
+                        for key, attribute in keys.items()
+                    })
+            except (KeyError, Problem):
+                unreadable.update(keys)
+        return {**result, "unreadable": frozenset(unreadable)}
+
+    def edit(self, change):
+        singles, updated = change.singles(), {}
+        for field, keys in _FIELDS.items():
+            if field in ("emailAddresses", "phoneNumbers"):
+                key = next(iter(keys))
+                if not change.changes_entries(key):
+                    continue
+                rows = self._values(field)
+                try:
+                    existing = self._entries(rows)
+                except KeyError:
+                    raise Problem("contact_card_format") from None
+                entries = change.entries(key, existing)
+                if list(existing) != entries:
+                    updated[field] = [
+                        _projection(field, rows[entry.slot]) if entry.slot is not None
+                        else {"value": entry.value, **({"type": entry.types[0]} if entry.types else {})}
+                        for entry in entries
+                    ]
+                continue
+            selected = {attribute: singles[key] for key, attribute in keys.items() if key in singles}
+            if not selected:
+                continue
+            rows = self._values(field)
+            index = self._primary(field, rows)
+            previous = rows[index] if rows else {}
+            row = _projection(field, previous)
+            for attribute, value in selected.items():
+                if value:
+                    row[attribute] = value
+                else:
+                    row.pop(attribute, None)
+            if row == _projection(field, previous):
+                continue
+            values = [_projection(field, value) for value in rows]
+            if rows:
+                values.pop(index)
+            # A biography with only its content type, or a nickname with only its
+            # type, no longer has a value to update.
+            if set(row) - {"metadata"} and (
+                field not in ("biographies", "nicknames") or "value" in row
+            ):
+                values.insert(index, row)
+            updated[field] = values
+        return updated
+
+    def matches(self, expected):
+        return self.source is not None and all(
+            _fingerprint(field, self._values(field)) == value for field, value in expected
+        )

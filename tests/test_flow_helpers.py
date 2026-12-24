@@ -122,7 +122,7 @@ class WizardTests(unittest.TestCase):
         self.assertEqual(provider_operations("google"), tuple(OPERATIONS))
         self.assertEqual(provider_operations("yandex"), (
             "calendar_list", "calendar_read", "free_busy", "calendar_write",
-            "contacts_read", "mail_read", "mail_send",
+            "contacts_read", "contacts_write", "mail_read", "mail_send",
         ))
         selected = ["mail_read", "contacts_read", "mail_send", "calendar_list"]
         self.assertEqual(

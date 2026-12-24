@@ -6,6 +6,7 @@ from pathlib import Path
 from string import Formatter
 from unittest.mock import patch
 
+from custom_components.secretary.approvals import BUILTIN_ACTIONS
 from custom_components.secretary.messages import ENGLISH, LANGUAGES, RUSSIAN
 from custom_components.secretary.providers import OPERATIONS, VERIFY
 from custom_components.secretary.settings import FEATURES, PROVIDERS, Settings
@@ -59,6 +60,7 @@ class TranslationTest(unittest.TestCase):
             for error, required in (
                 ("mail_requires_read", "mail_read"),
                 ("tasks_requires_read", "tasks_read"),
+                ("contacts_requires_read", "contacts_read"),
                 ("calendar_requires_read", "calendar_write"),
                 ("calendar_requires_read", "calendar_list"),
                 ("calendar_requires_read", "calendar_read"),
@@ -115,7 +117,7 @@ class TranslationTest(unittest.TestCase):
         account = en["options"]["step"]["account"]
         grants = {
             *(f"read_{feature}" for feature in FEATURES),
-            *(f"propose_{op.feature}" for op in OPERATIONS.values() if op.write),
+            *(f"propose_{feature}" for feature in BUILTIN_ACTIONS),
             "text_mail",
         }
         self.assertEqual(set(en["config"]["step"]["wizard_access"]["data"]), grants)

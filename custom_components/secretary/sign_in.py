@@ -280,7 +280,7 @@ class SignIn:
             except Problem as err:
                 if str(err) not in (
                     "select_operations", "mail_requires_read", "tasks_requires_read",
-                    "calendar_requires_read",
+                    "calendar_requires_read", "contacts_requires_read",
                 ):
                     return self.async_abort(reason=str(err))
                 errors["base"] = str(err)
@@ -680,7 +680,7 @@ class SignIn:
         if self._target:
             runtime = getattr(self._target, "runtime_data", None)
             if isinstance(runtime, Connection):
-                async with runtime.task_lock, runtime.meeting_lock, runtime.lock:
+                async with runtime.task_lock, runtime.meeting_lock, runtime.contact_lock, runtime.lock:
                     if getattr(self._target, "runtime_data", None) is not runtime:
                         return self.async_abort(reason="options_changed")
                     return self._replace()

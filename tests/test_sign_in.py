@@ -171,6 +171,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
             (["calendar_write", "calendar_read"], "calendar_requires_read", "calendar_list"),
             (["calendar_write", "calendar_list"], "calendar_requires_read", "calendar_read"),
             (["tasks_write"], "tasks_requires_read", "tasks_read"),
+            (["contacts_write"], "contacts_requires_read", "contacts_read"),
         ):
             with self.subTest(operations=operations):
                 flow = self.flow()
@@ -209,6 +210,20 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(result["step_id"], "google")
                     self.assertEqual(flow._selected, ["contacts_read"])
                     self.assertEqual(flow._scopes, [GOOGLE + "contacts.readonly", "openid"])
+
+    async def test_contact_write_is_opt_in_on_renewal(self):
+        profile = self.service.options["accounts"]["blue"]
+        profile["features"].append("contacts")
+        entry = self.account()
+        entry.data["operations"] = ["contacts_read"]
+        flow = self.flow()
+        with patch.object(flow, "_get_reconfigure_entry", return_value=entry):
+            form = await flow.async_step_reconfigure(entry.data)
+        self.assertEqual(self.suggested(form, "operations"), ["contacts_read"])
+        edit = ["contacts_read", "contacts_write"]
+        await flow.async_step_permissions({"operations": edit})
+        self.assertEqual(flow._selected, edit)
+        self.assertEqual(flow._scopes, [GOOGLE + "contacts", "openid"])
 
     async def test_unsupported_operations_still_abort(self):
         flow = self.flow()

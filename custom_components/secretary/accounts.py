@@ -115,6 +115,7 @@ class Connection:
         self.granted = ()
         self._card_failed = False
         self.contact_cards = {}
+        self.contact_lock = asyncio.Lock()
         self._invalid = False
         self.meetings = None
         self.meeting_lock = asyncio.Lock()
@@ -256,7 +257,7 @@ class Connection:
                             self._card_failed = True
                         self._current(hass, entry)
                     if self._card_failed:
-                        allowed.remove("contacts_read")
+                        allowed = [key for key in allowed if OPERATIONS[key].feature != "contacts"]
                 if uses_caldav(entry.data):
                     calendar = {k for k in allowed if OPERATIONS[k].feature == "calendars"}
                     usable = bool(calendar and email)
@@ -433,6 +434,10 @@ def operation_available(entry, operation: str, *, recovery=False, retry_carddav=
         or operation not in data.get("operations", ())
     ):
         return False
+    if operation == "contacts_write" and not operation_available(
+        entry, "contacts_read", recovery=recovery
+    ):
+        return False
     # Yandex mail requires a verified address at read time. For local decisions
     # after restart only the selected scopes and cached authorization are known.
     if data["provider"] == "yandex" and operation in ("mail_read", "mail_send"):
@@ -441,11 +446,14 @@ def operation_available(entry, operation: str, *, recovery=False, retry_carddav=
                 return False
         elif not {EMAIL, OPERATIONS[operation].yandex} <= set(token["scope"].split()):
             return False
-    elif data["provider"] == "yandex" and operation == "contacts_read":
+    elif data["provider"] == "yandex" and operation in ("contacts_read", "contacts_write"):
         if EMAIL not in token["scope"].split() or not data.get("contacts_password"):
             return False
         # Discovery and search may retry the probe. Only _authorize can release access.
-        if retry_carddav and runtime.status == "partial" and runtime._card_failed:
+        if (
+            operation == "contacts_read" and retry_carddav
+            and runtime.status == "partial" and runtime._card_failed
+        ):
             return True
     elif operation not in permissions(data, None):
         return False

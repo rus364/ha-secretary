@@ -1,0 +1,463 @@
+"""Contact patches, conditional writes and recovery with synthetic providers."""
+
+import asyncio
+from contextlib import asynccontextmanager
+from importlib.util import find_spec
+import json
+import re
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, Mock, patch
+
+from custom_components.secretary.accounts import Connection
+from custom_components.secretary.contact_data import (
+    ContactChange, ContactKey, ContactValue, async_contact_books, async_create_contact,
+    async_delete_contact, async_read_contact, async_reconcile_contact, async_update_contact,
+)
+from custom_components.secretary.planner import DOMAIN, Problem
+from custom_components.secretary.providers import GOOGLE, digest
+from custom_components.secretary.vcard import VCard
+
+_DAV = find_spec("defusedxml") and find_spec("aiohttp")
+_BOOK = "https://carddav.yandex.ru/home/book/"
+_CARD = _BOOK + "contact.vcf"
+_SAMPLE = (
+    "BEGIN:VCARD\nVERSION:3.0\nN:Fox;Robin;Middle;Dr.;Jr.\nFN:Dr. Robin Middle Fox Jr.\n"
+    "item1.EMAIL;TYPE=work:work@example.invalid\nitem1.X-ABLabel:Business\n"
+    "item2.EMAIL;TYPE=home:home@example.\n invalid\nitem2.X-ABLabel:Personal\n"
+    "TEL;TYPE=home:+15550100001\nTEL;TYPE=cell:+15550100002\n"
+    "ORG:Office;Division;Team\\; A\nTITLE:Engineer\nNOTE:Old note\n"
+    "PHOTO;ENCODING=b:YWJj\n ZGVm\nX-EXAMPLE;X-DATA=\"left:right\":raw\n"
+    "END:VCARD\n"
+)
+
+
+class VCardTest(unittest.TestCase):
+    def test_preserves_physical_lines_groups_and_other_components(self):
+        for version, newline in (("3.0", "\n"), ("4.0", "\r\n")):
+            with self.subTest(version=version):
+                source = _SAMPLE.replace("3.0", version).replace("\n", newline)
+                original = VCard(source)
+                fields = original.fields()
+                self.assertEqual(fields["emails"][0].label, "Business")
+                self.assertEqual(fields["emails"][1].types, ("home",))
+                edited = original.edit(ContactChange(
+                    given_name="River", organization="New, Office", job_title="", note="",
+                    remove_emails=(fields["emails"][0],), remove_phones=(fields["phones"][0],),
+                    add_emails=(ContactValue("HOME@example.invalid"), ContactValue("new@example.invalid")),
+                    add_phones=(ContactValue("+15550100003", types=("work",)),),
+                ))
+                self.assertIn("N:Fox;River;Middle;Dr.;Jr." + newline, edited)
+                self.assertIn("FN:Dr. River Middle Fox Jr." + newline, edited)
+                self.assertIn(r"ORG:New\, Office;Division;Team\; A" + newline, edited)
+                self.assertNotIn("item1.", edited)
+                self.assertNotIn("TITLE:", edited)
+                self.assertNotIn("NOTE:", edited)
+                for untouched in (
+                    "item2.EMAIL;TYPE=home:home@example.\n invalid\nitem2.X-ABLabel:Personal\n",
+                    "PHOTO;ENCODING=b:YWJj\n ZGVm\n",
+                    'X-EXAMPLE;X-DATA="left:right":raw\n',
+                ):
+                    self.assertIn(untouched.replace("\n", newline), edited)
+                saved = VCard(edited).fields()
+                self.assertEqual([entry.value for entry in saved["emails"]],
+                                 ["home@example.invalid", "new@example.invalid"])
+                self.assertEqual([entry.types for entry in saved["phones"]], [("cell",), ("work",)])
+                self.assertEqual(saved["note"], "")
+
+    def test_folds_unicode_without_corrupting_octets_or_escapes(self):
+        value = "ёж" * 58 + r"\;, tail"
+        card = VCard(_SAMPLE).edit(ContactChange(note=value))
+        physical = card.splitlines()
+        note_start = next(i for i, line in enumerate(physical) if line.startswith("NOTE:"))
+        self.assertTrue(physical[note_start + 1].startswith(" "))
+        self.assertTrue(all(len(line.encode()) <= 75 for line in physical))
+        self.assertEqual(VCard(card).fields()["note"], value)
+
+    def test_refuses_ambiguous_fields_and_preserves_untouched_opaque_fields(self):
+        for note in ('NOTE;ENCODING=b:abc', 'NOTE;X-EXAMPLE="missing:old', "NOTE:one\nNOTE:two"):
+            with self.subTest(note=note):
+                card = VCard(_SAMPLE.replace("NOTE:Old note", note))
+                self.assertIn("note", card.fields()["unreadable"])
+                self.assertIn(note, card.edit(ContactChange(nickname="R")))
+                with self.assertRaisesRegex(Problem, "contact_card_format"):
+                    card.edit(ContactChange(note="New note"))
+        for kwargs, error in (({}, "invalid_contact"),
+                              ({"note": "one\ntwo"}, "invalid_contact"),
+                              ({"add_emails": (ContactValue("invalid"),)}, "invalid_email")):
+            with self.assertRaisesRegex(Problem, error):
+                ContactChange(**kwargs)
+
+
+def _person(*, etag="revision-1", source="CONTACT", emails=("keep@example.invalid",)):
+    origin = {"id": "contact1", "type": source}
+    return {
+        "resourceName": "people/contact1",
+        "metadata": {"sources": [{**origin, "etag": etag}]},
+        "names": [{"givenName": "Robin", "familyName": "Fox", "middleName": "M",
+                   "metadata": {"source": origin}}],
+        "emailAddresses": [
+            {"metadata": {"source": origin}, "value": value, "type": "custom",
+             "formattedType": "Custom", "displayName": "Preferred"}
+            for value in emails
+        ],
+        "organizations": [
+            {"metadata": {"source": origin}, "name": "Office", "title": "Engineer",
+             "department": "Support", "domain": "example.invalid", "type": "work"},
+            {"metadata": {"source": origin}, "name": "Club", "title": "Lead"},
+        ],
+        "birthdays": [{"date": {"year": 2000}}],
+    }
+
+
+class _ProviderCase:
+    def setup_provider(self, provider):
+        self.runtime = Connection()
+        binding, id_ = "synthetic-binding", "verified-synthetic-identity"
+        self.profile = {
+            "provider": provider, "binding": binding, "identity": id_, "features": ["contacts"],
+            "feature_read": {"contacts": ["reader"]},
+        }
+        self.service = SimpleNamespace(
+            unique_id=DOMAIN, entry_id="service", state=SimpleNamespace(value="loaded"),
+            options={"accounts": {"home": self.profile}}, data={},
+        )
+        self.entry = SimpleNamespace(
+            entry_id="connection", unique_id=id_, state=self.service.state, runtime_data=self.runtime,
+            data={"profile": "home", "provider": provider, "binding": binding, "service_id": "service",
+                  "operations": ["contacts_read", "contacts_write"], "token": {"access_token": "fixture"}},
+            async_start_reauth=Mock(),
+        )
+        self.key = ContactKey(binding, "people/contact1" if provider == "google" else _CARD)
+        if provider == "google":
+            self.entry.data["token"]["scope"] = GOOGLE + "contacts"
+            self.runtime._verify = AsyncMock(return_value=None)
+        else:
+            email = "provider@example.invalid"
+            self.entry.data["token"]["scope"] = "login:email"
+            self.entry.data.update(contacts_user=digest(email), contacts_password="fixture")
+            self.runtime._verify = AsyncMock(return_value=email)
+            self.runtime._check_card = AsyncMock()
+        self.user = SimpleNamespace(is_active=True, system_generated=False)
+        self.hass = SimpleNamespace(
+            auth=SimpleNamespace(async_get_user=AsyncMock(return_value=self.user)),
+            config_entries=SimpleNamespace(
+                async_entries=lambda *_: [self.service, self.entry],
+                async_get_entry=lambda _: self.entry,
+            ),
+        )
+        self.approved = Mock()
+        self.responses = []
+        self.calls = []
+        self.enterContext(patch("custom_components.secretary.contact_data._session", return_value=self))
+
+    @asynccontextmanager
+    async def request(self, method, url, **kwargs):
+        self.assertFalse(kwargs["allow_redirects"])
+        self.calls.append((method, url, kwargs))
+        response = self.responses.pop(0)
+        if callable(response):
+            response = response()
+        if isinstance(response, Exception):
+            raise response
+        if isinstance(response, int):
+            response = (response, b"", {})
+        if isinstance(response, dict):
+            response = (200, json.dumps(response).encode(), {})
+        status, data, headers = response
+
+        async def chunks(_):
+            yield data
+
+        yield SimpleNamespace(
+            status=status, headers=headers, content=SimpleNamespace(iter_chunked=chunks)
+        )
+
+    def read(self):
+        return async_read_contact(self.hass, "reader", "home", self.key)
+
+    def update(self, change, revision="revision-1"):
+        return async_update_contact(
+            self.hass, "reader", "home", self.key, revision, change, authorize=self.approved,
+        )
+
+    def remove(self, revision="revision-1"):
+        return async_delete_contact(
+            self.hass, "reader", "home", self.key, revision, authorize=self.approved,
+        )
+
+    def create(self, book, change):
+        return async_create_contact(
+            self.hass, "reader", "home", book, change, authorize=self.approved,
+        )
+
+    def reconcile(self, receipt):
+        return async_reconcile_contact(self.hass, "reader", "home", receipt)
+
+
+class GoogleContactsTest(_ProviderCase, unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.setup_provider("google")
+
+    async def test_update_replaces_only_changed_contact_fields(self):
+        before = _person(emails=("keep@example.invalid", "remove@example.invalid"))
+        before["emailAddresses"] += [
+            {"value": "directory@example.invalid", "metadata": {"source": {"type": "DOMAIN_PROFILE"}}}
+        ]
+        self.responses.append(before)
+        card = await self.read()
+        self.assertEqual(card.revision, "revision-1")
+        self.assertEqual([email.value for email in card.emails],
+                         ["keep@example.invalid", "remove@example.invalid"])
+        after = _person(etag="revision-2", emails=("keep@example.invalid",))
+        after["organizations"][0]["title"] = "Lead"
+        self.responses.extend([before, after, after])
+        result = await self.update(ContactChange(job_title="Lead", remove_emails=card.emails[1:]))
+        self.assertEqual(result.state, "applied")
+        self.assertEqual(result.card.job_title, "Lead")
+        self.assertEqual([method for method, _, _ in self.calls], ["GET", "GET", "PATCH", "GET"])
+        request = self.calls[-2][2]
+        self.assertEqual(request["params"]["updatePersonFields"], "organizations,emailAddresses")
+        self.assertEqual(request["json"]["metadata"]["sources"], [
+            {"type": "CONTACT", "id": "contact1", "etag": "revision-1"}
+        ])
+        self.assertEqual(request["json"]["emailAddresses"], [
+            {"value": "keep@example.invalid", "type": "custom", "displayName": "Preferred"}
+        ])
+        self.assertEqual(request["json"]["organizations"], [
+            {"name": "Office", "title": "Lead", "department": "Support",
+             "domain": "example.invalid", "type": "work"},
+            {"name": "Club", "title": "Lead"},
+        ])
+        self.assertEqual(set(request["json"]), {"resourceName", "metadata", "organizations", "emailAddresses"})
+
+    async def test_create_and_delete_verify_by_reading(self):
+        (book,) = await async_contact_books(self.hass, "reader", "home")
+        after = _person(etag="created")
+        after["names"][0].pop("middleName")
+        self.responses.extend([after, after])
+        result = await self.create(book.key, ContactChange(given_name="Robin", family_name="Fox"))
+        self.assertEqual(result.state, "applied")
+        self.assertEqual(self.calls[0][1], "https://people.googleapis.com/v1/people:createContact")
+        self.assertEqual(result.card.key, self.key)
+        self.responses.extend([after, 200, 404])
+        self.assertEqual((await self.remove("created")).state, "applied")
+        self.assertEqual([method for method, _, _ in self.calls], ["POST", "GET", "GET", "DELETE", "GET"])
+
+    async def test_missing_permission_read_only_and_stale_are_refused(self):
+        self.entry.data["operations"] = ["contacts_read"]
+        with self.assertRaisesRegex(Problem, "no_access"):
+            await self.update(ContactChange(given_name="River"))
+        self.assertFalse(self.calls)
+        self.entry.data["operations"] = ["contacts_read", "contacts_write"]
+        for source in ("DOMAIN_PROFILE", "OTHER_CONTACT"):
+            directory = _person(source=source)
+            self.responses.extend([directory, directory])
+            card = await self.read()
+            self.assertEqual(card.editable, "no")
+            with self.assertRaisesRegex(Problem, "contact_read_only"):
+                await self.remove(card.revision)
+        self.responses.append(_person(etag="revision-2"))
+        with self.assertRaisesRegex(Problem, "stale_contact"):
+            await self.update(ContactChange(given_name="River"))
+        self.assertTrue(all(method == "GET" for method, _, _ in self.calls))
+
+    async def test_failed_precondition_is_a_definite_stale_result(self):
+        error = {"error": {"errors": [{"reason": "failedPrecondition"}]}}
+        self.responses.extend([_person(), (400, json.dumps(error).encode(), {})])
+        with self.assertRaisesRegex(Problem, "stale_contact"):
+            await self.update(ContactChange(given_name="River"))
+        self.assertEqual([method for method, _, _ in self.calls], ["GET", "PATCH"])
+
+    async def test_lost_response_is_never_repeated_and_can_be_reconciled(self):
+        self.responses.extend([_person(), TimeoutError("private response")])
+        result = await self.update(ContactChange(given_name="River"))
+        self.assertEqual(result.state, "uncertain")
+        after = _person(etag="revision-2")
+        after["names"][0]["givenName"] = "River"
+        self.responses.append(after)
+        self.assertEqual((await self.reconcile(result.receipt)).state, "applied")
+        self.assertEqual([method for method, _, _ in self.calls], ["GET", "PATCH", "GET"])
+        (book,) = await async_contact_books(self.hass, "reader", "home")
+        self.responses.append(TimeoutError())
+        lost = await self.create(book.key, ContactChange(given_name="New"))
+        self.assertEqual((await self.reconcile(lost.receipt)).state, "uncertain")
+        self.assertEqual(self.calls[-1][0], "POST")
+
+    async def test_cleared_fields_missing_from_response_and_revoked_before_write(self):
+        before = _person()
+        after = _person(etag="revision-2")
+        del after["names"][0]["givenName"]
+        self.responses.extend([before, after, after])
+        result = await self.update(ContactChange(given_name=""))
+        self.assertEqual(result.card.given_name, "")
+        self.assertEqual(self.calls[-2][2]["json"]["names"], [{"familyName": "Fox", "middleName": "M"}])
+
+        def revoke():
+            self.entry.data = {**self.entry.data, "operations": ["contacts_read"]}
+            return after
+
+        self.responses.append(revoke)
+        with self.assertRaisesRegex(Problem, "no_access"):
+            await self.update(ContactChange(given_name="Revoked"), "revision-2")
+        self.assertEqual(self.calls[-1][0], "GET")
+
+    async def test_approval_guard_is_checked_again_before_mutation(self):
+        self.approved.side_effect = [None, Problem("no_access")]
+        self.responses.append(_person())
+        with self.assertRaisesRegex(Problem, "no_access"):
+            await self.update(ContactChange(given_name="River"))
+        self.assertEqual([method for method, _, _ in self.calls], ["GET"])
+
+    async def test_duplicate_email_is_a_noop(self):
+        self.responses.append(_person())
+        result = await self.update(ContactChange(add_emails=(ContactValue("KEEP@example.invalid"),)))
+        self.assertEqual(result.state, "unchanged")
+        self.assertEqual([method for method, _, _ in self.calls], ["GET"])
+
+
+@unittest.skipUnless(_DAV, "Requires aiohttp and defusedxml")
+class YandexContactsTest(_ProviderCase, unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.setup_provider("yandex")
+
+    @staticmethod
+    def xml(inner):
+        return (207, (
+            '<multistatus xmlns="DAV:" xmlns:c="urn:ietf:params:xml:ns:carddav">'
+            f"<response>{inner}</response></multistatus>"
+        ).encode(), {})
+
+    def discovery(self, *privileges):
+        tags = "".join(f"<privilege><{name}/></privilege>" for name in privileges)
+        privilege = f"<current-user-privilege-set>{tags}</current-user-privilege-set>"
+        status = "200 OK" if privileges else "404 Not Found"
+        self.responses.extend((
+            self.xml("<current-user-principal><href>/principal</href></current-user-principal>"),
+            self.xml("<c:addressbook-home-set><href>/home/</href></c:addressbook-home-set>"),
+            self.xml(
+                "<href>/home/book/</href>"
+                "<propstat><prop><resourcetype><c:addressbook/></resourcetype>"
+                "<displayname>Book</displayname></prop><status>HTTP/1.1 200 OK</status></propstat>"
+                f"<propstat><prop>{privilege}</prop><status>HTTP/1.1 {status}</status></propstat>"
+            ),
+        ))
+
+    @staticmethod
+    def card(body=_SAMPLE, etag='"revision-1"'):
+        return (200, body.encode(), {"ETag": etag})
+
+    async def test_unknown_privileges_send_conditional_update_and_replace_only_one_cache_entry(self):
+        self.discovery()
+        self.responses.append(self.card())
+        card = await self.read()
+        self.assertEqual(card.editable, "unknown")
+        self.assertEqual(card.book.name, "Book")
+        self.assertIn(b"current-user-privilege-set", self.calls[2][2]["data"])
+
+        from custom_components.secretary import yandex
+
+        old = self.runtime.contact_cards = {_BOOK: {_CARD: ("old", [], []), "other": ("a", [], [])}}
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def stale_book(*_):
+            started.set()
+            await release.wait()
+            return {_CARD: ("old", ["Robin"], ["work@example.invalid"])}
+
+        with patch.object(yandex, "_book", side_effect=stale_book):
+            self.discovery("read")
+            lookup = asyncio.create_task(yandex.contacts(
+                self, "provider@example.invalid", "fixture", "Robin", cache=old,
+            ))
+            try:
+                await asyncio.wait_for(started.wait(), 2)
+                self.discovery()
+                self.responses.append(self.card())
+                change = ContactChange(add_emails=(ContactValue("new@example.invalid", types=("work",)),))
+                edited = VCard(_SAMPLE).edit(change)
+                self.responses.extend([204, self.card(edited, '"revision-2"')])
+                result = await self.update(change, card.revision)
+                self.assertEqual(result.state, "applied")
+            finally:
+                release.set()
+                await lookup
+        method, url, put = self.calls[-2]
+        self.assertEqual((method, url), ("PUT", _CARD))
+        self.assertEqual(put["headers"]["If-Match"], card.revision)
+        self.assertEqual(put["data"], edited.encode())
+        cache = self.runtime.contact_cards[_BOOK]
+        self.assertEqual(cache["other"], ("a", [], []))
+        self.assertEqual(cache[_CARD][0], '"revision-2"')
+        self.assertIn("new@example.invalid", cache[_CARD][2])
+
+    async def test_known_book_privileges_refuse_before_sending(self):
+        self.discovery("read")
+        self.responses.append(self.card())
+        with self.assertRaisesRegex(Problem, "contact_read_only"):
+            await self.update(ContactChange(nickname="River"), '"revision-1"')
+        self.assertEqual([method for method, _, _ in self.calls], ["PROPFIND"] * 3 + ["GET"])
+        self.discovery("bind")
+        (book,) = await async_contact_books(self.hass, "reader", "home")
+        self.assertEqual(book.editable, "yes")
+        self.discovery("bind")
+        self.responses.append(self.card())
+        card = await self.read()
+        self.assertEqual(card.editable, "no")
+
+    async def test_yandex_precondition_and_read_only_responses(self):
+        for status, error in ((412, "stale_contact"), (403, "contact_read_only"),
+                              (405, "contact_read_only")):
+            with self.subTest(status=status):
+                self.discovery()
+                self.responses.extend([self.card(), status])
+                with self.assertRaisesRegex(Problem, error):
+                    await self.update(ContactChange(nickname="River"), '"revision-1"')
+                self.assertEqual(self.calls[-1][0], "PUT")
+
+    async def test_create_lost_answer_uses_uid_and_reconcile_only_reads(self):
+        self.discovery("bind")
+        self.responses.append(TimeoutError())
+        result = await self.create(ContactKey(self.key.binding, _BOOK),
+                                   ContactChange(given_name="River"))
+        method, url, kwargs = self.calls[-1]
+        self.assertEqual(method, "PUT")
+        self.assertEqual(kwargs["headers"]["If-None-Match"], "*")
+        uid = re.search(rb"UID:([a-f0-9-]{36})\r\n", kwargs["data"])[1].decode()
+        self.assertEqual(url, _BOOK + uid + ".vcf")
+        self.assertEqual(result.state, "uncertain")
+        self.discovery("bind")
+        self.responses.append(self.card(kwargs["data"].decode(), '"created"'))
+        replay = await self.reconcile(result.receipt)
+        self.assertEqual(replay.state, "applied")
+        self.assertEqual(replay.card.given_name, "River")
+        self.assertEqual(sum(method == "PUT" for method, _, _ in self.calls), 1)
+
+    async def test_readback_failure_remains_uncertain_and_delete_is_conditional(self):
+        self.discovery("write")
+        self.responses.extend([self.card(), 204, 503])
+        result = await self.update(ContactChange(nickname="River"), '"revision-1"')
+        self.assertEqual(result.state, "uncertain")
+        self.discovery("write")
+        self.responses.extend([self.card(), 204, 404])
+        result = await self.remove('"revision-1"')
+        self.assertEqual(result.state, "applied")
+        self.assertEqual(self.calls[-2][0], "DELETE")
+        self.assertEqual(self.calls[-2][2]["headers"]["If-Match"], '"revision-1"')
+
+    async def test_writes_for_one_connection_hold_the_lock_through_readback(self):
+        self.discovery("write")
+        self.responses.extend([self.card(), 204, 404])
+        self.discovery("write")
+        self.responses.append(404)
+        first = asyncio.create_task(self.remove('"revision-1"'))
+        second = asyncio.create_task(self.remove('"revision-1"'))
+        self.assertEqual((await first).state, "applied")
+        with self.assertRaisesRegex(Problem, "stale_contact"):
+            await second
+        self.assertEqual([method for method, _, _ in self.calls],
+                         ["PROPFIND"] * 3 + ["GET", "DELETE", "GET"] + ["PROPFIND"] * 3 + ["GET"])
+
+
+if __name__ == "__main__":
+    unittest.main()

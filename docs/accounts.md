@@ -38,13 +38,14 @@ Every Google connection requests `openid` for authenticated userinfo and a stabl
 | Availability | Calendar | `calendar.events.freebusy` |
 | Change events | Calendar | `calendar.events` |
 | Read contacts | [People](https://console.cloud.google.com/apis/library/people.googleapis.com) | `contacts.readonly` |
+| Edit contacts | People | `contacts` |
 | Search Workspace directory (optional) | People | `directory.readonly` |
 | Read mail | [Gmail](https://console.cloud.google.com/apis/library/gmail.googleapis.com) | `gmail.readonly` |
 | Send mail | Gmail | `gmail.send` |
 | Read tasks | [Tasks](https://console.cloud.google.com/apis/library/tasks.googleapis.com) | `tasks.readonly` |
 | Change tasks | Tasks | `tasks` |
 
-Google's event and task write scopes include read access. Selecting both requests the broader scope once. Secretary still requires a selected read operation and local grant for reads. If Google's initial token response omits `scope`, Secretary enables no Google service operations.
+Google's event, contact and task write scopes include read access. Selecting both requests the broader scope once. Secretary still requires a selected read operation and local grant for reads. If Google's initial token response omits `scope`, Secretary enables no Google service operations.
 
 ## Yandex
 
@@ -73,7 +74,7 @@ Yandex can omit `scope` from a successful [device token response](https://yandex
 | List calendars, read events, availability, change events | CalDAV with a dedicated [Calendar app password](https://id.yandex.ru/security/app-passwords) |
 | Read mail | `mail:imap_ro` and [mail client access](https://mail.yandex.ru/#setup/client) for IMAP over TLS |
 | Send mail | `mail:smtp` and SMTP over TLS |
-| Read contacts | CardDAV with a dedicated [Contacts app password](https://id.yandex.ru/security/app-passwords) |
+| Read contacts, edit contacts | CardDAV with a dedicated [Contacts app password](https://id.yandex.ru/security/app-passwords) |
 
 ### Yandex calendars
 
@@ -90,6 +91,12 @@ With an application, mail requires the relevant OAuth mail permissions and XOAUT
 Yandex CardDAV rejects search requests (`addressbook-query`), so Secretary lists the cards of each address book and reads them with `addressbook-multiget`. It compares names in HA. The cards stay in memory on that connection until HA restarts or the entry reloads. The next lookup reads only new and changed ones. A lookup in a company book of several thousand people takes a few seconds the first time.
 
 A Yandex 360 account also has the company address book, so colleagues can be found by name. Give the full name, a nickname, or the first or last name if it is unique. The order of two names, letter case and the Russian ё and е make no difference. Only an exact match counts. If the name on any card can't be read, or the address on a matching card, the lookup stops rather than guess.
+
+## Edit contacts
+
+Select **Read contacts** and **Edit contacts** during setup or under **Reconfigure**. Edit contacts is optional. Existing read-only connections keep working. Google asks for the wider `contacts` scope in place of `contacts.readonly`. Yandex uses the same Contacts app password.
+
+You can create and delete contacts or change given and family names, nicknames, email addresses, phone numbers, organization, job title and notes. Other fields stay as stored by the provider. Google directory profiles and other contacts outside your saved contacts are read-only. Yandex can deny changes to shared or company address books. If Yandex does not report privileges, Secretary checks access when it sends the change. Secretary refuses to change fields it cannot interpret safely.
 
 ## Check, renew and remove
 

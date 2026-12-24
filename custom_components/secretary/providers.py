@@ -50,6 +50,7 @@ OPERATIONS = {
         "calendars", GOOGLE + "calendar.events", "calendar:events.write", True
     ),
     "contacts_read": Operation("contacts", GOOGLE + "contacts.readonly", CARD),
+    "contacts_write": Operation("contacts", GOOGLE + "contacts", CARD, True),
     "directory_read": Operation("contacts", GOOGLE + "directory.readonly", None),
     "mail_read": Operation("mail", GOOGLE + "gmail.readonly", "mail:imap_ro"),
     "mail_send": Operation("mail", GOOGLE + "gmail.send", "mail:smtp", True),
@@ -98,7 +99,7 @@ def scopes(provider: str, selected: list[str], *, caldav: bool = False) -> list[
         if scope != CARD:
             required.add(scope)
     if provider == "google":
-        for broad in ("calendar.events", "tasks"):
+        for broad in ("calendar.events", "contacts", "tasks"):
             if GOOGLE + broad in required:
                 required.discard(GOOGLE + broad + ".readonly")
     return sorted(required)
@@ -151,7 +152,7 @@ def permissions(data: Mapping[str, Any], email: str | None) -> list[str]:
     provider = data["provider"]
     granted = set(data["token"].get("scope", "").split())
     if provider == "google":
-        for broad in ("calendar.events", "tasks"):
+        for broad in ("calendar.events", "contacts", "tasks"):
             if GOOGLE + broad in granted:
                 granted.add(GOOGLE + broad + ".readonly")
     elif provider == "yandex":
@@ -176,6 +177,7 @@ def permissions(data: Mapping[str, Any], email: str | None) -> list[str]:
         name
         for name, op in OPERATIONS.items()
         if name in data["operations"] and getattr(op, provider) in granted
+        and (name != "contacts_write" or "contacts_read" in data["operations"])
     ]
 
 

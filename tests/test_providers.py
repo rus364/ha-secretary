@@ -182,6 +182,17 @@ class OAuthTest(unittest.TestCase):
         self.assertEqual(permissions(data, email), ["contacts_read", "mail_read"])
         self.assertEqual(permissions(data, "changed" + email), ["mail_read"])
 
+    def test_contact_write_scopes_and_read_prerequisite(self):
+        selected = ["contacts_read", "contacts_write"]
+        self.assertEqual(scopes("google", selected), [GOOGLE + "contacts", "openid"])
+        self.assertEqual(scopes("yandex", selected), scopes("yandex", ["contacts_read"]))
+        data = {"provider": "google", "operations": selected, "token": {"scope": GOOGLE + "contacts"}}
+        self.assertEqual(permissions(data, None), selected)
+        self.assertEqual(permissions({**data, "operations": ["contacts_read"]}, None), ["contacts_read"])
+        self.assertEqual(permissions({**data, "operations": ["contacts_write"]}, None), [])
+        data["token"]["scope"] = GOOGLE + "contacts.readonly"
+        self.assertEqual(permissions(data, None), ["contacts_read"])
+
     def test_refresh_rotation_and_omissions(self):
         base = {"access_token": uuid4().hex, "expires_in": "3600"}
         initial = token_data(

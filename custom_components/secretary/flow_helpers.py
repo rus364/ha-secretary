@@ -75,6 +75,8 @@ def validate_operations(
         raise Problem("mail_requires_read")
     if "tasks_write" in selected and "tasks_read" not in selected:
         raise Problem("tasks_requires_read")
+    if "contacts_write" in selected and "contacts_read" not in selected:
+        raise Problem("contacts_requires_read")
     if "calendar_write" in selected and not {"calendar_read", "calendar_list"}.issubset(selected):
         raise Problem("calendar_requires_read")
 
