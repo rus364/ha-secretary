@@ -416,12 +416,13 @@ class WatchRunner:
     ):
         owner = book.owner
         delivery = None
+        evicted = []
 
         def guard():
             self.alive(owner, evidence)
 
         def commit(state, tasks):
-            nonlocal delivery
+            nonlocal delivery, evicted
             if not run.current(state, tasks):
                 return {}
             if success:
@@ -462,6 +463,7 @@ class WatchRunner:
                     "day": today["day"] if run.general else None,
                     "authorization": evidence.snapshot(),
                 }
+                evicted = self._record_report(state, report)
             return runs
 
         try:
@@ -469,7 +471,7 @@ class WatchRunner:
             next_run = await self._next_run(run, clock())
             await book.async_update_checks(commit, guard=guard)
             if delivery is not None:
-                await self._deliver_report(book, delivery, clock, evidence=evidence)
+                await self._deliver_report(book, delivery, clock, evidence=evidence, evicted=evicted)
         except Problem:
             # A changed setting, revoked grant or removed chat invalidates the result.
             return
@@ -479,49 +481,53 @@ class WatchRunner:
         if report["audience"] != self.audience(owner):
             raise Problem("no_access")
 
-    async def _deliver_report(self, book, delivery, clock, *, evidence):
+    @staticmethod
+    def _record_report(state, report):
+        # A delivered message can have working buttons even if its response is lost.
+        reports = state.setdefault("reports", [])
+        reports.append(report)
+        evicted = reports[:-REPORT_LIMIT]
+        del reports[:-REPORT_LIMIT]
+        for reminder in state.get("reminders", ()):
+            if reminder.get("report_id") == report["id"]:
+                reminder["reason"] = report["reason"]
+        return evicted
+
+    async def _deliver_report(self, book, delivery, clock, *, evidence, evicted):
         owner = book.owner
         report = delivery["report"]
         attempted = False
-
-        def alive():
-            self._report_alive(owner, report, evidence)
+        retry = False
 
         def send_guard():
             nonlocal attempted
-            alive()
+            self._report_alive(owner, report, evidence)
             if delivery["respect_hours"] and not self._active_hours(owner, clock()):
                 raise OutsideActiveHours
             attempted = True
 
-        def defer(state, _tasks):
-            pending = state.setdefault("pending_reports", [])
-            pending.append(delivery)
-            del pending[:-_PENDING_REPORT_LIMIT]
-            return {}
-
-        def record(state, _tasks):
-            reports = state.setdefault("reports", [])
-            reports.append(report)
-            del reports[:-REPORT_LIMIT]
-            for reminder in state.get("reminders", ()):
-                if reminder.get("report_id") == report["id"]:
-                    reminder.pop("report_id")
-                    reminder["reason"] = report["reason"]
-            return {}
-
         try:
-            alive()
             await self.chat.send_report(owner, report, guard=send_guard, raise_rejected=True)
         except (MessageRejected, OutsideActiveHours):
-            await self.authorize(owner)
-            await book.async_update_checks(defer, guard=alive)
-            return
+            retry = True
         except OSError:
             # A lost response can follow a successful delivery.
             pass
-        if attempted:
-            await book.async_update_checks(record, guard=lambda: self._report_alive(owner, report, None))
+        if attempted and not retry:
+            return
+
+        def retract(state, _tasks):
+            state["reports"] = [*evicted, *(row for row in state["reports"] if row["id"] != report["id"])]
+            for reminder in state.get("reminders", ()):
+                if reminder.get("report_id") == report["id"]:
+                    reminder.pop("reason", None)
+            if retry:
+                pending = state.setdefault("pending_reports", [])
+                pending.append(delivery)
+                del pending[:-_PENDING_REPORT_LIMIT]
+            return {}
+
+        await book.async_update_checks(retract, guard=lambda: self._report_alive(owner, report, None))
 
     async def _retry_reports(self, book, pending, clock):
         owner = book.owner
@@ -534,6 +540,7 @@ class WatchRunner:
                 self.hass, owner, delivery.get("authorization"), sources=delivery["report"]["sources"],
             )
             claimed = False
+            evicted = []
 
             def authorized():
                 try:
@@ -547,7 +554,7 @@ class WatchRunner:
                 continue
 
             def claim(state, _tasks):
-                nonlocal claimed
+                nonlocal claimed, evicted
                 queued = state.get("pending_reports", [])
                 if delivery not in queued:
                     return {}
@@ -565,13 +572,14 @@ class WatchRunner:
                             today["messages"] += 1
                             state["counts"] = today
                         day = today["day"]
-                # Claim durably before sending so a lost response cannot cause a repeat.
+                # Move the report to history in the same write that claims the retry.
                 queued.remove(delivery)
                 if not queued:
                     state.pop("pending_reports", None)
                 claimed = allowed
                 if claimed:
                     delivery["day"] = day
+                    evicted = self._record_report(state, delivery["report"])
                 return {}
 
             try:
@@ -581,7 +589,7 @@ class WatchRunner:
                 return
             if claimed:
                 try:
-                    await self._deliver_report(book, delivery, clock, evidence=evidence)
+                    await self._deliver_report(book, delivery, clock, evidence=evidence, evicted=evicted)
                 except Problem:
                     continue
 

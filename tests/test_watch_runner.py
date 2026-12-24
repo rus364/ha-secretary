@@ -1364,12 +1364,35 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
 
     async def test_queued_mail_preview_is_hidden_from_assist_and_model(self):
         await self.queue_mail_text_report()
-        pending, = (await self.state())["pending_reports"]
-        self.assertFalse((await self.state()).get("reports"))
+        state = (await watch._store(self.f.hass, self.book.key).async_load())["state"]
+        pending, = state["pending_reports"]
+        self.assertFalse(state.get("reports"))
         await self.assert_recent_messages()
         await self.check_without_recent_reports(NOW + timedelta(minutes=1))
         self.assertEqual(self.generate.await_count, 2)
         self.assertEqual((await self.state())["pending_reports"], [pending])
+        self.assertFalse(self.f.sent)
+
+    async def test_rejected_retry_stays_hidden_and_is_discarded_after_grant_revocation(self):
+        provider, attempted = await self.queue_mail_text_report()
+        pending, = (await self.state())["pending_reports"]
+        await self.f.reload()
+        later = NOW + timedelta(minutes=1)
+        self.assertEqual(await self.reject_report(later), attempted)
+        state = (await watch._store(self.f.hass, self.book.key).async_load())["state"]
+        self.assertEqual(state["pending_reports"], [pending])
+        self.assertFalse(state.get("reports"))
+        await self.assert_recent_messages()
+        await self.check_without_recent_reports(later)
+        self.assertEqual(self.generate.await_count, 2)
+
+        self.f.profile["mail_text"] = []
+        await provider.restart()
+        await self.runner.run_owner(self.owner, now=later + timedelta(minutes=1))
+        state = await self.state()
+        self.assertNotIn("pending_reports", state)
+        self.assertFalse(state.get("reports"))
+        await self.assert_recent_messages()
         self.assertFalse(self.f.sent)
 
     async def test_retry_drops_mail_preview_after_grant_revocation_and_restart(self):
@@ -1405,18 +1428,22 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(state["reports"], [pending["report"]])
         await self.assert_recent_messages(pending["report"]["message"])
         self.generate.assert_awaited_once()
+
+        await self.assert_report_buttons_work(pending["report"])
+
+    async def assert_report_buttons_work(self, report):
         mid = self.f.mid
         await self.tap("Why?", mid)
-        self.assertIn(pending["report"]["reason"], self.f.text)
+        self.assertIn(report["reason"], self.f.text)
         await self.tap("Later", mid)
         await self.tap("In one hour")
-        reminder, = (await self.state())["reminders"]
-        self.assertEqual(reminder["report"]["id"], pending["report"]["id"])
+        reminder, = (item for item in (await self.state())["reminders"] if item["kind"] == "repeat")
+        self.assertEqual(reminder["report"]["id"], report["id"])
         self.entity.respond.side_effect = None
         self.entity.respond.return_value = {"rule": "Skip synthetic previews."}
         await self.tap("Not interesting", mid)
         draft, = (await self.state())["feedback_drafts"]
-        self.assertEqual(draft["report_id"], pending["report"]["id"])
+        self.assertEqual(draft["report_id"], report["id"])
 
     async def test_retry_rechecks_mail_operation_after_durable_claim(self):
         provider, _ = await self.queue_mail_text_report()
@@ -1549,6 +1576,84 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.payload()["untrusted_previous_reports"], [])
         self.assertEqual(self.payload()["untrusted_follow_up_reason"], "")
         self.assertFalse(self.f.sent)
+
+    async def test_silent_follow_up_keeps_reason_shared_with_unrelated_queued_report(self):
+        self.fill()
+        later = NOW + timedelta(minutes=2)
+        await self.due(when=NOW + timedelta(hours=1))
+        self.entity.respond.return_value = {
+            "message": "", "reason": REPORT["reason"], "look_again": later.isoformat(),
+        }
+        await self.check()
+        reminder, = (await self.state())["reminders"]
+        self.assertEqual(reminder["reason"], REPORT["reason"])
+
+        standing_due = NOW + timedelta(minutes=1)
+        await self.standing("Report the sample deadline.", "2027-03-12T11:01", when=standing_due)
+        self.entity.respond.return_value = REPORT
+        await self.reject_report(standing_due)
+        pending, = (await self.state())["pending_reports"]
+        self.assertEqual(pending["report"]["reason"], reminder["reason"])
+        await self.f.reload()
+        self.assertEqual((await self.state())["reminders"], [reminder])
+
+        self.entity.respond.return_value = {"message": "", "reason": ""}
+        await self.reject_report(later)
+        self.assertEqual(self.generate.await_count, 3)
+        self.assertEqual(self.payload()["untrusted_follow_up_reason"], reminder["reason"])
+        self.assertEqual(self.payload()["untrusted_previous_reports"], [])
+        self.assertFalse(self.f.sent)
+
+    async def reload_during_report_send(self, now):
+        delivered = asyncio.Event()
+        send = tg.api.async_send_message
+
+        async def deliver_before_reload(*args, **kwargs):
+            await send(*args, **kwargs)
+            delivered.set()
+            await asyncio.Future()
+
+        runner = self.runner
+        with patch.object(tg.api, "async_send_message", side_effect=deliver_before_reload) as attempt:
+            runner.launch(runner.run_owner, self.owner, now=now)
+            job, = runner.jobs
+            await asyncio.wait_for(delivered.wait(), 3)
+            await self.f.reload()
+        self.assertTrue(job.cancelled())
+        attempt.assert_awaited_once()
+        self.assertEqual(len(self.f.sent), 1)
+
+    async def test_initial_report_buttons_survive_reload_before_acknowledgment(self):
+        self.fill()
+        await self.due()
+        await self.reload_during_report_send(NOW)
+
+        state = await self.state()
+        report, = state["reports"]
+        self.assertEqual(self.f.buttons()["Why?"], f"sec:w:why:{report['id']}")
+        self.assertTrue(state["known"])
+        self.assertNotIn("pending_reports", state)
+        await self.runner.run_owner(self.owner, now=NOW + timedelta(minutes=30))
+        self.assertEqual(len(self.f.sent), 1)
+        self.generate.assert_awaited_once()
+        await self.assert_recent_messages(REPORT["message"])
+        await self.assert_report_buttons_work(report)
+
+    async def test_retry_report_buttons_survive_reload_before_acknowledgment(self):
+        await self.book.async_edit("change", task=watch.BUILTIN_TASK, paused=True, notify=False)
+        await self.standing("Report the sample deadline.", "2027-03-12T11:00")
+        await self.reject_report()
+        pending, = (await self.state())["pending_reports"]
+        await self.reload_during_report_send(NOW + timedelta(minutes=1))
+
+        state = await self.state()
+        self.assertEqual(state["reports"], [pending["report"]])
+        self.assertNotIn("pending_reports", state)
+        await self.runner.run_owner(self.owner, now=NOW + timedelta(minutes=2))
+        self.assertEqual(len(self.f.sent), 1)
+        self.generate.assert_awaited_once()
+        await self.assert_recent_messages(REPORT["message"])
+        await self.assert_report_buttons_work(pending["report"])
 
     async def test_proactive_report_with_lost_acknowledgment_is_never_retried(self):
         await self.book.async_edit("change", task=watch.BUILTIN_TASK, paused=True, notify=False)
