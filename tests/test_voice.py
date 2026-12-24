@@ -235,7 +235,7 @@ class VoiceRecognition(unittest.IsolatedAsyncioTestCase):
             patch.object(voice, "_convert", return_value=PCM) as convert,
         ):
             self.assertEqual(await self.recognize(), "Converted speech")
-        convert.assert_awaited_once_with("synthetic-ffmpeg", OGG)
+        convert.assert_awaited_once_with("synthetic-ffmpeg", OGG, rate=16000, channels=1, bits=16)
         metadata, _ = engine.async_process_audio_stream.call_args.args
         self.assertEqual(metadata, stt.SpeechMetadata(
             "en-US", stt.AudioFormats.WAV, stt.AudioCodecs.PCM, stt.AudioBitRates.BITRATE_16,
@@ -250,6 +250,39 @@ class VoiceRecognition(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(voice.VoiceError, "^watch_voice_no_engine$"):
                 await self.recognize()
         self.download.assert_not_awaited()
+
+    async def test_pcm_conversion_prefers_standard_metadata_then_uses_declared_options(self):
+        engine = self.engine
+        engine.supported_formats = [stt.AudioFormats.WAV]
+        engine.supported_codecs = [stt.AudioCodecs.PCM]
+        engine.supported_sample_rates = [
+            stt.AudioSampleRates.SAMPLERATE_44100, stt.AudioSampleRates.SAMPLERATE_16000,
+        ]
+        engine.supported_channels = [stt.AudioChannels.CHANNEL_STEREO, stt.AudioChannels.CHANNEL_MONO]
+        engine.supported_bit_rates = [stt.AudioBitRates.BITRATE_24, stt.AudioBitRates.BITRATE_16]
+        for standard in (True, False):
+            if not standard:
+                engine.supported_sample_rates = engine.supported_sample_rates[:1]
+                engine.supported_channels = engine.supported_channels[:1]
+                engine.supported_bit_rates = engine.supported_bit_rates[:1]
+            with self.subTest(standard=standard):
+                with (
+                    patch.object(voice, "_ffmpeg_binary", return_value="synthetic-ffmpeg"),
+                    patch.object(voice, "_convert", return_value=PCM) as convert,
+                ):
+                    self.assertEqual(await self.recognize(), "Sample transcript")
+                metadata, chunks = engine.recognize.call_args.args
+                self.assertEqual(chunks, [PCM])
+                self.assertEqual(metadata, stt.SpeechMetadata(
+                    "en-GB", stt.AudioFormats.WAV, stt.AudioCodecs.PCM,
+                    stt.AudioBitRates.BITRATE_16 if standard else stt.AudioBitRates.BITRATE_24,
+                    stt.AudioSampleRates.SAMPLERATE_16000 if standard else stt.AudioSampleRates.SAMPLERATE_44100,
+                    stt.AudioChannels.CHANNEL_MONO if standard else stt.AudioChannels.CHANNEL_STEREO,
+                ))
+                convert.assert_awaited_once_with(
+                    "synthetic-ffmpeg", OGG,
+                    rate=metadata.sample_rate.value, channels=metadata.channel.value, bits=metadata.bit_rate.value,
+                )
 
     async def test_failure_blank_text_and_full_text_limit(self):
         for result, error in (
@@ -296,31 +329,37 @@ class VoiceConversion(unittest.IsolatedAsyncioTestCase):
         return process
 
     async def test_ffmpeg_pipes_return_pcm_and_close(self):
-        process = self.process(PCM)
-        with patch.object(asyncio, "create_subprocess_exec", return_value=process) as spawn:
-            self.assertEqual(await voice._convert("synthetic-ffmpeg", OGG), PCM)
-        args, options = spawn.call_args
-        self.assertEqual(args[0], "synthetic-ffmpeg")
-        self.assertIn("-nostdin", args)
-        self.assertEqual(args[-7:], ("-ac", "1", "-ar", "16000", "-f", "s16le", "pipe:1"))
-        self.assertEqual(options, {
-            "stdin": asyncio.subprocess.PIPE, "stdout": asyncio.subprocess.PIPE,
-            "stderr": asyncio.subprocess.DEVNULL,
-        })
-        process.stdin.write.assert_called_once_with(OGG)
-        process.stdin.close.assert_called_once()
-        process.wait.assert_awaited()
-        process.kill.assert_not_called()
+        for rate, channels, bits, sample_format in ((16000, 1, 16, "s16le"), (44100, 2, 24, "s24le"), (8000, 1, 8, "u8")):
+            with self.subTest(bits=bits):
+                process = self.process(PCM)
+                with patch.object(asyncio, "create_subprocess_exec", return_value=process) as spawn:
+                    self.assertEqual(await voice._convert(
+                        "synthetic-ffmpeg", OGG, rate=rate, channels=channels, bits=bits,
+                    ), PCM)
+                args, options = spawn.call_args
+                self.assertEqual(args[0], "synthetic-ffmpeg")
+                self.assertIn("-nostdin", args)
+                self.assertEqual(args[-7:], (
+                    "-ac", str(channels), "-ar", str(rate), "-f", sample_format, "pipe:1",
+                ))
+                self.assertEqual(options, {
+                    "stdin": asyncio.subprocess.PIPE, "stdout": asyncio.subprocess.PIPE,
+                    "stderr": asyncio.subprocess.DEVNULL,
+                })
+                process.stdin.write.assert_called_once_with(OGG)
+                process.stdin.close.assert_called_once()
+                process.wait.assert_awaited()
+                process.kill.assert_not_called()
 
     async def test_excess_output_and_timeout_kill_and_reap(self):
-        for data, timeout, error in ((b"1234", 30, voice.VoiceError), (b"", 0, TimeoutError)):
+        for data, timeout, error in ((b"1234567", 30, voice.VoiceError), (b"", 0, TimeoutError)):
             process = self.process(data, finished=False)
             with (
                 patch.object(asyncio, "create_subprocess_exec", return_value=process),
-                patch.object(voice, "_PCM_LIMIT", 3),
+                patch.object(voice, "_DURATION_LIMIT", 1),
                 patch.object(voice, "_CONVERSION_TIMEOUT", timeout),
             ):
                 with self.assertRaises(error):
-                    await voice._convert("synthetic-ffmpeg", OGG)
+                    await voice._convert("synthetic-ffmpeg", OGG, rate=1, channels=2, bits=24)
             process.kill.assert_called_once()
             process.wait.assert_awaited_once()

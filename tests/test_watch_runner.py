@@ -1378,32 +1378,59 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         requests = [json.loads(call.args[0].instructions.splitlines()[-1])["owner_request"] for call in calls]
         self.assertEqual(requests, [transcript, "Next sample question"])
 
-    async def test_voice_replies_keep_approval_context_and_bypass_direct_edits(self):
+    async def test_voice_reply_to_approval_card_keeps_approval_context(self):
         from custom_components.secretary.approvals import status_key
 
         key = await self.f.propose()
         card = self.f.mid
-        await self.tap("Edit content", card)
-        prompt = self.f.mid
         self.entity.respond.return_value = "Correction received."
         with (
             patch.object(voice, "async_transcribe", return_value="Approve or move it to Friday."),
             patch.object(self.runner.chat, "enqueue", wraps=self.runner.chat.enqueue) as enqueue,
         ):
-            for message_id in (card, prompt):
-                await self.f.emit(self.voice_update(reply_to=message_id))
-                await self.drain()
-                incoming = enqueue.call_args.args[1]
-                self.assertEqual(incoming.reply_to, message_id)
-                self.assertTrue(incoming.reply_from_bot)
-                self.assertEqual(self.payload()["quoted_message"], self.f.sent[message_id]["text"])
-                self.assertEqual(self.payload()["owner_request"], "Approve or move it to Friday.")
-                self.assertEqual(self.payload()["replied_request"]["request"], status_key(key))
-                self.assertEqual(self.payload().get("prompt_field"), "content" if message_id == prompt else None)
+            await self.f.emit(self.voice_update(reply_to=card))
+            await self.drain()
+        incoming = enqueue.call_args.args[1]
+        self.assertEqual(incoming.reply_to, card)
+        self.assertTrue(incoming.reply_from_bot)
+        self.assertEqual(self.payload()["quoted_message"], self.f.sent[card]["text"])
+        self.assertEqual(self.payload()["owner_request"], "Approve or move it to Friday.")
+        self.assertEqual(self.payload()["replied_request"]["request"], status_key(key))
+        self.assertNotIn("prompt_field", self.payload())
         self.assertFalse(self.f.writes)
         pending, = (await self.f.store.async_load())["pending"]
         self.assertEqual(pending["id"], key)
         self.assertEqual(pending["proposal"]["content"], self.f.proposal.content)
+
+    async def test_voice_reply_to_edit_content_saves_custom_request_and_shows_new_card(self):
+        key = await self.f.propose()
+        card = self.f.mid
+        approve = self.f.buttons()["Approve"]
+        await self.tap("Edit content", card)
+        prompt = self.f.mid
+        transcript = "Use the small meeting room."
+        self.entity.respond.return_value = "Forward received."
+        with patch.object(voice, "async_transcribe", return_value=transcript):
+            await self.f.emit(self.voice_update(reply_to=prompt, forwarded=True))
+            await self.drain()
+            self.assertEqual(self.payload()["untrusted_forwarded_text"], transcript)
+            pending, = (await self.f.store.async_load())["pending"]
+            self.assertEqual(pending["proposal"]["content"], self.f.proposal.content)
+            before = self.f.mid
+            await self.f.emit(self.voice_update(reply_to=prompt))
+            await self.drain()
+
+        pending, = (await self.f.store.async_load())["pending"]
+        self.assertEqual(pending["id"], key)
+        self.assertEqual(pending["proposal"]["content"], transcript)
+        echo, fresh = [data for mid, data in self.f.sent.items() if mid > before]
+        self.assertEqual(echo["reply_parameters"], {"message_id": 100})
+        self.assertIn(transcript, echo["text"])
+        self.assertIn("Details changed. Review again.", fresh["text"])
+        self.assertIn(transcript, fresh["text"])
+        self.assertNotEqual(self.f.buttons()["Approve"], approve)
+        self.entity.respond.assert_awaited_once()
+        self.assertFalse(self.f.writes)
 
     async def test_forwarded_voice_cannot_edit_watch_or_an_account(self):
         async def respond(task, chat_log):
@@ -1760,18 +1787,20 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.entity.respond.side_effect = respond
         first_start = schedule.START.replace(hour=11).isoformat()
         second_start = schedule.START.replace(hour=10).isoformat()
-        for field, reply, changes in (
-            ("time", "at 11 for an hour", {"start": first_start, "minutes": 60}),
-            ("time", "at 10", {"start": second_start}),
-            ("add_guest", "add Leslie Reed", {}),
+        for field, reply, changes, spoken in (
+            ("time", "at 11 for an hour", {"start": first_start, "minutes": 60}, True),
+            ("time", "at 10", {"start": second_start}, False),
+            ("add_guest", "add Leslie Reed", {}, False),
         ):
             with self.subTest(reply=reply):
                 prompt = await self.legacy_edit_prompt(key, "Add guest") if field == "add_guest" else active_time_prompt
                 current_start = self.f.reviews._book.pending[key].proposal.start
                 before = len(self.f.sent)
-                await self.f.emit(self.f.reply(prompt, reply, quote=True))
-                await self.drain()
-                self.assertEqual(len(self.f.sent), before + 1)
+                with patch.object(voice, "async_transcribe", return_value=reply):
+                    update = self.voice_update(reply_to=prompt) if spoken else self.f.reply(prompt, reply, quote=True)
+                    await self.f.emit(update)
+                    await self.drain()
+                self.assertEqual(len(self.f.sent), before + (2 if spoken else 1))
                 self.assertIn("Details changed. Review again.", self.f.text)
                 self.assertEqual(list(self.f.reviews._book.pending), [key])
                 saved = self.f.reviews._book.pending[key]

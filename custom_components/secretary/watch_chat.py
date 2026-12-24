@@ -582,6 +582,12 @@ class WatchChat:
                 if request is None:
                     return
                 incoming = replace(incoming, value=request)
+                if incoming.reply_to is not None and not incoming.forwarded:
+                    from .telegram import get_reviews
+
+                    reviews = get_reviews(self.runner.hass, owner_id=owner)
+                    if reviews is not None and not await reviews.voice_reply_needs_assistant(incoming):
+                        return
             request = incoming.value if incoming.voice is not None else incoming.value[:4096]
             book = self.runner.runtime.notebook(owner)
             data = await book.async_read(caller=owner)

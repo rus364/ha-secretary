@@ -39,11 +39,11 @@ Reports, wishes and check progress are stored privately in Home Assistant. A res
 
 ### Voice messages
 
-Send a voice message in the paired chat while Watch is enabled. Secretary replies with what it recognized, then handles the request in order with your typed messages. A forwarded voice message uses read-only tools, just like forwarded text. A voice reply to an approval card or edit prompt goes to the assistant with the original message as context. Use the approval button to apply a change.
+Send a voice message in the paired chat while Watch is enabled. Secretary replies with what it recognized, then handles the request in order with your typed messages. A forwarded voice message uses read-only tools, just like forwarded text. A voice reply to an approval card goes to the assistant with the original message as context. A voice reply to an edit prompt follows the same rules as a typed reply to that prompt. Use the approval button to apply a change.
 
 In **Secretary → Configure → Scheduled checks → Check settings**, set **Speech-to-text for Telegram voice messages** to **Automatic**, **Off** or a specific speech-to-text entity. Automatic uses the preferred Assist pipeline if its speech engine is usable, then tries the Home Assistant default engine. Secretary uses its language override or follows the Home Assistant language. If the engine requires PCM, enable Home Assistant's FFmpeg integration to convert Telegram's OGG with Opus audio.
 
-The speech engine receives the audio and may be a cloud service. The chat model receives the recognized text, and Telegram shows the transcript reply. Secretary keeps audio in memory and excludes audio and transcripts from its logs and diagnostics. Messages can be up to 10 minutes and 20 MB, with up to 16,000 recognized characters. The Telegram preview may show an ellipsis. Secretary sends the full text within that limit to the model.
+The speech engine receives the audio and may be a cloud service. Telegram shows the transcript reply. Secretary keeps audio in memory and excludes audio and transcripts from its logs and diagnostics. Messages can be up to 10 minutes and 20 MB, with up to 16,000 recognized characters. The Telegram preview may show an ellipsis. When a turn uses the chat model, Secretary sends it the full text within that limit.
 
 ## Verify in isolation
 

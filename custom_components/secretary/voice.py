@@ -3,14 +3,13 @@
 import asyncio
 from contextlib import suppress
 from dataclasses import replace
+from itertools import product
 
 from .planner import Problem
 from .telegram_bot_api import VOICE_BYTE_LIMIT, Voice, async_download_voice
 
 _DURATION_LIMIT = 600
 _TEXT_LIMIT = 16000
-_PCM_RATE = 16000
-_PCM_LIMIT = _DURATION_LIMIT * _PCM_RATE * 2
 _CHUNK_SIZE = 65536
 _CONVERSION_TIMEOUT = 30
 _RECOGNITION_TIMEOUT = 120
@@ -40,6 +39,18 @@ def _ffmpeg_binary(hass):
         return None
 
 
+def _pcm_metadata(engine, preferred):
+    if engine.check_metadata(preferred):
+        return preferred
+    for rate, channel, bits in product(
+        engine.supported_sample_rates, engine.supported_channels, engine.supported_bit_rates,
+    ):
+        metadata = replace(preferred, sample_rate=rate, channel=channel, bit_rate=bits)
+        if engine.check_metadata(metadata):
+            return metadata
+    return None
+
+
 def _speech_engine(hass, setting, language):
     from homeassistant.components import stt
     from homeassistant.util.language import matches
@@ -60,11 +71,11 @@ def _speech_engine(hass, setting, language):
         )
         if engine.check_metadata(ogg):
             return engine, ogg, None
-        pcm = replace(
+        preferred_pcm = replace(
             ogg, format=stt.AudioFormats.WAV, codec=stt.AudioCodecs.PCM,
             sample_rate=stt.AudioSampleRates.SAMPLERATE_16000,
         )
-        if engine.check_metadata(pcm) and (binary := _ffmpeg_binary(hass)):
+        if (pcm := _pcm_metadata(engine, preferred_pcm)) and (binary := _ffmpeg_binary(hass)):
             return engine, pcm, binary
         return None
 
@@ -89,18 +100,20 @@ async def _write_audio(pipe, audio):
         pipe.close()
 
 
-async def _convert(binary, audio):
+async def _convert(binary, audio, *, rate, channels, bits):
     """Stream raw PCM as Assist does for engines that declare WAV/PCM input."""
+    sample_format = "u8" if bits == 8 else f"s{bits}le"
+    byte_limit = _DURATION_LIMIT * rate * channels * (bits // 8)
     async with asyncio.timeout(_CONVERSION_TIMEOUT):
         process = await asyncio.create_subprocess_exec(
             binary, "-nostdin", "-protocol_whitelist", "pipe", "-f", "ogg", "-i", "pipe:0",
-            "-map", "0:a:0", "-ac", "1", "-ar", str(_PCM_RATE), "-f", "s16le", "pipe:1",
+            "-map", "0:a:0", "-ac", str(channels), "-ar", str(rate), "-f", sample_format, "pipe:1",
             stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
         )
         writer = asyncio.create_task(_write_audio(process.stdin, audio))
         try:
             try:
-                await process.stdout.readexactly(_PCM_LIMIT + 1)
+                await process.stdout.readexactly(byte_limit + 1)
             except asyncio.IncompleteReadError as err:
                 pcm = err.partial
             else:
@@ -143,7 +156,10 @@ async def async_transcribe(hass, token, voice: Voice, *, setting, language, auth
         await authorize()
         if binary:
             try:
-                audio = await _convert(binary, audio)
+                audio = await _convert(
+                    binary, audio, rate=metadata.sample_rate.value, channels=metadata.channel.value,
+                    bits=metadata.bit_rate.value,
+                )
             except FileNotFoundError:
                 raise VoiceError("watch_voice_no_engine")
             await authorize()
