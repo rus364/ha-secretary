@@ -505,7 +505,7 @@ class Menu:
                 old = p.previous_content
                 if shorten:
                     # The old text must not crowd out the new one.
-                    add("previous_content", plain(old, 300))
+                    add("previous_content", quoted(old[:300]) + "…")
                 else:
                     add("previous_content", f"\n{block(old)}" if old else "—")
         else:

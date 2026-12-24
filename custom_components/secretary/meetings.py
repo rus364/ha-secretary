@@ -791,6 +791,7 @@ class MeetingAdapter:
         start = datetime.now(UTC).astimezone(tz)
         place = await self.place(via)
         self.current()
+        roles = self.runtime.calendar_roles
         try:
             async with asyncio.timeout(_EVENTS_SECONDS):
                 result = await calendars.async_agenda(
@@ -798,7 +799,10 @@ class MeetingAdapter:
                     refresh=True,
                 )
         except TimeoutError:
-            result = calendars.Result("unavailable")
+            # A denial can arrive before the time runs out.
+            role = roles.get(calendar)
+            denied = self.runtime.calendar_roles is not roles or role and not role.readable
+            result = calendars.Result("denied" if denied else "unavailable")
         self.current()
         if result.status == "calendar_plan":
             return Listing(notes=(

@@ -240,7 +240,7 @@ class TelegramScreenTest(unittest.TestCase):
             "Replaces: \n<pre>Old\n\\u200b" + "x" * 400 + "</pre>", self.menu().detail(edit).text,
         )
         edit = self.request(action="edit", content="New", previous_content="Old\n" + "x" * 4000)
-        self.assertRegex(shown(self.menu().detail(edit)), r"New</pre>\nReplaces: Old x{295}…\n")
+        self.assertRegex(shown(self.menu().detail(edit)), r'New</pre>\nReplaces: <code>"Old\\nx{296}"</code>…\n')
         edit = self.request(action="edit", content="New", previous_content="")
         self.assertIn("Replaces: —", shown(self.menu().detail(edit)))
         edit = self.request(action="edit", previous_title="")

@@ -1412,6 +1412,22 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
             patch.object(meetings, "_EVENTS_SECONDS", 0.01),
         ):
             self.assertEqual(await adapter.browse("agenda", self.blue.ref.calendar), listing)
+
+        async def deny(*args, **kwargs):
+            self.providers["blue"].runtime_data.calendar_roles[
+                self.blue.ref.calendar
+            ] = NS(readable=False)
+            await asyncio.sleep(60)
+
+        with (
+            patch.object(calendars, "async_calendar", return_value=NS(name="Family")),
+            patch.object(calendars, "async_agenda", deny),
+            patch.object(meetings, "_EVENTS_SECONDS", 0.01),
+            self.assertRaisesRegex(Problem, "denied"),
+        ):
+            await adapter.browse("agenda", self.blue.ref.calendar)
+        await self.restart()
+        adapter = self.providers["blue"].runtime_data.meetings
         with (
             patch.object(calendars, "async_agenda", return_value=NS(status="denied")),
             self.assertRaises(Problem),
