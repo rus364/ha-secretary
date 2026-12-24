@@ -488,6 +488,16 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
             await self.search()
         self.assertFalse(google.posts)
 
+    async def test_menu_says_that_older_messages_are_left_out(self):
+        await self.grant_read()
+        hit, = await self.search()
+        for count, more in ((mail._MENU_MAIL, False), (mail._MENU_MAIL + 1, True)):
+            with self.subTest(count=count), patch.object(mail, "_hits", return_value=[hit] * count):
+                await self.t.assert_menu()
+                await self.t.tap("Mail")
+                self.assertEqual(self.t.text.count(hit.subject), mail._MENU_MAIL)
+                self.assertEqual("Only the latest messages" in self.t.text, more)
+
     async def test_gmail_skips_unusable_headers_only_for_bounded_views(self):
         await self.grant_read()
         hit, = await self.search()

@@ -142,7 +142,7 @@ class TelegramScreenTest(unittest.TestCase):
         proposal = Proposal(
             action="send", account="Home", provider="google", feature="mail",
             source="me@example.invalid", destination="To: you@example.invalid | Cc: - | Bcc: -",
-            resource="internal-id", revision="internal-revision", title="Hello",
+            resource="", revision="internal-revision", title="Hello",
             content="Line <1>\nLine 2", conflicts=(), builtin=True,
         )
         expires = int(at(1, 9).timestamp())
@@ -155,6 +155,10 @@ class TelegramScreenTest(unittest.TestCase):
             self.assertIn(value, text)
         self.assertNotIn("internal", text)
         self.assertNotIn("Cc:", text)
+        reply = replace(request, proposal=replace(proposal, resource="<a@example.invalid>"))
+        self.assertIn(
+            "In reply to: <code>&lt;a@example.invalid&gt;</code>", self.menu().detail(reply).text,
+        )
         single = replace(request, proposal=replace(proposal, destination="you@example.invalid"))
         self.assertIn(": <code>you@example.invalid</code>\n", self.menu().detail(single).text)
         hidden = replace(request, proposal=replace(proposal, content="Line\u200b 1\nLine 2"))
@@ -170,6 +174,11 @@ class TelegramScreenTest(unittest.TestCase):
         ):
             with self.subTest(value=value):
                 self.assertEqual(block(value), f"<pre>{text}</pre>")
+        # Text that spells a code out never looks like the hidden character.
+        for show, hidden, spelled in (
+            (block, "a\u034fb", "a\\u034fb"), (exact, "a\u034fb", '"a\\u034fb"'),
+        ):
+            self.assertNotEqual(show(hidden), show(spelled))
         self.assertEqual(block(" \n"), '<code>" \\n"</code>')
         self.assertEqual(exact("Bu\u034fy"), '<code>"Bu\\u034fy"</code>')
         self.assertEqual(plain("Bu\u034fy"), "Bu y")
@@ -188,6 +197,9 @@ class TelegramScreenTest(unittest.TestCase):
         text = shown(self.menu().pending([self.request(builtin=None)]))
         self.assertNotIn("Bread", text)
         self.assertIn("Expires: tomorrow", text)
+
+        text = shown(self.menu().pending([replace(self.request(), uncertain=True)]))
+        self.assertIn("1. Create task · Check result", text)
 
     def test_long_queues_and_histories_say_what_is_missing(self):
         requests = [self.request(title="<&" * 200, content=str(n)) for n in range(20)]
@@ -225,6 +237,10 @@ class TelegramScreenTest(unittest.TestCase):
         self.assertEqual(
             menu.moment("2026-12-31T12:00:05.5+05:30", "Asia/Kolkata"),
             "Thursday, 31 December 2026, 12:00:05.500000 (Asia/Kolkata, UTC+05:30)",
+        )
+        self.assertEqual(
+            menu.moment("2026-12-31T12:00:00+01:00", "Africa/Lagos"),
+            "Thursday, 31 December 2026, 12:00 (Africa/Lagos)",
         )
         # 02:30 happens twice when the clocks go back.
         for offset in ("+02:00", "+01:00"):

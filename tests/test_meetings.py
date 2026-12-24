@@ -1353,6 +1353,15 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.sent)
         self.assertFalse(self.blue.writes)
 
+    async def test_menu_numbers_a_calendar_without_a_name(self):
+        self.blue.existing()
+        adapter = self.providers["blue"].runtime_data.meetings
+        with patch.object(calendars, "async_calendar", side_effect=Problem("denied")):
+            random = calendars.CalendarRef("blue", "c0ffee")
+            adapter.profile = NS(calendars=("c0ffee",))
+            self.assertEqual(await adapter.place(random), "Calendar 1")
+            self.assertEqual(await adapter.place(self.blue.ref), self.blue.ref.calendar)
+
     async def test_menu_reads_events_after_the_calendar_name(self):
         self.blue.existing()
         adapter = self.providers["blue"].runtime_data.meetings

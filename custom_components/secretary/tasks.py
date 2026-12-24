@@ -305,7 +305,8 @@ class TaskAdapter:
             TaskList(
                 self.name, self.profile.binding, source, row["id"],
                 # A review has to tell lists of the same name apart.
-                row["title"] + (f" #{digest(row['id'])[:4]}" if names.count(name) > 1 else ""),
+                f"{_short(row['title'], 60)} #{digest(row['id'])[:4]}"
+                if names.count(name) > 1 else row["title"],
             ) for row, name in zip(rows, names, strict=True)
         ]
 

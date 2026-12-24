@@ -770,7 +770,10 @@ class MeetingAdapter:
         try:
             return (await calendars.async_calendar(self.hass, self.owner, via)).name
         except Problem:
-            return via.calendar
+            if "@" in via.calendar:
+                return via.calendar
+            label = self.settings.message("calendar_place", self.hass.config.language)
+            return f"{label} {self.profile.calendars.index(via.calendar) + 1}"
 
     async def browse(self, section, calendar):
         self.current()

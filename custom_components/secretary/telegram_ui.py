@@ -61,7 +61,11 @@ def plain(value: str, limit: int = 0) -> str:
 
 def exact(value: str) -> str:
     """Show a value under review literally. Quote it if anything in it is invisible."""
-    if value and all(map(_visible, value)) and value == " ".join(value.split()):
+    if (
+        value and all(map(_visible, value)) and value == " ".join(value.split())
+        # Only a quoted value starts with a quote.
+        and not value.startswith('"')
+    ):
         return f"<code>{escape(value, quote=False)}</code>"
     return quoted(value)
 
@@ -71,7 +75,7 @@ def block(value: str) -> str:
     text = value.replace("\r\n", "\n")
     if not text.strip():
         return quoted(value)
-    if not all(_visible(c) for c in text if c != "\n"):
+    if not all(_visible(c) for c in text if c != "\n") or re.search(r"\\[bfrtu]", text):
         # A code in the text itself must not look like a hidden character.
         text = "\n".join(_revealed(line.replace("\\", "\\\\")) for line in text.split("\n"))
     return f"<pre>{escape(text, quote=False)}</pre>"
@@ -147,6 +151,9 @@ class Menu:
         home = stamp.astimezone(self.tz)
         if home.replace(tzinfo=None) != stamp.replace(tzinfo=None) or self.repeated(home):
             text += f" ({f'{escape(zone)}, ' if zone else ''}UTC{stamp:%:z})"
+        elif zone and zone != str(self.tz):
+            # Another zone with the same offset today is still another booking.
+            text += f" ({escape(zone)})"
         return text
 
     @staticmethod
@@ -237,9 +244,10 @@ class Menu:
         previous = None
         for index, row in enumerate(listing.rows):
             group, entry = self.entry(section, row)
-            if group != previous:
+            # Long names of different lists can look the same after shortening.
+            if (group, row.group) != previous:
                 entry = (f"<b>{group}</b>\n" if group else "") + entry
-                previous, space = group, "\n\n"
+                previous, space = (group, row.group), "\n\n"
             else:
                 space = "\n\n" if row.sender else "\n"
             left = len(listing.rows) - index
@@ -323,11 +331,12 @@ class Menu:
                 name = self.label("check")
             line = f"{i}. {name}"
             action = self.action(p)
+            title = f"{action} · {name}" if request.uncertain else action
             if p.meeting:
                 # Details wait for a fresh check of the event and the owner's access.
-                line = f"{i}. {name if request.uncertain else action}"
+                line = f"{i}. {title}"
             elif action != p.action and p.builtin is not None:
-                line = f"{i}. {name if request.uncertain else action}"
+                line = f"{i}. {title}"
                 line += f" · {plain(p.account, 24)}\n{plain(p.title, 80)}"
             else:
                 line += f" · {quoted(p.account[:24])} · {quoted(action[:32])}"
@@ -388,7 +397,7 @@ class Menu:
             return self.back("\n".join(self.card(request, lines)))
         if request.uncertain and p.meeting:
             # Even the subject or location can repeat a contact's address.
-            lines.append(self.label("meeting_check"))
+            lines += [self.action(p), self.label("meeting_check")]
             return self.back("\n".join(lines))
         for key in (
             "action",
@@ -467,6 +476,8 @@ class Menu:
             lines.append(f"⚠️ {self.label('conflicts')}: {exact(conflict)}")
         lines.append("")
         add("account", exact(p.account))
+        if p.feature == "mail" and p.resource:
+            add("reply_parent", exact(p.resource))
         if p.meeting:
             add("meeting_calendar", exact(p.destination))
         add("expires", self.timestamp(request.expires, relative=False))

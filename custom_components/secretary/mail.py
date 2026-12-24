@@ -21,9 +21,11 @@ from .mail_model import (
     wire_message,
 )
 from .planner import Problem
-from .settings import Account
+from .settings import Account, Settings
 from .telegram import get_reviews, register_builtin
 from .telegram_ui import Listing, Row
+
+_MENU_MAIL = 7
 
 
 @asynccontextmanager
@@ -216,14 +218,19 @@ class _Adapter:
             raise Problem("no_access")
         async with _bounded():
             gate = Gate(self.hass, self.name, adapter=self)
-            hits = await _hits(gate, Query(limit=5), section)
+            # One more than shown tells whether anything is left out.
+            hits = await _hits(gate, Query(limit=_MENU_MAIL + 1), section)
+            language = self.hass.config.language
+            notes = (
+                Settings.from_options(gate.options).message("mail_more", language),
+            ) if len(hits) > _MENU_MAIL else ()
             return Listing(tuple(
                 Row(
                     hit.subject, hit.moment or hit.received, marked=hit.unread,
                     # Every draft has the same sender, the owner.
                     sender=hit.sender_name or hit.sender if section == "mail" else "",
-                ) for hit in hits
-            ))
+                ) for hit in hits[:_MENU_MAIL]
+            ), notes=notes)
 
 
 def setup(hass, entry, profile: Account):
