@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from collections import Counter
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import dataclass
@@ -449,19 +450,43 @@ async def _discover(hass, name) -> list[CalendarInfo]:
 
 
 async def async_calendar(hass, user_id: str, ref: CalendarRef) -> CalendarInfo:
-    reader = _Reader(hass, ref.account, ref.calendar, "calendar_list", user_id)
-    names = {}
-    values = await reader.run(calendar_api.calendars, ref.calendar, reader.observe, names)
-    await accounts.active_user(hass, user_id)
-    reader.check()
-    reader.runtime.calendar_names = {
-        cid: names[cid] for cid in reader.settings.accounts[ref.account].calendars
-        if cid in names and reader.settings.can_read(ref.account, user_id, "calendars", calendar=cid)
-    }
-    reader.runtime.calendar_names_at = time.monotonic()
+    values = await _calendar_list(hass, user_id, ref.account, (ref.calendar,))
     if len(values) != 1:
         raise Problem("no_access")
     return values[0]
+
+
+async def async_calendar_list(
+    hass, user_id: str, account: str, selected: tuple[str, ...],
+) -> dict[str, CalendarInfo]:
+    """List the selected, authorized calendars in one provider traversal."""
+    rows = await _calendar_list(hass, user_id, account, selected)
+    counts = Counter(info.id for info in rows)
+    return {info.id: info for info in rows if counts[info.id] == 1}
+
+
+async def _calendar_list(hass, user_id, account, selected):
+    if not selected:
+        return []
+    reader = _Reader(hass, account, selected[0], "calendar_list", user_id)
+
+    def allowed(cid):
+        return reader.settings.can_read(account, user_id, "calendars", calendar=cid)
+
+    if not all(map(allowed, selected)):
+        raise Problem("no_access")
+    names = {}
+    primary = []
+    values = await reader.run(calendar_api.calendars, set(selected), reader.observe, names, primary)
+    await accounts.active_user(hass, user_id)
+    reader.check()
+    reader.runtime.calendar_names = {
+        cid: names[cid] for cid in reader.settings.accounts[account].calendars
+        if cid in names and allowed(cid)
+    }
+    reader.runtime.calendar_names_at = time.monotonic()
+    reader.runtime.calendar_primary = primary[0] if primary else None
+    return values
 
 
 async def _read(

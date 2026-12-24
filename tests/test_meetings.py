@@ -47,6 +47,7 @@ class Provider:
         self.role = "writer"
         self.relation = "OWNER"
         self.primary = None
+        self.extra_calendars = []
         self.row = None
         self.calls = []
         self.writes = []
@@ -147,7 +148,7 @@ class Provider:
                 item["summary"] = self.name
             if self.primary is not None:
                 item["primary"] = self.primary
-            return 200, {"items": [item]}
+            return 200, {"items": [item, *self.extra_calendars]}
         if url == YANDEX + "/user-calendars":
             return 200, {"items": [{
                 "calendar_id": "42", "name": "Home", "relation_type": self.relation, "type": "USER",
@@ -1183,7 +1184,19 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         saved = self.book.data["pending"][0]["proposal"]
         saved["revision"] = "new"
         receipt = self.receipts[entry.entry_id].data[result.request_id]
-        receipt[0] = entry.runtime_data.meetings._signature(Proposal.load(saved))
+        legacy = json.loads(json.dumps(saved))
+        for key in ("builtin", *PREVIOUS):
+            legacy.pop(key, None)
+        for key in ("calendar_name", "previous_zones", "unchecked", "contact_candidates"):
+            legacy["meeting"].pop(key, None)
+        receipt[0] = digest(json.dumps(legacy, sort_keys=True))
+        original = Proposal.load(saved)
+        with_routing = replace(original, meeting=replace(original.meeting, contact_candidates=(
+            (GUEST, "blue", self.providers["blue"].data["binding"], "contacts"),
+        )))
+        self.assertEqual(entry.runtime_data.meetings._signature(with_routing), receipt[0])
+        self.assertEqual(with_routing.confirmed_digests(), original.confirmed_digests())
+        self.assertTrue(with_routing.blocks_retry(original))
         self.read_only(self.green)
         await self.restart()
         entry.runtime_data._verify.return_value = None
@@ -1534,7 +1547,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(saved.pop("builtin"))
         for key in PREVIOUS:
             self.assertIsNone(saved.pop(key))
-        for key in ("previous_zones", "unchecked", "calendar_name"):
+        for key in ("previous_zones", "unchecked", "calendar_name", "contact_candidates"):
             del saved["meeting"][key]
         receipt = self.receipts[entry.entry_id].data[result.request_id]
         self.assertEqual(receipt[0], digest(json.dumps(saved, sort_keys=True)))
@@ -1562,7 +1575,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(saved.pop("builtin"))
         for key in PREVIOUS:
             self.assertIsNone(saved.pop(key))
-        for key in ("previous_zones", "unchecked", "calendar_name"):
+        for key in ("previous_zones", "unchecked", "calendar_name", "contact_candidates"):
             del saved["meeting"][key]
         receipt = self.receipts[entry.entry_id].data[result.request_id]
         self.assertEqual(receipt, [digest(json.dumps(saved, sort_keys=True)), self.green.key])

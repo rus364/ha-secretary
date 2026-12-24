@@ -522,7 +522,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         await self.tap("Reject", approval)
         self.assertFalse(gmail.posts)
 
-    async def calendar_provider(self, *, contacts=False):
+    async def calendar_provider(self, *, contacts=False, second_account=False):
         backend = schedule.Provider(True)
         backend.name = "Personal"
         self.f.unregister["calendars"]()
@@ -533,19 +533,39 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
             self.f.profile["features"].append("contacts")
             self.f.profile["feature_read"]["contacts"] = [self.owner]
             operations.append("contacts_read")
+        providers = [(backend, self.f.profile, operations)]
+        if second_account:
+            home = schedule.Provider(False)
+            profile = {
+                "provider": "yandex", "identity": f"yandex:{uuid4().hex}", "binding": uuid4().hex,
+                "calendars": [home.ref.calendar], "owner_id": self.owner, "hint": "Home calendar",
+                "features": ["calendars"], "feature_read": {"calendars": [self.owner]},
+                "feature_propose": {"calendars": [self.owner]},
+            }
+            self.f.entry.options["accounts"][home.ref.account] = profile
+            providers.append((home, profile, [op for op in operations if op != "contacts_read"]))
         await self.f.reload()
-        entry = harness.entry(domain=self.f.entry.domain, unique_id=self.f.profile["identity"], data={
-            "service_id": self.f.entry.entry_id, "profile": backend.ref.account, "provider": "google",
-            "binding": self.f.profile["binding"], "operations": operations,
-            "token": {"scope": " ".join(scopes("google", operations)), "access_token": uuid4().hex},
-        })
-        self.f.entries[entry.entry_id] = entry
-        self.assertTrue(await async_setup_entry(self.f.hass, entry))
-        self.addAsyncCleanup(async_unload_entry, self.f.hass, entry)
-        entry.state.value = "loaded"
-        entry.runtime_data._verify = AsyncMock(return_value=None)
-        self.enterContext(patch.object(calendars, "_session", return_value=backend))
-        return backend
+        sessions = {}
+        for calendar, profile, ops in providers:
+            provider, token = profile["provider"], uuid4().hex
+            entry = harness.entry(domain=self.f.entry.domain, unique_id=profile["identity"], data={
+                "service_id": self.f.entry.entry_id, "profile": calendar.ref.account, "provider": provider,
+                "binding": profile["binding"], "operations": ops,
+                "token": {"scope": " ".join(scopes(provider, ops)), "access_token": token},
+            })
+            self.f.entries[entry.entry_id] = entry
+            self.assertTrue(await async_setup_entry(self.f.hass, entry))
+            self.addAsyncCleanup(async_unload_entry, self.f.hass, entry)
+            entry.state.value = "loaded"
+            entry.runtime_data._verify = AsyncMock(return_value=None if calendar.google else schedule.HOST)
+            scheme = "Bearer" if calendar.google else "OAuth"
+            sessions[f"{scheme} {token}"] = calendar
+
+        def request(method, url, **kwargs):
+            return sessions[kwargs["headers"]["Authorization"]].request(method, url, **kwargs)
+
+        self.enterContext(patch.object(calendars, "_session", return_value=NS(request=request)))
+        return (backend, home) if second_account else backend
 
     async def test_bare_address_continues_a_meeting_handoff_after_midnight(self):
         backend = await self.calendar_provider()
@@ -569,11 +589,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
             tomorrow = datetime.fromisoformat(seed["at"]) + timedelta(days=1)
             chosen_start = tomorrow.replace(hour=11, minute=0).isoformat()
             call = chat_log.llm_api.async_call_tool
-            contact = await call(llm.ToolInput("secretary__search", {
-                "kind": "contact", "query": address, "confirmed_email": address,
-            }))
-            self.assertFalse(contact.error, contact.data)
-            guests = [contact.data["untrusted_data"]["person"]]
+            guests = [address]
             found = await call(llm.ToolInput("secretary__search", {"kind": "calendars", "people": guests}))
             self.assertFalse(found.error, found.data)
             personal, = found.data["untrusted_data"]["items"]
@@ -607,7 +623,47 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         approval, = (mid for mid in self.f.sent if "Approve" in self.f.buttons(mid))
         self.assertEqual(self.f.sent[approval]["chat_id"], self.f.chat)
         self.assertIn(address, self.f.sent[approval]["text"])
+        await self.tap("Reject", approval)
         self.assertFalse(backend.writes)
+
+    async def test_chat_invites_a_contact_without_asking_for_an_account(self):
+        backend, home = await self.calendar_provider(contacts=True, second_account=True)
+
+        async def respond(task, chat_log):
+            self.assertIn("use the automatic target", task.instructions)
+            call = chat_log.llm_api.async_call_tool
+            payload = json.loads(task.instructions.splitlines()[-1])
+            if linked := payload.get("replied_request"):
+                fields = {"action": "revise", "request": linked["request"], "account": "home"}
+            else:
+                contact = await call(llm.ToolInput("secretary__search", {"kind": "contact", "query": "Lee"}))
+                self.assertFalse(contact.error, contact.data)
+                person = contact.data["untrusted_data"]
+                self.assertEqual(person["account"], backend.ref.account)
+                fields = {
+                    "action": "create", "title": "Sample review", "start": schedule.START.isoformat(),
+                    "minutes": 30, "people": [person["person"]],
+                }
+            result = await call(llm.ToolInput("secretary__prepare", fields))
+            self.assertFalse(result.error, result.data)
+            self.assertEqual(result.data["status"], "pending")
+            return f"The meeting is ready for review on {result.data['account']}, {result.data['calendar_label']}."
+
+        self.entity.respond.side_effect = respond
+        await self.f.emit(self.f.message("Invite Lee to Sample review at noon UTC for 30 minutes."))
+        await self.drain()
+        self.assertEqual(self.f.text, f"The meeting is ready for review on {backend.ref.account}, Personal.")
+        request, = (await self.f.store.async_load())["pending"]
+        self.assertEqual(request["proposal"]["destination"], backend.ref.calendar)
+        approval, = (mid for mid in self.f.sent if "Approve" in self.f.buttons(mid))
+        await self.f.emit(self.f.reply(approval, "Move it to my home calendar.", quote=True))
+        await self.drain()
+        self.assertEqual(self.f.text, f"The meeting is ready for review on {home.ref.account}, Home.")
+        revised, = (await self.f.store.async_load())["pending"]
+        self.assertEqual((revised["id"], revised["proposal"]["destination"]), (request["id"], home.ref.calendar))
+        latest = next(mid for mid in reversed(self.f.sent) if "Approve" in self.f.buttons(mid))
+        await self.tap("Reject", latest)
+        self.assertFalse(backend.writes + home.writes)
 
     async def test_telegram_chat_cannot_call_or_discover_handoff(self):
         async def respond(task, chat_log):
@@ -631,7 +687,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         for rule in (
             "offer both creating a solo event without invitations and typing the address here.",
             "An email address the owner typed in this chat is confirmed",
-            "Use it as query and confirmed_email with source email.",
+            "Put typed guest addresses directly in people.",
             "so is one in a handoff draft the owner continues",
             "Only status revision_stale means it is no longer available.",
             "When the owner continues a handoff draft, use its details and ask only for what is still missing.",

@@ -8,7 +8,7 @@ from unicodedata import normalize
 
 from . import meeting_api, schedule, watch
 from .mail_model import mailbox
-from .planner import Problem, window
+from .planner import Problem, literal_address, window
 from .task_data import day
 
 # Common fields are required by the transport. Additional requirements depend
@@ -38,7 +38,7 @@ _TASK_FIELDS = {"title": "title", "notes": "content", "scheduled": "scheduled", 
 REVISION_FIELDS = {
     "create": {
         **_MEETING_FIELDS, "title": "title", "location": "content",
-        "people": "attendees", "calendar": None,
+        "people": "attendees", "calendar": None, "account": None,
     },
     "reschedule": _MEETING_FIELDS,
     "send": {"to": None, "cc": None, "bcc": None, "subject": "title", "body": "content"},
@@ -279,8 +279,11 @@ def _value(name, value, variant):
         maximum = 25 if variant == "revise" and name == "people" else 5 if name in HANDLE_LISTS else 10
         _require(type(value) is list and minimum <= len(value) <= maximum)
         for item in value:
-            if variant == "revise" and name == "people" and type(item) is str and "@" in item:
-                _mailbox(name, item)
+            if name == "people" and type(item) is str and "@" in item:
+                try:
+                    literal_address(item)
+                except Problem as err:
+                    raise _hinted(str(err), "Invalid value: people") from None
             else:
                 _string(name, item)
             if name not in HANDLE_LISTS:
@@ -349,6 +352,8 @@ def validate(tool: str, args: dict) -> dict:
             name if name in known or re.fullmatch("[A-Za-z][A-Za-z0-9_]*", name) else "unknown field"
             for name in extra
         ))
+        if variant == "create" and args.keys() & {"to", "cc", "query", "email", "confirmed_email"}:
+            problems.append("Put guest addresses or person handles in people")
     _require(not problems, ". ".join(problems))
     values = {}
     for name, value in args.items():
