@@ -189,6 +189,15 @@ class Incoming:
     callback_id: str | None = None
     reply_to: int | None = None
     reply_text: str | None = None
+    forwarded: bool = False
+
+
+def _forwarded(message: dict) -> bool:
+    return message.get("is_automatic_forward") is True or any(
+        field in message for field in (
+            "forward_origin", "forward_from", "forward_from_chat", "forward_sender_name", "forward_date",
+        )
+    )
 
 
 def parse_update(update: dict, *, allow_text: bool = False) -> Incoming | None:
@@ -206,19 +215,22 @@ def parse_update(update: dict, *, allow_text: bool = False) -> Incoming | None:
         ):
             return Incoming(chat, value, message["message_id"], callback)
     else:
-        value = update["message"].get("text")
+        message = update["message"]
+        value = message.get("text")
         if isinstance(value, str):
-            if value.strip() == COMMAND:
+            forwarded = _forwarded(message)
+            if not forwarded and value.strip() == COMMAND:
                 return Incoming(chat, COMMAND)
-            reply = update["message"].get("reply_to_message")
+            reply = message.get("reply_to_message")
             if isinstance(reply, dict) and _positive(reply.get("message_id")):
                 quoted = reply.get("text")
                 return Incoming(
                     chat, value, reply_to=reply["message_id"],
                     reply_text=quoted if isinstance(quoted, str) else None,
+                    forwarded=forwarded,
                 )
-            if allow_text and value.strip() and not value.lstrip().startswith(("/", "sec-code ")):
-                return Incoming(chat, value)
+            if allow_text and value.strip() and (forwarded or not value.lstrip().startswith(("/", "sec-code "))):
+                return Incoming(chat, value, forwarded=forwarded)
     return None
 
 
@@ -291,7 +303,7 @@ class PairingManager:
     def receive(self, bot_id: int, update: dict) -> bool:
         """Return whether this update consumed a pairing code."""
         message = update.get("message")
-        if not isinstance(message, dict) or not isinstance(message.get("text"), str):
+        if not isinstance(message, dict) or not isinstance(message.get("text"), str) or _forwarded(message):
             return False
         sender = message.get("from")
         chat_id = private_chat(message, sender)

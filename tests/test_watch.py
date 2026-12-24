@@ -148,7 +148,7 @@ class NotebookTest(unittest.IsolatedAsyncioTestCase):
         await self.book.async_edit("undo")
         remaining = await self.book.async_read()
         self.assertEqual(remaining["tasks"], before["tasks"][:1])
-        self.assertEqual(remaining["state"], {"checks": 1})
+        self.assertEqual(remaining["state"]["checks"], 1)
         with self.assertRaisesRegex(Problem, "^watch_no_undo$"):
             await self.book.async_edit("undo")
 
@@ -177,6 +177,32 @@ class NotebookTest(unittest.IsolatedAsyncioTestCase):
         restored = await self.book.async_read()
         self.assertEqual(restored["wishes"], "Check the garden")
         self.assertEqual(restored["tasks"][1], {**task, "next_run": None})
+
+    async def test_pause_resume_distinguishes_pending_and_completed_moments(self):
+        task = (await self.book.async_edit(
+            "add", text="Check the workshop", schedule="2099-03-15T18:00", paused=True, notify=False,
+        ))["task"]
+        key = task["id"]
+        resumed = await self.book.async_edit("change", task=key, paused=False, notify=False)
+        self.assertIsNotNone(resumed["task"]["next_run"])
+        await self.book.async_update_checks(lambda state, tasks: {key: None})
+        await self.book.async_edit("change", task=key, paused=True, notify=False)
+        await self.restart()
+        resumed = await self.book.async_edit("change", task=key, paused=False, notify=False)
+        self.assertIsNone(resumed["task"]["next_run"])
+        rescheduled = await self.book.async_edit("change", task=key, schedule="2099-03-16T18:00", notify=False)
+        self.assertIsNotNone(rescheduled["task"]["next_run"])
+
+    async def test_notice_capacity_preserves_edits_that_can_become_undoable(self):
+        original = await self.book.async_edit("set_wishes", wishes="Original preference.")
+        for index in range(11):
+            await self.book.async_edit("set_wishes", wishes=f"New preference {index}.")
+            await self.book.async_edit("undo")
+        data = await self.book.async_read()
+        self.assertEqual(data["change_id"], original["change_id"])
+        pending = data["state"]["pending_notices"]
+        self.assertEqual(len(pending), 10)
+        self.assertIn(original["change_id"], {notice["change_id"] for notice in pending})
 
     async def test_limits_pause_and_protection_of_builtin(self):
         with self.assertRaisesRegex(Problem, "^invalid_wishes$"):

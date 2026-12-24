@@ -802,7 +802,10 @@ class Reviews:
                 return await self.answer_stale(incoming)
             runner.launch(runner.chat.callback, self._owner, incoming)
             return True
-        if incoming.callback_id is None and incoming.reply_to is None and incoming.value != COMMAND:
+        if (
+            incoming.callback_id is None and incoming.reply_to is None
+            and (incoming.forwarded or incoming.value != COMMAND)
+        ):
             if not self._channel.selected(self._owner):
                 return self._channel.closed
             if incoming.chat_id == self._channel.chat_id and runner and runner.chat.enabled(self._owner):
@@ -834,11 +837,13 @@ class Reviews:
                 if incoming.reply_to is not None:
                     if (
                         runner and runner.chat.enabled(self._owner)
-                        and incoming.reply_to not in self._prompt_messages
-                        and incoming.reply_text not in _PROMPT_TEXTS
+                        and (incoming.forwarded or (
+                            incoming.reply_to not in self._prompt_messages
+                            and incoming.reply_text not in _PROMPT_TEXTS
+                        ))
                     ):
                         converse = True
-                    else:
+                    elif not incoming.forwarded:
                         submit = await self._receive_reply(incoming, users)
                 elif incoming.callback_id is not None or incoming.value == COMMAND:
                     self._text_prompt = None

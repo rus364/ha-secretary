@@ -6,13 +6,13 @@ import asyncio
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 import logging
-import time
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from . import accounts, schedule, watch_reads
 from .planner import Problem
 from .providers import digest
+from .watch import BUILTIN_TASK
 
 REPORT_LIMIT = 50
 _FAILURE_LIMIT = 3
@@ -48,22 +48,24 @@ class Run:
     reminder: dict | None = None
 
     @property
+    def task_id(self):
+        return self.task["id"] if self.task is not None else BUILTIN_TASK
+
+    @property
     def general(self):
-        return self.task is None or self.task["builtin"]
+        return self.task_id == BUILTIN_TASK
 
     def current(self, state, tasks):
-        if self.task is not None:
-            return self.task in tasks
         if self.reminder is not None:
             return self.reminder in state.get("reminders", ()) and (
-                self.reminder["kind"] == "repeat"
-                or any(task["builtin"] and not task["paused"] for task in tasks)
+                self.reminder["kind"] == "repeat" or self.task is not None and self.task in tasks
             )
-        return True
+        return self.task is None or self.task in tasks
 
     def advance(self, state, next_run):
         if self.reminder is not None:
             state["reminders"].remove(self.reminder)
+            return {}
         return {self.task["id"]: next_run} if self.task is not None else {}
 
 
@@ -81,6 +83,10 @@ class WatchRunner:
     @property
     def zone(self):
         return ZoneInfo(self.hass.config.time_zone)
+
+    @staticmethod
+    def _now():
+        return utcnow()
 
     def label(self, key):
         return self.runtime.settings.message(key, self.hass.config.language)
@@ -118,9 +124,6 @@ class WatchRunner:
             for report in state.get("reports", ())[-limit:]
             if report["audience"] == audience
         ]
-
-    async def notify_edit(self, owner, result, previous, data):
-        await self.chat.notify_edit(owner, result, previous, data)
 
     def start(self):
         from homeassistant.helpers.event import async_track_time_interval
@@ -173,11 +176,11 @@ class WatchRunner:
             return
         self.running.add(owner)
         try:
-            await self._run_owner(owner, now or utcnow(), manual=manual)
+            await self._run_owner(owner, self._now if now is None else lambda: now, manual=manual)
         finally:
             self.running.discard(owner)
 
-    async def _run_owner(self, owner, now, *, manual):
+    async def _run_owner(self, owner, clock, *, manual):
         try:
             await self.authorize(owner)
         except Problem:
@@ -186,21 +189,31 @@ class WatchRunner:
             return
         book = self.runtime.notebook(owner)
         data = await book.async_read(caller=owner)
+        if data["state"].get("pending_notices"):
+            await self.chat.retry_notices(book)
+            data = await book.async_read(caller=owner)
         if manual:
-            await self._check(book, Run(), data, now)
+            await self._check(book, Run(), data, clock)
             return
         for reminder in data["state"].get("reminders", ()):
-            run = Run(reminder=reminder)
-            if datetime.fromisoformat(reminder["at"]) <= now and run.current(data["state"], data["tasks"]):
-                if reminder["kind"] == "repeat":
-                    await self._repeat(book, run)
-                else:
-                    await self._check(book, run, data, now)
-                data = await book.async_read(caller=owner)
-        for task in data["tasks"]:
-            # A reminder or an earlier task may have changed state since the tick began.
-            if task["paused"] or not task["next_run"]:
+            if datetime.fromisoformat(reminder["at"]) > clock() or reminder not in data["state"].get("reminders", ()):
                 continue
+            if reminder["kind"] == "repeat":
+                await self._repeat(book, Run(reminder=reminder))
+            else:
+                # Older follow-ups always ran as general checks.
+                task_id = reminder.get("task_id", BUILTIN_TASK)
+                task = next((item for item in data["tasks"] if item["id"] == task_id), None)
+                if task is None or task["paused"]:
+                    await self._drop_follow_up(book, reminder, task_id)
+                else:
+                    await self._check(book, Run(task=task, reminder=reminder), data, clock)
+            data = await book.async_read(caller=owner)
+        for task_id in [task["id"] for task in data["tasks"]]:
+            task = next((item for item in data["tasks"] if item["id"] == task_id), None)
+            if task is None or task["paused"] or not task["next_run"]:
+                continue
+            now = clock()
             due = datetime.fromisoformat(task["next_run"])
             if due > now:
                 continue
@@ -214,18 +227,28 @@ class WatchRunner:
                 skip = not schedule.moment(text, self.zone) and now - due > timedelta(hours=3)
             run = Run(task=task)
             if skip:
-                await self._finish(book, run, now, watch_reads.Evidence())
+                await self._finish(book, run, clock, watch_reads.Evidence())
             else:
-                await self._check(book, run, data, now)
+                await self._check(book, run, data, clock)
             data = await book.async_read(caller=owner)
 
-    async def reserve_call(self, book, now, run=None):
+    async def _drop_follow_up(self, book, reminder, task_id):
+        def drop(state, tasks):
+            reminders = state.get("reminders", [])
+            if reminder in reminders and not any(task["id"] == task_id and not task["paused"] for task in tasks):
+                reminders.remove(reminder)
+            return {}
+
+        await book.async_update_checks(drop, guard=lambda: self.alive(book.owner))
+
+    async def reserve_call(self, book, run=None, *, clock=None):
+        clock = clock or self._now
         await self.authorize(book.owner)
         reserved = False
 
         def reserve(state, tasks):
             nonlocal reserved
-            today = counts(state, now, self.zone)
+            today = counts(state, clock(), self.zone)
             config = self.config(book.owner)
             if (run is None or run.current(state, tasks)) and today["calls"] < config.calls:
                 today["calls"] += 1
@@ -243,12 +266,8 @@ class WatchRunner:
         if evidence:
             evidence.check()
 
-    async def _check(self, book, run, data, now):
-        started = time.monotonic()
-
-        def clock():
-            return now + timedelta(seconds=time.monotonic() - started)
-
+    async def _check(self, book, run, data, clock):
+        now = clock()
         owner = book.owner
         config = self.config(owner)
         state = data["state"]
@@ -265,9 +284,9 @@ class WatchRunner:
                 "untrusted_previous_reports": self.recent(owner, state, 20),
                 "home_time": now.astimezone(self.zone).isoformat(),
             }
+            if run.reminder:
+                payload["untrusted_follow_up_reason"] = run.reminder.get("reason", "")
             if run.general:
-                if run.reminder:
-                    payload["untrusted_follow_up_reason"] = run.reminder.get("reason", "")
                 rows = await watch_reads.collect(self.hass, owner, now, self.zone, evidence)
                 known = sorted(rows)
                 previous = set(state.get("known", ()))
@@ -277,29 +296,28 @@ class WatchRunner:
                     evidence.sources.update(item["kind"] for item in changed)
                     if any("untrusted_text" in item for item in changed):
                         evidence.sources.add("message")
-                    result = await self._generate_check(book, run, clock(), payload, evidence)
+                    result = await self._generate_check(book, run, clock, payload, evidence)
                 else:
                     result = {}
             else:
                 payload["owner_standing_task"] = run.task["text"]
-                result = await self._generate_check(book, run, clock(), payload, evidence)
+                result = await self._generate_check(book, run, clock, payload, evidence)
             if result is None:
                 return
             if result:
-                report, follow = self._result(owner, result, clock(), evidence)
+                report, follow = self._result(owner, run, result, clock(), evidence)
         except Exception:
-            await self._failure(book, run, now, evidence)
+            await self._failure(book, run, clock, evidence)
             return
         await self._finish(
-            book, run, now, evidence, known=known, report=report, follow=follow,
-            success=True, delivered_at=clock(),
+            book, run, clock, evidence, known=known, report=report, follow=follow, success=True,
         )
 
-    async def _generate_check(self, book, run, now, payload, evidence):
+    async def _generate_check(self, book, run, clock, payload, evidence):
         from .watch_model import generate
 
         self.alive(book.owner, evidence)
-        if not await self.reserve_call(book, now, run):
+        if not await self.reserve_call(book, run, clock=clock):
             return None
         self.alive(book.owner, evidence)
         result = await generate(self, book.owner, "check" if run.general else "standing", payload, evidence)
@@ -307,7 +325,7 @@ class WatchRunner:
             raise Problem("unavailable")
         return result
 
-    def _result(self, owner, data, now, evidence):
+    def _result(self, owner, run, data, now, evidence):
         message = output_text(data["message"], 350)
         reason = output_text(data["reason"], 350)
         follow = None
@@ -316,7 +334,7 @@ class WatchRunner:
             if due.tzinfo is None or due <= now:
                 raise Problem("unavailable")
             follow = {
-                "id": uuid4().hex, "kind": "check",
+                "id": uuid4().hex, "kind": "check", "task_id": run.task_id,
                 "at": due.astimezone(UTC).isoformat(), "reason": reason,
             }
         if not message:
@@ -329,15 +347,14 @@ class WatchRunner:
         }, follow
 
     async def _next_run(self, run, now):
-        if run.task is None:
+        if run.task is None or run.reminder is not None:
             return None
         return await self.hass.async_add_executor_job(
             schedule.upcoming, run.task["schedule"], now, self.zone,
         )
 
     async def _finish(
-        self, book, run, now, evidence, *, known=None, report=None, follow=None,
-        success=False, delivered_at=None,
+        self, book, run, clock, evidence, *, known=None, report=None, follow=None, success=False,
     ):
         owner = book.owner
         sent = False
@@ -350,19 +367,24 @@ class WatchRunner:
             if not run.current(state, tasks):
                 return {}
             if success:
-                state.pop("failures", None)
+                failures = state.get("failures", {})
+                if isinstance(failures, dict):
+                    failures.pop(run.task_id, None)
+                if not isinstance(failures, dict) or not failures:
+                    state.pop("failures", None)
             if known is not None:
                 state["known"] = known
             runs = run.advance(state, next_run)
             if follow:
                 reminders = state.setdefault("reminders", [])
                 if sum(item["kind"] == "check" for item in reminders) < REPORT_LIMIT and not any(
-                    item["kind"] == "check" and item["at"] == follow["at"] for item in reminders
+                    item["kind"] == "check" and item["at"] == follow["at"]
+                    and item.get("task_id", BUILTIN_TASK) == run.task_id for item in reminders
                 ):
                     reminders.append(follow)
             if report:
                 reports = state.setdefault("reports", [])
-                today = counts(state, delivered_at, self.zone)
+                today = counts(state, clock(), self.zone)
                 signature = " ".join(report["message"].casefold().split())
                 repeat = any(
                     row["audience"] == report["audience"]
@@ -379,8 +401,8 @@ class WatchRunner:
             return runs
 
         try:
-            next_run = await self._next_run(run, now)
             await self.authorize(owner)
+            next_run = await self._next_run(run, clock())
             await book.async_update_checks(commit, guard=guard)
             if sent:
                 await self.chat.send_report(owner, report, guard=guard)
@@ -388,7 +410,7 @@ class WatchRunner:
             # A changed setting, revoked grant or removed chat invalidates the result.
             return
 
-    async def _failure(self, book, run, now, evidence):
+    async def _failure(self, book, run, clock, evidence):
         owner = book.owner
         warn = False
 
@@ -396,15 +418,21 @@ class WatchRunner:
             nonlocal warn
             if not run.current(state, tasks):
                 return {}
-            failures = state.get("failures", 0)
-            state["failures"] = min(_FAILURE_LIMIT, failures + 1)
-            warn = failures == _FAILURE_LIMIT - 1
+            failures = state.get("failures")
+            if not isinstance(failures, dict):
+                # A legacy streak has no reliable originating task.
+                failures = state["failures"] = {}
+            streak = failures.setdefault(run.task_id, {"count": 0, "warned": False})
+            streak["count"] = min(_FAILURE_LIMIT, streak["count"] + 1)
+            warn = streak["count"] == _FAILURE_LIMIT and not streak["warned"]
+            if warn:
+                streak["warned"] = True
             # Keep a failed one-time run or follow-up due for the next tick.
             return run.advance(state, next_run) if next_run is not None else {}
 
         try:
-            next_run = await self._next_run(run, now)
             await self.authorize(owner)
+            next_run = await self._next_run(run, clock())
             await book.async_update_checks(fail, guard=lambda: self.alive(owner, evidence))
             if warn:
                 await self.chat.send_notice(owner, "watch_lasting_failure")

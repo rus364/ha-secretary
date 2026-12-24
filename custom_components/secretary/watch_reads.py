@@ -1,6 +1,7 @@
 """Collect a bounded account snapshot using the same reads and grants as Assist."""
 
 import asyncio
+from collections import Counter
 from datetime import datetime, time, timedelta
 import json
 
@@ -40,7 +41,10 @@ class Evidence:
             raise Problem("no_access")
 
     def tool_result(self, operation, args, data):
-        if data.get("not_checked") or data.get("status") in _READ_FAILURES:
+        if (
+            data.get("not_checked") or data.get("status") in _READ_FAILURES
+            or operation == "availability" and (data.get("people_status", "ok") != "ok" or data.get("unchecked"))
+        ):
             self.failed = True
         elif data.get("status") == "ok":
             source = operation if operation == "availability" else (args or {}).get("kind")
@@ -82,7 +86,13 @@ async def collect(hass, owner, now, zone, evidence):
         page = await read(reads[2])
         for row in page["items"]:
             if row.pop("text"):
-                text = await read({"kind": "message", "message": row["message"]})
+                try:
+                    text = await read({"kind": "message", "message": row["message"]})
+                except Problem as err:
+                    if str(err) != "mail_text_too_large":
+                        raise
+                    row["text_unavailable"] = "too_large"
+                    continue
                 row["untrusted_text"] = text["untrusted_text"]
                 if text.get("truncated"):
                     row["truncated"] = True
@@ -97,6 +107,7 @@ async def collect(hass, owner, now, zone, evidence):
     await accounts.active_user(hass, owner)
     evidence.check()
     rows = {}
+    occurrences = Counter()
     for kind, items in zip(("agenda", "tasks", "mail"), (found[0]["items"], found[1]["items"], found[2]), strict=True):
         for row in items:
             key = row.pop("_watch_identity", None)
@@ -109,5 +120,9 @@ async def collect(hass, owner, now, zone, evidence):
             if "accounts" in display:
                 display["accounts"] = sorted(map(assist._preview, display["accounts"]))
             item = {"kind": kind, **display}
-            rows[fingerprint([key, item])] = item
+            base = fingerprint([key, item])
+            occurrences[base] += 1
+            # Keep the first occurrence compatible with existing notebooks.
+            digest_key = base if occurrences[base] == 1 else fingerprint([base, occurrences[base]])
+            rows[digest_key] = item
     return rows

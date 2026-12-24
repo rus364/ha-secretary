@@ -139,7 +139,10 @@ class Notebook:
             if new:
                 await self._save(data, caller, enabled_only)
                 self._check(caller, enabled_only)
-            return {key: deepcopy(data[key]) for key in ("wishes", "tasks", "state")}
+            snapshot = {key: deepcopy(data[key]) for key in ("wishes", "tasks", "state")}
+            history = data["history"]
+            snapshot["change_id"] = history[-1]["change_id"] if history else None
+            return snapshot
 
     async def async_latest_change_id(self, *, caller: str, enabled_only: bool = True) -> str | None:
         """Read the ID of the latest undoable edit without creating a notebook."""
@@ -170,12 +173,15 @@ class Notebook:
                 ):
                     raise Problem("watch_no_undo")
                 before = history.pop()["before"]
-                current_runs = {
-                    (task["id"], task["schedule"], task["paused"]): task["next_run"] for task in data["tasks"]
-                }
+
+                def run_key(task):
+                    spec = task["schedule"]
+                    once = schedule.moment(spec, self.runtime.runner.zone) is not None
+                    return task["id"], spec, None if once else task["paused"]
+
+                current_runs = {run_key(task): task["next_run"] for task in data["tasks"]}
                 for task in before["tasks"]:
-                    key = (task["id"], task["schedule"], task["paused"])
-                    task["next_run"] = current_runs.get(key, task["next_run"])
+                    task["next_run"] = current_runs.get(run_key(task), task["next_run"])
                 data.update(before)
             else:
                 if expected_wishes is not None and expected_wishes != data["wishes"]:
@@ -193,10 +199,24 @@ class Notebook:
                     "audience": self.runtime.runner.audience(self.owner),
                 })
                 del history[:-_HISTORY]
+            state = data["state"]
+            if isinstance(failures := state.get("failures"), dict):
+                for task_id in failures.keys() - {task["id"] for task in data["tasks"]}:
+                    del failures[task_id]
+                if not failures:
+                    state.pop("failures")
+            if notify:
+                notice = self.runtime.runner.chat.edit_notice(self.owner, result, previous, data)
+                notices = state.setdefault("pending_notices", [])
+                notices.append(notice)
+                if len(notices) > _HISTORY:
+                    retained = {edit["change_id"] for edit in history}
+                    oldest = next(index for index, item in enumerate(notices) if item["change_id"] not in retained)
+                    del notices[oldest]
             await self._save(data, caller, enabled_only, guard=guard)
             self._check(caller, enabled_only)
         if notify:
-            await self.runtime.runner.notify_edit(self.owner, result, previous, data)
+            await self.runtime.runner.chat.retry_notices(self)
         return deepcopy(result)
 
     async def _edit(self, data, operation, fields):
@@ -232,14 +252,16 @@ class Notebook:
         paused = fields.get("paused", task.get("paused", False))
         if spec is None or type(paused) is not bool:
             raise Problem("invalid_arguments")
-        if operation == "add" or (spec, paused) != (task["schedule"], task["paused"]):
-            task["next_run"] = await self._next_run(spec, paused)
+        once = schedule.moment(spec, self.runtime.runner.zone) is not None
+        if operation == "add" or spec != task["schedule"] or not once and paused != task["paused"]:
+            # Retain a pending moment while paused. A null time for a moment stays completed.
+            task["next_run"] = await self._next_run(spec, paused and not once)
         task.update(text=text, schedule=spec, paused=paused)
         if operation == "add":
             tasks.append(task)
         return {"task": task}
 
-    async def async_update_checks(self, update, *, guard=None):
+    async def async_update_checks(self, update, *, guard=None, enabled_only=True):
         """Update check state and next runs together without recording a notebook edit.
 
         The synchronous callback receives the state and current task snapshots. It
@@ -247,9 +269,9 @@ class Notebook:
         leave a task's schedule progress untouched by omitting its ID.
         """
         async with self.lock:
-            self._check(self.owner, True)
+            self._check(self.owner, enabled_only)
             data, _ = await self._load()
-            self._check(self.owner, True)
+            self._check(self.owner, enabled_only)
             if guard:
                 guard()
             runs = update(data["state"], deepcopy(data["tasks"]))
@@ -259,7 +281,7 @@ class Notebook:
                     if run is not None and run.utcoffset() != timedelta(0):
                         raise ValueError("Check progress requires UTC timestamps")
                     task["next_run"] = run.isoformat() if run is not None else None
-            await self._save(data, self.owner, guard=guard)
+            await self._save(data, self.owner, enabled_only, guard=guard)
 
 
 class WatchRuntime:

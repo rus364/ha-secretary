@@ -171,6 +171,23 @@ class BotApiTest(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(api.parse_update(message(self.chat, edit, reply_to=reply_to)))
         self.assertIsNone(api.parse_update(message(self.chat, "sec-code replacement")))
 
+    def test_forward_provenance_and_quote_are_parsed_separately(self):
+        for field in ("forward_origin", "forward_from", "forward_from_chat", "forward_sender_name",
+                      "forward_date", "is_automatic_forward"):
+            with self.subTest(field=field):
+                update = message(self.chat, "Third-party text", reply_to=7)
+                update["message"][field] = True
+                update["message"]["reply_to_message"]["text"] = "Quoted text"
+                self.assertEqual(
+                    api.parse_update(update, allow_text=True),
+                    api.Incoming(self.chat, "Third-party text", reply_to=7, reply_text="Quoted text", forwarded=True),
+                )
+                update["message"]["text"] = COMMAND
+                self.assertNotEqual(api.parse_update(update, allow_text=True), api.Incoming(self.chat, COMMAND))
+        update = message(self.chat, "Owner text", reply_to=7)
+        update["message"]["reply_to_message"]["forward_origin"] = {"type": "user"}
+        self.assertFalse(api.parse_update(update).forwarded)
+
     async def test_transport_groups_number_buttons_and_sends_a_separate_forced_reply(self):
         self.result = {"chat": {"id": self.chat}, "message_id": 7}
         args = self.hass, self.bot.token, self.chat
