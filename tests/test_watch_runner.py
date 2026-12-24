@@ -1448,6 +1448,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         with patch.object(voice, "async_transcribe", side_effect=transcribe):
             await self.f.emit(self.voice_update(reply_to=prompt))
             await started.wait()
+            self.assertFalse(self.runner.chat.awaits_voice(self.owner, prompt + 1))
             await self.f.emit(self.f.reply(prompt, "Typed later.", quote=True))
             self.assertEqual(self.f.reviews._book.pending[key].proposal.content, self.f.proposal.content)
             release.set()

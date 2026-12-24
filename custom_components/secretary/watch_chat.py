@@ -76,6 +76,7 @@ class WatchChat:
         self.label = runner.label
         self.turns = {}
         self.queues = {}
+        self.current = {}
         self.feedback = set()
         self.delivering = set()
 
@@ -495,8 +496,12 @@ class WatchChat:
             incoming.forwarded or not is_bot_command(incoming.value)
         )
 
-    def busy(self, owner):
-        return self.enabled(owner) and owner in self.queues
+    def awaits_voice(self, owner, message_id):
+        """Tell whether an earlier voice reply to this message is still in the queue."""
+        turns = (self.current.get(owner), *(turn[0] for turn in self.queues.get(owner, ())))
+        return self.enabled(owner) and any(
+            turn and turn.voice is not None and turn.reply_to == message_id and not turn.forwarded for turn in turns
+        )
 
     def enqueue(self, owner, incoming, *, reply=False):
         if not self.accepts(incoming):
@@ -518,9 +523,12 @@ class WatchChat:
         try:
             queue = self.queues[owner]
             while queue and self.enabled(owner):
-                await self._turn(owner, *queue.popleft())
+                turn = queue.popleft()
+                self.current[owner] = turn[0]
+                await self._turn(owner, *turn)
         finally:
             del self.queues[owner]
+            self.current.pop(owner, None)
 
     async def _typing(self, owner):
         channel = self.runner.channel(owner)
