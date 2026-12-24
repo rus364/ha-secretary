@@ -1146,6 +1146,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
             [
                 {**row, "proposal": {
                     **row["proposal"], "builtin": False, "meeting": None, "previous_title": "",
+                    "previous_scheduled": "", "previous_deadline": "",
                 }}
                 for row in (other, sender)
             ],

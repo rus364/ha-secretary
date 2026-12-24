@@ -1149,7 +1149,8 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         await self.tap("Approve")
         saved = self.book.data["pending"][0]["proposal"]
         self.assertTrue(saved.pop("builtin"))
-        self.assertEqual(saved.pop("previous_title"), "")
+        for key in ("previous_title", "previous_scheduled", "previous_deadline"):
+            self.assertEqual(saved.pop(key), "")
         del saved["meeting"]["previous_zones"], saved["meeting"]["unchecked"]
         receipt = self.receipts[entry.entry_id].data[result.request_id]
         self.assertEqual(receipt[0], digest(json.dumps(saved, sort_keys=True)))
@@ -1175,7 +1176,8 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(pending["uncertain"])
         saved = pending["proposal"]
         self.assertTrue(saved.pop("builtin"))
-        self.assertEqual(saved.pop("previous_title"), "")
+        for key in ("previous_title", "previous_scheduled", "previous_deadline"):
+            self.assertEqual(saved.pop(key), "")
         del saved["meeting"]["previous_zones"], saved["meeting"]["unchecked"]
         receipt = self.receipts[entry.entry_id].data[result.request_id]
         self.assertEqual(receipt, [digest(json.dumps(saved, sort_keys=True)), self.green.key])
@@ -1880,7 +1882,8 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         await self.stop(self.service)
         # A detached pre-marker meeting must also stay with its original adapter.
         self.assertTrue(self.book.data["pending"][0]["proposal"].pop("builtin"))
-        del self.book.data["pending"][0]["proposal"]["previous_title"]
+        for key in ("previous_title", "previous_scheduled", "previous_deadline"):
+            del self.book.data["pending"][0]["proposal"][key]
         self.service.options["telegram_channels"][self.owner.id]["nonce"] = uuid4().hex
         await self.start(self.service)
         with self.assertRaisesRegex(Problem, "unavailable"):

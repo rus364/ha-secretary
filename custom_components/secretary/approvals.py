@@ -131,9 +131,12 @@ class Proposal(ProfileScope):
     end: str = ""
     time_zone: str = ""
     list_title: str = ""
-    previous_title: str = ""  # What a renamed task is called until then.
     scheduled: str = ""
     deadline: str = ""
+    # What an edited task has until then in the fields that change.
+    previous_title: str = ""
+    previous_scheduled: str = ""
+    previous_deadline: str = ""
     meeting: Meeting | None = None
     builtin: bool | None = False  # None only for legacy tasks with unknown ownership.
 
@@ -163,9 +166,11 @@ class Proposal(ProfileScope):
                     self.end,
                     self.time_zone,
                     self.list_title,
-                    self.previous_title,
                     self.scheduled,
                     self.deadline,
+                    self.previous_title,
+                    self.previous_scheduled,
+                    self.previous_deadline,
                 )
             )
             or any(
@@ -230,7 +235,10 @@ class Proposal(ProfileScope):
         if self.feature != "calendars":
             yield from ("attendees", "start", "end", "time_zone", "meeting")
         if self.feature != "tasks":
-            yield from ("list_title", "previous_title", "scheduled", "deadline")
+            yield from (
+                "list_title", "scheduled", "deadline",
+                "previous_title", "previous_scheduled", "previous_deadline",
+            )
 
     def fields_match_feature(self) -> bool:
         """Keep legacy snapshots loadable without authorizing mixed fields."""
@@ -388,6 +396,8 @@ class Proposal(ProfileScope):
         elif self.feature == "tasks":
             candidate = replace(
                 self, list_title=other.list_title, previous_title=other.previous_title,
+                previous_scheduled=other.previous_scheduled,
+                previous_deadline=other.previous_deadline,
             )
         return replace(
             candidate,

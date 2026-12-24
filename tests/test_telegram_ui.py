@@ -207,6 +207,16 @@ class TelegramScreenTest(unittest.TestCase):
         self.assertIn("Name: <code>Book appointment</code>\nNow called: <code>Book vet</code>", text)
         self.assertNotIn("Now called", self.menu().detail(self.request()).text)
 
+    def test_a_moved_task_shows_its_current_days(self):
+        edit = self.request(
+            action="edit", scheduled="2027-01-05", previous_scheduled="2027-01-02",
+            previous_deadline="2027-01-09",
+        )
+        text = shown(self.menu().detail(edit))
+        self.assertRegex(text, r"5 January.* · now .*2 January")
+        self.assertRegex(text, r"No date · now .*9 January")
+        self.assertNotIn(" · now ", shown(self.menu().detail(self.request())))
+
     def test_long_queues_and_histories_say_what_is_missing(self):
         requests = [self.request(title="<&" * 200, content=str(n)) for n in range(20)]
         screen = self.menu().pending(requests)

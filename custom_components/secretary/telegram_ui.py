@@ -463,10 +463,14 @@ class Menu:
             store = self.label("task_" + p.source) if p.source in ("google", "local") else ""
             add("list_title", " · ".join(filter(None, (exact(p.list_title), store))))
             for key in ("scheduled", "deadline"):
-                if value := getattr(p, key):
-                    add(key, self.day(date.fromisoformat(value), weekday=True, relative=False))
-                elif p.action == "edit":
-                    add(key, self.label("task_no_date"))
+                days = [
+                    self.day(date.fromisoformat(value), weekday=True, relative=False)
+                    if value else ""
+                    for value in (getattr(p, key), getattr(p, "previous_" + key))
+                ]
+                if days[0] or p.action == "edit":
+                    now = f" · {self.label('previous_day')} {days[1]}" if days[1] else ""
+                    add(key, (days[0] or self.label("task_no_date")) + now)
             if p.content or p.action == "edit":
                 lines.append(f"{self.label('content')}: {'' if p.content else '—'}".rstrip())
                 if p.content:

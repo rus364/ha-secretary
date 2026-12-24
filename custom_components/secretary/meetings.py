@@ -625,8 +625,9 @@ class MeetingAdapter:
     @staticmethod
     def _signature(p):
         snapshot = asdict(p)
-        # The meeting payload predates the shared adapter marker and a field of tasks.
-        del snapshot["builtin"], snapshot["previous_title"]
+        # The meeting payload predates the shared adapter marker and some fields of tasks.
+        for key in ("builtin", "previous_title", "previous_scheduled", "previous_deadline"):
+            del snapshot[key]
         # Older receipts predate these fields. Keep their exact digest.
         for key in ("previous_zones", "unchecked"):
             if not snapshot["meeting"][key]:
