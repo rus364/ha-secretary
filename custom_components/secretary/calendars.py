@@ -172,6 +172,10 @@ class _Projection:
     def readable(self):
         return self.role in calendar_api.GOOGLE_EVENT_ROLES
 
+    @property
+    def denied(self):
+        return self.role in ("none", "lost")
+
 
 class _Reader:
     """One operation on one binding. Recheck after awaits and before releasing data."""
@@ -223,7 +227,8 @@ class _Reader:
         if calendar not in self.settings.accounts[self.name].calendars:
             return
         if role not in calendar_api.GOOGLE_EVENT_ROLES:
-            role = "none"
+            # Without a role, the read was interrupted. That is no denial.
+            role = "interrupted" if role is None else "none"
             # A conflicting entry on this or a later page cannot undo a denial.
             self.upgrades[calendar] = None
         roles = self.runtime.calendar_roles

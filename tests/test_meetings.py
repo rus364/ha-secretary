@@ -1403,31 +1403,38 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         self.assertEqual((listing.place, listing.rows), ("Family", ()))
         self.assertIn("Could not contact", listing.notes[0])
 
-        async def stall(*args, **kwargs):
-            await asyncio.sleep(60)
+        # The body of the events never ends. Only a refusal in its status is a denial.
+        request = self.blue.request
+        place = (await adapter.browse("agenda", self.blue.ref.calendar)).place
 
-        with (
-            patch.object(calendars, "async_calendar", return_value=NS(name="Family")),
-            patch.object(calendars, "async_agenda", stall),
-            patch.object(meetings, "_EVENTS_SECONDS", 0.01),
-        ):
-            self.assertEqual(await adapter.browse("agenda", self.blue.ref.calendar), listing)
+        def stalled(status):
+            @asynccontextmanager
+            async def reply(method, url, **kwargs):
+                async def chunks(size):
+                    await asyncio.sleep(60)
+                    yield b""
 
-        async def deny(*args, **kwargs):
-            self.providers["blue"].runtime_data.calendar_roles[
-                self.blue.ref.calendar
-            ] = NS(readable=False)
-            await asyncio.sleep(60)
+                if url == self.blue.events:
+                    yield NS(status=status, content=NS(iter_chunked=chunks))
+                else:
+                    async with request(method, url, **kwargs) as response:
+                        yield response
+            return reply
 
-        with (
-            patch.object(calendars, "async_calendar", return_value=NS(name="Family")),
-            patch.object(calendars, "async_agenda", deny),
-            patch.object(meetings, "_EVENTS_SECONDS", 0.01),
-            self.assertRaisesRegex(Problem, "denied"),
-        ):
-            await adapter.browse("agenda", self.blue.ref.calendar)
-        await self.restart()
-        adapter = self.providers["blue"].runtime_data.meetings
+        for status in (200, 403, 200):
+            with (
+                self.subTest(status=status),
+                patch.object(self.blue, "request", stalled(status)),
+                patch.object(meetings, "_EVENTS_SECONDS", 0.2),
+            ):
+                if status == 403:
+                    with self.assertRaisesRegex(Problem, "denied"):
+                        await adapter.browse("agenda", self.blue.ref.calendar)
+                    await self.restart()
+                    adapter = self.providers["blue"].runtime_data.meetings
+                else:
+                    found = await adapter.browse("agenda", self.blue.ref.calendar)
+                    self.assertEqual((found.place, found.notes), (place, listing.notes))
         with (
             patch.object(calendars, "async_agenda", return_value=NS(status="denied")),
             self.assertRaises(Problem),

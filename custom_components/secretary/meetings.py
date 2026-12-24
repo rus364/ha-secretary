@@ -801,7 +801,7 @@ class MeetingAdapter:
         except TimeoutError:
             # A denial can arrive before the time runs out.
             role = roles.get(calendar)
-            denied = self.runtime.calendar_roles is not roles or role and not role.readable
+            denied = self.runtime.calendar_roles is not roles or role and role.denied
             result = calendars.Result("denied" if denied else "unavailable")
         self.current()
         if result.status == "calendar_plan":
