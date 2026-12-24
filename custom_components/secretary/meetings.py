@@ -771,7 +771,6 @@ class MeetingAdapter:
         Ask before the events are read. The answer can also end the access to them.
         """
         with suppress(Problem, TimeoutError):
-            # The events need most of the time that the menu waits.
             async with asyncio.timeout(_NAME_SECONDS):
                 name = (await calendars.async_calendar(self.hass, self.owner, via)).name
             # Providers repeat the ID if there is no name.
@@ -789,8 +788,8 @@ class MeetingAdapter:
         via = CalendarRef(self.name, calendar)
         tz = api.zone(self.hass.config.time_zone)
         start = datetime.now(UTC).astimezone(tz)
+        place = await self.place(via)
         async with asyncio.timeout(40):
-            place = await self.place(via)
             self.current()
             result = await calendars.async_agenda(
                 self.hass, self.owner, [via], start, start + timedelta(days=7), refresh=True

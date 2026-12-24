@@ -35,8 +35,8 @@ _BLANK = re.compile(
 )
 
 
-# Emoji outside the Unicode category of other symbols.
-_EMOJI = "\u203c\u2049\u2194\u2934\u2935\u25fb\u25fc\u25fd\u25fe\u3030"
+# Emoji outside the range of other symbols that _marked() checks.
+_EMOJI = "\u00a9\u00ae\u2122\u2139\u203c\u2049\u2194\u2934\u2935\u25fb\u25fc\u25fd\u25fe\u3030"
 
 
 def _marked(text: str) -> list[tuple[str, bool]]:
@@ -47,7 +47,7 @@ def _marked(text: str) -> list[tuple[str, bool]]:
         if char in "\ufe0e\ufe0f":
             # The selectors only change the look of an emoji or a keycap before them.
             base = text[index - 1] if index else " "
-            shown = category(base) == "So" or base in _EMOJI or (
+            shown = base >= "\u2190" and category(base) == "So" or base in _EMOJI or (
                 base in "0123456789#*" and text[index + 1:index + 2] == "\u20e3"
             )
         result.append((char, shown))
@@ -72,11 +72,11 @@ def quoted(value: object) -> str:
     return f"<code>{escape(text, quote=False)}</code>"
 
 
-def plain(value: str, limit: int = 0) -> str:
+def plain(value: str, limit: int = 0, tail: int = 0) -> str:
     """Show provider text in a list. It cannot format, link or address anything."""
     text = " ".join("".join(char if shown else " " for char, shown in _marked(value)).split())
     if limit and len(text) > limit:
-        text = text[:limit - 1] + "…"
+        text = text[:limit - tail - 1] + "…" + (text[-tail:] if tail else "")
     # A word joiner keeps Telegram from turning addresses, links and commands into buttons.
     return escape(re.sub(r"[/@#.:](?=\S)", "\\g<0>\u2060", text), quote=False)
 
@@ -296,7 +296,8 @@ class Menu:
                 dates.insert(0, f"⚠️ {self.label('overdue')}")
             if dates:
                 text += f" — {' · '.join(dates)}"
-            return plain(row.group, 80), text
+            # Long names of lists often differ only at the end.
+            return plain(row.group, 80, tail=40), text
         if day and section in ("agenda", "invitations"):
             # An event that began earlier is still part of today.
             day = max(day, datetime.now(self.tz).date())

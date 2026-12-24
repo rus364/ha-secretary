@@ -185,7 +185,9 @@ class TelegramScreenTest(unittest.TestCase):
         self.assertEqual(exact("Bu\u034fy"), '<code>"Bu\\u034fy"</code>')
         self.assertEqual(plain("Bu\u034fy"), "Bu y")
         self.assertEqual(exact("Budget\ufe0f"), '<code>"Budget\\ufe0f"</code>')
+        self.assertEqual(exact("№\ufe0f 1"), '<code>"№\\ufe0f 1"</code>')
         self.assertEqual(exact("Love ❤️"), "<code>Love ❤️</code>")
+        self.assertEqual(plain("Project " * 9 + "one", 12, tail=3), "Project …one")
 
     def request(self, **changes):
         proposal = Proposal(
