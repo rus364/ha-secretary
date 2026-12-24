@@ -831,10 +831,17 @@ class CalDAVTest(harness.harness.ProviderChat, unittest.IsolatedAsyncioTestCase)
         self.assertTrue(kept())
         # An earlier answer from the lost calendar is still withheld.
         self.assertFalse(lost())
+        # A missing home of all calendars is a loss of the account.
+        self.server.fail.update(PROPFIND=404)
+        self.assertEqual(await read(self.server.ref), "denied")
+        self.assertIsNot(runtime.calendar_roles, before[0])
+        self.assertFalse(kept())
+        self.server.fail.clear()
+        self.assertEqual(await read(self.server.ref), "ok")
+        before = (runtime.calendar_roles,)
         self.server.fail.update(REPORT=403)
         self.assertEqual(await read(gone), "denied")
         self.assertIsNot(runtime.calendar_roles, before[0])
-        self.assertFalse(kept())
 
     async def test_password_works_only_for_the_verified_address(self):
         entry = self.providers["green"]

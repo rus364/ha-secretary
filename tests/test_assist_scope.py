@@ -1063,6 +1063,11 @@ class Arguments(unittest.TestCase):
         self.assertEqual(self.normal("availability", **span, time_zone="UTC")["time_zone"], "UTC")
         for end in ("2027-03-29T10:00Z", "2027-03-29 10:00+05:00"):
             self.assertNotIn("time_zone", self.normal("availability", **{**span, "end": end}))
+        # Wrong values stay as they are, so validation can name them.
+        for changes, field in (({"time_zone": False}, "time_zone"), ({"start": "some" * 9}, "start")):
+            with self.subTest(field=field), self.assertRaises(Problem) as caught:
+                assist._arguments("availability", self.normal("availability", **{**span, **changes}))
+            self.assertIn(field, caught.exception.hint)
 
     def test_a_wrong_address_names_its_field(self):
         fields = {

@@ -199,8 +199,11 @@ class CalDAV:
         try:
             xml = await self._xml(method, path, body, DAV + "multistatus", depth=depth)
         except Problem as err:
-            # A missing collection is a lost calendar, not a cancelled event.
-            raise (LostCalendar("denied") if str(err) == "missing_event" else err) from None
+            if str(err) != "missing_event":
+                raise
+            # A missing collection is a lost calendar, not a cancelled event. A missing
+            # home of all calendars is a lost account.
+            raise (LostCalendar if path == self._path() else Problem)("denied") from None
         for item in xml.findall(DAV + "response"):
             if item.find(DAV + "status") is not None:
                 raise Problem("partial")

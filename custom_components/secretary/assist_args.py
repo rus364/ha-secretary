@@ -153,12 +153,12 @@ def normalize_arguments(tool, args, tz, today):
     for name in ("start", "end"):
         if type(value := fields.get(name)) is str and name in allowed:
             fields[name] = _localized(value, zone or None, tz, name)
-            local += not re.search(r"(?:Z|[+-][0-9]{2}:[0-9]{2})$", value)
+            local += fields[name] != value and not re.search(r"(?:Z|[+-][0-9]{2}:[0-9]{2})$", value)
     if fields.get("start") == fields.get("end") and re.fullmatch(_DATE, str(args.get("end"))):
         # One plain day given as both ends means that whole day.
         end = datetime.fromisoformat(fields["end"]).replace(tzinfo=None) + timedelta(days=1)
         fields["end"] = _localized(end.isoformat(), zone or None, tz, "end")
-    if tool == "availability" and local == 2 and not zone:
+    if tool == "availability" and local == 2 and "time_zone" not in fields:
         # Working hours follow the local clock even if it changes within the range.
         fields["time_zone"] = str(tz)
     if variant == "tasks" and fields.get("view") in ("due", "overdue"):
