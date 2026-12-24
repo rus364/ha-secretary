@@ -13,7 +13,6 @@ from custom_components.secretary import accounts, contact_data, contacts, telegr
 from custom_components.secretary.approvals import Book, Proposal, status_key
 from custom_components.secretary.assist_scope import run
 from custom_components.secretary.contact_fields import ContactChange, ContactKey, ContactValue
-from custom_components.secretary.contact_review import ContactReview
 from custom_components.secretary.planner import DOMAIN, Problem
 from custom_components.secretary.providers import GOOGLE, digest
 from custom_components.secretary.telegram_ui import Screen
@@ -214,7 +213,6 @@ class ContactApprovalsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCas
         for change in (
             ContactChange(add_emails=(email,)),
             ContactChange(add_emails=(email, email), nickname=""),
-            ContactChange(add_emails=(email,), display_name=email.value),
         ):
             with self.subTest(change=change), self.assertRaisesRegex(Problem, "uncertain"):
                 await self.propose("create", change)
@@ -235,16 +233,25 @@ class ContactApprovalsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCas
         await self.tap("Approve")
         self.assertNotIn("emailAddresses", self.people.writes[0][1])
 
-    def test_retry_key_separates_removals_and_ignores_a_generated_display_name(self):
-        def key(create=False, **fields):
-            return ContactReview(ContactChange(**fields)).retry_key(create=create)
+    async def test_removals_of_two_identical_rows_stay_separate_requests(self):
+        self.people.card["emailAddresses"].append(dict(self.people.card["emailAddresses"][0]))
+        contact = await contact_data.async_read_contact(self.hass, self.writer.id, "home", self.target)
+        keys = {
+            await self.propose("edit", ContactChange(remove_emails=(entry,))) for entry in contact.emails[:2]
+        }
+        self.assertEqual(len(keys), 2)
 
-        home, work = (ContactValue("robin@example.invalid", label=label) for label in ("Home", "Work"))
-        self.assertNotEqual(key(remove_emails=(home,)), key(remove_emails=(work,)))
-        name = {"given_name": "Robin", "family_name": "Fox"}
-        self.assertEqual(key(True, **name), key(True, **name, display_name="Robin Fox"))
-        self.assertNotEqual(key(True, **name), key(True, **name, display_name="Fox"))
-        self.assertNotEqual(key(**name), key(**name, display_name="Robin Fox"))
+    @unittest.skipUnless(find_spec("aiohttp") and find_spec("defusedxml"), "Requires CardDAV dependencies")
+    async def test_uncertain_yandex_create_blocks_the_same_generated_name(self):
+        await self.use_yandex("")
+        book = ContactKey(self.target.binding, "https://carddav.yandex.ru/synthetic/")
+        create = lambda **fields: contacts.async_propose_contact(
+            self.hass, self.writer.id, "home", book, action="create", change=ContactChange(**fields), revision="",
+        )
+        key = await create(organization=" ", nickname="Robin")
+        self.reviews._book.pending[key].uncertain = True
+        with self.assertRaisesRegex(Problem, "uncertain"):
+            await create(organization=" ", nickname="Robin", display_name="Robin")
 
     async def test_draft_can_replace_only_the_case_of_an_address(self):
         old = self.people.card["emailAddresses"][0]["value"]
@@ -255,6 +262,8 @@ class ContactApprovalsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCas
             (removal, {"add_email": new}),
             (ContactChange(note="First"), both),
             (ContactChange(note="Second"), dict(reversed(both.items()))),
+            (ContactChange(remove_emails=(ContactValue(old),), add_emails=(ContactValue(new),)), both),
+            (ContactChange(remove_emails=(ContactValue(old),), add_emails=(ContactValue(new),)), dict(reversed(both.items()))),
         ):
             with self.subTest(fields=fields):
                 key = await self.propose("edit", change)
@@ -460,7 +469,7 @@ class ContactApprovalsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCas
         self.assertEqual(self.people.writes, [])
 
     async def test_telegram_conversation_shows_reply_hint_and_hides_edit_button(self):
-        runner = NS(chat=NS(enabled=lambda _: True))
+        runner = NS(chat=NS(enabled=lambda _: True), config=lambda _: NS(voice="off"))
         with patch.object(self.reviews, "_watch_runner", return_value=runner):
             await self.propose("edit", ContactChange(note="Draft"))
         self.assertIn(self.reviews._channel.menu.label("review_reply_hint"), self.sent[-1]["message"])

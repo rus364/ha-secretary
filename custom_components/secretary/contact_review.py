@@ -6,7 +6,7 @@ import re
 
 from .contact_fields import (
     MAX_ENTRIES, MULTIPLE, NAME_PARTS, SINGLE, ContactChange, ContactKey, ContactReceipt, ContactValue,
-    entry_identity, entry_value, format_name, note_text, text,
+    entry_identity, entry_value, note_text, text,
 )
 from .planner import Problem
 from .providers import digest
@@ -148,36 +148,21 @@ class ContactReview:
         except (Problem, TypeError, KeyError, AttributeError):
             raise ValueError("Invalid contact review") from None
 
-    def retry_key(self, *, create=False):
+    def retry_key(self, *, create=False, slots=False):
         """Compare what a write submits. Provider selection slots are local to a revision."""
         if self.change is None:
             return None
+        if create and self.after:
+            # The provider translation shows which contact a create makes, with generated names.
+            return [(key, [asdict(entry) for entry in value] if key in MULTIPLE else value)
+                    for key, value in self.after]
         patch = asdict(self.change)
         for key in ENTRY_EDITS.values():
-            action, field = key.split("_", 1)
-            entries = [{
-                "value": _spelling(field, entry.value), "types": entry.types,
-                # The label selects an entry to remove. It is not written with a new one.
-                **({"label": entry.label} if action == "remove" else {}),
-            } for entry in getattr(self.change, key)]
-            if create:
-                # Repeated entries are sent once.
-                unique = {}
-                for entry in entries:
-                    unique.setdefault(entry_identity(field, entry["value"]), entry)
-                entries = list(unique.values())
-            patch[key] = entries
-        if create:
-            patch.update({name: patch[name] or None for name in SINGLE})
-            # An address book fills an omitted display name from these values.
-            generated = format_name((patch["family_name"] or "", patch["given_name"] or "", "", "", "")) or next(
-                filter(None, (
-                    patch["organization"], patch["nickname"],
-                    *(entry["value"] for field in MULTIPLE for entry in patch[f"add_{field}"]),
-                )), None,
-            )
-            if patch["display_name"] == generated:
-                patch["display_name"] = None
+            _, field = key.split("_", 1)
+            for entry in patch[key]:
+                entry["value"] = _spelling(field, entry["value"])
+                if not slots:
+                    entry.pop("slot")
         return patch
 
 
@@ -239,8 +224,13 @@ def revise_contact(review, changes):
         identity = entry_identity(field, value)
         # Replacing an address can change only its spelling, so an addition cancels an exact removal.
         same = _spelling if action == "add" else entry_identity
-        # The other half of a replacement in this revision stays, whatever the field order.
         cancelled = [entry for entry in getattr(patch, other) if same(field, entry.value) == same(field, value)]
+        # Both halves of a replacement in one revision stay, whatever the field order.
+        half = changes.get(("remove_" if action == "add" else "add_") + name.split("_", 1)[1])
+        if half is not None and _spelling(field, half) != _spelling(field, value) and (
+            entry_identity(field, half) == identity
+        ):
+            cancelled = []
         if cancelled:
             values[other] = tuple(
                 entry for entry in values.get(other, getattr(patch, other)) if entry not in cancelled

@@ -471,10 +471,11 @@ class Proposal(ProfileScope):
                 **{name: getattr(other, name) for name in PREVIOUS},
             )
         elif self.feature == "contacts":
+            slots = self.revision == other.revision
             if (
                 self.contact is None or other.contact is None
-                or self.contact.retry_key(create=self.action == "create")
-                != other.contact.retry_key(create=other.action == "create")
+                or self.contact.retry_key(create=self.action == "create", slots=slots)
+                != other.contact.retry_key(create=other.action == "create", slots=slots)
             ):
                 return False
             candidate = replace(self, contact=other.contact)
