@@ -130,6 +130,15 @@ class VCardTest(unittest.TestCase):
                 edited = VCard(source).edit(ContactChange(given_name="Ada"))
                 self.assertEqual(edited, source.replace("N:Anne;Anne Marie;", "N:Anne;Ada;"))
 
+    def test_keeps_a_display_name_that_can_hold_one_word_of_an_unchanged_part(self):
+        for names, display in (
+            ("Lee,Park;Lee", "Lee"), ("Lee,Park;Lee", "Lee Park"), ("Lee Park;Lee", "Lee"),
+        ):
+            with self.subTest(names=names, display=display):
+                source = f"BEGIN:VCARD\nVERSION:3.0\nN:{names};;;\nFN:{display}\nEND:VCARD\n"
+                edited = VCard(source).edit(ContactChange(given_name="River"))
+                self.assertEqual(edited, source.replace(f"N:{names};", f"N:{names.partition(';')[0]};River;"))
+
     def test_preserves_a_custom_display_name_and_can_replace_it_explicitly(self):
         line = "item7.FN;LANGUAGE=en:Captain\n\t Robin\n"
         source = _SAMPLE.replace("FN:Dr. Robin Middle Fox Jr.\n", line)

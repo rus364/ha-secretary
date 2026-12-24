@@ -73,7 +73,10 @@ def _name_span(display, part):
 
 
 def update_display_name(display, parts, replacements):
-    """Replace unambiguous name parts in the stored display text."""
+    """Replace unambiguous name parts in the stored display text.
+
+    A text stays as it is if the found words can belong to a part that does not change.
+    """
     updated = tuple(replacements.get(index, part) for index, part in enumerate(parts))
     if not display:
         return format_name(updated) if None not in updated else display
@@ -88,7 +91,8 @@ def update_display_name(display, parts, replacements):
     if edits and any(
         start < kept_end and kept_start < end
         for index, part in enumerate(parts) if part and index not in replacements
-        for kept_start, kept_end in _name_spans(display, part)
+        for word in part.split()
+        for kept_start, kept_end in _name_spans(display, word)
         for start, end, _ in edits
     ):
         return display
