@@ -452,7 +452,8 @@ class _Call:
             else:
                 account = person.via.account
                 operation = "directory_read" if person.source == "directory" else "contacts_read"
-                if account == self.primary.account:
+                # A revision looks the guest up again before it saves anything.
+                if account == self.primary.account and not proof_users:
                     self.primary.required.add(operation)
                 elif self.guests_only:
                     # Keep the address book proof beside the free/busy proof.

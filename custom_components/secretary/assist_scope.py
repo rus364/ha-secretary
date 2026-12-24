@@ -460,7 +460,10 @@ class _Scope:
         guests = {}
         for key in keys:
             person = self.person(key)
-            copies = person.available(self.hass, self.settings, self.user, proposer or self.user)
+            # A revision looks the guest up again, so an old outage does not block it.
+            copies = person.available(
+                self.hass, self.settings, self.user, proposer or self.user, recovery=proposer is not None,
+            )
             if not copies:
                 raise Problem("no_access")
             guests[copies[0].email] = {
@@ -1077,7 +1080,7 @@ class _Scope:
         }
         for email, account, binding, source in p.meeting.contact_candidates:
             if email in guests and people.book_available(
-                self.hass, self.settings, account, binding, source, self.user, proposer,
+                self.hass, self.settings, account, binding, source, self.user, proposer, recovery=True,
             ):
                 guests[email].add(account)
         return guests
@@ -1134,6 +1137,8 @@ class _Scope:
             [*kept, *(guest.proof_for(via.account) for guest in guests)],
             key=lambda proof: address(proof[0]),
         ))
+        if not replace(p.meeting, proofs=proofs).guest_books_readable(self.settings, via.account, proposer, owner):
+            raise Problem("no_access")
         candidates.extend(row for guest in guests for row in guest.candidate_rows())
         notification = p.meeting.notification if via.account == p.account else ""
         draft = await adapter.revision_draft(

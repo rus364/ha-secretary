@@ -82,7 +82,7 @@ def book_available(hass, settings, account, binding, source, *users, recovery=Fa
     operation = "directory_read" if source == "directory" else "contacts_read"
     return (
         entry.data["binding"] == binding
-        and accounts.operation_available(entry, operation, recovery=recovery)
+        and accounts.operation_available(entry, operation, recovery=recovery, retry_carddav=recovery)
     )
 
 

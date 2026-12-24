@@ -589,6 +589,79 @@ class Scheduling(base.Calls):
                 denied = await self.call("prepare", **fields, calendar=excluded["calendar"], error=True)
                 self.assertEqual(denied["status"], "clarify_person")
 
+    async def test_revision_recovers_after_an_address_book_outage(self):
+        other = "second@example.invalid"
+        await self.carddav_rows(("two", ["Alex"], [other]))
+        self.f.blue.expected_guests.add(other)
+        alex = (await self.call("search", kind="contact", query="Alex", account="green"))["person"]
+        pending = await self.call(
+            "prepare", action="create", title="Review", start=START, minutes=30, people=[alex], account="blue",
+        )
+        key = pending["request"]
+        green = self.f.providers["green"]
+        runtime = green.runtime_data
+        for changes, down in (
+            ({"title": "Updated"}, False),
+            ({"people": []}, True),
+            ({"people": [alex]}, False),
+        ):
+            with self.subTest(changes=changes):
+                runtime._check_card.side_effect = Problem("contact_server")
+                await runtime.check(self.hass, green)
+                self.assertTrue(runtime._card_failed)
+                item, = (await self.call("status"))["items"]
+                if changes != {"people": [alex]}:
+                    self.assertEqual(item["status"], "withdraw_only")
+                    self.assertNotIn("untrusted_values", item)
+                if not down:
+                    failed = await self.call("prepare", action="revise", request=key, **changes, error=True)
+                    self.assertNotEqual(failed["status"], "pending")
+                    runtime._check_card.side_effect = None
+                result = await self.call("prepare", action="revise", request=key, **changes)
+                self.assertEqual((result["request"], result["revised"]), (key, True))
+                item, = (await self.call("status"))["items"]
+                for name, value in changes.items():
+                    self.assertEqual(item["untrusted_values"][name], [other] if value == [alex] else value)
+        self.assertFalse(self.f.blue.writes + self.f.green.writes)
+
+    async def test_revision_adds_a_guest_from_the_same_account_after_an_outage(self):
+        other = "second@example.invalid"
+        await self.carddav_rows(("two", ["Alex"], [other]))
+        self.f.green.expected_guests.add(other)
+        alex = (await self.call("search", kind="contact", query="Alex", account="green"))["person"]
+        key = (await self.call(
+            "prepare", action="create", title="Review", start=START, minutes=30, account="green",
+        ))["request"]
+        green = self.f.providers["green"]
+        runtime = green.runtime_data
+        for changes in ({"people": [alex]}, {"people": [alex], "calendar": ""}):
+            with self.subTest(changes=changes):
+                runtime._check_card.side_effect = Problem("contact_server")
+                await runtime.check(self.hass, green)
+                self.assertTrue(runtime._card_failed)
+                runtime._check_card.side_effect = None
+                result = await self.call("prepare", action="revise", request=key, **changes)
+                self.assertEqual((result["account"], result["revised"]), ("green", True))
+        self.assertFalse(self.f.blue.writes + self.f.green.writes)
+
+    async def test_removing_a_guest_ignores_an_identity_outage_of_their_book(self):
+        other = "second@example.invalid"
+        await self.carddav_rows(("two", ["Alex"], [other]))
+        self.f.blue.expected_guests.add(other)
+        alex = (await self.call("search", kind="contact", query="Alex", account="green"))["person"]
+        key = (await self.call(
+            "prepare", action="create", title="Review", start=START, minutes=30, people=[alex], account="blue",
+        ))["request"]
+        green = self.f.providers["green"]
+        green.runtime_data.status = "unavailable"
+        with patch.dict(green.data, operations=["calendar_read"]):
+            denied = await self.call("prepare", action="revise", request=key, people=[], error=True)
+            self.assertEqual(denied["status"], "no_access")
+        result = await self.call("prepare", action="revise", request=key, people=[])
+        self.assertEqual((result["request"], result["revised"]), (key, True))
+        item, = (await self.call("status"))["items"]
+        self.assertEqual(item["untrusted_values"]["people"], [])
+
     async def test_people_in_two_accounts_have_common_and_individual_coverage(self):
         other = "second@example.invalid"
         await self.carddav_rows(("two", ["Alex"], [other]))

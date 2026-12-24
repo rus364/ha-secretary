@@ -28,7 +28,9 @@ ENGLISH = {
     "setup_save_calendars": "Choose Save & close to enable Calendars, then reopen Configure to discover calendars.",
     "assist_ok": "Search complete.",
     "pending_status": "Pending requests.",
-    "withdraw_only": "You can withdraw this request. Changes are currently unavailable.",
+    "withdraw_only": (
+        "You can withdraw this request. If you want to change it, try once to check whether access is available."
+    ),
     "revision_stale": "That request is no longer current. Check the pending requests.",
     "meeting_other_owner": "This meeting can only move to a calendar reviewed by the same owner.",
     "meeting_fixed_account": "An existing event must stay on its original calendar.",
@@ -434,7 +436,9 @@ RUSSIAN = {
     "setup_save_calendars": "Нажмите «Сохранить и закрыть», чтобы включить «Календари». Затем снова откройте «Настроить», чтобы получить список календарей.",
     "assist_ok": "Поиск завершён.",
     "pending_status": "Запросы на рассмотрении.",
-    "withdraw_only": "Этот запрос можно отозвать. Изменения сейчас недоступны.",
+    "withdraw_only": (
+        "Этот запрос можно отозвать. Если хотите его изменить, попробуйте один раз, чтобы проверить доступ."
+    ),
     "revision_stale": "Этот запрос уже не актуален. Проверьте запросы на рассмотрении.",
     "meeting_other_owner": "Встречу можно перенести только в календарь, запросы по которому проверяет тот же владелец.",
     "meeting_fixed_account": "Существующее событие должно остаться в исходном календаре.",

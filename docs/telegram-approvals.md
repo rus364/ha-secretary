@@ -19,6 +19,8 @@ For a pending new meeting, say “Move it to my work calendar.” Both accounts 
 
 If Telegram does not confirm delivery of the revised card, reopen the saved request from **Pending requests**.
 
+If a provider check fails during a revision, the saved request stays pending. Ask for the correction again to retry the check when the provider is back.
+
 Current **Edit** prompts apply supported formats directly, and Telegram conversation handles plain-language time and guest replies and replies to older prompts for pending requests.
 
 ## Recovery and retention

@@ -126,6 +126,13 @@ class Meeting:
                 required.setdefault(account, set()).add(operation)
         return required
 
+    def guest_books_readable(self, settings: Settings, account: str, *users: str) -> bool:
+        return all(
+            settings.can_read(book, user, "contacts")
+            for book in self.contact_proof_accounts(account)
+            for user in users
+        )
+
 
 @dataclass(frozen=True, kw_only=True)
 class Proposal(ProfileScope):
@@ -458,11 +465,7 @@ class Proposal(ProfileScope):
         if self.meeting is not None:
             if not self.readable(settings, proposer):
                 return False
-            if not all(
-                settings.can_read(account, user, "contacts")
-                for account in self.meeting.contact_proof_accounts(self.account)
-                for user in (owner, proposer)
-            ):
+            if not self.meeting.guest_books_readable(settings, self.account, proposer, owner):
                 return False
         return (
             self.builtin is not None
