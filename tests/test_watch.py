@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
 
-from custom_components.secretary import assist, schedule, watch
+from custom_components.secretary import assist, schedule, telegram, watch
 from custom_components.secretary.planner import DOMAIN, Problem
 from custom_components.secretary.providers import digest
 from custom_components.secretary.settings import Settings
@@ -271,7 +271,7 @@ class NotebookTest(unittest.IsolatedAsyncioTestCase):
         self.users["manager"].is_active = False
         self.assertEqual((await call("manager", operation="list"))[0]["status"], "no_access")
 
-    async def test_handoff_requires_assist_dispatch_and_an_active_telegram_pairing(self):
+    async def test_handoff_requires_assist_dispatch_and_a_reply_capable_channel(self):
         chat = self.runtime.runner.chat
         send = AsyncMock(return_value=None)
         edit = AsyncMock()
@@ -291,11 +291,9 @@ class NotebookTest(unittest.IsolatedAsyncioTestCase):
                 await chat.handoff("owner", text, caller="manager")
             with self.assertRaisesRegex(Problem, "^no_access$"):
                 await chat.handoff("friend", text, caller="friend")
-            send.assert_not_awaited()
             with self.assertRaisesRegex(Problem, "^unavailable$"):
                 await chat.handoff("owner", text, caller="owner")
-            self.assertFalse(chat.turns)
-            send.assert_awaited_once()
+            send.assert_not_awaited()
         with self.assertRaisesRegex(Problem, "^unavailable$"):
             await chat.handoff("owner", text, caller="owner")
         self.assertFalse(chat.turns)
@@ -305,7 +303,10 @@ class NotebookTest(unittest.IsolatedAsyncioTestCase):
         await self.restart()
         send = AsyncMock(return_value=1)
         chat = self.runtime.runner.chat
-        with patch.object(self.runtime.runner, "channel", return_value=NS(send=send)):
+        with (
+            patch.object(telegram, "get_reviews", return_value=NS()),
+            patch.object(self.runtime.runner, "channel", return_value=NS(send=send)),
+        ):
             await chat.handoff("owner", "Draft <address> & details.", caller="manager")
         self.assertEqual(send.await_args.args[0].text, "Продолжим в Telegram:\nDraft &lt;address&gt; &amp; details.")
 

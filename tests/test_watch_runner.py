@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from html import escape, unescape
 from importlib.util import find_spec
@@ -12,7 +13,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
-from custom_components.secretary import assist, assist_scope, mail_google, watch
+from custom_components.secretary import assist, assist_scope, mail_google, telegram, watch
 from custom_components.secretary.planner import Problem
 from custom_components.secretary.telegram_bot_api import MessageRejected, _post as telegram_post
 from custom_components.secretary.telegram_ui import Screen
@@ -343,6 +344,63 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await self.book.async_read())["wishes"], "")
                 self.assertFalse(self.f.writes)
 
+    async def test_handoff_requires_readable_approval_book(self):
+        with (
+            patch.object(self.f.store, "async_load", side_effect=OSError),
+            self.assertLogs(telegram.__name__, level="WARNING"),
+        ):
+            await self.configure()
+        self.assertIsNone(telegram.get_reviews(self.f.hass, owner_id=self.owner))
+        self.assertIsNotNone(self.runner.channel(self.owner))
+
+        result = await self.assist_turn(self.owner)("watch", operation="handoff", text="Enter an email.")
+        self.assertTrue(result.error)
+        self.assertEqual(result.data["status"], "unavailable")
+        self.assertFalse(self.f.sent)
+        self.assertNotIn(self.owner, self.runner.chat.turns)
+
+    async def test_rejected_handoff_does_not_seed_conversation(self):
+        with patch.object(tg.api, "_post", side_effect=MessageRejected("unavailable")) as post:
+            result = await self.assist_turn(self.owner)("watch", operation="handoff", text="Enter an email.")
+        post.assert_awaited_once()
+        self.assertTrue(result.error)
+        self.assertEqual(result.data["status"], "unavailable")
+        self.assertNotIn(self.owner, self.runner.chat.turns)
+
+    async def test_handoff_rechecks_manager_access_before_sending(self):
+        manager = self.f.proposer.id
+        await self.configure(managers=[manager])
+        configs = self.runner.runtime.settings.watch
+        channel = self.runner.channel(self.owner)
+
+        def select_after_revocation(owner):
+            configs[owner] = replace(configs[owner], managers=())
+            return channel
+
+        with patch.object(self.runner, "channel", side_effect=select_after_revocation):
+            result = await self.assist_turn(manager)("watch", operation="handoff", text="Enter an email.")
+        self.assertTrue(result.error)
+        self.assertEqual(result.data["status"], "unavailable")
+        self.assertFalse(self.f.sent)
+        self.assertNotIn(self.owner, self.runner.chat.turns)
+
+    async def test_handoff_without_ack_seeds_conversation(self):
+        text = "Enter an email."
+        send = tg.api.async_send_message
+
+        async def deliver_without_ack(*args, **kwargs):
+            await send(*args, **kwargs)
+            return None
+
+        with patch.object(tg.api, "async_send_message", side_effect=deliver_without_ack):
+            result = await self.assist_turn(self.owner)("watch", operation="handoff", text=text)
+        self.assertTrue(result.error)
+        self.assertEqual(result.data["status"], "unavailable")
+        self.assertEqual(self.f.text, "Continue in Telegram:\n" + text)
+        self.assertEqual(list(self.runner.chat.turns[self.owner]), [{
+            "untrusted_handoff": text, "secretary": "", "tainted": True,
+        }])
+
     async def test_handoff_continuation_keeps_account_approval(self):
         provider = inbox.MailTest()
         provider.t, provider.hass = self.f, self.f.hass
@@ -397,6 +455,10 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         await self.f.emit(self.f.message("Where can I enter the address?"))
         await self.drain()
         self.assertEqual(self.f.text, "Type the email address here.")
+        self.assertIn(
+            "offer both creating a solo event without invitations and typing the address here.",
+            self.entity.respond.await_args.args[0].instructions,
+        )
         turn, = self.runner.chat.turns[self.owner]
         self.assertNotIn("untrusted_handoff", turn)
 

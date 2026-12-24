@@ -107,18 +107,37 @@ class WatchChat:
 
     async def handoff(self, owner, text, *, caller):
         """Deliver an Assist draft and retain it as untrusted conversation context."""
+        from .telegram import get_reviews
+
         await self.runner.authorize(owner)
         if caller != owner:
             if caller not in self.runner.config(owner).managers:
                 raise Problem("no_access")
             await accounts.active_user(self.runner.hass, caller)
+
+        attempted = False
+
+        def guard():
+            nonlocal attempted
+            if caller != owner and caller not in self.runner.config(owner).managers:
+                raise Problem("no_access")
+            # The selected channel can route text replies only with an active review queue.
+            if get_reviews(self.runner.hass, owner_id=owner) is None:
+                raise Problem("unavailable")
+            attempted = True
+
         preview = _preview(text, MESSAGE_LIMIT - 128, collapse=False)
         message = f"{self.label('watch_handoff_header')}\n{preview}"
-        if await self._send(owner, message) is None:
+        try:
+            sent = await self._send(owner, message, guard=guard, raise_rejected=True)
+        except MessageRejected:
+            raise Problem("unavailable") from None
+        if attempted:
+            self.turns.setdefault(owner, deque(maxlen=4)).append({
+                "untrusted_handoff": text, "secretary": "", "tainted": True,
+            })
+        if sent is None:
             raise Problem("unavailable")
-        self.turns.setdefault(owner, deque(maxlen=4)).append({
-            "untrusted_handoff": text, "secretary": "", "tainted": True,
-        })
 
     async def send_report(self, owner, report, *, guard=None, raise_rejected=False):
         return await self._send(

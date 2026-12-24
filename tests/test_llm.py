@@ -1870,6 +1870,7 @@ class HomeAssistantTools(Calls):
         schema = probatio.to_openapi(tool.parameters)
         self.assertEqual(schema["required"], ["operation"])
         self.assertIn("handoff", schema["properties"]["operation"]["enum"])
+        self.assertIn("continue in the owner's private Telegram chat if an email address", tool.description)
         self.assertIn("operation=handoff", tool.description)
         outsider = NS(context=Context(user_id=uuid4().hex))
         self.assertEqual(len(platform.async_get_tools(self.hass, outsider, llm.LLM_API_ASSIST).tools), 4)
