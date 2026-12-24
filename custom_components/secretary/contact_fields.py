@@ -1,9 +1,10 @@
 """Bounded private contact cards and changes shared by both providers."""
 
 from dataclasses import dataclass, fields
-from itertools import product
+from itertools import groupby, pairwise
 import re
 from typing import Literal
+from unicodedata import category
 
 from .planner import Problem, folded, literal_address
 
@@ -15,27 +16,89 @@ MULTIPLE = ("emails", "phones")
 MAX_ENTRIES = 100
 
 # Positions in vCard N: family, given, additional, prefix, suffix.
-GIVEN_FIRST = (3, 1, 2, 0, 4)
-_NAME_ORDERS = (GIVEN_FIRST, (3, 0, 1, 2, 4), (3, 0, 2, 1, 4))
+_GIVEN_FIRST = (3, 1, 2, 0, 4)
+_NAME_ORDERS = (_GIVEN_FIRST, (3, 0, 1, 2, 4), (3, 0, 2, 1, 4))
 _ENTRY_TYPES = {"home": "home", "work": "work", "cell": "mobile", "mobile": "mobile", "fax": "fax"}
 
 
-def format_name(parts, order=GIVEN_FIRST):
+def format_name(parts, order=_GIVEN_FIRST):
     return " ".join(part for index in order if (part := parts[index].strip()))
 
 
-def derived_name_order(value, parts):
-    """Find the order and optional components used by a generated display name."""
-    wanted = folded(value)
-    if not wanted:
-        return None
-    for order in _NAME_ORDERS:
-        for include in product((True, False), repeat=3):
-            omitted = {index for index, keep in zip((2, 3, 4), include, strict=True) if not keep}
-            candidate = tuple(index for index in order if index not in omitted)
-            if folded(format_name(parts, candidate)) == wanted:
-                return candidate
-    return None
+def _token_kind(char):
+    if char.isalnum() or char == "_" or category(char).startswith("M"):
+        return "word"
+    return "space" if char.isspace() else None
+
+
+def _name_tokens(value):
+    """Keep original offsets even when folding changes the text length."""
+    start = 0
+    for kind, chars in groupby(value, _token_kind):
+        token = "".join(chars)
+        if kind is None:
+            for char in token:
+                yield char, start
+                start += 1
+        else:
+            yield token, start
+            start += len(token)
+
+
+def _name_span(display, part):
+    tokens = list(_name_tokens(display))
+    keys = [folded(token) for token, _ in tokens]
+    wanted = [folded(token) for token, _ in _name_tokens(part)]
+    count = len(wanted)
+    exact, equivalent = [], []
+    for index in range(len(tokens) - count + 1):
+        if keys[index:index + count] != wanted:
+            continue
+        _, start = tokens[index]
+        last, end = tokens[index + count - 1]
+        end += len(last)
+        if (start and _token_kind(display[start - 1]) == "word") or (
+            end < len(display) and _token_kind(display[end]) == "word"
+        ):
+            continue
+        matches = exact if display[start:end] == part else equivalent
+        matches.append((start, end))
+    matches = exact or equivalent
+    return matches[0] if len(matches) == 1 else None
+
+
+def update_display_name(display, parts, replacements):
+    """Replace unambiguous name parts in the stored display text."""
+    updated = tuple(replacements.get(index, part) for index, part in enumerate(parts))
+    if not display:
+        return format_name(updated) if None not in updated else display
+
+    matches = {
+        index: span for index in replacements
+        if parts[index] and (span := _name_span(display, parts[index])) is not None
+    }
+    edits = sorted((*span, replacements[index]) for index, span in matches.items())
+    if any(left[1] > right[0] for left, right in pairwise(edits)):
+        return display
+    if None not in parts and any(parts[index] == "" for index in replacements):
+        for order in _NAME_ORDERS:
+            if display == format_name(parts, order):
+                return format_name(tuple(
+                    updated[index] if not part or index in matches else part
+                    for index, part in enumerate(parts)
+                ), order)
+
+    pieces, cursor = [], 0
+    for (start, end, value), (next_start, _, _) in pairwise([*edits, (len(display), 0, "")]):
+        before = display[cursor:start]
+        if not value:
+            if end < next_start and display[end] == " ":
+                end += 1
+            elif before.endswith(" "):
+                before = before[:-1]
+        pieces.extend((before, value))
+        cursor = end
+    return "".join([*pieces, display[cursor:]])
 
 
 def entry_fingerprint(entries):

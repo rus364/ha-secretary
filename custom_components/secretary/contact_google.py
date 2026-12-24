@@ -4,10 +4,8 @@ import json
 import re
 
 from .bounded import read_json, single_attempt
-from .contact_fields import (
-    MAX_ENTRIES, ContactValue, derived_name_order, entry_fingerprint, note_text, text,
-)
-from .planner import Problem, folded
+from .contact_fields import MAX_ENTRIES, ContactValue, note_text, text, update_display_name
+from .planner import Problem
 from .providers import digest
 
 _BASE = "https://people.googleapis.com/v1/"
@@ -123,8 +121,8 @@ def _projection(field, row):
 
 def _fingerprint(field, rows):
     if field in ("emailAddresses", "phoneNumbers"):
-        values = entry_fingerprint(
-            (text(row.get("value")), (row["type"],) if isinstance(row.get("type"), str) else ())
+        values = sorted(
+            (text(row.get("value")), text(row.get("type") or "", 128).lower())
             for row in rows
         )
         return digest(json.dumps(values))
@@ -143,29 +141,21 @@ def _fingerprint(field, rows):
     return digest(json.dumps(values, sort_keys=True, ensure_ascii=True))
 
 
-def fingerprints(fields, *, display_name=False):
+def fingerprints(fields, change):
     expected = []
     for field, rows in fields.items():
         unstructured = rows[0].get("unstructuredName") if field == "names" and rows else None
-        if display_name and unstructured:
+        if field == "names" and change.display_name:
             # Google may parse the structured components again after an explicit display name edit.
-            expected.append(("names.displayName", digest(unstructured)))
+            expected.append(("names.displayName", digest(change.display_name)))
+            for key in ("given_name", "family_name"):
+                if (value := getattr(change, key)) is not None:
+                    expected.append((f"names.{_FIELDS[field][key]}", digest(value)))
         else:
             expected.append((field, _fingerprint(field, rows)))
-            if unstructured:
+            if unstructured is not None:
                 expected.append(("names.unstructuredName", digest(text(unstructured))))
     return tuple(expected)
-
-
-def _generated_name(row):
-    value = row.get("unstructuredName")
-    if not isinstance(value, str) or not folded(value):
-        return False
-    display = row.get("displayName")
-    if isinstance(display, str) and folded(value) == folded(display):
-        return True
-    parts = tuple(row.get(attribute, "") for attribute in _NAME_PARTS)
-    return all(isinstance(part, str) for part in parts) and derived_name_order(value, parts) is not None
 
 
 class GoogleContact:
@@ -265,15 +255,32 @@ class GoogleContact:
             if field == "biographies" and "value" in previous:
                 previous["value"] = note_text(previous["value"])
             row = previous.copy()
+            display_name = selected.pop("unstructuredName", None)
             for attribute, value in selected.items():
                 if value:
                     row[attribute] = value
                 else:
                     row.pop(attribute, None)
-            if row == previous:
+            display_changed = display_name is not None and display_name != original.get("displayName", "")
+            if row == previous and not display_changed:
                 continue
-            if field == "names" and "unstructuredName" not in selected and _generated_name(original):
-                row.pop("unstructuredName", None)
+            if display_name is not None:
+                if display_name:
+                    row["unstructuredName"] = display_name
+                else:
+                    row.pop("unstructuredName", None)
+            elif field == "names" and isinstance(previous.get("unstructuredName"), str):
+                parts = tuple(previous.get(attribute, "") for attribute in _NAME_PARTS)
+                replacements = {
+                    index: selected[attribute] for index, attribute in enumerate(_NAME_PARTS)
+                    if attribute in selected and selected[attribute] != parts[index]
+                }
+                if replacements:
+                    row["unstructuredName"] = update_display_name(
+                        text(previous["unstructuredName"]),
+                        tuple(part if isinstance(part, str) else None for part in parts),
+                        replacements,
+                    )
             values = [_projection(field, value) for value in rows]
             if rows:
                 values.pop(index)

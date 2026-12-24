@@ -5,7 +5,7 @@ import json
 import re
 
 from .contact_fields import (
-    MAX_ENTRIES, ContactValue, derived_name_order, entry_fingerprint, format_name, note_text, text,
+    MAX_ENTRIES, ContactValue, entry_fingerprint, format_name, note_text, text, update_display_name,
 )
 from .planner import Problem, folded
 from .providers import digest
@@ -56,8 +56,16 @@ def _single_value(value):
     return value
 
 
-def _name_parts(parts):
-    return tuple(" ".join(map(_decode, _parts(part, ","))) for part in parts)
+def _name_parts(parts, *, allow_opaque=False):
+    decoded = []
+    for part in parts:
+        try:
+            decoded.append(" ".join(map(_decode, _parts(part, ","))))
+        except Problem:
+            if not allow_opaque:
+                raise
+            decoded.append(None)
+    return tuple(decoded)
 
 
 def _fold(line, newline):
@@ -235,18 +243,19 @@ class VCard:
                 replacements[index] = _fold(f"{head}:{value}", self.newline)
 
         display_name = singles.pop("display_name", None)
-        order, parts = None, None
-        names = {key: value for key, value in singles.items() if key in ("family_name", "given_name")}
-        if any(value != fields[key] for key, value in names.items()):
+        display, parts = None, None
+        names = {
+            part: singles[key] for part, key in enumerate(("family_name", "given_name"))
+            if key in singles and singles[key] != fields[key]
+        }
+        if names:
             index, head, parts = self._names()
-            if display_name is None and fields.get("display_name"):
-                try:
-                    order = derived_name_order(fields["display_name"], _name_parts(parts))
-                except Problem:
-                    pass  # The existing display name cannot be safely derived.
-            for part, key in enumerate(("family_name", "given_name")):
-                if key in names and names[key] != fields[key]:
-                    parts[part] = _encode(names[key])
+            if display_name is None and "display_name" in fields and not self._creating:
+                display = update_display_name(
+                    fields["display_name"], _name_parts(parts, allow_opaque=True), names,
+                )
+            for part, value in names.items():
+                parts[part] = _encode(value)
             put(index, head, ";".join(parts))
 
         for field, key in _SINGLE.items():
@@ -275,20 +284,19 @@ class VCard:
                     head += ";TYPE=" + entry.types[0]
                 put(None, head, _encode(entry.value))
 
-        if display_name is not None or order is not None or self._creating:
+        if display_name is not None or self._creating:
             display = display_name
             if not display:
-                decoded = _name_parts(parts if parts is not None else self._names()[2])
-                display = format_name(decoded, order) if order is not None else format_name(decoded)
+                display = format_name(_name_parts(parts if parts is not None else self._names()[2]))
             if not display and self._creating and display_name is None:
                 fallback = [singles.get(key, "") for key in ("organization", "nickname")]
                 fallback.extend(fields[key][0].value for key in _MULTIPLE.values() if fields[key])
                 display = next((value for value in fallback if folded(value)), "")
             if not folded(display):
                 raise Problem("invalid_contact")
-            if display != fields.get("display_name"):
-                index, head, _ = self._one("FN")
-                put(index, head, _encode(text(display)))
+        if display is not None and display != fields.get("display_name"):
+            index, head, _ = self._one("FN")
+            put(index, head, _encode(text(display)))
 
         removed_groups = {
             group for index, replacement in replacements.items()

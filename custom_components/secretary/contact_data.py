@@ -300,7 +300,7 @@ async def async_create_contact(
                 raise Problem("invalid_contact")
             receipt = ContactReceipt(
                 access.key(_GOOGLE_BOOK), access.provider, "create",
-                fingerprint=contact_google.fingerprints(body, display_name=bool(change.display_name)),
+                fingerprint=contact_google.fingerprints(body, change),
             )
         else:
             if destination.editable("create") == "no":
@@ -352,7 +352,7 @@ async def _change_contact(hass, user_id, account, key, revision, change, authori
                     return ContactResult("unchanged", before.card)
                 source = before.data.source
                 source_id = source["id"]
-                fingerprint = contact_google.fingerprints(body, display_name=bool(change.display_name))
+                fingerprint = contact_google.fingerprints(body, change)
             else:
                 edited = before.data.edit(change)
                 if before.data.source == edited:

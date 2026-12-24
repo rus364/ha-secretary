@@ -75,18 +75,53 @@ class VCardTest(unittest.TestCase):
         self.assertTrue(all(len(line.encode()) <= 75 for line in physical))
         self.assertEqual(VCard(card).fields()["note"], value)
 
-    def test_updates_a_derived_display_name_in_its_existing_order(self):
-        for old, expected in (
-            ("robin\n\t  fox", "River Fox"),
-            ("Fox Robin", "Fox River"),
-            ("Dr. Fox Robin Middle Jr.", "Dr. Fox River Middle Jr."),
-            ("Fox Middle Robin Jr.", "Fox Middle River Jr."),
-            ("Dr. Robin Fox", "Dr. River Fox"),
+    def test_replaces_only_a_unique_whole_name_part(self):
+        for given, old, new, expected in (
+            ("Robin", "robin\n\t  fox", "River", "River  fox"),
+            ("Robin", "Fox Robin", "River", "Fox River"),
+            ("Robin", "Captain Robin", "Rob", "Captain Rob"),
+            ("Robin", "Robin (robin)", "River", "River (robin)"),
+            ("Robin", "Robin, Robin", "River", "Robin, Robin"),
+            ("Robin", "robin and ROBIN", "River", "robin and ROBIN"),
+            ("Robin", "Robinson", "River", "Robinson"),
+            ("Robin", "Dr. Robin  Fox", "", "Dr.  Fox"),
+            ("Robin", "Captain Robin", "", "Captain"),
+            ("Robin", "Robin", "", ""),
+            ("Иван", "Ёлкин Иван", "Пётр", "Ёлкин Пётр"),
+            ("Пётр", "петр и Ёлкин", "Иван", "Иван и Ёлкин"),
+            ("Anne Marie", "Captain ANNE  MARIE", "Ada", "Captain Ada"),
+            ("Straße", "Team STRASSE!", "Hill", "Team Hill!"),
+            ("José", "JOSE\u0301  Fox", "Robin", "Robin  Fox"),
         ):
             with self.subTest(old=old):
-                source = _SAMPLE.replace("Dr. Robin Middle Fox Jr.", old)
-                edited = VCard(source).edit(ContactChange(given_name="River"))
+                source = _SAMPLE.replace("N:Fox;Robin;", f"N:Fox;{given};")
+                source = source.replace("Dr. Robin Middle Fox Jr.", old)
+                edited = VCard(source).edit(ContactChange(given_name=new))
                 self.assertEqual(VCard(edited).fields()["display_name"], expected)
+
+    def test_fills_empty_name_parts_only_in_matching_compositions(self):
+        for old, expected in (
+            ("Fox", "Robin Fox"), ("fox", "fox"), ("Fox ", "Fox "),
+            ("Captain Fox", "Captain Fox"), ("", "Robin Fox"),
+        ):
+            with self.subTest(old=old):
+                source = _SAMPLE.replace("N:Fox;Robin;Middle;Dr.;Jr.", "N:Fox;;;;")
+                source = source.replace("Dr. Robin Middle Fox Jr.", old)
+                edited = VCard(source).edit(ContactChange(given_name="Robin"))
+                self.assertEqual(VCard(edited).fields()["display_name"], expected)
+        source = _SAMPLE.replace("N:Fox;Robin;", "N:;Robin;")
+        source = source.replace("Dr. Robin Middle Fox Jr.", "Dr. Robin Middle Jr.")
+        edited = VCard(source).edit(ContactChange(family_name="Fox"))
+        self.assertEqual(VCard(edited).fields()["display_name"], "Dr. Robin Middle Fox Jr.")
+
+    def test_two_name_parts_are_replaced_against_the_original_text(self):
+        source = _SAMPLE.replace("Dr. Robin Middle Fox Jr.", "Fox, Robin")
+        edited = VCard(source).edit(ContactChange(given_name="Fox", family_name="Robin"))
+        self.assertEqual(VCard(edited).fields()["display_name"], "Robin, Fox")
+        edited = VCard(source.replace("Fox, Robin", "Fox Robin")).edit(
+            ContactChange(given_name="", family_name=""),
+        )
+        self.assertEqual(VCard(edited).fields()["display_name"], "")
 
     def test_preserves_a_custom_display_name_and_can_replace_it_explicitly(self):
         line = "item7.FN;LANGUAGE=en:Captain\n\t Robin\n"
@@ -310,31 +345,38 @@ class GoogleContactsTest(_ProviderCase, unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.remove("created")).state, "applied")
         self.assertEqual([method for method, _, _ in self.calls], ["POST", "GET", "GET", "DELETE", "GET"])
 
-    async def test_name_update_ignores_generated_attributes_and_omits_unstructured_name(self):
-        for raw, display in (("Robin Fox", ""), ("Fox Robin M", ""), ("Generated", "Generated")):
-            with self.subTest(raw=raw):
-                before = _person()
-                before["names"][0].update(unstructuredName=raw, displayName=display)
-                after = _person(etag="revision-2")
-                after["names"][0].update(givenName="River", unstructuredName="River Fox", type="")
-                self.responses.extend([before, after, after])
-                result = await self.update(ContactChange(given_name="River"))
-                self.assertEqual(result.state, "applied")
-                self.assertEqual(result.card.given_name, "River")
-                self.assertEqual(self.calls[-2][2]["json"]["names"], [
-                    {"givenName": "River", "familyName": "Fox", "middleName": "M"},
-                ])
-
-    async def test_name_update_keeps_distinct_free_form_text(self):
+    async def test_name_update_omits_missing_unstructured_name_and_generated_attributes(self):
         before = _person()
-        before["names"][0].update(unstructuredName="Captain Robin", displayName="Robin M Fox")
-        for stored, state in (("Captain Robin", "applied"), ("River Fox", "uncertain")):
-            with self.subTest(stored=stored):
+        before["names"][0].update(displayName="Robin M Fox", displayNameLastFirst="Fox, Robin M")
+        after = _person(etag="revision-2")
+        after["names"][0].update(givenName="River", unstructuredName="River Fox", type="")
+        self.responses.extend([before, after, after])
+        result = await self.update(ContactChange(given_name="River"))
+        self.assertEqual(result.state, "applied")
+        self.assertEqual(result.card.given_name, "River")
+        self.assertEqual(self.calls[-2][2]["json"]["names"], [
+            {"givenName": "River", "familyName": "Fox", "middleName": "M"},
+        ])
+
+    async def test_name_update_preserves_unstructured_text_around_the_changed_part(self):
+        for given, raw, expected, stored, state in (
+            ("Robin", "Captain Robin", "Captain River", "Captain River", "applied"),
+            ("Robin", "Captain Robin", "Captain River", "River Fox", "uncertain"),
+            ("Robin", "Fox, ROBIN", "Fox, River", "Fox, River", "applied"),
+            ("Robin", "Robin / Robin", "Robin / Robin", "Robin / Robin", "applied"),
+            ("Robin", "Captain Robinson", "Captain Robinson", "Captain Robinson", "applied"),
+            ("Robin", "", "River M Fox", "River M Fox", "applied"),
+            ("", "Fox M", "Fox River M", "Fox River M", "applied"),
+            ("", "Fox  M", "Fox  M", "Fox  M", "applied"),
+        ):
+            with self.subTest(given=given, raw=raw, stored=stored):
+                before = _person()
+                before["names"][0].update(givenName=given, unstructuredName=raw, displayName=raw)
                 after = _person(etag="revision-2")
                 after["names"][0].update(givenName="River", unstructuredName=stored)
                 self.responses.extend([before, after, after])
                 self.assertEqual((await self.update(ContactChange(given_name="River"))).state, state)
-                self.assertEqual(self.calls[-2][2]["json"]["names"][0]["unstructuredName"], "Captain Robin")
+                self.assertEqual(self.calls[-2][2]["json"]["names"][0]["unstructuredName"], expected)
 
     async def test_explicit_display_name_verifies_the_server_display_when_parts_are_reparsed(self):
         for display, state in (("River Reed", "applied"), ("Robin Fox", "uncertain")):
@@ -351,6 +393,45 @@ class GoogleContactsTest(_ProviderCase, unittest.IsolatedAsyncioTestCase):
                 }])
                 if result.card:
                     self.assertEqual((result.card.display_name, result.card.family_name), (display, "Reed"))
+
+    async def test_explicit_display_name_also_verifies_each_requested_name_part(self):
+        for change, given, family, state in (
+            (ContactChange(display_name="Captain River", given_name="River"), "River", "Reed", "applied"),
+            (ContactChange(display_name="Captain River", given_name="River"), "Robin", "Reed", "uncertain"),
+            (ContactChange(display_name="Captain River", family_name=""), "River", "", "applied"),
+            (ContactChange(display_name="Captain River", family_name=""), "River", "Fox", "uncertain"),
+            (ContactChange(display_name="Captain River", given_name="River", family_name="Reed"),
+             "River", "Reed", "applied"),
+        ):
+            with self.subTest(change=change.singles(), given=given, family=family):
+                after = _person(etag="revision-2")
+                after["names"][0].update(givenName=given, familyName=family, displayName="Captain River")
+                self.responses.extend([_person(), after, after])
+                result = await self.update(change)
+                self.assertEqual(result.state, state)
+                if result.card:
+                    self.assertEqual((result.card.given_name, result.card.family_name), (given, family))
+
+    async def test_display_name_noop_compares_the_visible_value(self):
+        before = _person()
+        before["names"][0].update(displayName="Robin M Fox", unstructuredName="Captain Robin")
+        self.responses.append(before)
+        result = await self.update(ContactChange(display_name="Robin M Fox"))
+        self.assertEqual(result.state, "unchanged")
+        self.assertEqual([method for method, _, _ in self.calls], ["GET"])
+
+        after = _person(etag="revision-2")
+        after["names"][0]["displayName"] = "Captain Robin"
+        self.responses.extend([before, after, after])
+        result = await self.update(ContactChange(display_name="Captain Robin"))
+        self.assertEqual(result.state, "applied")
+        self.assertEqual(self.calls[-2][2]["json"]["names"][0]["unstructuredName"], "Captain Robin")
+
+        after["names"][0].update(givenName="River", displayName="Robin M Fox")
+        self.responses.extend([before, after, after])
+        result = await self.update(ContactChange(display_name="Robin M Fox", given_name="River"))
+        self.assertEqual(result.state, "applied")
+        self.assertEqual(self.calls[-2][2]["json"]["names"][0]["unstructuredName"], "Robin M Fox")
 
     async def test_creates_a_contact_with_only_an_explicit_display_name(self):
         (book,) = await async_contact_books(self.hass, "reader", "home")
@@ -369,30 +450,39 @@ class GoogleContactsTest(_ProviderCase, unittest.IsolatedAsyncioTestCase):
         metadata = shared["metadata"]
         before["phoneNumbers"] = [
             {"value": "+15550100001", "type": "CELL", "metadata": metadata},
-            {"value": "+15550100002", "type": "Fax", "metadata": metadata},
+            {"value": "+15550100002", "type": "Workshop", "metadata": metadata},
         ]
         change = ContactChange(add_emails=(ContactValue("c@example.invalid"),),
                                add_phones=(ContactValue("+15550100003", types=("home",)),))
         after = _person(etag="revision-2")
         after["emailAddresses"] = [
-            {"value": "c@example.invalid", "type": "internet", "metadata": metadata},
-            {**other, "type": "custom rewritten", "formattedType": "New label"},
+            {"value": "c@example.invalid", "metadata": metadata},
+            {**other, "type": "CUSTOM", "formattedType": "New label"},
             {**duplicate, "type": "work"}, {**shared, "type": "work"},
         ]
         after["phoneNumbers"] = [
             {"value": "+15550100003", "type": "HOME", "metadata": metadata},
-            {"value": "+15550100002", "type": "fax", "metadata": metadata},
-            {"value": "+15550100001", "type": "mobile", "metadata": metadata},
+            {"value": "+15550100002", "type": "workshop", "metadata": metadata},
+            {"value": "+15550100001", "type": "cell", "metadata": metadata},
         ]
-        for difference in ("none", "collapsed email", "missing phone", "changed phone type"):
+        for difference in (
+            "none", "collapsed email", "missing phone", "email type added", "custom email type changed",
+            "custom phone type changed", "cell replaced by mobile",
+        ):
             with self.subTest(difference=difference):
                 readback = deepcopy(after)
                 if difference == "collapsed email":
                     readback["emailAddresses"].pop()
                 elif difference == "missing phone":
                     readback["phoneNumbers"].pop()
-                elif difference == "changed phone type":
-                    readback["phoneNumbers"][-1]["type"] = "work"
+                elif difference == "email type added":
+                    readback["emailAddresses"][0]["type"] = "internet"
+                elif difference == "custom email type changed":
+                    readback["emailAddresses"][1]["type"] = "other custom"
+                elif difference == "custom phone type changed":
+                    readback["phoneNumbers"][1]["type"] = "other custom"
+                elif difference == "cell replaced by mobile":
+                    readback["phoneNumbers"][-1]["type"] = "mobile"
                 self.responses.extend([before, after, readback])
                 result = await self.update(change)
                 self.assertEqual(result.state, "applied" if difference == "none" else "uncertain")
