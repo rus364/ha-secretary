@@ -432,11 +432,14 @@ class _Scope:
             source_accounts = dict.fromkeys(host for host, prefer_source in hosts if prefer_source)
             for alias in groups | source_accounts:
                 try:
-                    _, entry = accounts.connection(self.hass, self.name(alias))
-                    if alias not in groups:
-                        self.readable(alias)
+                    account = self.name(alias)
+                    _, entry = accounts.connection(self.hass, account)
                 except Problem:
                     continue
+                if alias not in groups:
+                    profile = self.settings.accounts[account]
+                    if not profile.calendars or self.user not in profile.readers("calendars"):
+                        continue
                 if accounts.operation_available(entry, "free_busy", recovery=True):
                     busy_accounts[alias] = groups[alias][0] if alias in groups else self.position(alias)
         fallback = next((alias for alias in groups if alias in busy_accounts), None)
@@ -789,13 +792,16 @@ class _Scope:
                 names = self.aliases("calendars", *operations, propose=True)
                 if guests:
                     sources = {guest.via.account for guest in guests if guest.source != "email"}
+                    literal_accounts = {guest.via.account for guest in guests if guest.source == "email"}
                     eligible = []
                     for name in names:
                         account = self.name(name)
+                        if literal_accounts - {account}:
+                            continue
                         owner = self.settings.owner_for(account)
                         if all(
                             self.settings.can_read(source, owner, "contacts")
-                            for source in sources - {account}
+                            for source in sources
                         ):
                             eligible.append(name)
                     names = eligible
@@ -831,15 +837,18 @@ class _Scope:
                 "limit": len(self.settings.accounts[self.name(alias)].calendars),
             } for alias in names
         })
-        targets, unsure = {}, set()
+        targets, defaults, unsure = {}, {}, set()
         for alias, page in done.items():
             profile = self.settings.accounts[self.name(alias)]
             items = [item for item in page["items"] if _writable(item)]
             if profile.default_calendar:
                 place = profile.calendars.index(profile.default_calendar) + 1
                 # Another calendar never replaces a default that takes no events.
-                default = [item for item in items if item["position"] == place]
-                items, unsure = default or items, unsure if default else {*unsure, alias}
+                default = next((item for item in items if item["position"] == place), None)
+                if default:
+                    defaults[alias] = default
+                else:
+                    unsure.add(alias)
             if items:
                 targets[alias] = items
         if not targets:
@@ -849,9 +858,15 @@ class _Scope:
             for choice in choices:
                 alias = choice["account"]
                 if len(targets[alias]) > 1 or alias in unsure:
-                    choice["calendars"] = targets[alias]
+                    default = defaults.get(alias)
+                    choice["calendars"] = [
+                        {**item, "default": True} if item is default else item
+                        for item in targets[alias]
+                    ]
             raise Choose("choose_account", choices, failed)
         (alias, items), = targets.items()
+        if alias in defaults:
+            return alias, defaults[alias]["calendar"]
         if len(items) > 1 or alias in unsure:
             raise Choose("choose_calendar", [{"account": alias, **item} for item in items])
         return alias, items[0]["calendar"]

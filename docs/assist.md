@@ -282,9 +282,9 @@ If supplied, `notification` must suit the provider, `all` for Google or `provide
   "minutes":30,"time_zone":"UTC"}
 ```
 
-For an invitation, supply 1–5 distinct person handles from any readable contact account. The guest handles leave the calendar choice open. The inviting calendar account needs **Check availability**, and both requester and owner need read access to the contact sources. A separately confirmed literal address uses a handle from the inviting account. Confirm the time and guests.
+For an invitation, supply 1–5 distinct person handles from any readable contact account. Address-book handles leave the calendar choice open. The inviting calendar account needs **Check availability**, and both requester and owner need read access to the contact sources. A separately confirmed literal address uses a handle from the inviting account. Confirm the time and guests.
 
-When more than one account can accept the proposal, `choose_account` includes a nested `calendars` list for an account with multiple writable calendars and no usable default. The user can choose the account and calendar together. Before asking for missing details, search for contacts and calendars, and check availability when enough details are known. Use `search(kind="calendars")` and offer the calendars marked `can_propose: true`. Ask one question covering the choices and missing details, including the duration whenever the user omitted it.
+When more than one account can accept the proposal, `choose_account` lists all writable calendars for each account with more than one. A writable default is marked `"default": true` in that list. The user can choose the account and calendar together, or name just the account to use its writable default. Before asking for missing details, search for contacts and calendars, and check availability when enough details are known. Use `search(kind="calendars")` and offer the calendars marked `can_propose: true`. Ask one question covering the choices and missing details, including the duration whenever the user omitted it.
 
 ```json
 {"action":"create","account":"demo","calendar":"aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa",

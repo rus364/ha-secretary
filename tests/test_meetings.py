@@ -464,6 +464,24 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.names, ("Кристина Орлова",))
         self.assertEqual([params["query"] for _, params in self.blue.searches], ["", "Кристинкой"])
 
+    async def test_google_stem_query_times_out_without_changing_the_exact_miss(self):
+        queries = []
+        person = dict(CONTACT, names=[{"displayName": "Кристина Орлова"}])
+
+        async def search(session, grant, query, directory):
+            queries.append(query)
+            if query == "Кристи":
+                await asyncio.sleep(0)
+                return {"results": [{"person": person}]}
+            return {"results": []}
+
+        with patch.object(people, "_google", side_effect=search), \
+                patch.object(people, "_STEM_TIMEOUT", 0):
+            with self.assertRaises(people.UnknownPerson) as caught:
+                await self.resolve("Кристинка")
+        self.assertEqual(caught.exception.names, ())
+        self.assertEqual(queries, ["", "Кристинка", "Кристи"])
+
     async def test_contacts_reader_needs_an_allowed_position_and_cannot_schedule(self):
         reads = self.service.options["accounts"]["blue"]["feature_read"]
         reads["calendars"] = [self.owner.id]

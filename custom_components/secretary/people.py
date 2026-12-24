@@ -16,6 +16,7 @@ from .providers import digest
 
 _PEOPLE = "https://people.googleapis.com/v1/people:"
 _MASK = "names,nicknames,emailAddresses"
+_STEM_TIMEOUT = 3
 SUGGESTIONS = 5
 
 
@@ -285,7 +286,8 @@ async def async_resolve(
                         await current()
                         try:
                             stem = word[:max(4, len(word) - 3)]
-                            page = await _google(session, grant, stem, False)
+                            async with asyncio.timeout(_STEM_TIMEOUT):
+                                page = await _google(session, grant, stem, False)
                             everyone = [names for _, names, _ in _google_rows(page, False, stem)]
                         except Exception:
                             pass  # Fallback results can only offer names.

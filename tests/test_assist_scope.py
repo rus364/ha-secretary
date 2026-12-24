@@ -337,6 +337,41 @@ class Scheduling(base.Calls):
         denied = await self.call("prepare", **fields, account="green", people=[person], error=True)
         self.assertEqual(denied["status"], "no_access")
 
+    async def test_invitation_excludes_owner_without_access_to_their_own_contacts(self):
+        other = schedule.harness.user()
+        self.f.users[other.id] = other
+        self.profile("blue")["owner_id"] = other.id
+        self.profile("blue")["feature_read"]["calendars"].append(other.id)
+        self.f.service.options["telegram_channels"].update(
+            schedule.harness.telegram_options(other.id, schedule.harness.private_chat())["telegram_channels"]
+        )
+        await self.f.restart()
+        person = (await self.call("search", kind="contact", query="Lee", account="blue"))["person"]
+        fields = dict(action="create", title="Review", start=START, minutes=30)
+        solo = await self.call("prepare", **fields)
+        self.assertEqual([choice["account"] for choice in solo["choices"]], ["blue", "green"])
+        pending = await self.call("prepare", **fields, people=[person])
+        self.assertEqual(pending["status"], "pending")
+        self.assertEqual(self.f.book.data["pending"][0]["proposal"]["account"], "green")
+
+    async def test_invitation_requires_one_account_for_all_literal_addresses(self):
+        blue = (await self.call(
+            "search", kind="contact", account="blue", source="email",
+            query=schedule.GUEST, confirmed_email=schedule.GUEST,
+        ))["person"]
+        other = "second@example.invalid"
+        green = (await self.call(
+            "search", kind="contact", account="green", source="email",
+            query=other, confirmed_email=other,
+        ))["person"]
+        fields = dict(action="create", title="Review", start=START, minutes=30)
+        pending = await self.call("prepare", **fields, people=[blue])
+        self.assertEqual(pending["status"], "pending")
+        self.assertEqual(self.f.book.data["pending"][0]["proposal"]["account"], "blue")
+        await self.f.tap("Reject")
+        denied = await self.call("prepare", **fields, people=[blue, green], error=True)
+        self.assertEqual(denied["status"], "no_access")
+
     async def test_people_in_two_accounts_have_common_and_individual_coverage(self):
         other = "second@example.invalid"
         await self.carddav_rows(("two", ["Alex"], [other]))
@@ -395,6 +430,24 @@ class Scheduling(base.Calls):
         self.assertEqual(found["people_slots"], [])
         self.assertEqual(self.f.blue.busy_queries, [schedule.GUEST] * 2)
         self.assertEqual(self.f.green.busy_queries, [schedule.GUEST])
+
+    async def test_guest_free_busy_source_does_not_need_event_read_access(self):
+        entry = self.f.providers["blue"]
+        operations = ["contacts_read", "free_busy"]
+        entry.data = {
+            **entry.data, "operations": operations,
+            "token": {**entry.data["token"], "scope": " ".join(scopes("google", operations))},
+        }
+        await self.f.restart()
+        self.f.blue.busy = True
+        person = (await self.call("search", kind="contact", query="Lee", account="blue"))["person"]
+        found = await self.call(
+            "availability", **SPAN, minutes=30, account="green", people=[person],
+        )
+        self.assertEqual(found["accounts"], ["green"])
+        self.assertEqual((found["slots"], found["people_slots"]), ([], []))
+        self.assertEqual(self.f.blue.busy_queries, [schedule.GUEST])
+        self.assertEqual(self.f.green.busy_queries, [])
 
     async def test_contacts_only_guest_uses_the_selected_calendars_free_busy(self):
         self.profile("blue")["feature_read"]["calendars"] = []
@@ -619,6 +672,24 @@ class Scheduling(base.Calls):
         self.assertNotIn("@", json.dumps(choice))
         pending = await self.call("prepare", **fields, calendar=blue["calendars"][0]["calendar"])
         self.assertEqual(pending["status"], "pending")
+
+    async def test_account_choice_lists_writable_calendars_even_with_a_default(self):
+        self.add_calendar("team@example.invalid")
+        self.add_calendar("archive@example.invalid", writable=False)
+        self.profile("blue")["default_calendar"] = schedule.HOST
+        await self.f.restart()
+        fields = dict(action="create", title="Dentist", start=START, minutes=30)
+        choice = await self.call("prepare", **fields)
+        self.assertEqual(choice["status"], "choose_account")
+        blue, green = choice["choices"]
+        self.assertEqual((blue["account"], green["account"]), ("blue", "green"))
+        default, team = blue["calendars"]
+        self.assertEqual((default["position"], team["position"]), (1, 2))
+        self.assertIs(default["default"], True)
+        self.assertNotIn("default", team)
+        pending = await self.call("prepare", **fields, account="blue")
+        self.assertEqual(pending["status"], "pending")
+        self.assertEqual(self.f.book.data["pending"][0]["proposal"]["destination"], schedule.HOST)
 
     def add_calendar(self, name, *, writable=True):
         """Give the first account another calendar next to its primary one."""
