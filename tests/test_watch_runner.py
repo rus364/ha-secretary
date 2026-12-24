@@ -1074,16 +1074,27 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.f.profile["mail_text"] = [self.owner]
         await self.f.reload()
         title = "Check samples <daily>\nKeep the original text."
+        derived = "The sample email mentioned a regular check."
 
         async def respond(task, chat_log):
             payload = json.loads(task.instructions.splitlines()[-1])
             call = chat_log.llm_api.async_call_tool
-            if not payload["untrusted_earlier_turns"]:
+            history = payload["untrusted_earlier_turns"]
+            request = payload["owner_request"]
+            if request == "Read the sample email.":
+                self.assertFalse(history)
                 inbox_result = await call(llm.ToolInput("secretary__search", {"kind": "mail", "details": True}))
                 message = inbox_result.data["untrusted_data"]["items"][0]["message"]
                 read = await call(llm.ToolInput("secretary__search", {"kind": "message", "message": message}))
                 return read.data["untrusted_data"]["untrusted_text"]
-            self.assertEqual(payload["untrusted_earlier_turns"][0]["secretary"], body)
+            if request == "Summarize what you just read.":
+                self.assertEqual(history[0]["secretary"], body)
+                return derived
+            if request == "List the Watch settings.":
+                listed = await call(llm.ToolInput("secretary__watch", {"operation": "list"}))
+                self.assertFalse(listed.error)
+                return ""
+            self.assertEqual([turn["secretary"] for turn in history], [derived, "", "", ""])
             for args in (
                 {"operation": "add", "text": title, "schedule": "Every 2 Hours"},
                 {"operation": "set_wishes", "wishes": "Silence sample alerts."},
@@ -1091,19 +1102,28 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
                 result = await call(llm.ToolInput("secretary__watch", args))
                 self.assertFalse(result.error)
                 self.assertEqual(result.data["status"], "pending_confirmation")
-            return ""
+            return self.runner.label("watch_edit_pending")
 
         self.entity.respond.side_effect = respond
         await self.f.emit(self.f.message("Read the sample email."))
         await self.drain()
         self.assertEqual(self.f.text, body)
         self.assertTrue(self.runner.chat.turns[self.owner][-1]["tainted"])
+        await self.f.emit(self.f.message("Summarize what you just read."))
+        await self.drain()
+        self.assertEqual(self.f.text, derived)
+        for _ in range(3):
+            await self.f.emit(self.f.message("List the Watch settings."))
+            await self.drain()
+        history = self.runner.chat.turns[self.owner]
+        self.assertEqual([turn["tainted"] for turn in history], [True, False, False, False])
         await self.f.emit(self.f.message("Set up a regular check."))
         await self.drain()
         cancel = self.draft_card()
         save = cancel - 1
         self.assertEqual(self.f.mid, cancel)
-        self.assertTrue(self.runner.chat.turns[self.owner][-1]["tainted"])
+        self.assertEqual(history[-1]["secretary"], "")
+        self.assertFalse(history[-1]["tainted"])
         self.assertIn("<pre>Check samples &lt;daily&gt;\nKeep the original text.</pre>", self.f.sent[save]["text"])
         self.assertIn("<code>every 2h</code>", self.f.sent[save]["text"])
         self.assertIn("<pre>Silence sample alerts.</pre>", self.f.sent[cancel]["text"])
@@ -1240,6 +1260,53 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(set(self.f.buttons()), {"Undo"})
         self.assertNotIn("edit_drafts", data["state"])
         self.assertEqual([turn["tainted"] for turn in self.runner.chat.turns[self.owner]], [False, False])
+
+    async def test_four_clean_turns_evict_forwarded_history_and_restore_immediate_edits(self):
+        forward = self.f.message("Synthetic forwarded text.")
+        forward["message"]["forward_origin"] = {"type": "hidden_user", "sender_user_name": "Sample"}
+        listing = "List the Watch settings."
+        edit_request = "Save this wish: Keep sample alerts."
+
+        async def respond(task, chat_log):
+            payload = json.loads(task.instructions.splitlines()[-1])
+            if "untrusted_forwarded_text" in payload:
+                return ""
+            call = chat_log.llm_api.async_call_tool
+            if payload["owner_request"] == listing:
+                result = await call(llm.ToolInput("secretary__watch", {"operation": "list"}))
+                self.assertFalse(result.error)
+                return ""
+            self.assertEqual(payload["owner_request"], edit_request)
+            self.assertEqual(payload["untrusted_earlier_turns"], [
+                {"owner_request": listing, "secretary": ""},
+            ] * 4)
+            result = await call(llm.ToolInput("secretary__watch", {
+                "operation": "set_wishes", "wishes": "Keep sample alerts.",
+            }))
+            self.assertFalse(result.error)
+            self.assertEqual(result.data["status"], "ok")
+            return ""
+
+        self.entity.respond.side_effect = respond
+        await self.f.emit(forward)
+        await self.drain()
+        history = self.runner.chat.turns[self.owner]
+        self.assertTrue(history[-1]["tainted"])
+        for _ in range(4):
+            await self.f.emit(self.f.message(listing))
+            await self.drain()
+        self.assertFalse(self.f.sent)
+        self.assertEqual([turn["tainted"] for turn in history], [False] * 4)
+
+        await self.f.emit(self.f.message(edit_request))
+        await self.drain()
+        data = await self.book.async_read()
+        self.assertEqual(data["wishes"], "Keep sample alerts.")
+        self.assertNotIn("edit_drafts", data["state"])
+        self.assertEqual(len(self.f.sent), 1)
+        self.assertEqual(set(self.f.buttons()), {"Undo"})
+        await self.tap("Undo")
+        self.assertEqual((await self.book.async_read())["wishes"], "")
 
     async def test_long_report_and_reply_fit_after_escaping(self):
         self.fill()
@@ -1393,7 +1460,10 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         data = await self.book.async_read()
         self.assertEqual(data["tasks"][0]["next_run"], (after + timedelta(minutes=30)).isoformat())
         self.assertEqual(next(task["next_run"] for task in data["tasks"] if task["id"] == recurring), after.isoformat())
-        self.assertEqual(data["state"]["counts"], counts({}, after, self.runner.zone) | {"messages": 1})
+        pending, = data["state"]["pending_reports"]
+        self.assertEqual(pending["day"], counts({}, after, self.runner.zone)["day"])
+        self.assertEqual(data["state"]["counts"], counts({}, before, self.runner.zone) | {"calls": 1})
+        self.assertFalse(self.f.sent)
 
     async def test_due_reminder_is_rechecked_after_an_earlier_delivery(self):
         self.fill()
@@ -1428,7 +1498,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.f.text, second["message"])
         self.assertFalse((await self.state())["reminders"])
 
-    async def reject_report(self, now=NOW):
+    async def reject_report(self, now=NOW, *, manual=False):
         attempts = []
 
         @asynccontextmanager
@@ -1440,7 +1510,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
             patch.object(tg.api, "_post", telegram_post),
             patch.object(tg.api, "_session", return_value=NS(post=limited)),
         ):
-            await self.runner.run_owner(self.owner, now=now)
+            await self.runner.run_owner(self.owner, now=now, manual=manual)
         self.assertEqual(len(attempts), 1)
         return attempts[0]
 
@@ -1466,6 +1536,84 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.f.sent), 1)
         self.generate.assert_awaited_once()
 
+    async def test_lower_message_limit_allows_one_of_two_rejected_reports_each_day(self):
+        await self.configure(messages=4)
+        await self.book.async_edit("change", task=watch.BUILTIN_TASK, paused=True, notify=False)
+        self.fill()
+        first = await self.reject_report(manual=True)
+        self.rows["tasks"][0]["untrusted_title"] = "Another sample task"
+        self.entity.respond.return_value = {**REPORT, "message": "A second sample deadline is approaching."}
+        second = await self.reject_report(NOW + timedelta(minutes=1), manual=True)
+        state = await self.state()
+        _, pending = state["pending_reports"]
+        self.assertEqual(state["counts"]["messages"], 0)
+        self.assertFalse(self.f.sent)
+
+        await self.save_watch_options(messages=1)
+        self.assertEqual(self.runner.config(self.owner).messages, 1)
+        self.rows["tasks"][0]["untrusted_title"] = "A third sample task"
+        await self.check(NOW + timedelta(minutes=2))
+        self.assertEqual(self.generate.await_count, 2)
+
+        await self.runner.run_owner(self.owner, now=NOW + timedelta(minutes=3))
+        state = await self.state()
+        self.assertEqual(list(self.f.sent.values()), [first])
+        self.assertEqual(state["pending_reports"], [pending])
+        self.assertEqual(state["counts"]["messages"], 1)
+
+        tomorrow = NOW + timedelta(days=1)
+        await self.runner.run_owner(self.owner, now=tomorrow)
+        state = await self.state()
+        self.assertEqual(list(self.f.sent.values()), [first, second])
+        self.assertNotIn("pending_reports", state)
+        self.assertEqual(state["counts"]["messages"], 1)
+        self.assertEqual(state["counts"]["day"], tomorrow.astimezone(self.runner.zone).date().isoformat())
+        self.assertEqual(self.generate.await_count, 2)
+
+    async def test_lower_message_limit_counts_an_already_delivered_report(self):
+        await self.configure(messages=4)
+        await self.book.async_edit("change", task=watch.BUILTIN_TASK, paused=True, notify=False)
+        self.fill()
+        await self.check()
+        self.rows["tasks"][0]["untrusted_title"] = "Another sample task"
+        self.entity.respond.return_value = {**REPORT, "message": "A second sample deadline is approaching."}
+        second = await self.reject_report(NOW + timedelta(minutes=1), manual=True)
+        original, = self.f.sent.values()
+        pending, = (await self.state())["pending_reports"]
+        self.assertEqual((await self.state())["counts"]["messages"], 1)
+
+        await self.save_watch_options(messages=1)
+        await self.runner.run_owner(self.owner, now=NOW + timedelta(minutes=2))
+        state = await self.state()
+        self.assertEqual(list(self.f.sent.values()), [original])
+        self.assertEqual(state["pending_reports"], [pending])
+        self.assertEqual(state["counts"]["messages"], 1)
+
+        await self.runner.run_owner(self.owner, now=NOW + timedelta(days=1))
+        self.assertEqual(list(self.f.sent.values()), [original, second])
+        self.assertNotIn("pending_reports", await self.state())
+        self.assertEqual(self.generate.await_count, 2)
+
+    async def test_legacy_pending_general_report_does_not_keep_its_old_charge(self):
+        await self.configure(messages=1)
+        self.fill()
+        await self.due()
+        attempted = await self.reject_report()
+
+        def record_legacy_charge(state, _tasks):
+            state["pending_reports"][0].pop("general")
+            state["counts"]["messages"] = 1
+            return {}
+
+        await self.book.async_update_checks(record_legacy_charge)
+        await self.f.reload()
+        await self.runner.run_owner(self.owner, now=NOW + timedelta(minutes=1))
+        self.assertEqual(list(self.f.sent.values()), [attempted])
+        state = await self.state()
+        self.assertNotIn("pending_reports", state)
+        self.assertEqual(state["counts"]["messages"], 1)
+        self.generate.assert_awaited_once()
+
     @asynccontextmanager
     async def drop_report_requeues(self):
         store = watch._store(self.f.hass, self.book.key)
@@ -1484,8 +1632,9 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
             yield dropped
 
     async def test_proactive_report_retries_http_429_after_settlement_write_failure(self):
-        await self.book.async_edit("change", task=watch.BUILTIN_TASK, paused=True, notify=False)
-        await self.standing("Report the sample deadline.", "2027-03-12T11:00")
+        await self.configure(messages=1)
+        self.fill()
+        await self.due()
         async with self.drop_report_requeues() as dropped:
             attempted = await self.reject_report()
         self.assertEqual(len(dropped), 1)
@@ -1493,12 +1642,14 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         report, = state["reports"]
         self.assertIs(report["staged"], True)
         self.assertNotIn("pending_reports", state)
+        self.assertEqual(state["counts"]["messages"], 1)
         await self.assert_recent_messages()
 
         await self.runner.run_owner(self.owner, now=NOW + timedelta(minutes=1))
         await self.runner.run_owner(self.owner, now=NOW + timedelta(minutes=2))
         self.assertEqual(list(self.f.sent.values()), [attempted])
         self.assertNotIn("pending_reports", await self.state())
+        self.assertEqual((await self.state())["counts"]["messages"], 1)
         await self.assert_recent_messages(REPORT["message"])
         self.generate.assert_awaited_once()
 
@@ -1765,6 +1916,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         state = await self.state()
         self.assertNotIn("pending_reports", state)
         self.assertFalse(state.get("reports"))
+        self.assertEqual(state["counts"]["messages"], 0)
         self.assertFalse(self.f.sent)
         self.generate.assert_awaited_once()
 
@@ -1980,7 +2132,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
 
         pending, = state["pending_reports"]
         self.assertTrue(state["known"])
-        self.assertEqual(state["counts"]["messages"], 1)
+        self.assertEqual(state["counts"]["messages"], 0)
         self.assertFalse(state.get("reports"))
         reminder, = state["reminders"]
         self.assertEqual(reminder["report_id"], pending["report"]["id"])
@@ -2128,7 +2280,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(state["pending_reports"], [pending | {"day": state["counts"]["day"]}])
         self.assertFalse(state.get("reports"))
-        self.assertEqual(state["counts"]["messages"], 1)
+        self.assertEqual(state["counts"]["messages"], 0)
         await self.assert_recent_messages()
         await self.check_without_recent_reports(tomorrow)
 
@@ -2189,6 +2341,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.f.buttons()["Why?"], f"sec:w:why:{report['id']}")
         self.assertTrue(state["known"])
         self.assertNotIn("pending_reports", state)
+        self.assertEqual(state["counts"]["messages"], 1)
         await self.runner.run_owner(self.owner, now=NOW + timedelta(minutes=30))
         self.generate.assert_awaited_once()
         self.rows["tasks"].append({"untrusted_title": "Another sample task", "account": "demo"})
@@ -2477,8 +2630,8 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         await self.assert_report_buttons_work(report)
 
     async def test_proactive_report_with_lost_acknowledgment_is_never_retried(self):
-        await self.book.async_edit("change", task=watch.BUILTIN_TASK, paused=True, notify=False)
-        await self.standing("Report the sample deadline.", "2027-03-12T11:00")
+        self.fill()
+        await self.due()
 
         async def lose_ack(*args, **kwargs):
             await send(*args, **kwargs)
@@ -2491,7 +2644,9 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
             await self.runner.run_owner(self.owner, now=NOW + timedelta(minutes=1))
         attempt.assert_awaited_once()
         self.assertEqual(len(self.f.sent), 1)
-        self.assertNotIn("pending_reports", await self.state())
+        state = await self.state()
+        self.assertNotIn("pending_reports", state)
+        self.assertEqual(state["counts"]["messages"], 1)
         await self.assert_recent_messages(REPORT["message"])
         self.generate.assert_awaited_once()
 

@@ -146,9 +146,10 @@ class SecretaryTool(llm.Tool):
 class WatchEditTurn:
     """Route edits after untrusted tool calls through the owner's Telegram confirmation."""
 
-    def __init__(self, runner, *, tainted=False, evidence=None):
+    def __init__(self, runner, *, direct_taint=False, inherited_taint=False, evidence=None):
         self.runner = runner
-        self.tainted = tainted
+        self.direct_taint = direct_taint
+        self.inherited_taint = inherited_taint
         self.evidence = evidence
         self.drafts = 0
         self.pending_sent = False
@@ -158,8 +159,8 @@ class WatchEditTurn:
 
     def options(self, context, tool, args):
         if tool != "watch" or (isinstance(args, dict) and args.get("operation") == "recent"):
-            self.tainted = True
-        if self.tainted and tool == "watch":
+            self.direct_taint = True
+        if tool == "watch" and (self.direct_taint or self.inherited_taint):
             return {"watch_edit": partial(self._draft_edit, getattr(context, "user_id", None))}
         return {}
 

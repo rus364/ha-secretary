@@ -82,9 +82,8 @@ class SecretaryWatchAPI(llm.API):
         self.runner, self.owner, self.mode, self.evidence = runner, owner, mode, evidence
         self.edits = WatchEditTurn(
             runner, evidence=evidence,
-            tainted=mode == "forwarded" or "quoted_message" in payload or any(
-                turn["tainted"] for turn in history
-            ),
+            direct_taint=mode == "forwarded" or "quoted_message" in payload,
+            inherited_taint=any(turn["tainted"] for turn in history),
         )
 
     async def async_get_api_instance(self, llm_context):

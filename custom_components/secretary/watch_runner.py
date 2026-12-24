@@ -38,6 +38,10 @@ def counts(state, now, zone):
     return {"day": today, "messages": 0, "calls": 0}
 
 
+def _general_delivery(delivery):
+    return delivery.get("general", delivery.get("day") is not None)
+
+
 def output_text(value, limit):
     if not isinstance(value, str) or any(
         char != "\n" and not char.isprintable() for char in value
@@ -364,13 +368,25 @@ class WatchRunner:
         if evidence:
             evidence.check()
 
+    def _general_limit_reached(self, owner, config, state, today):
+        audience = self.audience(owner)
+        queued = sum(
+            _general_delivery(delivery) and delivery.get("day") == today["day"]
+            and delivery.get("watch_nonce", "") == config.nonce
+            and delivery["report"]["audience"] == audience
+            for delivery in state.get("pending_reports", ())
+        )
+        return today["messages"] + queued >= config.messages
+
     async def _check(self, book, run, data, clock):
         now = clock()
         owner = book.owner
         config = self.config(owner)
         state = data["state"]
         today = counts(state, now, self.zone)
-        if today["calls"] >= config.calls or run.general and today["messages"] >= config.messages:
+        if today["calls"] >= config.calls or (
+            run.general and self._general_limit_reached(owner, config, state, today)
+        ):
             return
         evidence = watch_reads.Evidence()
         known = None
@@ -501,14 +517,11 @@ class WatchRunner:
                     row["audience"] == report["audience"]
                     and " ".join(row["message"].casefold().split()) == signature for row in reports
                 )
-                if run.general and (repeat or today["messages"] >= config.messages):
+                if run.general and (repeat or self._general_limit_reached(owner, config, state, today)):
                     return runs
-                if run.general:
-                    today["messages"] += 1
-                    state["counts"] = today
                 delivery = {
                     "report": report, "respect_hours": run.respect_hours,
-                    "day": today["day"] if run.general else None,
+                    "general": run.general, "day": today["day"] if run.general else None,
                     "authorization": evidence.snapshot(), "watch_nonce": config.nonce,
                 }
                 self._queue_report(state, delivery)
@@ -590,6 +603,7 @@ class WatchRunner:
 
     async def _settle_report_claim(self, book, delivery, action, evicted, *, index=None):
         owner, key = book.owner, delivery["report"]["id"]
+        claimed_day = delivery.get("day") if _general_delivery(delivery) else None
 
         def update(runner, state, _tasks):
             nonlocal action
@@ -600,6 +614,9 @@ class WatchRunner:
                 runner._finalize_report(state, report)
             else:
                 runner._retract_report(state, report, evicted)
+                saved = state.get("counts", {})
+                if claimed_day is not None and saved.get("day") == claimed_day:
+                    saved["messages"] = max(0, saved["messages"] - 1)
                 if action == "requeue":
                     config = runner.runtime.watch_config(owner)
                     if (
@@ -698,27 +715,24 @@ class WatchRunner:
             queued = state.get("pending_reports", [])
             if delivery not in queued:
                 return {}
+            index = queued.index(delivery)
             now = clock()
             allowed = allowed_before_load and authorized()
-            day = delivery["day"]
             if allowed:
                 if delivery["respect_hours"] and not self._active_hours(owner, now):
                     return {}
-                if day is not None:
+                if _general_delivery(delivery):
                     today = counts(state, now, self.zone)
-                    if day != today["day"]:
-                        if today["messages"] >= self.config(owner).messages:
-                            return {}
-                        today["messages"] += 1
-                        state["counts"] = today
-                    day = today["day"]
-            index = queued.index(delivery)
+                    if today["messages"] >= self.config(owner).messages:
+                        return {}
+                    today["messages"] += 1
+                    state["counts"] = today
+                    delivery["day"] = today["day"]
             queued.pop(index)
             if not queued:
                 state.pop("pending_reports", None)
             if allowed:
                 claimed_index = index
-                delivery["day"] = day
                 evicted = self._stage_report(state, report)
             return {}
 

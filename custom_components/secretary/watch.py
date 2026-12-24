@@ -149,7 +149,16 @@ class Notebook:
             for task in data["tasks"]:
                 self._load_task(task)
             state = data["state"]
-            queued = {delivery["report"]["id"] for delivery in state.get("pending_reports") or ()}
+            queued = set()
+            for delivery in state.get("pending_reports") or ():
+                queued.add(delivery["report"]["id"])
+                if "general" not in delivery:
+                    # Older releases charged general reports while they were queued.
+                    day = delivery.get("day")
+                    delivery["general"] = day is not None
+                    saved = state.get("counts", {})
+                    if day is not None and saved.get("day") == day:
+                        saved["messages"] = max(0, saved["messages"] - 1)
             if queued:
                 # Older notebooks recorded queued reports in history, too.
                 if "reports" in state:

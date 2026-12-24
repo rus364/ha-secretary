@@ -511,4 +511,5 @@ class WatchChat:
             await self.send_notice(owner, "watch_unavailable")
         finally:
             if api is not None:
-                history.append({kind: request, "secretary": answer, "tainted": api.edits.tainted})
+                tainted = api.edits.direct_taint or (api.edits.inherited_taint and bool(answer))
+                history.append({kind: request, "secretary": answer, "tainted": tainted})
