@@ -16,6 +16,23 @@ _SINGLE = {
     "TITLE": "job_title", "NOTE": "note",
 }
 _MULTIPLE = {"EMAIL": "emails", "TEL": "phones"}
+_ATTACHMENTS = {"PHOTO": "photo", "SOUND": "sound", "LOGO": "logo", "KEY": "key"}
+_DELETE_KINDS = {
+    **_SINGLE, **_MULTIPLE, **_ATTACHMENTS, "N": "given_name",
+    "ADR": "address", "LABEL": "address", "BDAY": "birthday", "X-ABDATE": "event",
+    "ANNIVERSARY": "event", "URL": "website", "RELATED": "relation", "X-ABRELATEDNAMES": "relation",
+    "IMPP": "messenger", "X-SOCIALPROFILE": "messenger", "X-JABBER": "messenger",
+    "X-SKYPE": "messenger", "X-ICQ": "messenger", "X-AIM": "messenger",
+    "CATEGORIES": "group", "X-CATEGORIES": "group", "X-GROUP": "group",
+}
+_DELETE_SKIP = {
+    "VERSION", "UID", "REV", "PRODID", "SOURCE", "PROFILE", "CLIENTPIDMAP",
+    "X-ABLABEL", "X-ABADR", "X-ABUID", "X-ABSHOWAS",
+}
+_REVIEW_TYPES = (
+    "text", "uri", "date", "date-time", "date-and-or-time", "time", "timestamp",
+    "boolean", "integer", "float", "utc-offset", "language-tag",
+)
 _SPLIT_HEADER = re.compile(r'((?:[^":]|"[^"]*")*):')
 _SPLIT_PARAMS = re.compile(r';(?=(?:[^"]*"[^"]*")*[^"]*$)')
 
@@ -44,6 +61,8 @@ def _decode(value, limit=512, *, note=False):
         return "\n" if char in ("n", "N") else char
 
     value = re.sub(r"\\(.|$)", unescape, value)
+    if limit is None:
+        return value
     return note_text(value) if note else text(value, limit)
 
 
@@ -91,12 +110,13 @@ class _Line:
     def property(self):
         return re.split(r"[;:]", self.unfolded, maxsplit=1)[0].upper().rpartition(".")
 
-    def parse(self, *, uri=False):
+    def parse(self, *, uri=False, review=False):
         match = _SPLIT_HEADER.match(self.unfolded)
         if match is None or len(match[1]) > 4096:
             raise _unsafe()
         head = match[1]
         types = []
+        allowed = _REVIEW_TYPES if review else ("text", "uri") if uri else ("text",)
         for param in _SPLIT_PARAMS.split(head)[1:]:
             key, sep, value = param.partition("=")
             if not sep:
@@ -105,7 +125,7 @@ class _Line:
             key = key.upper()
             if key == "ENCODING" or (key == "CHARSET" and value.upper() != "UTF-8"):
                 raise _unsafe()
-            if key == "VALUE" and value.lower() not in (("text", "uri") if uri else ("text",)):
+            if key == "VALUE" and value.lower() not in allowed:
                 raise _unsafe()
             if key == "TYPE":
                 types.extend(kind.strip('"') for kind in value.split(","))
@@ -197,24 +217,28 @@ class VCard:
         indices = self.properties.get(property_name, [])
         if len(indices) > MAX_ENTRIES:
             raise _unsafe()
+        labels = self._labels()
+        result = []
+        for index in indices:
+            line = self.lines[index]
+            _, value, types = line.parse(uri=property_name == "TEL")
+            label = labels.get(line.property[0], "")
+            result.append(ContactValue(_decode(_single_value(value)), label, types, index))
+        return tuple(result)
+
+    def _labels(self):
         labels = {
             self.lines[index].property[0]: index
             for index in self.properties.get("X-ABLABEL", [])
             if self.lines[index].property[0]
         }
-        result = []
-        for index in indices:
-            line = self.lines[index]
-            _, value, types = line.parse(uri=property_name == "TEL")
-            label_index = labels.get(line.property[0])
-            label = ""
-            if label_index is not None:
-                try:
-                    label = _decode(self.lines[label_index].parse()[1], 128)
-                except Problem:
-                    pass  # A vendor label can remain opaque.
-            result.append(ContactValue(_decode(_single_value(value)), label, types, index))
-        return tuple(result)
+        result = {}
+        for group, index in labels.items():
+            try:
+                result[group] = _decode(self.lines[index].parse()[1], 128)
+            except Problem:
+                pass  # A vendor label can remain opaque.
+        return result
 
     def fields(self):
         result, unreadable = {}, set()
@@ -250,24 +274,55 @@ class VCard:
         return text(" ".join(map(_decode, _parts(part, ","))))
 
     def deletion_details(self):
-        """Show provider properties that have no normalized approval field."""
-        extra = []
+        """Decode each property independently for the deletion card."""
+        labels = self._labels()
         for line in self.lines[1:-1]:
             group, _, prop = line.property
-            if prop in ("VERSION", "UID", "REV", "PRODID"):
+            if prop in _DELETE_SKIP or prop.startswith(("X-ADDRESSBOOK", "X-ABMETA")):
                 continue
-            if prop in ("PHOTO", "SOUND", "LOGO", "KEY"):
-                raise _unsafe()
-            if prop == "N" and not group and ";" in line.unfolded:
-                if self._names()[2][2:] == ["", "", ""] and ";" not in line.unfolded.split(":", 1)[0]:
-                    continue
-            elif prop in _SINGLE and not group and ";" not in line.unfolded.split(":", 1)[0]:
-                if prop != "ORG" or len(_parts(line.parse()[1], ";")) == 1:
-                    continue
-            elif prop in _MULTIPLE and not group and ";" not in line.unfolded.split(":", 1)[0]:
+            kind = _DELETE_KINDS.get(prop, "other")
+            label = labels.get(group, "")
+            if label.startswith("_$!<") and label.endswith(">!$_"):
+                label = label[4:-4]
+            if not label and kind == "other":
+                label = re.split(r"[;:]", line.unfolded, maxsplit=1)[0].rsplit(".", 1)[-1]
+            if prop in _ATTACHMENTS:
+                yield kind, label, ""
                 continue
-            extra.append(line.unfolded)
-        return "\n".join(extra)
+            try:
+                _, value, types = line.parse(review=True)
+            except Problem:
+                yield kind, label, None
+                continue
+            if prop == "N":
+                parts = _parts(value, ";")
+                if len(parts) > len(NAME_PARTS):
+                    yield kind, label, None
+                else:
+                    for name, part in zip(NAME_PARTS, parts):
+                        if part:
+                            yield name, label, self._review_value(_parts(part, ","))
+                continue
+            if prop in ("ADR", "ORG"):
+                parts = [item for part in _parts(value, ";") for item in _parts(part, ",") if item]
+            elif prop in ("CATEGORIES", "X-CATEGORIES", "NICKNAME"):
+                parts = _parts(value, ",")
+            else:
+                parts = [value]
+            value = self._review_value(parts)
+            if value and kind in ("birthday", "event"):
+                value = re.sub(r"^(\d{4})(\d{2})(\d{2})$", r"\1-\2-\3", value)
+            if value and prop in _MULTIPLE and not label and types:
+                value = " · ".join((value, *types))
+            if value != "":
+                yield kind, label, value
+
+    @staticmethod
+    def _review_value(parts):
+        try:
+            return ", ".join(_decode(part, None) for part in parts)
+        except Problem:
+            return None
 
     def edit(self, change):
         fields = self.fields()

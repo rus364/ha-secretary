@@ -12,7 +12,7 @@ from .calendars import _session
 from .contact_fields import (
     MULTIPLE, NAME_PARTS, SINGLE, ContactBook, ContactCard, ContactChange, ContactKey, ContactReceipt, ContactValue, text,
 )
-from .contact_review import ContactReview, DISPLAY_FIELDS, Values
+from .contact_review import ContactReview, DISPLAY_FIELDS, Values, deletion_snapshot
 from .planner import Problem
 from .providers import digest
 from .settings import Settings
@@ -339,7 +339,9 @@ async def async_preview_contact(hass, user_id, account, target, resource, review
             review.change is None and destination is None and not snapshot.data.contact_sources
         ):
             if review.change is None:
-                return replace(review, unchanged=True, incomplete=False), "absent"
+                return replace(
+                    review, unchanged=True, incomplete=False, before=(), deletion=(), deletion_omitted=0,
+                ), "absent"
             raise Problem("stale_contact")
         capability = snapshot.card.deletable if review.change is None else snapshot.card.editable
         if capability == "no":
@@ -347,40 +349,43 @@ async def async_preview_contact(hass, user_id, account, target, resource, review
         data, revision = snapshot.data, snapshot.card.revision
 
     card = snapshot.card if snapshot else None
+    if review.change is None:
+        if access.provider == "google":
+            details = await data.deletion_details(access.session, access.access.credential)
+            await access.current(write=True)
+        else:
+            details = data.deletion_details()
+        rows, omitted = deletion_snapshot(details)
+        name = card.display_name or " ".join(filter(None, (card.given_name, card.family_name)))
+        return replace(
+            review, name=name[:512], book=book.name, before=(), after=(),
+            deletion=rows, deletion_omitted=omitted, incomplete=False, unchanged=False,
+        ), revision
+
     defaults = {key: () if key in MULTIPLE else "" for key in DISPLAY_FIELDS}
     before = {key: getattr(card, key, default) for key, default in defaults.items()}
-    after, incomplete, unchanged = {}, False, False
-    if review.change is None:
-        try:
-            before["other"] = text(data.deletion_details(), 4096, multiline=True)
-        except Problem:
-            incomplete = True
-        incomplete |= bool(card.unreadable)
-        keys = [key for key, value in before.items() if value]
+    patch = review.change.on_card(card)
+    if patch is None:
+        projected = {}
+    elif access.provider == "google":
+        projected = data.preview(patch)
     else:
-        patch = review.change.on_card(card)
-        if patch is None:
-            projected = {}
-        elif access.provider == "google":
-            projected = data.preview(patch)
-        else:
-            edited = data.edit(patch)
-            _vcard_payload(edited)
-            projected = VCard(edited).fields() if edited != data.source else {}
-            if set(patch.singles()) & projected.get("unreadable", ()):
-                raise Problem("contact_card_format")
-        unchanged = not projected
-        if resource is None and unchanged:
-            raise Problem("invalid_contact")
-        after = {**before, **projected}
-        for key in MULTIPLE:
-            if patch and patch.changes_entries(key):
-                after[key] = tuple(patch.entries(key, before[key]))
-        for key in MULTIPLE:
-            before[key] = tuple(replace(entry, slot=None) for entry in before[key])
-            after[key] = tuple(replace(entry, slot=None) for entry in after[key])
-        keys = [key for key in DISPLAY_FIELDS if before[key] != after[key]]
-        incomplete = not unchanged and not keys
+        edited = data.edit(patch)
+        _vcard_payload(edited)
+        projected = VCard(edited).fields() if edited != data.source else {}
+        if set(patch.singles()) & projected.get("unreadable", ()):
+            raise Problem("contact_card_format")
+    unchanged = not projected
+    if resource is None and unchanged:
+        raise Problem("invalid_contact")
+    after = {**before, **projected}
+    for key in MULTIPLE:
+        if patch and patch.changes_entries(key):
+            after[key] = tuple(patch.entries(key, before[key]))
+        before[key] = tuple(replace(entry, slot=None) for entry in before[key])
+        after[key] = tuple(replace(entry, slot=None) for entry in after[key])
+    keys = [key for key in DISPLAY_FIELDS if before[key] != after[key]]
+    incomplete = not unchanged and not keys
 
     values = before if card else after
     name = values["display_name"] or " ".join(filter(None, (values["given_name"], values["family_name"])))

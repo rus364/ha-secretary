@@ -552,6 +552,36 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("discover", disabled["menu_options"])
         self.assertEqual(disabled["description_placeholders"]["note"], "")
 
+    async def test_contact_proposal_default_and_explicit_empty_survive_other_edits(self):
+        owner = self.user.id
+        self.entry.options["accounts"]["blue"].update(
+            features=["contacts"], owner_id=owner, feature_read={"contacts": [owner]},
+        )
+        values = {"features": ["contacts"], "owner_id": owner}
+        for index, (submitted, stored, effective) in enumerate((
+            ({"read_contacts": [owner], "propose_contacts": [owner]}, {}, [owner]),
+            ({"read_contacts": [owner]}, {}, [owner]),
+            ({"read_contacts": [owner], "propose_contacts": []}, {"contacts": []}, [owner]),
+            ({"read_contacts": [owner]}, {"contacts": []}, []),
+        )):
+            with self.subTest(submitted=submitted, stored=stored):
+                flow = await self.edit_profile()
+                form = await flow.async_step_account()
+                section = form["data_schema"].schema["access_contacts"]
+                marker = next(key for key in section.schema.schema if key == "propose_contacts")
+                self.assertEqual(marker.description["suggested_value"], effective)
+                menu = await flow.async_step_account({
+                    **values, "hint": f"Work {index}", "access_contacts": submitted,
+                })
+                self.assertEqual(menu["step_id"], "account_menu")
+                self.save(await flow.async_step_save_and_close())
+                profile = self.entry.options["accounts"]["blue"]
+                self.assertEqual(profile["feature_propose"], stored)
+                self.assertEqual(
+                    Settings.from_options(self.entry.options).can_propose("blue", owner, "contacts"),
+                    not stored,
+                )
+
     async def test_discovery_failure_retry_selection_and_publication(self):
         self.connect()
         self.entry.options["accounts"]["blue"].update(

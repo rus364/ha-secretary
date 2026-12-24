@@ -21,9 +21,9 @@ Current **Edit** prompts apply supported formats directly, and Telegram conversa
 
 ## Contact cards
 
-Create, edit and delete requests show the account and address book, the contact name and the old and new values for each changed field. Email addresses and phone numbers appear on separate lines. Delete requests show the data that will be lost. Approval is unavailable if the full change cannot fit or the provider returns data the card cannot show safely, such as an attached photo.
+Contact requests show the account, address book and name. Create and edit requests show the full change, including the old and new values for each changed field. Approval is unavailable if the full change cannot fit. Delete requests show the data that will be lost and list attachments by type. Long delete cards prioritize the contact name, email addresses and phone numbers, then report how many fields did not fit. Unreadable fields are labeled when they fit. You can still approve the deletion.
 
-The requester needs **Read contacts** and **Propose contact changes**. The owner needs **Read contacts**, a paired private chat and a connection with **Edit contacts** selected and authorized. On **Approve**, Secretary reads the provider again. If the contact has changed, review the new values and approve again. If the change is already in place, Secretary closes the request without another write.
+The requester needs **Read contacts** and **Propose contact changes**. If there is no saved choice for **Propose contact changes**, the profile owner gets it by default with **Read contacts**. The owner needs **Read contacts**, a paired private chat and a connection with **Edit contacts** selected and authorized. On **Approve**, Secretary reads the provider again. If the contact has changed, review the new values and approve again. If the change is already in place, Secretary closes the request without another write.
 
 Use **Edit** to change the given, family or display name, nickname, organization, job title or note. Reply with the new value, or `/clear` to clear the field. Add or remove one email address or phone number at a time. When Telegram conversation is enabled, use the reply hint on the card. A confirmed result shows any fields the address book stored differently and their stored values.
 

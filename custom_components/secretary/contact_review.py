@@ -19,8 +19,38 @@ ENTRY_EDITS = {
 }
 EDIT_FIELDS = (*SINGLE, *ENTRY_EDITS)
 DISPLAY_FIELDS = (*SINGLE, *MULTIPLE, *[part for part in NAME_PARTS if part not in SINGLE], "other")
+DELETION_KINDS = frozenset((*DISPLAY_FIELDS, "address", "birthday", "website", "relation",
+                            "event", "messenger", "group", "photo", "cover_photo", "sound", "logo", "key"))
 ChangeValue = str | tuple[ContactValue, ...]
 Values = tuple[tuple[str, ChangeValue], ...]
+DeletionRows = tuple[tuple[str, str, str | None], ...]
+
+
+def deletion_snapshot(details):
+    """Keep a bounded set of complete rows, with addresses and numbers first."""
+    first, others = {}, []
+    for row in details:
+        kind, _, value = row
+        if kind in MULTIPLE and value and kind not in first and len(value) <= 512:
+            first[kind] = row
+        else:
+            others.append(row)
+    rows, omitted, budget = [], 0, 49152
+    for kind, label, value in (*first.values(), *sorted(others, key=lambda row: row[0] not in MULTIPLE)):
+        if value is not None:
+            value = value.replace("\r\n", "\n")
+        row = (kind, label, value)
+        try:
+            size = len(json.dumps(row, ensure_ascii=False).encode())
+        except UnicodeError:
+            row = (kind, "", None)
+            size = len(json.dumps(row).encode())
+        if size + 2 > budget or len(label) + len(value or "") > 4096:
+            omitted += 1
+            continue
+        rows.append(row)
+        budget -= size + 2
+    return tuple(rows), omitted
 
 
 def _entries(value):
@@ -50,6 +80,8 @@ class ContactReview:
     incomplete: bool = False
     unchanged: bool = False
     receipt: ContactReceipt | None = None
+    deletion: DeletionRows = ()
+    deletion_omitted: int = 0
 
     def __post_init__(self):
         for value in (self.name, self.book, self.selected_name):
@@ -58,6 +90,9 @@ class ContactReview:
             self.change is not None and type(self.change) is not ContactChange
             or self.receipt is not None and type(self.receipt) is not ContactReceipt
             or type(self.incomplete) is not bool or type(self.unchanged) is not bool
+            or type(self.deletion_omitted) is not int or self.deletion_omitted < 0
+            or not isinstance(self.deletion, tuple)
+            or self.change is not None and (self.deletion or self.deletion_omitted)
         ):
             raise ValueError("Invalid contact review")
         for values in (self.before, self.after):
@@ -79,6 +114,12 @@ class ContactReview:
                     note_text(value)
                 else:
                     text(value)
+        for kind, label, value in self.deletion:
+            if (
+                kind not in DELETION_KINDS or not isinstance(label, str)
+                or value is not None and not isinstance(value, str)
+            ):
+                raise ValueError("Invalid contact deletion field")
         if len(json.dumps(asdict(self), ensure_ascii=False).encode()) > 65536:
             raise ValueError("Contact review exceeds storage limit")
 
@@ -95,6 +136,8 @@ class ContactReview:
             for key in ("before", "after"):
                 if key in row:
                     row[key] = _values(row[key])
+            if "deletion" in row:
+                row["deletion"] = tuple(tuple(value) for value in row["deletion"])
             if (receipt := row.get("receipt")) is not None:
                 receipt = {**receipt, "key": ContactKey(**receipt["key"])}
                 for key in ("fingerprint", "sent_fields"):

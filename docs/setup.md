@@ -207,6 +207,8 @@ Do this when you want an account to do more than before, for example edit contac
 
 4. Check the list of granted permissions and submit. The wizard ends with **Account reconnected**.
 
+If there is no saved choice for **Propose contact changes** in **Features and access**, the profile owner gets it by default with **Read contacts**.
+
 Your organization can refuse a new permission for a work account. The account then keeps working with the permissions it has.
 
 ## Change things later

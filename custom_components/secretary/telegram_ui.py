@@ -528,8 +528,7 @@ class Menu:
             )
         lines = [self.label(notice)] if notice else []
         if p.contact:
-            lines.extend(self.contact_card(request))
-            return self.back("\n".join(lines))
+            return self.back("\n".join(self.contact_card(request, lines)))
         if p.builtin and not (request.uncertain and p.meeting):
             if conflict and notice != "meeting_conflict":
                 lines.insert(0, self.label("meeting_conflict"))
@@ -590,16 +589,25 @@ class Menu:
             )
         return block(value) if key in ("note", "other") or "\n" in value else exact(value)
 
-    def contact_card(self, request):
+    def contact_card(self, request, lines):
         p, review = request.proposal, request.proposal.contact
-        lines = [f"{ICONS['contacts']} <b>{self.action(p)}</b>"]
+        lines.append(f"{ICONS['contacts']} <b>{self.action(p)}</b>")
         if request.uncertain:
             return [*lines, self.label("contact_uncertain")]
         lines.append(self.label("contact_already" if review.unchanged else "review"))
         lines.append(f"{self.label('account')}: {exact(p.account)}")
-        lines.append(f"{self.label('contact_book')}: {exact(review.book or p.destination)}")
+        book = review.book or p.destination
+        lines.append(f"{self.label('contact_book')}: {exact(book)}")
         name = exact(review.name) if review.name else self.label("untitled")
         lines.append(f"{self.label('name')}: {name}")
+        expires = f"\n{self.label('expires')}: {self.timestamp(request.expires, relative=False)}"
+        if p.action == "delete" and not review.incomplete:
+            footer = self.label("contact_omitted").format(count=review.deletion_omitted + len(review.deletion))
+            if not Screen("\n".join((*lines, footer, expires))).fits():
+                lines[-2] = f"{self.label('contact_book')}: {plain(book, 128)}"
+            if not Screen("\n".join((*lines, footer, expires))).fits():
+                lines[-1] = f"{self.label('name')}: {exact(review.name[:128] + '…')}"
+            return self._deletion_card(lines, review, expires)
         if review.incomplete:
             lines.append(self.label("contact_incomplete"))
         old, new = dict(review.before), dict(review.after)
@@ -613,8 +621,30 @@ class Menu:
                 lines.append(self.label("contact_after"))
             if key in new:
                 lines.append(self.contact_value(key, new[key]))
-        lines.append(f"\n{self.label('expires')}: {self.timestamp(request.expires, relative=False)}")
+        lines.append(expires)
         return lines
+
+    def _deletion_card(self, lines, review, expires):
+        def row(kind, label, value):
+            title = exact(label) if label else self.label("contact_field_" + kind)
+            if value == "":
+                return title
+            if value is None:
+                return f"{title}: {self.label('contact_unreadable')}"
+            return f"{title}: {exact(value)}" if "\n" not in value else f"{title}:\n{block(value)}"
+
+        details = [row(*detail) for detail in review.deletion]
+        if not review.deletion_omitted and Screen("\n".join((*lines, *details, expires))).fits():
+            return [*lines, *details, expires]
+        omitted = len(details) + review.deletion_omitted
+        for detail in details:
+            footer = self.label("contact_omitted").format(count=omitted - 1)
+            if Screen("\n".join((*lines, detail, footer, expires))).fits():
+                lines.append(detail)
+                omitted -= 1
+        if omitted:
+            lines.append(self.label("contact_omitted").format(count=omitted))
+        return [*lines, expires]
 
     def contact_result(self, proposal, result):
         header = [self.label("applied"), self.label("contact_adjusted"),

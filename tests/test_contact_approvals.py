@@ -2,6 +2,7 @@
 
 import asyncio
 from copy import deepcopy
+from importlib.util import find_spec
 import json
 from types import SimpleNamespace as NS
 import unittest
@@ -13,7 +14,8 @@ from custom_components.secretary.approvals import Book, Proposal, status_key
 from custom_components.secretary.assist_scope import run
 from custom_components.secretary.contact_fields import ContactChange, ContactKey, ContactValue
 from custom_components.secretary.planner import DOMAIN, Problem
-from custom_components.secretary.providers import GOOGLE
+from custom_components.secretary.providers import GOOGLE, digest
+from custom_components.secretary.telegram_ui import Screen
 
 if __package__:
     from . import test_tasks as harness
@@ -36,6 +38,7 @@ class People:
         self.writes = []
         self.on_change = None
         self.on_read = None
+        self.groups = {}
 
     def saved(self, **fields):
         return {
@@ -47,8 +50,13 @@ class People:
             },
         }
 
-    def request(self, method, url, *, params, json, **kwargs):
+    def request(self, method, url, *, params, json=None, **kwargs):
         if method == "GET":
+            if url.endswith("contactGroups:batchGet"):
+                return harness.Response({"responses": [
+                    {"requestedResourceName": key, "contactGroup": self.groups[key]}
+                    for label, key in params if label == "resourceNames" and key in self.groups
+                ]})
             if self.on_read:
                 self.on_read()
             if self.card is None:
@@ -124,10 +132,10 @@ class ContactApprovalsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCas
     def reviews(self):
         return telegram.get_reviews(self.hass, account="home")
 
-    def propose(self, action, change=None):
+    def propose(self, action, change=None, *, proposer=None):
         create = action == "create"
         return contacts.async_propose_contact(
-            self.hass, self.writer.id, "home", self.abook if create else self.target,
+            self.hass, (proposer or self.writer).id, "home", self.abook if create else self.target,
             action=action, change=change,
             revision="" if create else self.people.card["metadata"]["sources"][0]["etag"],
         )
@@ -257,15 +265,134 @@ class ContactApprovalsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCas
         self.assertNotIn(self.reviews._channel.menu.label("edit_fields"), self.buttons())
         self.assertIn("Approve", self.buttons())
 
-    async def test_unrenderable_attachment_blocks_delete(self):
-        self.people.card["photos"] = [{
-            "url": "https://example.invalid/fixture.png", "metadata": {"source": self.people.origin},
-        }]
+    async def test_google_delete_shows_attachments_and_readable_extra_fields(self):
+        custom_group = "contactGroups/synthetic123"
+        self.people.groups[custom_group] = {"groupType": "USER_CONTACT_GROUP", "name": "Hiking"}
+        self.people.card.update(self.people.saved(
+            photos=[{"url": "https://example.invalid/fixture.png"}],
+            coverPhotos=[{"url": "https://example.invalid/cover.png"}],
+            birthdays=[{"date": {"year": 1990, "month": 5, "day": 17}}],
+            urls=[{"value": "https://example.invalid/robin"}],
+            userDefined=[{"key": "Favorite trail", "value": "Ridge"}],
+            clientData=[{"key": "private-client", "value": "hidden-client-value"}],
+            externalIds=[{"value": "hidden-id"}],
+            ageRanges=[{"ageRange": "hidden-age"}],
+            locales=[{"value": "hidden-locale"}],
+            memberships=[
+                {"contactGroupMembership": {"contactGroupResourceName": key}}
+                for key in ("contactGroups/myContacts", custom_group, "contactGroups/syntheticMissing")
+            ],
+        ))
         await self.propose("delete")
-        self.assertIn("Approval is unavailable", self.sent[-1]["message"])
-        self.assertNotIn("Approve", self.buttons())
-        await self.tap("Reject")
+        message = self.sent[-1]["message"]
+        for value in (
+            "Photo", "Cover photo", "Address: <code>Synthetic Street", "Birthday: <code>1990-05-17",
+            "Website: <code>https://example.invalid/robin", "Favorite trail</code>: <code>Ridge",
+            "Group: <code>Hiking", "Group: Unreadable",
+        ):
+            self.assertIn(value, message)
+        for value in ("fixture.png", "cover.png", "contactGroups", "myContacts", "hidden-", "metadata"):
+            self.assertNotIn(value, message)
+        await self.tap("Approve")
+        self.assertEqual(self.people.writes, [("DELETE", None)])
+
+    async def test_long_delete_keeps_core_fields_and_rechecks_the_revision_after_restart(self):
+        self.service.options = {**self.service.options, "language": "ru"}
+        await self.restart()
+        self.people.card["emailAddresses"].append({"metadata": {"source": self.people.origin}})
+        self.people.card["biographies"][0]["value"] = "a" * 4096
+        self.people.card.update({
+            key: rows for key, rows in self.people.saved(
+                urls=[{"value": "https://example.invalid/short"}],
+                addresses=[{"streetAddress": "b" * 4097}],
+                photos=[{"url": "https://example.invalid/fixture.png"}],
+            ).items() if key in ("urls", "addresses", "photos")
+        })
+        key = await self.propose("delete")
+        message = self.sent[-1]["message"]
+        self.assertTrue(Screen(message).fits())
+        for value in ("Robin Fox", "robin@example.invalid", "+15550100001", "Фото", "Не удалось прочитать",
+                      "Не показано полей: 2.", "https://example.invalid/short"):
+            self.assertIn(value, message)
+        self.assertNotIn("a" * 512, message)
+        await self.restart()
+        await self.open_request(key)
+        self.people.card["metadata"]["sources"][0]["etag"] = "changed"
+        self.people.card["biographies"][0]["value"] = "z" * 4096
+        approve = self.reviews._channel.menu.label("approve")
+        first = self.decision(approve)
+        await self.click(*first)
         self.assertEqual(self.people.writes, [])
+        await self.assert_stale_alert(*first)
+        await self.tap(approve)
+        self.assertEqual(self.people.writes, [("DELETE", None)])
+
+    @unittest.skipUnless(find_spec("aiohttp") and find_spec("defusedxml"), "Requires CardDAV dependencies")
+    async def test_yandex_delete_with_photo_and_labeled_extra_fields(self):
+        from custom_components.secretary import yandex
+
+        root = yandex.DAV.rstrip("/") + "/synthetic/"
+        revision = '"synthetic-v1"'
+        card = (
+            "BEGIN:VCARD\nVERSION:4.0\nFN:Robin Fox\nN:Fox;Robin;;;\n"
+            "EMAIL:robin@example.invalid\nTEL;VALUE=uri:tel:+15550100001\n"
+            "PHOTO;ENCODING=b:YWJj\nSOUND;ENCODING=b:YWJj\nLOGO;ENCODING=b:YWJj\nKEY;ENCODING=b:YWJj\n"
+            "BDAY;VALUE=date:19900517\nitem1.ADR:;;Synthetic Street;City;;;\n"
+            "item1.X-ABLabel:Delivery\nX-EXAMPLE:Readable\\, value\nCATEGORIES:Hiking\n"
+            "NOTE;ENCODING=QUOTED-PRINTABLE:opaque-value\n"
+            "PRODID:ignored-product\nUID:ignored-uid\nREV:ignored-revision\nX-ADDRESSBOOKSERVER-KIND:ignored-kind\n"
+            "END:VCARD\n"
+        )
+        email = "provider@example.invalid"
+        self.profile["provider"] = "yandex"
+        self.provider.data = {
+            **self.provider.data, "provider": "yandex", "token": {"scope": "login:email"},
+            "contacts_password": "fixture", "contacts_user": digest(email),
+        }
+        book = yandex.Book(root, "Synthetic", frozenset({"unbind"}))
+        with (
+            patch.object(yandex, "address_books", AsyncMock(return_value=(book,))),
+            patch.object(yandex, "contact_request", AsyncMock(side_effect=[
+                (card, revision), (card, revision), (card, revision), (card, revision), None, None,
+            ])) as request,
+        ):
+            await self.restart()
+            self.provider.runtime_data._verify.return_value = email
+            self.provider.runtime_data._check_card = AsyncMock()
+            target = ContactKey(self.target.binding, root + "contact.vcf")
+            await contacts.async_propose_contact(
+                self.hass, self.writer.id, "home", target, action="delete", revision=revision,
+            )
+            message = self.sent[-1]["message"]
+            for value in ("Photo", "Sound", "Logo", "Key", "Birthday: <code>1990-05-17", "Delivery</code>",
+                          "Synthetic Street, City", "X-EXAMPLE</code>: <code>Readable, value",
+                          "Group: <code>Hiking", "Note: Unreadable"):
+                self.assertIn(value, message)
+            for value in ("item1", "ENCODING", "YWJj", "ignored-", "opaque-value"):
+                self.assertNotIn(value, message)
+            await self.tap("Approve")
+            writes = [call for call in request.await_args_list if call.kwargs.get("method") == "DELETE"]
+            self.assertEqual(len(writes), 1)
+            self.assertEqual(writes[0].kwargs["revision"], revision)
+
+    async def test_owner_defaults_to_proposer_only_without_a_saved_choice(self):
+        self.profile["feature_propose"].pop("contacts")
+        await self.restart()
+        await self.propose("edit", ContactChange(note="Owner draft"), proposer=self.owner)
+        await self.tap("Approve")
+        self.assertEqual(len(self.people.writes), 1)
+        with self.assertRaisesRegex(Problem, "no_access"):
+            await self.propose("edit", ContactChange(note="Reader draft"))
+        self.profile["feature_propose"]["contacts"] = []
+        await self.restart()
+        with self.assertRaisesRegex(Problem, "no_access"):
+            await self.propose("edit", ContactChange(note="Owner draft"), proposer=self.owner)
+        self.profile["feature_propose"].pop("contacts")
+        self.profile["feature_read"]["contacts"].remove(self.owner.id)
+        await self.restart()
+        with self.assertRaisesRegex(Problem, "no_access"):
+            await self.propose("edit", ContactChange(note="Owner draft"), proposer=self.owner)
+        self.assertEqual(len(self.people.writes), 1)
 
     async def test_interrupted_after_reservation_stays_unknown_without_receipt(self):
         def interrupted():
@@ -318,6 +445,8 @@ class ContactApprovalsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCas
         key = await self.propose("edit", ContactChange(note="Round trip"))
         saved = self.book.data["pending"][0]["proposal"]
         self.assertEqual(Book.load(self.book.data).pending[key].proposal, self.reviews._book.pending[key].proposal)
+        old_contact = {k: v for k, v in saved["contact"].items() if k not in ("deletion", "deletion_omitted")}
+        self.assertEqual(Proposal.load({**saved, "contact": old_contact}), Proposal.load(saved))
         older = {k: v for k, v in saved.items() if k != "contact"}
         older.update(feature="tasks", source="local", title="Older task")
         self.assertIsNone(Proposal.load(older).contact)

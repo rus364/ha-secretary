@@ -82,6 +82,11 @@ class Account:
         return _users(self.feature_read, feature)
 
     def proposers(self, feature: str | None = None) -> tuple[str, ...]:
+        if (
+            feature in (None, "contacts") and "contacts" not in self.feature_propose
+            and self.owner_id in self.readers("contacts")
+        ):
+            return tuple(dict.fromkeys((*_users(self.feature_propose, feature), self.owner_id)))
         return _users(self.feature_propose, feature)
 
     @property

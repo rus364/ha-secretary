@@ -240,6 +240,9 @@ class SecretaryOptionsFlow(OptionsFlow):
             "local_tasks": account.local_tasks,
             "task_reader": account.task_reader if account.task_reader in users else None,
         }
+        contact_proposers = [
+            uid for uid in account.proposers("contacts") if uid in users
+        ]
         errors = {}
         if user_input is not None:
             if user_input.get("back"):
@@ -247,6 +250,12 @@ class SecretaryOptionsFlow(OptionsFlow):
             # A collapsed, omitted section must not reset targets or dashboard sharing.
             advanced = user_input.get("advanced", advanced)
             form = {**user_input, **advanced, **selected_grants(user_input, FEATURES)}
+            propose = form["feature_propose"]
+            if "contacts" in account.feature_propose:
+                propose.setdefault("contacts", contact_proposers)
+            elif contact_proposers and propose.get("contacts") == contact_proposers:
+                # Submitting the suggested owner leaves the default in effect.
+                propose.pop("contacts")
             accounts = self._draft["accounts"]
             try:
                 updated = account_options(accounts[self._account], form, users)
@@ -266,6 +275,8 @@ class SecretaryOptionsFlow(OptionsFlow):
             vol.Optional("task_reader"): choices(users),
         })
         grants = grant_values(users, account.feature_read, account.feature_propose, account.mail_text)
+        if contact_proposers:
+            grants["propose_contacts"] = contact_proposers
         groups = {}
         for feature in FEATURES:
             key = f"access_{feature}"

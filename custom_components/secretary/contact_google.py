@@ -35,6 +35,120 @@ _OUTPUT = {
     "phoneNumbers": {"formattedType", "canonicalForm"},
     "organizations": {"formattedType"},
 }
+_DELETE_SKIP = {
+    "resourceName", "etag", "metadata", "ageRanges", "clientData", "externalIds", "locales",
+    "memberships",
+}
+_DELETE_KINDS = {
+    "addresses": "address", "birthdays": "birthday", "calendarUrls": "event",
+    "events": "event", "photos": "photo", "coverPhotos": "cover_photo",
+    "relations": "relation", "imClients": "messenger", "sipAddresses": "messenger", "urls": "website",
+    **{group: next(iter(keys)) for group, keys in _FIELDS.items()},
+}
+_SYSTEM_GROUPS = {
+    "myContacts", "starred", "friends", "family", "coworkers", "all", "blocked", "chat", "voicemail",
+}
+
+
+async def _group_names(session, token, resources):
+    """Resolve display names without putting provider IDs or system groups on the card."""
+    resources = list(dict.fromkeys(resources))[:200]
+    if not resources:
+        return {}
+    try:
+        async with session.request(
+            "GET", _BASE + "contactGroups:batchGet",
+            params=[("groupFields", "groupType,name"), *[("resourceNames", key) for key in resources]],
+            headers={"Authorization": "Bearer " + token}, allow_redirects=False, timeout=5,
+        ) as response:
+            if response.status != 200:
+                return {}
+            rows = (await read_json(response)).get("responses", [])
+        groups = {}
+        for row in rows:
+            key = row["requestedResourceName"]
+            group = row.get("contactGroup") or {}
+            if group.get("groupType") == "SYSTEM_CONTACT_GROUP":
+                groups[key] = ""
+            elif isinstance(name := group.get("name"), str) and name:
+                groups[key] = name
+        return groups
+    except Exception:
+        return {}
+
+
+def _date_value(row):
+    value = row.get("date")
+    if not isinstance(value, dict):
+        return None
+    year, month, day = (value.get(key, 0) for key in ("year", "month", "day"))
+    if any(type(part) is not int for part in (year, month, day)):
+        return None
+    if 1 <= month <= 12 and 1 <= day <= 31:
+        return f"{year:04d}-{month:02d}-{day:02d}" if 1 <= year <= 9999 else f"--{month:02d}-{day:02d}"
+    if 1 <= year <= 9999 and not day:
+        if 1 <= month <= 12:
+            return f"{year:04d}-{month:02d}"
+        if not month:
+            return f"{year:04d}"
+    return None
+
+
+def _deletion_values(field, row):
+    """Yield human values without serialized People API objects."""
+    kind = _DELETE_KINDS.get(field, "other")
+    if field in ("photos", "coverPhotos"):
+        if not row.get("default"):
+            yield kind, "", ""
+        return
+    if field in ("names", "organizations"):
+        keys = {attribute: key for key, attribute in _FIELDS[field].items()}
+        if field == "names":
+            keys.update(zip(_NAME_PARTS, NAME_PARTS, strict=True))
+            keys["displayName"] = "display_name"
+        skip = _OUTPUT.get(field, set()) - keys.keys()
+        for key, value in row.items():
+            if key in keys and value not in (None, ""):
+                if key == "displayName" and row.get("unstructuredName") == value:
+                    continue
+                yield keys[key], "", value if isinstance(value, str) else None
+            elif (
+                key not in skip and key not in ("metadata", "type")
+                and key != "id" and not key.endswith(("Id", "ID")) and isinstance(value, str) and value
+            ):
+                yield "other", key, value
+        return
+    if field == "addresses":
+        components = ("poBox", "streetAddress", "extendedAddress", "city", "region", "postalCode", "country")
+        value = row.get("formattedValue") or ", ".join(
+            row[key] for key in components if isinstance(row.get(key), str) and row[key]
+        )
+    elif field in ("birthdays", "events"):
+        value = _date_value(row) or row.get("text")
+    elif field == "calendarUrls":
+        value = row.get("url")
+    elif field == "relations":
+        value = row.get("person")
+    elif field == "imClients":
+        value = row.get("username")
+    else:
+        value = row.get("value")
+    label = (row.get("key") if field == "userDefined" else field) if kind == "other" else ""
+    if value is None and kind == "other":
+        for key, stored in row.items():
+            if (
+                key not in ("key", "type", "formattedType", "etag", "resourceName")
+                and key != "id" and not key.endswith(("Id", "ID")) and isinstance(stored, str) and stored
+            ):
+                yield kind, field, stored
+        return
+    if isinstance(value, str) and value:
+        if kind in ("emails", "phones", "address", "relation", "event", "messenger", "website"):
+            suffixes = (row.get("displayName"), row.get("formattedType") or row.get("type"), row.get("protocol"))
+            value = " · ".join((value, *(part for part in suffixes if isinstance(part, str) and part)))
+    else:
+        value = None
+    yield kind, label if isinstance(label, str) else field, value
 
 
 def resource_key(value):
@@ -216,19 +330,20 @@ class GoogleContact:
 
     def _values(self, field):
         rows = _rows(self.person.get(field, []))
+        return [row for row in rows if self._contact_row(row)]
+
+    def _contact_row(self, row):
         if not self.contact_sources:
-            return rows
-        values = []
-        for row in rows:
-            source = _metadata(row).get("source")
-            if not isinstance(source, dict) or not source.get("type"):
-                # Without row provenance, a replacement could discard another value.
-                raise Problem("contact_card_format")
-            if source.get("type") == "CONTACT":
-                if self.source is not None and source.get("id") != self.source["id"]:
-                    raise Problem("contact_card_format")
-                values.append(row)
-        return values
+            return True
+        source = _metadata(row).get("source")
+        if not isinstance(source, dict) or not source.get("type"):
+            # Without row provenance, a replacement could discard another value.
+            raise Problem("contact_card_format")
+        if source["type"] != "CONTACT":
+            return False
+        if self.source is not None and source.get("id") != self.source["id"]:
+            raise Problem("contact_card_format")
+        return True
 
     @staticmethod
     def _primary(field, rows):
@@ -358,36 +473,40 @@ class GoogleContact:
                 return note_text("\n".join(map(note_text, values)))
         raise Problem("invalid_contact")
 
-    def deletion_details(self):
-        """Include extra contact-source values returned by the full deletion read."""
-        extra = {}
-        for key in self.person.keys() - {"resourceName", "etag", "metadata"}:
-            rows = self._values(key)
-            if (
-                key == "photos" and any(not row.get("default") for row in rows)
-                or key == "coverPhotos" and rows
-            ):
-                raise Problem("contact_card_format")
-            if key == "photos":
+    def _deletion_rows(self, field):
+        rows = self.person.get(field, [])
+        for row in rows if isinstance(rows, list) else [None]:
+            try:
+                if not isinstance(row, dict):
+                    raise Problem("contact_card_format")
+                if self._contact_row(row):
+                    yield row
+            except Problem:
+                yield None
+
+    async def deletion_details(self, session, token):
+        """Describe the values in the contact source, including attachment types."""
+        details = []
+        for field in sorted(self.person.keys() - _DELETE_SKIP):
+            for row in self._deletion_rows(field):
+                if row is not None:
+                    details.extend(_deletion_values(field, row))
+                else:
+                    kind = _DELETE_KINDS.get(field, "other")
+                    details.append((kind, field if kind == "other" else "", None))
+        resources = []
+        for row in self._deletion_rows("memberships"):
+            group = row.get("contactGroupMembership") if row is not None else None
+            if row is not None and "domainMembership" in row:
                 continue
-            if key in _FIELDS:
-                managed = set(_FIELDS[key].values())
-                if key in ("emailAddresses", "phoneNumbers"):
-                    managed.add("type")
-                if key == "biographies":
-                    managed.add("contentType")
-                if key in ("organizations", "nicknames") and len(rows) > 1:
-                    managed.clear()
-                values = [
-                    {name: value for name, value in _projection(key, row).items()
-                     if name not in managed and name != "metadata" and value}
-                    for row in rows
-                ]
-            else:
-                values = [_projection(key, row) for row in rows]
-            if values := [value for value in values if value]:
-                extra[key] = values
-        return json.dumps(extra, ensure_ascii=False, sort_keys=True, indent=2) if extra else ""
+            key = group.get("contactGroupResourceName") if isinstance(group, dict) else None
+            if not isinstance(key, str) or not re.fullmatch(r"contactGroups/[A-Za-z0-9_-]{1,250}", key):
+                details.append(("group", "", None))
+            elif key.rsplit("/", 1)[1] not in _SYSTEM_GROUPS:
+                resources.append(key)
+        groups = await _group_names(session, token, resources)
+        details.extend(("group", "", groups.get(key)) for key in resources if groups.get(key) != "")
+        return details
 
     def _read_fingerprint(self, key):
         field, _, attribute = key.partition(".")
