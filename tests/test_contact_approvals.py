@@ -255,11 +255,13 @@ class ContactApprovalsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCas
         with self.assertRaisesRegex(Problem, "uncertain"):
             await self.propose("edit", ContactChange(remove_emails=(ContactValue(contact.emails[0].value),)))
 
-    async def test_pending_creates_with_different_fields_stay_separate(self):
+    async def test_pending_creates_are_one_request_only_when_their_cards_show_the_same_contact(self):
         name = {"given_name": "Robin", "family_name": "Fox"}
         first = await self.propose("create", ContactChange(**name))
-        second = await self.propose("create", ContactChange(**name, display_name="Robin Fox"))
-        self.assertNotEqual(first, second)
+        for same in ({"nickname": ""}, {"display_name": "Robin Fox"}):
+            self.assertEqual(await self.propose("create", ContactChange(**name, **same)), first)
+        other = await self.propose("create", ContactChange(**name, nickname="Rob"))
+        self.assertNotEqual(other, first)
         self.reviews._book.pending[first].uncertain = True
         with self.assertRaisesRegex(Problem, "uncertain"):
             await self.propose("create", ContactChange(**name, display_name="Robin Fox"))

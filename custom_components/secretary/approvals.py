@@ -387,6 +387,9 @@ class Proposal(ProfileScope):
         """Contact drafts that wait for a decision stay separate unless they ask for the same change."""
         if not self.contact or not other.contact:
             return True
+        if self.action == other.action == "create" and self.contact.after and other.contact.after:
+            # The card shows the whole new contact, including generated names.
+            return self.contact.after == other.contact.after
         slots = self.revision == other.revision
         return self.contact.draft_key(slots=slots) == other.contact.draft_key(slots=slots)
 

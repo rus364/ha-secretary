@@ -248,15 +248,14 @@ def revise_contact(review, changes):
             )
         else:
             entries = list(values.get(key, getattr(patch, key)))
-            matches = [entry for entry in entries if entry_identity(field, entry.value) == identity]
+            matches = [index for index, entry in enumerate(entries) if entry_identity(field, entry.value) == identity]
             if not matches:
                 entries.append(ContactValue(value))
             elif action == "add":
                 # The latest spelling replaces the earlier ones and keeps the type.
-                entries = [
-                    replace(entry, value=value) if entry is matches[0] else entry
-                    for entry in entries if entry is matches[0] or entry not in matches
-                ]
+                entries[matches[0]] = replace(entries[matches[0]], value=value)
+                for index in reversed(matches[1:]):
+                    del entries[index]
             values[key] = tuple(entries)
     try:
         return replace(review, change=replace(patch, **values))
