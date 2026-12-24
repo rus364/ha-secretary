@@ -826,6 +826,7 @@ class MeetingAdapter:
         for key in ("builtin", *PREVIOUS):
             del snapshot[key]
         del snapshot["meeting"]["calendar_name"]
+        del snapshot["meeting"]["contact_candidates"]
         # Older receipts predate these fields. Keep their exact digest.
         for key in ("previous_zones", "unchecked"):
             if not snapshot["meeting"][key]:

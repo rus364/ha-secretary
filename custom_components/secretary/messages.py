@@ -124,6 +124,7 @@ ENGLISH = {
         "Answer Secretary requests in English. Read across all accessible accounts "
         "without asking first. Search contacts for any mentioned person, even by first name "
         "or diminutive, before asking for an email. Offer returned names or address choices. "
+        "Confirm an email address spelled aloud, then put the exact address in people. "
         "If the contact has no email, offer a solo event without invitations. Check availability "
         "when the details allow it. For invitations, leave the account and calendar open unless "
         "the user names them. Secretary chooses using address books and organization domains. "
@@ -134,6 +135,7 @@ ENGLISH = {
     "invalid_app_password": "Contacts rejected the app password. Reconnect Contacts.",
     "choose_calendar": "Choose one connected account and an allowed calendar.",
     "choose_account": "Choose the account for this change.",
+    "unknown_account": "Unknown account name. Repeat the request with one of the listed names exactly as written.",
     "choose_list": "Choose the task list for this change.",
     "clarify_person": "Choose the intended contact or give a more specific name.",
     "clarify_address": "Choose or confirm the exact email address.",
@@ -458,6 +460,7 @@ RUSSIAN = {
         "Отвечайте на запросы к Secretary по-русски. Читайте данные сразу из всех доступных "
         "аккаунтов и не переспрашивайте. Сначала ищите человека в контактах, даже если "
         "указано только имя или его уменьшительная форма. Уточняйте адрес почты после поиска. "
+        "Подтвердите адрес, продиктованный вслух, и передайте точный адрес в people. "
         "Предлагайте найденные имена или адреса. Если у контакта нет адреса, предложите "
         "создать событие без приглашений. Проверьте занятость, если хватает данных. "
         "Для приглашения не указывайте аккаунт и календарь, если пользователь их не назвал. "
@@ -469,6 +472,7 @@ RUSSIAN = {
     "invalid_app_password": "Контакты отклонили пароль приложения. Подключите Контакты заново.",
     "choose_calendar": "Выберите один подключённый аккаунт и доступный календарь.",
     "choose_account": "Выберите аккаунт для этого изменения.",
+    "unknown_account": "Неизвестное название аккаунта. Повторите запрос с одним из указанных названий без изменений.",
     "choose_list": "Выберите список задач для этого изменения.",
     "clarify_person": "Выберите нужный контакт или уточните имя.",
     "clarify_address": "Выберите или подтвердите точный адрес почты.",

@@ -528,6 +528,123 @@ class Scheduling(base.Calls):
         pending = await self.call("prepare", **fields, people=[person])
         self.assertEqual(pending["status"], "pending")
         self.assertEqual(self.f.book.data["pending"][0]["proposal"]["account"], "green")
+        await self.f.tap("Reject")
+        self.profile("green")["feature_read"]["contacts"].remove(self.f.owner.id)
+        self.profile("blue")["feature_read"]["contacts"].remove(self.f.owner.id)
+        await self.f.restart()
+        person = (await self.call("search", kind="contact", query="Lee", account="blue"))["person"]
+        named = await self.call("prepare", **fields, account="blue", people=[person], error=True)
+        automatic = await self.call("prepare", **fields, people=[person], error=True)
+        self.assertEqual(automatic["status"], "no_access")
+        self.assertEqual(automatic["hint"], named["hint"])
+
+    async def test_invitation_preserves_selected_spelling_when_destination_has_another_copy(self):
+        guest = schedule.GUEST
+        lookup = await self.carddav_rows(("other", ["Lee"], [guest.lower()]))
+        fields = dict(action="create", title="Review", start=START, minutes=30, account="green")
+        self.f.green.expected_guests.add(guest.lower())
+        for copy, expected_book in ((guest.lower(), ["blue"]), (guest, [])):
+            with self.subTest(copy=copy):
+                lookup.return_value = [("other", ["Lee"], [copy])]
+                found = await self.call("search", kind="contact", query="Lee")
+                person = next(row["person"] for row in found["matches"] if row["account"] == "blue")
+                pending = await self.call("prepare", **fields, people=[person])
+                self.assertEqual(pending["status"], "pending")
+                proposal = self.f.book.data["pending"][0]["proposal"]
+                self.assertEqual(proposal["attendees"], [guest])
+                self.assertEqual(proposal["meeting"]["proofs"][0][4:], expected_book)
+                await self.f.tap("Reject")
+
+    async def test_different_spelling_cannot_supply_the_calendar_owners_contact_proof(self):
+        other = schedule.harness.user()
+        self.f.users[other.id] = other
+        green = self.profile("green")
+        green["owner_id"] = other.id
+        for feature in ("calendars", "contacts"):
+            green["feature_read"][feature].append(other.id)
+        self.f.service.options["telegram_channels"].update(
+            schedule.harness.telegram_options(other.id, schedule.harness.private_chat())["telegram_channels"]
+        )
+        await self.f.restart()
+        await self.carddav_rows(("other", ["Lee"], [schedule.GUEST.lower()]))
+        found = await self.call("search", kind="contact", query="Lee")
+        self.assertEqual(found["account"], "blue")
+        person = found["person"]
+        listed = await self.call("search", kind="calendars", people=[person])
+        blue, green = listed["items"]
+        self.assertTrue(blue["can_invite"])
+        self.assertNotIn("can_invite", green)
+        failed = await self.call(
+            "prepare", action="create", title="Review", start=START, minutes=30,
+            account="green", people=[person], error=True,
+        )
+        self.assertEqual(failed["status"], "no_access")
+        self.assertIn("guest's address book", failed["hint"])
+
+    async def test_reset_invitation_calendar_ranks_only_accounts_with_the_current_owner(self):
+        other = schedule.harness.user()
+        self.f.users[other.id] = other
+        green = self.profile("green")
+        green["owner_id"] = other.id
+        for feature in ("calendars", "contacts"):
+            green["feature_read"][feature].append(other.id)
+        self.f.service.options["telegram_channels"].update(
+            schedule.harness.telegram_options(other.id, schedule.harness.private_chat())["telegram_channels"]
+        )
+        await self.f.restart()
+        await self.carddav_rows(("lee", ["Lee"], [schedule.GUEST]))
+        person = (await self.call("search", kind="contact", query="Lee", account="green"))["person"]
+        fields = dict(action="create", title="Review", start=START, minutes=30, people=[person])
+        listed = await self.call("search", kind="calendars", people=[person])
+        suggested, = [row for row in listed["items"] if row.get("suggested")]
+        self.assertEqual(suggested["account"], "green")
+        pending = await self.call("prepare", **fields, account="blue")
+        revised = await self.call("prepare", action="revise", request=pending["request"], calendar="")
+        self.assertEqual((revised["revised"], revised["request"], revised["account"]), (
+            True, pending["request"], "blue",
+        ))
+        await self.f.tap("Reject")
+
+    async def test_literal_guests_work_directly_in_search_availability_and_prepare(self):
+        self.f.blue.use_primary_calendar()
+        self.f.providers["green"].runtime_data._verify.return_value = "host@other.example.invalid"
+        guest = schedule.GUEST
+        typed = guest.replace("@example.invalid", "@EXAMPLE.INVALID")
+        found = await self.call("search", kind="calendars", people=[typed])
+        suggested, = [row for row in found["items"] if row.get("suggested")]
+        self.assertEqual((suggested["account"], suggested["suggested_by"]), ("blue", "domain"))
+        free = await self.call("availability", **SPAN, minutes=30, people=[typed])
+        self.assertEqual(free["people_slots"], [[START, END]])
+        self.assertEqual(self.f.blue.busy_queries, [guest])
+        fields = dict(action="create", title="Review", start=START, minutes=30)
+        solo = await self.call("prepare", **fields, account="blue")
+        revised = await self.call("prepare", action="revise", request=solo["request"], people=[typed])
+        self.assertTrue(revised["revised"])
+        proposal = self.f.book.data["pending"][0]["proposal"]
+        self.assertEqual(proposal["meeting"]["proofs"], [[guest, "email", guest, ""]])
+        await self.f.tap("Reject")
+        person = (await self.call("search", kind="contact", query="Lee"))["person"]
+        pending = await self.call("prepare", **fields, people=[typed, person], error=True)
+        self.assertEqual(pending["status"], "invalid_meeting")
+        pending = await self.call("prepare", **fields, people=[typed])
+        self.assertEqual((pending["status"], pending["account"]), ("pending", "blue"))
+        proposal = self.f.book.data["pending"][0]["proposal"]
+        self.assertEqual(proposal["meeting"]["proofs"], [[guest, "email", guest, ""]])
+        self.assertIn(guest, self.f.sent[-1]["message"])
+        await self.f.tap("Reject")
+        self.assertFalse(self.f.blue.writes + self.f.green.writes)
+
+    async def test_create_misplaced_guest_fields_point_to_people(self):
+        for key in ("to", "cc", "query", "email", "confirmed_email"):
+            with self.subTest(key=key):
+                value = [schedule.GUEST] if key in ("to", "cc") else schedule.GUEST
+                result = await self.call(
+                    "prepare", action="create", title="Review", start=START, minutes=30,
+                    error=True, **{key: value},
+                )
+                self.assertEqual(result["status"], "invalid_arguments")
+                self.assertIn("people", result["hint"])
+        self.assertFalse(self.f.sent)
 
     async def test_invitation_accepts_literal_addresses_from_different_accounts(self):
         self.f.blue.use_primary_calendar()
@@ -1052,6 +1169,11 @@ class Scheduling(base.Calls):
         self.assertEqual(invited["status"], "choose_calendar")
         self.assertEqual([c["position"] for c in invited["choices"]], [1, 2])
         self.f.blue.use_primary_calendar()
+        solo = await self.call("prepare", **{**fields, "account": "green"})
+        moved = await self.call("prepare", action="revise", request=solo["request"], account="blue")
+        self.assertEqual((moved["request"], moved["account"]), (solo["request"], "blue"))
+        self.assertEqual(self.f.book.data["pending"][0]["proposal"]["destination"], schedule.HOST)
+        await self.f.tap("Reject")
         listed = await self.call("search", kind="calendars", account="blue", people=[person])
         suggested, = [item for item in listed["items"] if item.get("suggested")]
         self.assertEqual(suggested["position"], 1)
@@ -1102,14 +1224,33 @@ class Scheduling(base.Calls):
     def add_calendar(self, name, *, writable=True):
         """Give the first account another calendar next to its primary one."""
         self.profile("blue")["calendars"].append(name)
-        original = calendars.async_calendar
+        self.f.blue.extra_calendars.append({
+            "id": name, "accessRole": "writer" if writable else "reader", "summary": "Team",
+        })
 
-        async def listed(hass, user, via):
-            if via.calendar != name:
-                return await original(hass, user, via)
-            return calendar_api.CalendarInfo(name, "Team", "writer", writable, writable)
+    async def test_calendar_search_lists_each_account_once_per_call(self):
+        self.add_calendar("team@example.invalid")
+        self.add_calendar("archive@example.invalid", writable=False)
+        await self.f.restart()
+        person = (await self.call("search", kind="contact", query="Lee"))["person"]
+        for fields in ({}, {"people": [person]}):
+            with self.subTest(fields=fields):
+                self.f.blue.calls.clear()
+                self.f.green.calls.clear()
+                listed = await self.call("search", kind="calendars", **fields)
+                blue = [row for row in listed["items"] if row["account"] == "blue"]
+                self.assertEqual([row.get("can_propose", False) for row in blue], [True, True, False])
+                for backend, suffix in ((self.f.blue, "/calendarList"), (self.f.green, "/user-calendars")):
+                    self.assertEqual(sum(url.endswith(suffix) for _, url in backend.calls), 1)
 
-        self.enterContext(patch.object(calendars, "async_calendar", side_effect=listed))
+    async def test_calendar_search_keeps_an_ambiguous_calendar_unavailable(self):
+        self.add_calendar("team@example.invalid")
+        self.f.blue.extra_calendars.append(dict(self.f.blue.extra_calendars[0], accessRole="owner"))
+        await self.f.restart()
+        listed = await self.call("search", kind="calendars", account="blue")
+        primary, ambiguous = listed["items"]
+        self.assertTrue(primary["can_propose"])
+        self.assertEqual(ambiguous, {"position": 2, "unavailable": True})
 
     async def test_read_only_calendars_are_no_target(self):
         self.add_calendar("team@example.invalid", writable=False)
@@ -1195,9 +1336,11 @@ class Scheduling(base.Calls):
         self.assertEqual(invited["invitation_skipped"], {"blue": "cannot_invite"})
         listed = await self.call("search", kind="calendars", people=[person])
         self.assertEqual(listed["invitation_skipped"], invited["invitation_skipped"])
+        suggestion, = [row for row in listed["items"] if row.get("suggested")]
+        self.assertEqual((suggestion["account"], suggestion["suggested_by"]), ("green", "only"))
         await self.f.tap("Reject")
 
-    async def test_a_read_only_default_never_moves_an_event_elsewhere(self):
+    async def test_solo_event_uses_the_only_writable_calendar_after_a_read_only_default(self):
         self.add_calendar("team@example.invalid", writable=False)
         self.profile("blue")["default_calendar"] = "team@example.invalid"
         await self.f.restart()
@@ -1206,14 +1349,12 @@ class Scheduling(base.Calls):
         self.assertEqual(choice["status"], "choose_account")
         self.assertEqual([c["account"] for c in choice["choices"]], ["blue", "green"])
         named = await self.call("prepare", **fields, account="blue")
+        self.assertEqual((named["status"], named["account"]), ("pending", "blue"))
+        await self.f.tap("Reject")
         self.f.green.writable = False
-        for choice in (named, await self.call("prepare", **fields)):
-            self.assertEqual(choice["status"], "choose_calendar")
-            self.assertEqual([c["position"] for c in choice["choices"]], [1])
-        self.assertFalse(self.f.sent)
-        chosen = choice["choices"][0]["calendar"]
-        pending = await self.call("prepare", **fields, calendar=chosen)
-        self.assertEqual(pending["status"], "pending")
+        pending = await self.call("prepare", **fields)
+        self.assertEqual((pending["status"], pending["account"]), ("pending", "blue"))
+        await self.f.tap("Reject")
 
     async def test_an_account_without_the_calendar_list_is_no_target(self):
         entry = self.f.providers["green"]
@@ -1243,23 +1384,29 @@ class Scheduling(base.Calls):
             self.assertEqual(pending["status"], "pending")
 
     async def test_an_account_that_the_caller_cannot_read_is_no_target(self):
-        self.f.service.options["accounts"]["green"]["feature_read"]["calendars"].remove(self.user.id)
+        self.profile("blue")["feature_read"]["calendars"].remove(self.user.id)
         await self.f.restart()
         pending = await self.call(
             "prepare", action="create", title="Dentist", start=START, minutes=30,
         )
         self.assertEqual(pending["status"], "pending")
+        self.assertEqual(pending["account"], "green")
+        await self.f.tap("Reject")
+        denied = await self.call(
+            "prepare", action="create", title="Dentist", start=START, minutes=30, account="blue", error=True,
+        )
+        self.assertEqual(denied["status"], "no_access")
 
     async def test_an_unreachable_account_prevents_an_automatic_target(self):
         fields = {"action": "create", "title": "Dentist", "start": START, "minutes": 30}
-        original = calendars.async_calendar
+        original = calendars.async_calendar_list
 
-        async def outage(hass, user, via):
-            if via.account == "green":
+        async def outage(hass, user, account, selected):
+            if account == "green":
                 raise Problem("unavailable")
-            return await original(hass, user, via)
+            return await original(hass, user, account, selected)
 
-        with patch.object(calendars, "async_calendar", side_effect=outage):
+        with patch.object(calendars, "async_calendar_list", side_effect=outage):
             choice = await self.call("prepare", **fields)
         self.assertEqual(choice["status"], "choose_account")
         self.assertEqual(choice["choices"], [{"account": "blue"}])

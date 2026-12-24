@@ -28,7 +28,7 @@ _ERRORS = {
     "missing_event", "bad_interval", "stale", "denied", "rate_limited", "partial",
     "invalid_task", "stale_task", "unsupported_tasks", "mail_stale", "mail_content",
     "mail_filter", "mail_text_too_large", "too_long", "no_access", "uncertain", "yandex_organizer",
-    "calendar_plan", "choose_account",
+    "calendar_plan", "choose_account", "unknown_account",
     "invalid_schedule", "invalid_wishes", "invalid_watch_text", "watch_builtin_task",
     "watch_no_undo", "watch_task_limit", "watch_task_missing", "watch_edit_limit",
     "watch_handoff_limit",
@@ -428,7 +428,7 @@ class _Call:
         self.check(recovery=True)
         return selected
 
-    def guests(self, via, *, keys=None, bind_email=False, proof_users=()):
+    async def guests(self, via, *, keys=None, bind_email=False, proof_users=()):
         guests = []
         if keys is None:
             keys = self.args.get("people", ())
@@ -437,11 +437,17 @@ class _Call:
         if self.preparing:
             users += (self.settings.owner_for(via.account),)
         for key in keys:
+            if "@" in key:
+                guests.append(await self.checked(people.async_resolve(
+                    self.hass, self.user, via, key, source="email", confirmed_email=key,
+                )))
+                continue
             selected = _person_choice(entries, key, self.user)
             copies = selected.available(self.hass, self.settings, self.user, recovery=not self.preparing)
             allowed = copies if len(users) == 1 else selected.available(
                 self.hass, self.settings, *users, recovery=not self.preparing,
             )
+            allowed = [copy for copy in allowed if copy.email == selected.email]
             if not allowed:
                 raise Problem("no_access")
             person = next((copy for copy in allowed if copy.via.account == via.account), allowed[0])
@@ -511,16 +517,6 @@ class _Call:
         self.sources.extend(source for _, source in page)
         return _page([item for item, _ in page], offset, len(result) > offset + limit)
 
-    async def calendar_info(self, via):
-        try:
-            return await calendars.async_calendar(self.hass, self.user, via)
-        except Problem as err:
-            if str(err) != "no_access":
-                raise
-            # A missing ID also raises no_access. Let checked() revalidate the
-            # caller and calendar_list grant before reporting it as unavailable.
-            return None
-
     async def retry_carddav(self):
         """Keep the listing grant independent if the contact probe still fails."""
         try:
@@ -546,14 +542,20 @@ class _Call:
             operation == "calendar_list" and profile.provider == "yandex"
             and self.user in profile.readers("contacts")
         )
-        for index, calendar in enumerate(allowed[offset:offset + limit], offset + 1):
+        page = allowed[offset:offset + limit]
+        info_by_id = {}
+        if operation == "calendar_list" and page:
+            info_by_id = await self.checked(
+                calendars.async_calendar_list(self.hass, self.user, self.account, page), operation,
+            )
+        for index, calendar in enumerate(page, offset + 1):
             self.require_position(self.primary, calendar, OPERATIONS[operation].feature)
             via = calendars.CalendarRef(self.account, calendar)
             item = {"position": index}
             items.append(item)
             info = None
             if operation == "calendar_list":
-                info = await self.checked(self.calendar_info(via), operation)
+                info = info_by_id.get(calendar)
                 if info is None:
                     item["unavailable"] = True
                     continue
@@ -820,7 +822,7 @@ class _Call:
         if self.guests_only:
             # The guests' own schedules need a permitted position, not its events.
             via = self.calendar()
-            refs, guests = [], self.guests(via)
+            refs, guests = [], await self.guests(via)
         else:
             refs, guests = list(self.read_calendars()), []
         if guests:
@@ -844,7 +846,7 @@ class _Call:
     async def prepare_meeting(self):
         via = self.calendar()
         args = self.args
-        guests = self.guests(via)
+        guests = await self.guests(via)
         event_id = original = ""
         scope = args.get("scope", "single")
         if "event" in args:
@@ -995,7 +997,7 @@ async def async_call(hass, context, tool, args, **options) -> tuple[dict, bool]:
     settings = Settings.from_options({})
     language = getattr(hass.config, "language", "en")
     code, hint = "unavailable", ""
-    saved, skipped = None, None
+    saved, skipped, choices = None, None, None
 
     def revision_saved(result, feature):
         nonlocal saved
@@ -1019,6 +1021,7 @@ async def async_call(hass, context, tool, args, **options) -> tuple[dict, bool]:
             code = "no_access"
         hint = getattr(err, "hint", "")
         skipped = getattr(err, "invitation_skipped", None)
+        choices = getattr(err, "choices", None)
     except TimeoutError:
         if saved is not None and deadline.expired():
             return _response(settings, language, *saved)
@@ -1030,4 +1033,6 @@ async def async_call(hass, context, tool, args, **options) -> tuple[dict, bool]:
     data = {"status": code, "hint": hint} if hint else {"status": code}
     if skipped:
         data["invitation_skipped"] = skipped
+    if choices is not None:
+        data["choices"] = choices
     return _response(settings, language, data, error=True)

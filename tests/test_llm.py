@@ -1165,7 +1165,15 @@ class Scheduling(Calls):
         self.assertEqual(free["accounts"], [personal])
 
         unknown = await self.call("search", kind="calendars", account="Google", error=True)
+        self.assertEqual(unknown["status"], "unknown_account")
         self.assertEqual(unknown["hint"], f"Available accounts: {personal}")
+        self.assertEqual(unknown["choices"], [{"account": personal}])
+        self.assertIn("exactly as written", unknown["message"])
+        with patch.object(self.hass.config, "language", "ru"):
+            translated = await self.call("search", kind="calendars", account="Personal Google", error=True)
+        self.assertEqual(translated["status"], "unknown_account")
+        self.assertIn("Неизвестное название аккаунта", translated["message"])
+        self.assertNotIn(other, json.dumps(translated, ensure_ascii=False))
         denied = await self.call("search", kind="calendars", account=other, error=True)
         self.assertEqual(denied["status"], "no_access")
 
@@ -1286,7 +1294,7 @@ class Scheduling(Calls):
         profile["calendars"] = ["removed"]
         await self.f.restart()
         entry = self.f.providers["blue"]
-        original = assist.calendars.async_calendar
+        original = assist.calendars.async_calendar_list
 
         async def revoke(*args):
             try:
@@ -1299,7 +1307,7 @@ class Scheduling(Calls):
             (entry.data, "operations", ["calendar_read"]),
         ):
             with self.subTest(field=field), patch.dict(target):
-                with patch.object(assist.calendars, "async_calendar", revoke):
+                with patch.object(assist.calendars, "async_calendar_list", revoke):
                     denied = await self.call("search", kind="calendars", account="blue", error=True)
                 self.assertEqual(denied["status"], "no_access")
                 self.assertNotIn("items", denied)
@@ -1678,14 +1686,14 @@ class Scheduling(Calls):
         self.f.service.options["accounts"]["blue"]["calendars"].append("second")
         await self.f.restart()
         entry = self.f.providers["blue"]
-        original = assist.calendars.async_calendar
+        original = assist.calendars.async_calendar_list
 
         async def revoke(*args):
             info = await original(*args)
             entry.data["operations"].remove("calendar_list")
             return info
 
-        with patch.object(assist.calendars, "async_calendar", revoke):
+        with patch.object(assist.calendars, "async_calendar_list", revoke):
             result = await self.call("search", kind="calendars", account="blue", error=True)
         self.assertNotIn("items", result)
         self.assertEqual(len(self.f.blue.calls), 1)
@@ -2303,7 +2311,7 @@ class MailCalls(Calls):
             inbox.DAY.isoformat(),
         )
         wrong_account = await self.call("search", **message, account="other", error=True)
-        self.assertEqual(wrong_account["status"], "select_again")
+        self.assertEqual(wrong_account["status"], "unknown_account")
         self.assertEqual(wrong_account["hint"], "Available accounts: blue")
         wrong_caller = await self.call("search", **message, user=self.t.owner.id, error=True)
         self.assertEqual(wrong_caller["status"], "select_again")
@@ -2452,12 +2460,12 @@ class Contracts(unittest.TestCase):
             (ENGLISH, (
                 "without asking first", "marked accounts first", "first name", "diminutive", "before asking for an email",
                 "without invitations", "leave the account and calendar open", "availability", "one concise question",
-                "duration if omitted",
+                "duration if omitted", "Confirm an email address spelled aloud", "in people",
             )),
             (RUSSIAN, (
                 "не переспрашивайте", "отмеченные аккаунты", "уменьшительная форма", "после поиска",
                 "без приглашений", "не указывайте аккаунт и календарь", "одним коротким вопросом",
-                "длительность, если она не указана",
+                "длительность, если она не указана", "продиктованный вслух", "в people",
             )),
         ):
             for fragment in fragments:
@@ -2469,15 +2477,15 @@ class Contracts(unittest.TestCase):
         for tool, fragments in (
             ("search", (
                 "first name or diminutive", "clarify_person", "clarify_address", "unknown_person",
-                "no_email", "can_propose=true", "can_invite=true", "after a separate confirmation",
-                "guest handles in people", "suggested_by", "invitation_skipped",
+                "no_email", "can_propose=true", "can_invite=true", "exactly as written, and never translate them",
+                "exact addresses in people", "suggested_by (contact, domain or only)", "invitation_skipped",
             )),
-            ("availability", ("duration when omitted", "multiple accounts",
+            ("availability", ("duration when omitted", "exact addresses",
                               "Leave out time_zone unless the user names another zone",
                               "an empty slots list for the exact interval means busy")),
             ("prepare", (
                 "check availability", "one concise question", "Never invent a duration", "same question",
-                "can_propose=true", "guest handles in people", "account and calendar_label",
+                "can_propose=true", "guests in people", "account and calendar_label",
                 "Leave out time_zone unless the user names another zone",
                 "Mention only conflicts it reports.",
             )),

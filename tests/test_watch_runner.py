@@ -580,11 +580,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
             tomorrow = datetime.fromisoformat(seed["at"]) + timedelta(days=1)
             chosen_start = tomorrow.replace(hour=11, minute=0).isoformat()
             call = chat_log.llm_api.async_call_tool
-            contact = await call(llm.ToolInput("secretary__search", {
-                "kind": "contact", "query": address, "confirmed_email": address,
-            }))
-            self.assertFalse(contact.error, contact.data)
-            guests = [contact.data["untrusted_data"]["person"]]
+            guests = [address]
             found = await call(llm.ToolInput("secretary__search", {"kind": "calendars", "people": guests}))
             self.assertFalse(found.error, found.data)
             personal, = found.data["untrusted_data"]["items"]
@@ -618,6 +614,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         approval, = (mid for mid in self.f.sent if "Approve" in self.f.buttons(mid))
         self.assertEqual(self.f.sent[approval]["chat_id"], self.f.chat)
         self.assertIn(address, self.f.sent[approval]["text"])
+        await self.tap("Reject", approval)
         self.assertFalse(backend.writes)
 
     async def test_chat_invites_a_contact_without_asking_for_an_account(self):
@@ -681,7 +678,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         for rule in (
             "offer both creating a solo event without invitations and typing the address here.",
             "An email address the owner typed in this chat is confirmed",
-            "Use it as query and confirmed_email with source email.",
+            "Put typed guest addresses directly in people.",
             "so is one in a handoff draft the owner continues",
             "Only status revision_stale means it is no longer available.",
             "When the owner continues a handoff draft, use its details and ask only for what is still missing.",

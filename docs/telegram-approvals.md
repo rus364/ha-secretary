@@ -15,7 +15,7 @@ With **Watch** enabled, an ordinary message starts a private conversation. Secre
 
 When [Telegram conversation](watch.md#reports-and-conversation) is enabled, reply to a pending card with the correction. Try “Move it to eleven” or paste the full new mail body. Secretary checks the revision and sends one fresh card for the same request and expiry. Use its **Approve** button. The old buttons expire. You can also name a pending request in chat or Assist. Say “Withdraw that request” to reject it. After a restart, name the request so Secretary can find it in the pending list.
 
-For a pending new meeting, say “Move it to my work calendar.” Both accounts must have the same approval owner. Secretary checks the new calendar and saves the replacement before retiring the old card. If a destination check fails, the original request stays pending. A change to an existing event stays on its original calendar.
+For a pending new meeting, say “Move it to my work calendar.” Both accounts must have the same approval owner. If you name an account, Secretary uses its configured default calendar, its primary calendar, or its only eligible writable calendar, in that order. You can also type the exact address of a guest to add. Secretary checks the revision and saves the replacement before retiring the old card. If a destination check fails, the original request stays pending. A change to an existing event stays on its original calendar.
 
 If Telegram does not confirm delivery of the revised card, reopen the saved request from **Pending requests**.
 
