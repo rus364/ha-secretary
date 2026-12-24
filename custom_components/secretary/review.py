@@ -1190,7 +1190,7 @@ class Reviews:
             refreshed = await self._refresh(registration, edited, editing=True)
         except Problem:
             if await self._can_proceed(edited, registration) and request.expires > _now():
-                await self._edit_error(request, "meeting_conflict")
+                await self._edit_error(request, "edit_busy")
                 return
             refreshed = None
         if (

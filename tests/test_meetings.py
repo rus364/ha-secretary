@@ -407,6 +407,17 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(Problem, "contact_server"):
             await self.resolve("Lee")
 
+    async def test_longer_nickname_does_not_hide_the_full_names(self):
+        nickname = [{"value": "Lee from the work chat"}, {"value": "Lee"}]
+        self.blue.contacts = [
+            dict(CONTACT, resourceName=f"people/{name}", names=[{"displayName": f"Lee {name}"}], nicknames=nickname)
+            for name in ("Kim", "Park")
+        ]
+        with self.assertRaises(people.ClarifyPerson) as caught:
+            await self.resolve("Lee")
+        self.assertEqual(set(caught.exception.names), {"Lee Kim", "Lee Park"})
+        self.assertEqual({name for _, _, name in caught.exception.choices}, {"Lee Kim", "Lee Park"})
+
     async def test_google_stem_query_only_supplies_suggestions_after_zero_results(self):
         request = self.blue.respond
         person = dict(CONTACT, names=[{"displayName": "Кристина Орлова"}])
@@ -847,7 +858,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
             ("Time and duration", "2027-03-14 02:30 60", "Enter 1 to 1440 minutes"),
             ("Time and duration", "2027-11-07 01:30 15", "Enter 1 to 1440 minutes"),
             ("Time and duration", "2027-11-07 00:30-01:30", "Enter 1 to 1440 minutes"),
-            ("Time and duration", f"{local_start:%H:%M} 30", "Time is busy."),
+            ("Time and duration", f"{local_start:%H:%M} 30", "The change was not saved. That time is busy."),
         ):
             with self.subTest(value=value):
                 await self.tap("Edit")
@@ -887,7 +898,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
                     await self.tap("Add guest")
                     backend.busy = True
                     await self.reply(GUEST)
-                    self.assertIn("Time is busy.", self.sent[-1]["message"])
+                    self.assertIn("The change was not saved. That time is busy.", self.sent[-1]["message"])
                     self.assertEqual(self.book.data["pending"], [original])
                     backend.busy = False
                     backend.busy_error = "notFound"

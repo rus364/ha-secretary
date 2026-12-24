@@ -1,6 +1,7 @@
 """Use AI Task with an invocation-local API limited to Secretary tools."""
 
 import asyncio
+from datetime import datetime
 import json
 
 from homeassistant.components import ai_task
@@ -95,6 +96,8 @@ class SecretaryWatchAPI(llm.API):
     def __init__(self, runner, owner, mode, evidence, payload, *, history=()):
         super().__init__(hass=runner.hass, id="secretary_watch", name="Secretary Watch")
         self.runner, self.owner, self.mode, self.evidence = runner, owner, mode, evidence
+        at = payload.get("home_time")
+        self.today = datetime.fromisoformat(at).date() if at else None
         self.edits = WatchEditTurn(
             runner, evidence=evidence,
             direct_taint=mode == "forwarded" or "quoted_message" in payload,
@@ -115,7 +118,9 @@ class SecretaryWatchAPI(llm.API):
         options = self.edits.options(context, operation, args)
         await self.runner.authorize(self.owner)
         calls = []
-        data, error = await assist.async_call(hass, context, operation, args, calls=calls, **options)
+        data, error = await assist.async_call(
+            hass, context, operation, args, calls=calls, today=self.today, **options,
+        )
         await self.runner.authorize(self.owner)
         self.evidence.pin(calls)
         if operation in _READS:
