@@ -446,7 +446,7 @@ Secretary checks the revision and issues a fresh card for the same request. If T
 
 Pass `{}` to list the newest five visible pending requests. Pass `next_offset` as `offset` to continue when `more` is true. Each item includes the request key, action, account, status and expiry. Drafts that can be changed include the current editable fields in `untrusted_values`. The requester can see their own requests, and the profile owner can see requests for their profile. Current grants still apply. For mail and tasks, the owner sees the review fields and other requesters see the fields they supplied and the previews their read grants allow. A mail reply may include its original subject in `untrusted_subject`. Older drafts may have no saved authorship.
 
-An item with `status: withdraw_only` has a usable withdrawal key and no draft values.
+An item with `status: withdraw_only` has a usable withdrawal key and no draft values. On an explicit request to change it, try `revise` once. Secretary can resume the revision after a temporary provider outage if the required access still holds.
 
 Pass only the exact `request` key from preparation (32 lowercase hexadecimal characters). This example continues the approved invitation from the walkthrough in a new conversation.
 

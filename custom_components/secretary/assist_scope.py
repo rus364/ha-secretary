@@ -1014,6 +1014,9 @@ class _Scope:
                 [*kept, *(guest.proof_for(p.account) for guest in guests)],
                 key=lambda proof: address(proof[0]),
             ))
+            meeting = replace(p.meeting, proofs=proofs)
+            if not meeting.guest_books_readable(self.settings, p.account, proposer, adapter.owner):
+                raise Problem("no_access")
         if changes.get("calendar") == "":
             _, handle = await self.calendar_for([alias], guest_emails=tuple(proof[0] for proof in proofs))
             via = call.selected("calendar", handle)

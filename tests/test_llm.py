@@ -12,7 +12,7 @@ from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from custom_components.secretary import accounts, assist, assist_args, review, telegram, watch
+from custom_components.secretary import accounts, assist, assist_args, assist_scope, review, telegram, watch
 from custom_components.secretary.approvals import Book, MAX_HISTORY, MAX_PENDING
 from custom_components.secretary.messages import ENGLISH, RUSSIAN
 from custom_components.secretary.planner import DOMAIN, Problem
@@ -194,6 +194,47 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["status"], expected)
         self.assertEqual(set(result), {"status", "message"})
 
+    async def check_revision_recovery(self, entry, store, request, owner, message_id, **changes):
+        original, = store.data["pending"]
+        runtime = entry.runtime_data
+        verify = runtime._verify
+        revision = {"action": "revise", "request": request, **changes}
+        verify.side_effect = Problem("unavailable")
+        for language, messages, retry in (("en", ENGLISH, "try once"), ("ru", RUSSIAN, "попробуйте один раз")):
+            with self.subTest(language=language), patch.object(self.hass.config, "language", language):
+                verify.reset_mock()
+                failed = await self.call("prepare", **revision, error=True)
+                self.assertEqual(failed["status"], "unavailable")
+                self.assertEqual(failed["message"], messages["telegram_unavailable"])
+                verify.assert_awaited_once()
+                self.assertEqual(runtime.status, "unavailable")
+                self.assertEqual(store.data["pending"], [original])
+
+                item, = (await self.call("status"))["items"]
+                linked, _ = await assist_scope.replied_review(self.hass, NS(user_id=owner), message_id)
+                for info in (item, linked["replied_request"]):
+                    self.assertEqual((info["status"], info["request"]), ("withdraw_only", request))
+                    self.assertEqual(info["message"], messages["withdraw_only"])
+                    self.assertIn(retry, info["message"])
+                    self.assertFalse(any(name.startswith("untrusted_") for name in info))
+                verify.assert_awaited_once()
+
+        verify.side_effect = None
+        verify.reset_mock()
+        with patch.object(runtime, "status", "reauth_required"):
+            denied = await self.call("prepare", **revision, error=True)
+            self.assertEqual(denied["status"], "no_access")
+        verify.assert_not_awaited()
+        self.assertEqual(store.data["pending"], [original])
+
+        result = await self.call("prepare", **revision)
+        self.assertEqual((result["request"], result["revised"]), (request, True))
+        updated, = store.data["pending"]
+        self.assertEqual((updated["id"], updated["expires"]), (original["id"], original["expires"]))
+        item, = (await self.call("status"))["items"]
+        for field, value in changes.items():
+            self.assertEqual(item["untrusted_values"][field], value)
+
 
 class Scheduling(Calls):
     async def asyncSetUp(self):
@@ -301,6 +342,35 @@ class Scheduling(Calls):
         await self.call("prepare", action="revise", request=key, people=[])
         current, = (await self.call("status"))["items"]
         self.assertEqual(current["untrusted_values"]["people"], [])
+
+    async def test_revise_invitation_retries_the_live_check_after_an_outage(self):
+        key = (await self.call("prepare", **await self.invitation()))["request"]
+        sent = len(self.f.sent)
+        await self.check_revision_recovery(
+            self.f.providers["blue"], self.f.book, key, self.f.owner.id, self.f.sent[-1]["message_id"],
+            title="Updated meeting",
+        )
+        self.assertEqual(len(self.f.sent), sent + 1)
+        self.assertFalse(self.f.blue.writes)
+
+    async def test_revise_invitation_checks_both_guest_book_grants_before_provider_calls(self):
+        profile = self.f.service.options["accounts"]["blue"]
+        profile["feature_read"]["contacts"].remove(self.f.owner.id)
+        await self.f.restart()
+        calendar = await self.calendar()
+        key = (await self.call("prepare", **self.solo_fields(calendar)))["request"]
+        contact = await self.call("search", **calendar, kind="contact", source="contacts", query="Lee")
+        original, = self.f.book.data["pending"]
+        verify = self.f.providers["blue"].runtime_data._verify
+        verify.reset_mock()
+        calls, sent = len(self.f.blue.calls), len(self.f.sent)
+
+        result = await self.call("prepare", action="revise", request=key, people=[contact["person"]], error=True)
+        self.assertEqual(result["status"], "no_access")
+        verify.assert_not_awaited()
+        self.assertEqual(len(self.f.blue.calls), calls)
+        self.assertEqual(len(self.f.sent), sent)
+        self.assertEqual(self.f.book.data["pending"], [original])
 
     async def test_revise_yandex_invitation_checks_the_organizer_after_restart(self):
         calendar = await self.calendar("green")
@@ -1779,6 +1849,23 @@ class TaskCalls(Calls):
         await self.status(request, "rejected")
         self.assertFalse(self.f.google.writes)
 
+    async def test_revise_tasks_retries_the_live_check_after_an_outage(self):
+        for account, source in (("one", "google"), ("home", "local")):
+            with self.subTest(source=source):
+                lists = await self.call("search", account=account, source=source, kind="lists")
+                result = await self.call(
+                    "prepare", action="create_task", task_list=lists["items"][0]["task_list"], title="Draft task",
+                )
+                key = result["request"]
+                sent = len(self.f.sent)
+                await self.check_revision_recovery(
+                    self.f.providers[account], self.f.book, key, self.f.owner.id, self.f.sent[-1]["message_id"],
+                    title="Updated task",
+                )
+                self.assertEqual(len(self.f.sent), sent + 1)
+                await self.call("prepare", action="withdraw", request=key)
+        self.assertFalse(self.f.google.writes)
+
     async def test_local_list_binding_is_never_a_handle_and_revocation_blocks_history(self):
         args = {"account": "home", "source": "local"}
         lists = await self.call("search", **args, kind="lists")
@@ -1903,9 +1990,9 @@ class MailCalls(Calls):
                 self.assertIn("withdraw", item["message"])
                 self.assertNotIn("untrusted_values", item)
                 self.assertNotIn("Sample", json.dumps(item))
-        unavailable = await self.call("prepare", action="revise", request=keys[0], body="New", error=True)
-        self.assertEqual(unavailable["status"], "no_access")
-
+        with patch.dict(self.f.primary.data, operations=["mail_read"]):
+            denied = await self.call("prepare", action="revise", request=keys[0], body="New", error=True)
+            self.assertEqual(denied["status"], "no_access")
         await self.t.tap("Reject")
         for key, user in zip(keys[:2], (self.user, self.t.owner), strict=True):
             result = await self.call("prepare", action="withdraw", request=key, user=user.id)
@@ -1914,6 +2001,16 @@ class MailCalls(Calls):
         self.assertEqual([row["status"] for row in self.t.store.data["history"]], ["rejected"] * 3)
         self.assertEqual(len(self.f.google.calls), provider_calls)
         verify.assert_not_awaited()
+
+    async def test_revise_mail_retries_the_live_check_after_an_outage(self):
+        result = await self.call("prepare", action="send", to=[inbox.AUTHOR], subject="Sample", body="Draft")
+        key = result["request"]
+        sent = len(self.t.sent)
+        await self.check_revision_recovery(
+            self.f.primary, self.t.store, key, self.t.owner.id, self.t._last_mid, body="Updated mail",
+        )
+        self.assertEqual(len(self.t.sent), sent + 1)
+        self.assertFalse(self.f.google.posts)
 
     async def test_revision_reports_saved_change_when_telegram_does_not_accept_card(self):
         for language, saved, menu in (

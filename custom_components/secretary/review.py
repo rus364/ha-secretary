@@ -240,7 +240,9 @@ class Reviews:
                 )
             ):
                 raise Problem("no_access")
-            if not self._provider_available(record, source, recovery=status == "uncertain"):
+            if not self._provider_available(
+                record, source, recovery=feature == "calendars" and status == "uncertain",
+            ):
                 raise Problem("no_access")
             return status, feature
 
@@ -256,19 +258,24 @@ class Reviews:
         if feature == "calendars":
             return accounts.calendar_review_available(hass, self._settings, account, recovery=recovery)
         if feature == "tasks":
-            adapter = entry.runtime_data.tasks
-            return adapter and source in adapter.sources and (
-                (source == "local" and entry.runtime_data.status in ("unchecked", "ready", "partial"))
-                or (source == "google" and accounts.operation_available(entry, "tasks_read"))
-            )
-        return feature == "mail" and accounts.operation_available(entry, "mail_read")
+            runtime = entry.runtime_data
+            adapter = runtime.tasks
+            if not adapter or source not in adapter.sources:
+                return False
+            if source == "local":
+                return not runtime._invalid and (
+                    runtime.status in ("unchecked", "ready", "partial")
+                    or recovery and runtime.status in ("unavailable", "invalid_response")
+                )
+            return source == "google" and accounts.operation_available(entry, "tasks_read", recovery=recovery)
+        return feature == "mail" and accounts.operation_available(entry, "mail_read", recovery=recovery)
 
-    def _tool_visible(self, request, caller, users, *, withdrawing=False):
+    def _tool_visible(self, request, caller, users, *, withdrawing=False, recovery=False):
         p = request.proposal
         if (
             caller not in users or caller not in (self._owner, request.proposer)
             or request.expires <= _now() and not request.uncertain
-            or not self._visible(request, users, recovery=withdrawing)
+            or not self._visible(request, users, recovery=withdrawing or recovery)
             or (caller != self._owner and (
                 not self._allowed(request, users)
                 or not withdrawing and (p.feature != "mail" or p.action != MAIL_SEND)
@@ -279,7 +286,7 @@ class Reviews:
         if withdrawing or not p.builtin:
             return True
         try:
-            if self._registration(p) is None or not self._provider_available(p, p.source):
+            if self._registration(p) is None or not self._provider_available(p, p.source, recovery=recovery):
                 return False
             if not request.uncertain:
                 hass = self._channel.hass
@@ -295,12 +302,12 @@ class Reviews:
                     operations = {"mail_send"}
                 else:
                     operations = {"tasks_write"} if p.source == "google" else set()
-                if not all(accounts.operation_available(entry, op) for op in operations):
+                if not all(accounts.operation_available(entry, op, recovery=recovery) for op in operations):
                     return False
                 if p.meeting:
                     for account, operations in p.meeting.contact_proof_accounts(p.account).items():
                         _, contact_entry = accounts.connection(hass, account)
-                        if not all(accounts.operation_available(contact_entry, op) for op in operations):
+                        if not all(accounts.operation_available(contact_entry, op, recovery=recovery) for op in operations):
                             return False
         except Problem:
             return False
@@ -355,7 +362,7 @@ class Reviews:
             users = await self._channel.users(self._owner)
             if request.expires <= _now() and not request.uncertain:
                 raise Problem("revision_stale")
-            if not self._tool_visible(request, caller, users, withdrawing=withdrawing):
+            if not self._tool_visible(request, caller, users, withdrawing=withdrawing, recovery=not withdrawing):
                 raise Problem("no_access")
             if request.uncertain:
                 raise Problem("uncertain")
@@ -366,7 +373,7 @@ class Reviews:
         async with self._lock:
             await self._current_pending(caller, request, registration)
 
-    async def _current_pending(self, caller, request, registration, *, withdrawing=False):
+    async def _current_pending(self, caller, request, registration, *, withdrawing=False, recovery=False):
         users = await self._channel.users(self._owner)
         p = request.proposal
         if (
@@ -374,12 +381,12 @@ class Reviews:
             or request.expires <= _now() or self._channel.registration(p.account, p.feature) is not registration
         ):
             raise Problem("revision_stale")
-        if not self._tool_visible(request, caller, users, withdrawing=withdrawing):
+        if not self._tool_visible(request, caller, users, withdrawing=withdrawing, recovery=recovery):
             raise Problem("no_access")
 
     async def revise(self, caller, request, registration, draft, *, changes=(), on_saved=None) -> bool:
         async with self._lock:
-            await self._current_pending(caller, request, registration)
+            await self._current_pending(caller, request, registration, recovery=True)
             if not registration:
                 raise Problem("no_access")
             edited = replace(request, proposal=draft)
