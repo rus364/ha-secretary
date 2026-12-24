@@ -234,7 +234,12 @@ class TelegramScreenTest(unittest.TestCase):
         self.assertNotIn(" · now: ", shown(self.menu().detail(self.request())))
         edit = self.request(action="edit", scheduled="2027-01-05", previous_scheduled="")
         self.assertRegex(shown(self.menu().detail(edit)), r"5 January.* · now: No date")
-        edit = self.request(action="edit", content="New", previous_content="Old\n" + "x" * 400)
+        old = "Old\n\u200b" + "x" * 400
+        edit = self.request(action="edit", content="New", previous_content=old)
+        self.assertIn(
+            "Replaces: \n<pre>Old\n\\u200b" + "x" * 400 + "</pre>", self.menu().detail(edit).text,
+        )
+        edit = self.request(action="edit", content="New", previous_content="Old\n" + "x" * 4000)
         self.assertRegex(shown(self.menu().detail(edit)), r"New</pre>\nReplaces: Old x{295}…\n")
         edit = self.request(action="edit", content="New", previous_content="")
         self.assertIn("Replaces: —", shown(self.menu().detail(edit)))

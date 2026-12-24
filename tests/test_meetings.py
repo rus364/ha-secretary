@@ -1402,6 +1402,16 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
             listing = await adapter.browse("agenda", self.blue.ref.calendar)
         self.assertEqual((listing.place, listing.rows), ("Family", ()))
         self.assertIn("Could not contact", listing.notes[0])
+
+        async def stall(*args, **kwargs):
+            await asyncio.sleep(60)
+
+        with (
+            patch.object(calendars, "async_calendar", return_value=NS(name="Family")),
+            patch.object(calendars, "async_agenda", stall),
+            patch.object(meetings, "_EVENTS_SECONDS", 0.01),
+        ):
+            self.assertEqual(await adapter.browse("agenda", self.blue.ref.calendar), listing)
         with (
             patch.object(calendars, "async_agenda", return_value=NS(status="denied")),
             self.assertRaises(Problem),

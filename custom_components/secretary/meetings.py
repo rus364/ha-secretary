@@ -21,6 +21,7 @@ from .telegram import get_reviews, register_builtin
 from .telegram_ui import Listing, Row
 
 _NAME_SECONDS = 10
+_EVENTS_SECONDS = 40
 
 
 @dataclass(frozen=True, repr=False)
@@ -789,31 +790,35 @@ class MeetingAdapter:
         tz = api.zone(self.hass.config.time_zone)
         start = datetime.now(UTC).astimezone(tz)
         place = await self.place(via)
-        async with asyncio.timeout(40):
-            self.current()
-            result = await calendars.async_agenda(
-                self.hass, self.owner, [via], start, start + timedelta(days=7), refresh=True
-            )
-            self.current()
-            if result.status == "calendar_plan":
-                return Listing(notes=(
-                    self.settings.message(result.status, self.hass.config.language),
-                ))
-            if result.status in ("unavailable", "rate_limited", "partial"):
-                # The name tells which calendar failed.
-                return Listing(place=place, notes=(
-                    self.settings.message(result.status, self.hass.config.language),
-                ))
-            if result.status != "ok":
-                raise Problem(result.status)
-            rows = []
-            for event in result.events:
-                for row in event["sources"]:
-                    if section == "invitations" and not row["invitation"]:
-                        continue
-                    edges = [
-                        value.astimezone(tz) if isinstance(value, datetime) else value
-                        for value in (row["start"], row["end"])
-                    ]
-                    rows.append(Row(row["title"], *edges))
-            return Listing(tuple(rows), place=place)
+        self.current()
+        try:
+            async with asyncio.timeout(_EVENTS_SECONDS):
+                result = await calendars.async_agenda(
+                    self.hass, self.owner, [via], start, start + timedelta(days=7),
+                    refresh=True,
+                )
+        except TimeoutError:
+            result = calendars.Result("unavailable")
+        self.current()
+        if result.status == "calendar_plan":
+            return Listing(notes=(
+                self.settings.message(result.status, self.hass.config.language),
+            ))
+        if result.status in ("unavailable", "rate_limited", "partial"):
+            # The name tells which calendar failed.
+            return Listing(place=place, notes=(
+                self.settings.message(result.status, self.hass.config.language),
+            ))
+        if result.status != "ok":
+            raise Problem(result.status)
+        rows = []
+        for event in result.events:
+            for row in event["sources"]:
+                if section == "invitations" and not row["invitation"]:
+                    continue
+                edges = [
+                    value.astimezone(tz) if isinstance(value, datetime) else value
+                    for value in (row["start"], row["end"])
+                ]
+                rows.append(Row(row["title"], *edges))
+        return Listing(tuple(rows), place=place)

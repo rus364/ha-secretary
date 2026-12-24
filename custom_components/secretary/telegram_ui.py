@@ -414,7 +414,10 @@ class Menu:
         lines = [self.label(notice)] if notice else []
         lines.append(self.label("uncertain" if request.uncertain else "review"))
         if p.builtin and not (request.uncertain and p.meeting):
-            return self.back("\n".join(self.card(request, lines)))
+            screen = self.back("\n".join(self.card(request, lines)))
+            if p.previous_content and not screen.fits():
+                screen = self.back("\n".join(self.card(request, lines, shorten=True)))
+            return screen
         if request.uncertain and p.meeting:
             # Even the subject or location can repeat a contact's address.
             lines += [self.action(p), self.label("meeting_check")]
@@ -460,7 +463,7 @@ class Menu:
             return self.label("task_no_date")
         return self.day(date.fromisoformat(value), weekday=True, relative=False)
 
-    def card(self, request: Request, lines: list[str]) -> list[str]:
+    def card(self, request: Request, lines: list[str], *, shorten: bool = False) -> list[str]:
         """Lead with the change itself. Leave out identifiers and revisions."""
         p = request.proposal
         icon = ICONS["agenda" if p.feature == "calendars" else p.feature]
@@ -499,8 +502,12 @@ class Menu:
                 if p.content:
                     lines.append(block(p.content))
             if p.previous_content is not None:
-                # Enough to recognize the task. The full text must not crowd out the new one.
-                add("previous_content", plain(p.previous_content, 300) or "—")
+                old = p.previous_content
+                if shorten:
+                    # The old text must not crowd out the new one.
+                    add("previous_content", plain(old, 300))
+                else:
+                    add("previous_content", f"\n{block(old)}" if old else "—")
         else:
             lines.append(block(p.content))
             add("source", exact(p.source))
