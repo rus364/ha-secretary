@@ -29,7 +29,7 @@ _ERRORS = {
     "mail_filter", "mail_text_too_large", "too_long", "no_access", "uncertain", "yandex_organizer",
     "calendar_plan", "choose_account",
     "invalid_schedule", "invalid_wishes", "invalid_watch_text", "watch_builtin_task",
-    "watch_no_undo", "watch_task_limit", "watch_task_missing",
+    "watch_no_undo", "watch_task_limit", "watch_task_missing", "watch_edit_limit",
 }
 
 
@@ -846,7 +846,7 @@ def _response(settings, language, data, feature=None, *, error=False):
     status = data.setdefault("status", "ok")
     label = {
         "ok": "assist_ok", "pending": "assist_pending", "expired": "telegram_expired",
-        "unavailable": "telegram_unavailable",
+        "unavailable": "telegram_unavailable", "pending_confirmation": "watch_edit_pending",
     }.get(status, status)
     if status == "meeting_conflict" and "alternatives" not in data:
         label = "invitation_conflict"

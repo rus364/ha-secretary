@@ -9,7 +9,7 @@ from uuid import uuid4
 
 from . import schedule, watch_reads
 from .planner import Problem
-from .telegram_ui import WATCH_CALLBACK, Screen
+from .telegram_ui import WATCH_CALLBACK, Screen, block, exact
 from .watch import BUILTIN_TASK, append_wish
 from .watch_runner import REPORT_LIMIT, counts, output_text, utcnow
 
@@ -18,6 +18,7 @@ _REMINDERS = {"hour": "watch_hour", "eve": "watch_evening", "tom": "watch_tomorr
 _REPORT_BUTTONS = {"ni": "watch_not_interesting", "lat": "watch_later", "why": "watch_why"}
 _FEEDBACK_LIMIT = 20
 _FEEDBACK_ERRORS = ("watch_wishes_same", "watch_wishes_limit")
+_EDIT_ERRORS = ("watch_edit_changed", "watch_task_missing", "watch_task_limit", "watch_no_undo")
 _NOTICE_AGE = timedelta(days=1)
 
 
@@ -119,6 +120,54 @@ class WatchChat:
         if field == "paused":
             return self.label("watch_paused" if task[field] else "watch_active")
         return _preview(task[field], schedule.MAX_LENGTH)
+
+    def edit_preview(self, operation, before, after, task=None):
+        """Render complete values for the Save and Cancel card."""
+        lines = [self.label(f"watch_edit_{operation}")]
+        if operation == "set_wishes" or before["wishes"] != after["wishes"]:
+            lines.extend((self.label("watch_wishes_label"), block(after["wishes"])))
+
+        def show_task(item):
+            if item is None:
+                return ["∅"]
+            title = self.label("watch_general_check") if item["builtin"] else item["text"]
+            state = self.label("watch_paused" if item["paused"] else "watch_active")
+            return [
+                block(title),
+                f"{self.label('watch_task_schedule')} · {exact(item['schedule'])}",
+                f"{self.label('watch_task_state')} · {state}",
+            ]
+
+        old = {item["id"]: item for item in before["tasks"]}
+        new = {item["id"]: item for item in after["tasks"]}
+        for key in old.keys() | new.keys():
+            prior, proposed = old.get(key), new.get(key)
+            if task is not None and task["id"] != key:
+                continue
+            if task is None and prior and proposed and all(
+                prior[field] == proposed[field] for field in ("text", "schedule", "paused")
+            ):
+                continue
+            if prior:
+                lines.extend((self.label("watch_edit_before"), exact(key), *show_task(prior)))
+            if proposed:
+                if prior or operation == "undo":
+                    lines.append(self.label("watch_edit_after"))
+                lines.extend(show_task(proposed))
+            elif operation == "undo":
+                lines.extend((self.label("watch_edit_after"), "∅"))
+        text = "\n".join(lines)
+        if not Screen(text).fits():
+            raise Problem("too_long")
+        return text
+
+    async def send_edit_draft(self, owner, key, preview, *, guard):
+        rows = [(
+            self.button("watch_feedback_save", "ea", key),
+            self.button("watch_feedback_cancel", "ec", key),
+        )]
+        if await self._send(owner, preview, rows, guard=guard) is None:
+            raise Problem("unavailable")
 
     def edit_notice(self, owner, result, previous, data):
         operation, change = result["operation"], result["change_id"]
@@ -257,6 +306,16 @@ class WatchChat:
                     "undo", caller=owner, enabled_only=False, change_id=key,
                     expected_audience=self.runner.audience(owner),
                 )
+            elif verb in ("ea", "ec") and key != "0":
+                def guard():
+                    self.runner.alive(owner)
+
+                if verb == "ea":
+                    await book.async_edit(caller=owner, edit_id=key, guard=guard)
+                else:
+                    await book.async_cancel_edit(key, guard=guard)
+                    await channel.answer(incoming.callback_id, label="watch_edit_cancelled")
+                    return
             elif verb in ("fa", "fc") and key != "0":
                 def guard():
                     self.runner.alive(owner)
@@ -293,7 +352,7 @@ class WatchChat:
                 await channel.answer(
                     incoming.callback_id, stale=True,
                     label=(
-                        key if key in (*_FEEDBACK_ERRORS, "watch_no_undo")
+                        key if key in (*_FEEDBACK_ERRORS, *_EDIT_ERRORS)
                         else {"unavailable": "watch_unavailable"}.get(key, "watch_outdated")
                     ),
                 )
@@ -424,7 +483,7 @@ class WatchChat:
             result = await generate(self.runner, owner, mode, {
                 "owner_wishes": data["wishes"],
                 "untrusted_earlier_turns": list(history),
-                "quoted_message": (incoming.reply_text or "")[:4096],
+                **({"quoted_message": incoming.reply_text[:4096]} if incoming.reply_text is not None else {}),
                 kind: request,
             }, evidence)
             answer = output_text(result, 650)

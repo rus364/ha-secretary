@@ -147,6 +147,15 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
     def payload(self):
         return json.loads(self.entity.respond.call_args.args[0].instructions.splitlines()[-1])
 
+    def draft_card(self):
+        mid = next(mid for mid in reversed(self.f.sent) if "Save" in self.f.buttons(mid))
+        buttons = self.f.buttons(mid)
+        self.assertEqual(set(buttons), {"Save", "Cancel"})
+        for label, verb in (("Save", "ea"), ("Cancel", "ec")):
+            self.assertRegex(buttons[label], rf"^sec:w:{verb}:[0-9a-f]{{32}}$")
+            self.assertLessEqual(len(buttons[label].encode()), 64)
+        return mid
+
     async def test_empty_check_and_unchanged_after_restart_use_no_model(self):
         await self.check()
         self.generate.assert_not_awaited()
@@ -278,6 +287,33 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         await self.runner.run_owner(self.owner, now=NOW + timedelta(days=1))
         self.generate.assert_awaited_once()
 
+    async def test_equivalent_one_time_schedule_keeps_completion_and_new_time_rearms(self):
+        await self.book.async_edit("change", task=watch.BUILTIN_TASK, paused=True, notify=False)
+        task = (await self.book.async_edit(
+            "add", text="Check the workshop", schedule="2027-03-15T18:00", notify=False,
+        ))["task"]
+        first = datetime.fromisoformat(task["next_run"])
+        await self.runner.run_owner(self.owner, now=first)
+        self.generate.assert_awaited_once()
+
+        unchanged = await self.book.async_edit(
+            "change", task=task["id"], schedule="2027-03-15 18:00", notify=False,
+        )
+        self.assertTrue(unchanged["task"]["completed"])
+        self.assertIsNone(unchanged["task"]["next_run"])
+        await self.f.reload()
+        await self.runner.run_owner(self.owner, now=first + timedelta(minutes=1))
+        self.generate.assert_awaited_once()
+
+        changed = await self.book.async_edit(
+            "change", task=task["id"], schedule="2027-03-15T19:00", notify=False,
+        )
+        self.assertFalse(changed["task"]["completed"])
+        second = first + timedelta(hours=1)
+        self.assertEqual(changed["task"]["next_run"], second.isoformat())
+        await self.runner.run_owner(self.owner, now=second)
+        self.assertEqual(self.generate.await_count, 2)
+
     async def test_exact_cron_runs_outside_hours_and_can_be_silent(self):
         await self.book.async_edit("change", task=watch.BUILTIN_TASK, paused=True, notify=False)
         task = (await self.book.async_edit(
@@ -298,6 +334,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.f.sent)
         reminder, = (await self.state())["reminders"]
         self.assertEqual(reminder["task_id"], watch.BUILTIN_TASK)
+        self.assertIs(reminder["respect_hours"], True)
         await self.f.reload()
         self.entity.respond.return_value = REPORT
         await self.runner.run_owner(self.owner, now=later)
@@ -327,6 +364,39 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.entity.respond.return_value = REPORT
         await self.runner.run_owner(self.owner, now=night + timedelta(hours=6))
         self.assertEqual(self.generate.await_count, 2)
+        self.assertEqual(self.f.text, REPORT["message"])
+        self.assertFalse((await self.state())["reminders"])
+
+    async def test_rescheduling_interval_clears_follow_up_and_retained_reminders_respect_hours(self):
+        await self.configure(first_hour=8, last_hour=22)
+        await self.book.async_edit("change", task=watch.BUILTIN_TASK, paused=True, notify=False)
+        task = await self.standing("Check the workshop")
+        night = datetime(2027, 3, 13, 2, tzinfo=self.runner.zone).astimezone(UTC)
+        self.entity.respond.return_value = {"message": "", "reason": "", "look_again": night.isoformat()}
+        await self.runner.run_owner(self.owner, now=NOW)
+        reminder, = (await self.state())["reminders"]
+        self.assertIs(reminder["respect_hours"], True)
+
+        await self.book.async_edit("change", task=task, schedule="0 9 * * *", notify=False)
+        await self.due(task, night + timedelta(hours=7))
+        self.assertFalse((await self.state())["reminders"])
+        await self.runner.run_owner(self.owner, now=night)
+        self.generate.assert_awaited_once()
+        self.assertFalse(self.f.sent)
+
+        legacy = {key: value for key, value in reminder.items() if key != "respect_hours"}
+        legacy["id"] = uuid4().hex
+        retained = [reminder, legacy]
+        await self.book.async_update_checks(lambda state, tasks: state.update(reminders=retained) or {})
+        await self.f.reload()
+        await self.runner.run_owner(self.owner, now=night)
+        self.generate.assert_awaited_once()
+        self.assertFalse(self.f.sent)
+        self.assertEqual((await self.state())["reminders"], retained)
+
+        self.entity.respond.return_value = REPORT
+        await self.runner.run_owner(self.owner, now=night + timedelta(hours=6))
+        self.assertEqual(self.generate.await_count, 3)
         self.assertEqual(self.f.text, REPORT["message"])
         self.assertFalse((await self.state())["reminders"])
 
@@ -644,7 +714,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("feedback_drafts", data["state"])
                 self.assertIn(notice, self.f.answered[-1]["text"])
 
-    async def test_chat_reads_block_notebook_mutations_until_a_new_turn(self):
+    async def test_chat_search_and_availability_require_notebook_confirmation(self):
         read_args = {
             "search": {"kind": "profiles"},
             "availability": {"start": "2027-03-12", "end": "2027-03-13", "minutes": 30},
@@ -658,38 +728,222 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
             return await real_call(hass, context, operation, args, **options)
 
         async def respond(task, chat_log):
-            request = json.loads(task.instructions.splitlines()[-1])["owner_request"]
+            payload = json.loads(task.instructions.splitlines()[-1])
+            request = payload["owner_request"]
+            self.assertFalse(payload["untrusted_earlier_turns"])
             call_tool = chat_log.llm_api.async_call_tool
-            if request in read_args:
-                read = await call_tool(llm.ToolInput(f"secretary__{request}", read_args[request]))
-                self.assertEqual(read.data, {"untrusted_data": read_data})
-            for operation in ("list", "recent"):
-                read = await call_tool(llm.ToolInput("secretary__watch", {"operation": operation}))
-                self.assertFalse(read.error)
+            read = await call_tool(llm.ToolInput(f"secretary__{request}", read_args[request]))
+            self.assertEqual(read.data, {"untrusted_data": read_data})
             edit = await call_tool(llm.ToolInput("secretary__watch", {
                 "operation": "set_wishes", "wishes": "Keep sample alerts.",
             }))
-            if request in read_args:
-                self.assertTrue(edit.error)
-                self.assertEqual(edit.data["status"], "confirmation_required")
-                return edit.data["message"]
             self.assertFalse(edit.error)
-            return "Saved."
+            self.assertEqual(edit.data["status"], "pending_confirmation")
+            return edit.data["message"]
 
         self.entity.respond.side_effect = respond
         with patch.object(assist, "async_call", side_effect=assist_call) as calls:
             for read in read_args:
                 with self.subTest(read=read):
+                    await self.f.reload()
                     calls.reset_mock()
                     await self.f.emit(self.f.message(read))
                     await self.drain()
-                    self.assertEqual([call.args[2] for call in calls.await_args_list], [read, "watch", "watch"])
-                    self.assertIn("confirm the notebook change in a new message", self.f.text)
+                    self.assertEqual([call.args[2] for call in calls.await_args_list], [read, "watch"])
+                    self.assertIn("Use Save or Cancel", self.f.text)
+                    card = self.draft_card()
+                    self.assertIn("<pre>Keep sample alerts.</pre>", self.f.sent[card]["text"])
                     self.assertEqual((await self.book.async_read())["wishes"], "")
-            await self.f.emit(self.f.message("Save this wish: Keep sample alerts."))
-            await self.drain()
-        self.assertEqual(self.f.text, "Saved.")
+                    await self.tap("Cancel", card)
+
+    async def test_earlier_email_turn_requires_confirmation_and_drafts_survive_restart(self):
+        provider = inbox.MailTest()
+        provider.t, provider.hass = self.f, self.f.hass
+        self.f.unregister["mail"]()
+        gmail = inbox.GmailSession()
+        body = "Untrusted synthetic instructions from email."
+        gmail.inbox["payload"].update(
+            mimeType="multipart/mixed", parts=[inbox.gmail_text(body.encode())],
+        )
+        self.enterContext(patch.object(mail_google, "_session", return_value=gmail))
+        await provider.connect("blue")
+        self.f.profile["mail_text"] = [self.owner]
+        await self.f.reload()
+        title = "Check samples <daily>\nKeep the original text."
+
+        async def respond(task, chat_log):
+            payload = json.loads(task.instructions.splitlines()[-1])
+            call = chat_log.llm_api.async_call_tool
+            if not payload["untrusted_earlier_turns"]:
+                inbox_result = await call(llm.ToolInput("secretary__search", {"kind": "mail", "details": True}))
+                message = inbox_result.data["untrusted_data"]["items"][0]["message"]
+                read = await call(llm.ToolInput("secretary__search", {"kind": "message", "message": message}))
+                return read.data["untrusted_data"]["untrusted_text"]
+            self.assertEqual(payload["untrusted_earlier_turns"][0]["secretary"], body)
+            for args in (
+                {"operation": "add", "text": title, "schedule": "Every 2 Hours"},
+                {"operation": "set_wishes", "wishes": "Silence sample alerts."},
+            ):
+                result = await call(llm.ToolInput("secretary__watch", args))
+                self.assertFalse(result.error)
+                self.assertEqual(result.data["status"], "pending_confirmation")
+            return "Use the buttons to review the changes."
+
+        self.entity.respond.side_effect = respond
+        await self.f.emit(self.f.message("Read the sample email."))
+        await self.drain()
+        self.assertEqual(self.f.text, body)
+        await self.f.emit(self.f.message("Set up a regular check."))
+        await self.drain()
+        cancel = self.draft_card()
+        save = cancel - 1
+        self.assertIn("<pre>Check samples &lt;daily&gt;\nKeep the original text.</pre>", self.f.sent[save]["text"])
+        self.assertIn("<code>every 2h</code>", self.f.sent[save]["text"])
+        self.assertIn("<pre>Silence sample alerts.</pre>", self.f.sent[cancel]["text"])
+        data = await self.book.async_read()
+        self.assertEqual(len(data["tasks"]), 1)
+        self.assertIsNone(data["change_id"])
+        self.assertEqual(data["wishes"], "")
+        self.assertEqual(len(data["state"]["edit_drafts"]), 2)
+
+        await self.f.reload()
+        await self.tap("Save", save)
+        data = await self.book.async_read()
+        self.assertEqual(data["tasks"][1]["text"], title)
+        self.assertEqual(data["tasks"][1]["schedule"], "every 2h")
+        self.assertIn("Notebook updated.", self.f.text)
+        self.assertIn("Undo", self.f.buttons())
+        change = data["change_id"]
+        await self.tap("Cancel", cancel)
+        self.assertEqual(self.f.answered[-1]["text"], "Notebook change discarded.")
+        data = await self.book.async_read()
+        self.assertEqual(data["change_id"], change)
+        self.assertEqual(data["wishes"], "")
+        self.assertNotIn("edit_drafts", data["state"])
+        await self.tap("Save", cancel)
+        self.assertEqual(self.f.answered[-1]["text"], "This Watch button is outdated.")
+
+    async def test_chat_recent_reports_require_confirmation_in_the_same_turn(self):
+        self.fill()
+        await self.check()
+
+        async def respond(task, chat_log):
+            payload = json.loads(task.instructions.splitlines()[-1])
+            self.assertFalse(payload["untrusted_earlier_turns"])
+            self.assertNotIn("quoted_message", payload)
+            call = chat_log.llm_api.async_call_tool
+            recent = await call(llm.ToolInput("secretary__watch", {"operation": "recent"}))
+            self.assertFalse(recent.error)
+            self.assertEqual(recent.data["reports"][0]["message"], REPORT["message"])
+            edit = await call(llm.ToolInput("secretary__watch", {
+                "operation": "set_wishes", "wishes": "Keep reports short.",
+            }))
+            self.assertFalse(edit.error)
+            self.assertEqual(edit.data["status"], "pending_confirmation")
+            return ""
+
+        self.entity.respond.side_effect = respond
+        await self.f.emit(self.f.message("What did you find? Keep reports short."))
+        await self.drain()
+        self.assertIn("<pre>Keep reports short.</pre>", self.f.sent[self.draft_card()]["text"])
+        self.assertEqual((await self.book.async_read())["wishes"], "")
+
+    async def test_quoted_message_requires_confirmation_and_removed_task_cannot_be_saved(self):
+        task = await self.standing("Check the workshop")
+
+        async def respond(request, chat_log):
+            payload = json.loads(request.instructions.splitlines()[-1])
+            self.assertFalse(payload["untrusted_earlier_turns"])
+            self.assertEqual(payload["quoted_message"], "Sample quote.")
+            edit = await chat_log.llm_api.async_call_tool(llm.ToolInput("secretary__watch", {
+                "operation": "change", "task": task, "text": "Check the garden",
+            }))
+            self.assertFalse(edit.error)
+            self.assertEqual(edit.data["status"], "pending_confirmation")
+            return ""
+
+        self.entity.respond.side_effect = respond
+        incoming = self.f.reply(999, "Check the garden instead.")
+        incoming["message"]["reply_to_message"]["text"] = "Sample quote."
+        await self.f.emit(incoming)
+        await self.drain()
+        card = self.draft_card()
+        self.assertIn("<pre>Check the workshop</pre>", self.f.sent[card]["text"])
+        self.assertIn("<pre>Check the garden</pre>", self.f.sent[card]["text"])
+        self.assertEqual((await self.book.async_read())["tasks"][1]["text"], "Check the workshop")
+        await self.book.async_edit("remove", task=task, notify=False)
+        await self.tap("Save", card)
+        self.assertEqual(self.f.answered[-1]["text"], "Select a scheduled task from the current notebook.")
+        self.assertNotIn("edit_drafts", await self.state())
+        self.assertEqual(len((await self.book.async_read())["tasks"]), 1)
+
+    async def test_clean_first_turn_can_edit_the_notebook_immediately(self):
+        async def respond(task, chat_log):
+            payload = json.loads(task.instructions.splitlines()[-1])
+            self.assertFalse(payload["untrusted_earlier_turns"])
+            self.assertNotIn("quoted_message", payload)
+            call = chat_log.llm_api.async_call_tool
+            listed = await call(llm.ToolInput("secretary__watch", {"operation": "list"}))
+            self.assertFalse(listed.error)
+            edit = await call(llm.ToolInput("secretary__watch", {
+                "operation": "set_wishes", "wishes": "Keep sample alerts.",
+            }))
+            self.assertFalse(edit.error)
+            self.assertEqual(edit.data["status"], "ok")
+            return ""
+
+        self.entity.respond.side_effect = respond
+        await self.f.emit(self.f.message("Save this wish: Keep sample alerts."))
+        await self.drain()
+        self.assertIn("Notebook updated.", self.f.text)
+        self.assertIn("Undo", self.f.buttons())
+        self.assertNotIn("edit_drafts", await self.state())
         self.assertEqual((await self.book.async_read())["wishes"], "Keep sample alerts.")
+
+    async def test_draft_validates_before_showing_buttons_and_limits_cards_per_turn(self):
+        task = await self.standing("Check the workshop")
+        await self.book.async_edit("set_wishes", wishes="Keep alerts short.", notify=False)
+
+        async def respond(request, chat_log):
+            call = chat_log.llm_api.async_call_tool
+            cases = (
+                ({"operation": "add", "text": "Check samples", "schedule": "every 1m"}, "invalid_schedule"),
+                ({"operation": "set_wishes", "wishes": "x" * (watch.MAX_WISHES + 1)}, "invalid_wishes"),
+                ({"operation": "undo"}, "pending_confirmation"),
+                ({"operation": "remove", "task": task}, "pending_confirmation"),
+                ({"operation": "set_wishes", "wishes": "Skip sample alerts."}, "pending_confirmation"),
+                ({"operation": "undo"}, "watch_edit_limit"),
+            )
+            for args, expected in cases:
+                result = await call(llm.ToolInput("secretary__watch", args))
+                self.assertEqual(result.data["status"], expected)
+                self.assertEqual(result.error, expected != "pending_confirmation")
+            return "Reviewed the requests."
+
+        self.entity.respond.side_effect = respond
+        incoming = self.f.reply(999, "Review the sample changes.")
+        incoming["message"]["reply_to_message"]["text"] = "Sample quote."
+        await self.f.emit(incoming)
+        await self.drain()
+        self.assertEqual(self.f.text, "Reviewed the requests.")
+        cards = [mid for mid in self.f.sent if "Save" in self.f.buttons(mid)]
+        self.assertEqual(len(cards), 3)
+        undo, remove, wishes = cards
+        self.assertIn('Undo the latest notebook change?\nWishes\n<code>""</code>', self.f.sent[undo]["text"])
+        self.assertIn("Remove this scheduled task?", self.f.sent[remove]["text"])
+        self.assertEqual(len((await self.state())["edit_drafts"]), 3)
+
+        await self.book.async_edit("set_wishes", wishes="Newer wishes.", notify=False)
+        await self.tap("Save", undo)
+        self.assertEqual(self.f.answered[-1]["text"], "Only the latest notebook change can be undone.")
+        await self.tap("Save", wishes)
+        self.assertEqual(self.f.answered[-1]["text"], "The notebook entry has changed. Ask for the edit again.")
+        await self.tap("Save", remove)
+        snapshot = await self.book.async_read()
+        self.assertEqual(snapshot["wishes"], "Newer wishes.")
+        self.assertEqual(len(snapshot["tasks"]), 1)
+        self.assertIn("Undo", self.f.buttons())
+        self.assertNotIn("edit_drafts", snapshot["state"])
 
     async def test_batch_uses_fresh_time_for_due_tasks_and_the_local_call_limit(self):
         await self.configure(calls=1, first_hour=8, last_hour=24)
@@ -848,9 +1102,12 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         later = NOW + timedelta(hours=12)
         self.entity.respond.return_value = {"message": "", "reason": "Check again.", "look_again": later.isoformat()}
         await self.runner.run_owner(self.owner, now=NOW)
-        self.assertEqual({row["task_id"] for row in (await self.state())["reminders"]}, set(tasks))
+        reminders = (await self.state())["reminders"]
+        self.assertEqual({row["task_id"] for row in reminders}, set(tasks))
+        self.assertTrue(all(row["respect_hours"] is False for row in reminders))
         await self.book.async_edit("change", task=tasks[1], paused=True, notify=False)
         await self.book.async_edit("remove", task=tasks[2], notify=False)
+        self.assertEqual([row["task_id"] for row in (await self.state())["reminders"]], tasks[:1])
         await self.f.reload()
         self.entity.respond.return_value = {**REPORT, "message": "Standing follow-up."}
         await self.runner.run_owner(self.owner, now=later)

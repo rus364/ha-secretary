@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from copy import deepcopy
 from datetime import UTC, datetime, timedelta
+import json
 import logging
 from pathlib import Path
 import re
@@ -21,6 +22,8 @@ MAX_TASKS = 20
 MAX_TEXT = 500
 MAX_WISHES = 4000
 _HISTORY = 10
+_EDIT_DRAFT_LIMIT = 20
+_EDIT_DRAFT_AGE = timedelta(days=1)
 _LOGGER = logging.getLogger(__name__)
 _STORE_KEY = re.compile(
     rf"{re.escape(DATA_WATCH)}\.([a-zA-Z0-9_-]+)\.([0-9a-f]{{64}})(?:\.corrupt\.[0-9T:.+-]+)?"
@@ -59,6 +62,32 @@ def _upcoming(text: str, zone: str) -> str | None:
     tz = ZoneInfo(zone)
     run = schedule.moment(text, tz) or schedule.upcoming(text, datetime.now(UTC), tz)
     return run.isoformat() if run is not None else None
+
+
+def _clear_follow_ups(state, before, after):
+    current = {task["id"]: task for task in after}
+    obsolete = {
+        task["id"] for task in before
+        if (updated := current.get(task["id"])) is None or updated["paused"]
+        or updated["schedule"] != task["schedule"]
+    }
+    if obsolete and "reminders" in state:
+        state["reminders"] = [
+            reminder for reminder in state["reminders"]
+            if reminder["kind"] != "check" or reminder.get("task_id", BUILTIN_TASK) not in obsolete
+        ]
+
+
+def _edit_target(data, operation, fields):
+    """Identify the reviewed settings without binding to check progress."""
+    if operation == "set_wishes":
+        return digest(data["wishes"])
+    if operation in ("change", "remove"):
+        for task in data["tasks"]:
+            if task["id"] == fields["task"]:
+                return digest(json.dumps([task[field] for field in ("text", "schedule", "paused")]))
+        raise Problem("watch_task_missing")
+    return None
 
 
 def _files(directory: str) -> dict[str, tuple[str, str]]:
@@ -181,9 +210,9 @@ class Notebook:
             return history[-1]["change_id"] if history else None
 
     async def async_edit(
-        self, operation: str, *, caller: str | None = None, enabled_only: bool = True,
+        self, operation: str | None = None, *, caller: str | None = None, enabled_only: bool = True,
         change_id: str | None = None, notify: bool = True, feedback_id: str | None = None,
-        expected_audience: str | None = None, guard=None, **fields,
+        edit_id: str | None = None, expected_audience: str | None = None, guard=None, **fields,
     ) -> dict:
         """Commit a notebook edit and return a record for notification or undo."""
         async with self.lock:
@@ -191,40 +220,34 @@ class Notebook:
             data, new = await self._load()
             self._check(caller, enabled_only)
             history = data["history"]
-            result = {"operation": operation, "change_id": None}
             previous = {key: deepcopy(data[key]) for key in ("wishes", "tasks")}
-            if operation == "undo":
-                if (
-                    not history or change_id is not None and change_id != history[-1]["change_id"]
-                    or expected_audience is not None and expected_audience != history[-1].get("audience")
-                ):
-                    raise Problem("watch_no_undo")
-                before = history.pop()["before"]
-
-                def run_key(task):
-                    spec = task["schedule"]
-                    once = schedule.moment(spec, self.runtime.runner.zone) is not None
-                    return task["id"], spec, None if once else task["paused"]
-
-                current_runs = {run_key(task): task for task in data["tasks"]}
-                for task in before["tasks"]:
-                    self._load_task(task)
-                    if not task["completed"] and (current := current_runs.get(run_key(task))) is not None:
-                        task.update(next_run=current["next_run"], completed=current["completed"])
-                data.update(before)
-            else:
-                if operation == "set_wishes" and feedback_id is not None:
-                    rule = self._take_feedback(data["state"], feedback_id)["rule"]
-                    try:
-                        fields["wishes"] = append_wish(data["wishes"], rule)
-                    except Problem:
-                        await self._save(data, caller, enabled_only, guard=guard)
-                        raise
-                result.update(await self._edit(data, operation, fields))
-                self._check(caller, enabled_only)
+            draft = self._take_edit_draft(data["state"], edit_id) if edit_id is not None else None
+            feedback = (
+                self._take_feedback(data["state"], feedback_id)
+                if operation == "set_wishes" and feedback_id is not None else None
+            )
+            try:
+                if draft is not None:
+                    operation, fields, change_id = draft["operation"], draft["fields"], draft["change_id"]
+                    if _edit_target(data, operation, fields) != draft["target"]:
+                        raise Problem("watch_edit_changed")
+                if operation == "undo":
+                    self._undo(data, change_id, expected_audience)
+                    details = {}
+                else:
+                    if feedback is not None:
+                        fields["wishes"] = append_wish(data["wishes"], feedback["rule"])
+                    details = await self._edit(data, operation, fields)
+            except Problem:
+                if draft is not None or feedback is not None:
+                    await self._save(data, caller, enabled_only, guard=guard)
+                raise
+            self._check(caller, enabled_only)
+            result = {"operation": operation, "change_id": None, **details}
+            if operation != "undo":
                 if all(data[key] == value for key, value in previous.items()):
-                    if new:
-                        await self._save(data, caller, enabled_only)
+                    if new or draft is not None:
+                        await self._save(data, caller, enabled_only, guard=guard)
                         self._check(caller, enabled_only)
                     return result
                 result["change_id"] = uuid4().hex
@@ -234,6 +257,7 @@ class Notebook:
                 })
                 del history[:-_HISTORY]
             state = data["state"]
+            _clear_follow_ups(state, previous["tasks"], data["tasks"])
             if isinstance(failures := state.get("failures"), dict):
                 for task_id in failures.keys() - {task["id"] for task in data["tasks"]}:
                     del failures[task_id]
@@ -252,6 +276,83 @@ class Notebook:
         if notify:
             await self.runtime.runner.chat.flush_notices(self.owner)
         return deepcopy(result)
+
+    def _undo(self, data, change_id=None, expected_audience=None):
+        history = data["history"]
+        if (
+            not history or change_id is not None and change_id != history[-1]["change_id"]
+            or expected_audience is not None and expected_audience != history[-1].get("audience")
+        ):
+            raise Problem("watch_no_undo")
+        before = history[-1]["before"]
+
+        def run_key(task):
+            spec = task["schedule"]
+            once = schedule.moment(spec, self.runtime.runner.zone) is not None
+            return task["id"], spec, None if once else task["paused"]
+
+        current_runs = {run_key(task): task for task in data["tasks"]}
+        for task in before["tasks"]:
+            self._load_task(task)
+            if not task["completed"] and (current := current_runs.get(run_key(task))) is not None:
+                task.update(next_run=current["next_run"], completed=current["completed"])
+        history.pop()
+        data.update(before)
+
+    async def async_draft_edit(self, operation, *, caller, guard, **fields):
+        """Validate and save a proposal without changing wishes, tasks or history."""
+        async with self.lock:
+            self._check(caller, True)
+            data, _ = await self._load()
+            self._check(caller, True)
+            guard()
+            change_id = None
+            task = None
+            proposed = deepcopy({key: data[key] for key in ("wishes", "tasks")})
+            if operation == "undo":
+                proposed["history"] = deepcopy(data["history"][-1:])
+                self._undo(proposed)
+                change_id = data["history"][-1]["change_id"]
+            else:
+                task = (await self._edit(proposed, operation, fields)).get("task")
+                if operation in ("add", "change") and "schedule" in fields:
+                    fields["schedule"] = task["schedule"]
+            text = self.runtime.runner.chat.edit_preview(operation, data, proposed, task)
+            key = uuid4().hex
+            now = datetime.now(UTC)
+            audience = self.runtime.runner.audience(self.owner)
+            drafts = [
+                draft for draft in data["state"].get("edit_drafts", ())
+                if draft["audience"] == audience and datetime.fromisoformat(draft["expires"]) > now
+            ]
+            drafts.append({
+                "id": key, "operation": operation, "fields": fields, "audience": audience,
+                "expires": (now + _EDIT_DRAFT_AGE).isoformat(), "change_id": change_id,
+                "target": _edit_target(data, operation, fields),
+            })
+            data["state"]["edit_drafts"] = drafts[-_EDIT_DRAFT_LIMIT:]
+            await self._save(data, caller, guard=guard)
+            return key, text
+
+    def _take_edit_draft(self, state, key):
+        drafts = state.get("edit_drafts", [])
+        draft = next((item for item in drafts if item["id"] == key), None)
+        if (
+            draft is None or draft["audience"] != self.runtime.runner.audience(self.owner)
+            or datetime.fromisoformat(draft["expires"]) <= datetime.now(UTC)
+        ):
+            raise Problem("stale")
+        drafts.remove(draft)
+        if not drafts:
+            state.pop("edit_drafts")
+        return draft
+
+    async def async_cancel_edit(self, key, *, guard):
+        def cancel(state, _tasks):
+            self._take_edit_draft(state, key)
+            return {}
+
+        await self.async_update_checks(cancel, guard=guard)
 
     def _take_feedback(self, state, key):
         drafts = state.get("feedback_drafts", [])
@@ -308,10 +409,11 @@ class Notebook:
         if spec is None or type(paused) is not bool:
             raise Problem("invalid_arguments")
         once = schedule.moment(spec, self.runtime.runner.zone) is not None
-        completed = task.get("completed", False) and "schedule" not in fields
+        schedule_changed = spec != task.get("schedule")
+        completed = task.get("completed", False) and not schedule_changed
         if (
-            operation == "add" or spec != task["schedule"]
-            or once and not completed and ("schedule" in fields or task["paused"] and not paused)
+            schedule_changed
+            or once and not completed and task["paused"] and not paused and task["next_run"] is None
             or not once and paused != task["paused"]
         ):
             task["next_run"] = await self._next_run(spec, paused and not once)

@@ -180,7 +180,7 @@ class NotebookTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_pause_resume_distinguishes_pending_and_completed_moments(self):
         task = (await self.book.async_edit(
-            "add", text="Check the workshop", schedule="2099-03-15T18:00", paused=True, notify=False,
+            "add", text="Check the workshop", schedule="2027-03-15T18:00", paused=True, notify=False,
         ))["task"]
         key = task["id"]
         resumed = await self.book.async_edit("change", task=key, paused=False, notify=False)
@@ -191,8 +191,11 @@ class NotebookTest(unittest.IsolatedAsyncioTestCase):
         resumed = await self.book.async_edit("change", task=key, paused=False, notify=False)
         self.assertIsNone(resumed["task"]["next_run"])
         self.assertTrue(resumed["task"]["completed"])
-        rescheduled = await self.book.async_edit("change", task=key, schedule=task["schedule"], notify=False)
-        self.assertIsNotNone(rescheduled["task"]["next_run"])
+        unchanged = await self.book.async_edit("change", task=key, schedule="2027-03-15 18:00", notify=False)
+        self.assertEqual(unchanged["task"], resumed["task"])
+        self.assertIsNone(unchanged["change_id"])
+        rescheduled = await self.book.async_edit("change", task=key, schedule="2027-03-15T19:00", notify=False)
+        self.assertEqual(rescheduled["task"]["next_run"], "2027-03-15T16:00:00+00:00")
         self.assertFalse(rescheduled["task"]["completed"])
 
     async def test_legacy_null_one_time_run_distinguishes_paused_and_completed_tasks(self):

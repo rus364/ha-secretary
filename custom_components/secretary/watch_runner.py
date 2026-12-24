@@ -210,7 +210,10 @@ class WatchRunner:
                 if task is None or task["paused"]:
                     await self._drop_follow_up(book, reminder, task_id)
                 else:
-                    if (task["builtin"] or schedule.interval(task["schedule"])) and not self._active_hours(owner, now):
+                    respect_hours = (
+                        reminder.get("respect_hours", True) or task["builtin"] or schedule.interval(task["schedule"])
+                    )
+                    if respect_hours and not self._active_hours(owner, now):
                         continue
                     await self._check(book, Run(task=task, reminder=reminder), data, clock)
             data = await book.async_read(caller=owner)
@@ -344,6 +347,7 @@ class WatchRunner:
             follow = {
                 "id": uuid4().hex, "kind": "check", "task_id": run.task_id,
                 "at": due.astimezone(UTC).isoformat(), "reason": reason,
+                "respect_hours": run.general or schedule.interval(run.task["schedule"]) is not None,
             }
         if not message:
             return None, follow

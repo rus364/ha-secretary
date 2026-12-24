@@ -36,16 +36,17 @@ _OUTAGES = (
 _NOT_FOUND = ("unknown_person", "clarify_person", "clarify_address")
 
 
-async def run(hass, context, tool, args, *, seconds=None, calls=None, watch_read=False):
+async def run(hass, context, tool, args, *, seconds=None, calls=None, watch_read=False, watch_edit=None):
     """Run one validated request. Return its data and feature like a plain call.
 
     A caller that holds the answer back can shorten the time for each source and
     collect the finished calls to check them again. The Watch snapshot accepts
     an empty section without grants and keeps private identities for digests.
+    Telegram Watch can require confirmation for validated notebook edits.
     """
     tz = ZoneInfo(hass.config.time_zone)
     if tool == "watch":
-        return await _watch(hass, context, args, tz), "watch"
+        return await _watch(hass, context, args, tz, watch_edit), "watch"
     args = normalize_arguments(tool, args, tz, datetime.now(tz).date())
     values = _arguments(tool, args)
     scope = _Scope(hass, context, tz, seconds or _SOURCE_SECONDS, watch_read=watch_read)
@@ -55,7 +56,7 @@ async def run(hass, context, tool, args, *, seconds=None, calls=None, watch_read
     return result
 
 
-async def _watch(hass, context, args, tz):
+async def _watch(hass, context, args, tz, watch_edit):
     user = getattr(context, "user_id", None)
     service = current_service(hass)
     runtime = watch.get_runtime(hass)
@@ -74,6 +75,8 @@ async def _watch(hass, context, args, tz):
             raise Problem("no_access")
         data = await book.async_read(caller=user)
         return {"reports": runtime.runner.recent(user, data["state"], 20)}
+    if watch_edit is not None:
+        return await watch_edit(book, operation, **values)
     return await book.async_edit(operation, caller=user, **values)
 
 
