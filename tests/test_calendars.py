@@ -947,6 +947,31 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((fresh.status, fresh.events), ("ok", ()))
         self.assertNotIn("syncToken", self.calls[-1][3]["params"])
 
+    async def test_token_renewed_between_two_calendars_keeps_both_results(self):
+        other = CalendarRef("blue", "team")
+        self.service.options["accounts"]["blue"]["calendars"].append(other.calendar)
+        self.reload()
+        entry = self.entries["blue"]
+        for change, status, count in (
+            ({"access_token": "new"}, "ok", 2),
+            ({"access_token": "new", "scope": "openid"}, "denied", 0),
+        ):
+            checks = []
+
+            def rotate(hass, current):
+                checks.append(current)
+                if len(checks) == 2:
+                    current.data = {**current.data, "token": {**current.data["token"], **change}}
+
+            with self.subTest(change=change):
+                self.responses[:] = [
+                    {"accessRole": "owner", "items": [event("one", "one")]},
+                    {"accessRole": "owner", "items": [event("two", "two")]},
+                ]
+                entry.runtime_data._verify.side_effect = rotate
+                result = await self.agenda(BLUE, other, refresh=True)
+                self.assertEqual((result.status, len(result.events)), (status, count))
+
     async def test_google_token_rotation_restarts_sync_and_requires_role(self):
         entry = self.entries["blue"]
         runtime = entry.runtime_data

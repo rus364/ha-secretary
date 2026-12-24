@@ -144,9 +144,16 @@ class Connection:
         if self.on_calendar_reset:
             self.on_calendar_reset(calendar)
 
-    def invalidate_events(self):
-        """Discard event data without forgetting Google restrictions on this connection."""
-        self.calendar_cache = {}
+    def invalidate_events(self, *, renewed=False):
+        """Discard event data without forgetting Google restrictions on this connection.
+
+        A new cache object also rejects reads in progress. A renewed token needs only
+        an empty one.
+        """
+        if renewed:
+            self.calendar_cache.clear()
+        else:
+            self.calendar_cache = {}
         if self.on_calendar_reset:
             self.on_calendar_reset()
 

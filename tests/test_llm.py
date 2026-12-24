@@ -478,9 +478,10 @@ class Scheduling(Calls):
             "availability", **await self.calendar("green"), **args, user=self.f.owner.id, error=True,
         )
         self.f.blue.partial = True
-        result = await self.call("availability", **calendar, **args, error=True)
-        self.assertEqual(result["status"], "partial")
-        self.assertNotIn("slots", result)
+        result = await self.call("availability", **calendar, **args)
+        self.assertEqual(result["people_status"], "partial")
+        self.assertEqual((result["slots"], result["unchecked"]), ([[START, END]], args["people"]))
+        self.assertNotIn("people_slots", result)
         self.assertEqual(self.f.blue.busy_queries, [schedule.GUEST])
 
     async def test_fresh_exact_source_and_reply_conflict_without_alternatives(self):
@@ -1258,10 +1259,14 @@ class Scheduling(Calls):
                                     "ok", kind="contact", source="email", query=schedule.GUEST,
                                     confirmed_email=schedule.GUEST, **target,
                                 )
-                            await invoke(
-                                "ok" if "free_busy" in grants else "no_access",
-                                "availability", minutes=60, people=[person["person"]], **window,
+                            guest = await invoke(
+                                "ok", "availability", minutes=60, people=[person["person"]], **window,
                             )
+                            # Without the grant the guest's schedule stays unknown.
+                            self.assertEqual(guest.get("people_status"), (
+                                None if "free_busy" in grants else "no_access"
+                            ))
+                            self.assertEqual("people_slots" in guest, "free_busy" in grants)
         carddav.contacts.assert_awaited()
         self.assertFalse(self.f.sent)
 

@@ -278,7 +278,8 @@ class _Reader:
         if self.entry.data is not self.data:
             if self.cache is not self.runtime.calendar_cache:
                 raise Problem("denied")
-            self.runtime.invalidate_events()
+            # A new token of the same grant keeps the calendars already read by one request.
+            self.runtime.invalidate_events(renewed=accounts.same_grant(self.data, self.entry.data))
             self.cache = self.runtime.calendar_cache
             self.data = self.entry.data
         self.check()
@@ -379,7 +380,10 @@ class _Reader:
         projection = self.projection
         if previous and not refresh and _fresh(previous.checked_at):
             await self.access()
-            if self.runtime.calendar_cache is cache and _fresh(previous.checked_at):
+            if (
+                self.runtime.calendar_cache is cache and cache.get(key) is previous
+                and _fresh(previous.checked_at)
+            ):
                 cache[key] = cache.pop(key)
                 return previous
             previous = None

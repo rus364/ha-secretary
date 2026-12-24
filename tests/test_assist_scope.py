@@ -71,7 +71,11 @@ class Scheduling(base.Calls):
             with self.subTest(query=query):
                 rows = (await self.agenda(query=query))["items"]
                 self.assertEqual([row["accounts"] for row in rows], [[account]] if account else [])
-        self.f.blue.row["visibility"] = "private"
+        self.f.blue.row["summary"] = "Interview pat@example.invalid"
+        for query, count in (("interview", 1), ("pat@example.invalid", 0), ("pat", 0)):
+            with self.subTest(query=query):
+                self.assertEqual(len((await self.agenda(query=query))["items"]), count)
+        self.f.blue.row.update(summary="Design", visibility="private")
         self.assertEqual((await self.agenda(query="design"))["items"], [])
 
     async def test_missing_accounts_are_named_and_the_rest_is_answered(self):
@@ -124,13 +128,29 @@ class Scheduling(base.Calls):
         self.f.blue.existing()
         original = calendars.async_agenda
 
-        async def revoke(*args, **kwargs):
-            result = await original(*args, **kwargs)
-            if not kwargs.get("refresh", True):
-                self.f.providers["blue"].runtime_data.status = "reauth_required"
-            return result
+        self.f.green.existing()
+        self.f.green.row["summary"] = "Dentist"
+        blue = self.f.providers["blue"].runtime_data
+        changes = [
+            lambda: setattr(blue, "status", "reauth_required"),
+            lambda: blue.calendar_roles.update({schedule.HOST: None}),
+        ]
 
-        with patch.object(calendars, "async_agenda", side_effect=revoke):
+        async def revoke(hass, user, refs, *args, **kwargs):
+            if refs[0].account == "green":
+                # The other account has been read by now.
+                await asyncio.sleep(0.05)
+                change()
+            return await original(hass, user, refs, *args, **kwargs)
+
+        with patch.object(calendars, "async_agenda", side_effect=revoke) as read:
+            change = changes[1]
+            found = await self.agenda()
+            self.assertEqual([row["untrusted_title"] for row in found["items"]], ["Dentist"])
+            self.assertEqual(found["not_checked"], {"blue": "no_access"})
+            # Copies are merged from the answers without another request.
+            self.assertEqual(read.await_count, 2)
+            change = changes[0]
             failed = await self.call("search", kind="agenda", **SPAN, error=True)
         self.assertEqual(failed["status"], "no_access")
 
@@ -251,6 +271,20 @@ class Scheduling(base.Calls):
         denied = await self.call("prepare", **fields, error=True)
         self.assertEqual(denied["status"], "denied")
 
+    async def test_a_read_only_default_never_moves_an_event_elsewhere(self):
+        self.add_calendar("team@example.invalid", writable=False)
+        self.profile("blue")["default_calendar"] = "team@example.invalid"
+        await self.f.restart()
+        fields = {"action": "create", "title": "Dentist", "start": START, "minutes": 30}
+        choice = await self.call("prepare", **fields)
+        self.assertEqual(choice["status"], "choose_account")
+        self.assertEqual([c["account"] for c in choice["choices"]], ["blue", "green"])
+        self.f.green.writable = False
+        choice = await self.call("prepare", **fields)
+        self.assertEqual(choice["status"], "choose_calendar")
+        self.assertEqual([c["position"] for c in choice["choices"]], [1])
+        self.assertFalse(self.f.sent)
+
     async def test_an_unreachable_account_prevents_an_automatic_target(self):
         fields = {"action": "create", "title": "Dentist", "start": START, "minutes": 30}
         original = calendars.async_calendar
@@ -297,6 +331,13 @@ class Scheduling(base.Calls):
         self.assertEqual((found["slots"], found["unchecked"]), ([[START, END]], [person]))
         self.assertEqual(found["people_status"], "partial")
         self.assertNotIn("people_slots", found)
+        listed = await self.call("search", kind="calendars", account="green")
+        chosen = [listed["items"][0]["calendar"]]
+        found = await self.call("availability", **args, calendars=chosen)
+        self.assertEqual((found["slots"], found["calendars"]), ([[START, END]], chosen))
+        with patch.object(self.f.providers["green"].runtime_data, "retry_at", float("inf")):
+            failed = await self.call("availability", **args, calendars=chosen, error=True)
+        self.assertEqual(failed["status"], "rate_limited")
         self.f.blue.partial = False
         self.f.blue.contacts = [dict(schedule.CONTACT, resourceName="changed")]
         failed = await self.call("availability", **args, error=True)
@@ -315,6 +356,18 @@ class Scheduling(base.Calls):
                 patch.object(accounts, "operation_available", return_value=True):
             failed = await self.call("search", kind="contact", query="Lee", error=True)
         self.assertEqual(failed["status"], "unavailable")
+
+    async def test_a_lost_book_is_named_next_to_a_match_in_another_one(self):
+        entry = self.f.providers["blue"]
+        entry.data["operations"] = [*entry.data["operations"], "directory_read"]
+        allowed = accounts.operation_available
+        with patch.object(
+            accounts, "operation_available",
+            side_effect=lambda e, op, **kw: op != "directory_read" and allowed(e, op, **kw),
+        ):
+            found = await self.call("search", kind="contact", query="Lee")
+        self.assertEqual((found["email"], found["source"]), (schedule.GUEST, "contacts"))
+        self.assertEqual(found["not_checked"], {"blue": "no_access"})
 
     async def test_a_calendar_limits_the_lookup_and_keeps_suggestions(self):
         blue = (await self.call("search", kind="calendars", account="blue"))["items"][0]["calendar"]
@@ -586,6 +639,33 @@ class TaskCalls(base.Calls):
                 self.assertEqual([r["untrusted_title"] for r in found["items"]], ["Last list"])
                 self.assertEqual("more" in found, more)
 
+    async def test_returned_tasks_stay_usable_among_many_lists(self):
+        original = tasks.async_lists
+
+        async def many(hass, user, account, *, source, offset, limit):
+            target, *_ = await original(hass, user, account, source=source, offset=0, limit=1)
+            return [replace(target, list_id=f"list-{n}") for n in range(14)][offset:offset + limit]
+
+        async def ten(hass, user, target, **kwargs):
+            number = int(target.list_id.removeprefix("list-"))
+            return [NS(
+                title="Task", done=False, scheduled="", deadline=f"2027-01-{number + 1:02}",
+                assigned=False, source=target.source, list_id=target.list_id,
+                task_id=f"task-{n}", revision="r",
+            ) for n in range(10)]
+
+        with (
+            patch.object(tasks, "async_lists", side_effect=many),
+            patch.object(tasks, "async_search", side_effect=ten),
+        ):
+            found = await self.call("search", kind="tasks", account="one", limit=10)
+        self.assertEqual({row["deadline"] for row in found["items"]}, {"2027-01-01"})
+        choices = self.f.providers["one"].runtime_data.assist_choices
+        self.assertEqual(
+            [choices[row["task"]].value for row in found["items"]],
+            [("google", "list-0", f"task-{n}", "r") for n in range(10)],
+        )
+
     async def test_failure_on_a_later_page_keeps_the_other_accounts(self):
         original = tasks.async_lists
 
@@ -794,7 +874,10 @@ class Arguments(unittest.TestCase):
              "Invalid value: scheduled"),
             ("search", {"kind": "mail", "since": "secret"}, "Invalid value: since"),
             ("search", {"kind": "mail", "query": "secret"}, "Not used here: query"),
-            ("search", {"kind": "mail", "secret": 1}, "Not used here: unknown field"),
+            ("search", {"kind": "mail", "from": "secret"}, "Not used here: from"),
+            ("search", {"kind": "mail", "secret value": 1}, "Not used here: unknown field"),
+            ("search", {"kind": "agenda", "start": "secret", "end": END}, "Invalid value: start"),
+            ("search", {"kind": "agenda", "start": START, "end": "secret"}, "Invalid value: end"),
             ("search", {"kind": "tasks", "view": "secret"}, "Invalid value: view"),
             ("prepare", {"action": "edit_task", "task": "0" * 32}, "Missing: title, notes"),
         ):

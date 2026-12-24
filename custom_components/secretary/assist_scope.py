@@ -20,7 +20,7 @@ from .assist import (
 )
 from .assist_args import InvalidArguments, normalize_arguments
 from .calendar_api import CalendarRef
-from .planner import Problem, instant
+from .planner import Problem, instant, merge
 from .tasks import TaskList
 from .telegram import get_reviews
 
@@ -219,6 +219,11 @@ class _Scope:
                 return key
         return call.remember("calendar", via)
 
+    def remember(self, alias, kind, value):
+        """Issue a task or list handle in the account that owns it."""
+        fields = {"kind": "lists", "account": alias}
+        return _Call(self.hass, self.context, "search", fields).remember(kind, value)
+
     def position(self, alias):
         """Any allowed calendar gives access to the address books of its account."""
         name = self.name(alias)
@@ -290,14 +295,23 @@ class _Scope:
         elif chosen or len(groups) == 1:
             page = await self.one("search", {**base, **paging, "calendars": tuple(keys)})
         else:
-            # Read the accounts side by side, then merge copies from the fresh results.
+            # Read the accounts side by side, then merge copies without another request.
             done, failed = await self.each({
-                alias: {**base, "limit": 1, "calendars": tuple(group)}
+                alias: ("search", {**base, "calendars": tuple(group)}, {"raw": True})
                 for alias, group in groups.items()
             })
+            for alias, page in tuple(done.items()):
+                if any(not unchanged() for unchanged in page["guards"]):
+                    failed[alias] = Problem("no_access")
+                    del done[alias]
+            if not done:
+                raise next(iter(failed.values()))
             keys = tuple(key for alias in done for key in groups[alias])
+            events = merge([
+                copy for page in done.values() for row in page["events"] for copy in row["sources"]
+            ], self.tz)
             page = await self.one(
-                "search", {**base, **paging, "calendars": keys}, refresh=False,
+                "search", {**base, **paging, "calendars": keys}, events=events,
             )
         accounts_of = {key: alias for alias, group in groups.items() for key in group}
         for item in page["items"]:
@@ -328,12 +342,12 @@ class _Scope:
                 **base, "account": host, "calendar": self.position(host),
                 "people": values["people"],
             }, {"guests_only": True})
-        done, failed = await self.each(jobs, strict=chosen)
+        done, failed = await self.each(jobs, partial=True)
         guests = done.pop(None, None)
         lost = failed.pop(None, None)
         if lost and str(lost) not in _OUTAGES:
             raise lost
-        if not done:
+        if not done or chosen and failed:
             raise next(iter(failed.values()))
         limit = args.get("limit", 5)
         parts = [*done.values(), *([guests] if guests else [])]
@@ -375,9 +389,12 @@ class _Scope:
             # The Yandex address book already includes the company directory.
             wanted = "contacts" if source and profile.provider == "yandex" else source
             for kind, op in (("contacts", "contacts_read"), ("directory", "directory_read")):
-                if wanted in (None, kind) and accounts.operation_available(
-                    entry, op, recovery=True, retry_carddav=True
-                ):
+                if wanted not in (None, kind):
+                    continue
+                if not accounts.operation_available(entry, op, recovery=True, retry_carddav=True):
+                    if op in entry.data["operations"]:
+                        self.missing[alias] = "no_access"
+                else:
                     jobs[alias, kind] = {
                         "kind": "contact", "account": alias, "source": kind, "query": args["query"],
                         "calendar": args.get("calendar") or self.position(alias),
@@ -521,8 +538,9 @@ class _Scope:
             raise InvalidArguments("Give a task_list to continue its pages")
         lists, missing, more = await self.all_lists(self.task_sources(args))
         done, failed = await self.each({
-            key: {**_pick(values, "kind query view on"), "limit": 10, **self.task_target(key)}
-            for key in lists
+            key: ("search", {
+                **_pick(values, "kind query view on"), "limit": 10, **self.task_target(key),
+            }, {"raw": True}) for key in lists
         }) if lists else ({}, {})
         rows = [
             {**_pick(lists[key], "account untrusted_label"), **item}
@@ -532,8 +550,13 @@ class _Scope:
         limit = args.get("limit", 5)
         more = more or len(rows) > limit or any("next_offset" in page for page in done.values())
         missing.update((lists[key]["account"], err) for key, err in failed.items())
+        rows = rows[:limit]
+        for row in rows:
+            # Many lists would push the handles of the first ones out of the store.
+            if "task" in row:
+                row["task"] = self.remember(row["account"], "task", row["task"])
         return {
-            "items": rows[:limit], **({"more": True} if more else {}), **self.failures(missing),
+            "items": rows, **({"more": True} if more else {}), **self.failures(missing),
         }
 
     # Proposals
@@ -615,7 +638,7 @@ class _Scope:
                 "limit": len(self.settings.accounts[self.name(alias)].calendars),
             } for alias in names
         })
-        targets = {}
+        targets, unsure = {}, set()
         for alias, page in done.items():
             profile = self.settings.accounts[self.name(alias)]
             items = [
@@ -624,7 +647,9 @@ class _Scope:
             ]
             if profile.default_calendar:
                 place = profile.calendars.index(profile.default_calendar) + 1
-                items = [item for item in items if item["position"] == place]
+                # Another calendar never replaces a default that takes no events.
+                default = [item for item in items if item["position"] == place]
+                items, unsure = default or items, unsure if default else {*unsure, alias}
             if items:
                 targets[alias] = items
         if not targets:
@@ -632,7 +657,7 @@ class _Scope:
         if len(targets) > 1 or failed:
             raise Choose("choose_account", self.choices(targets), failed)
         (alias, items), = targets.items()
-        if len(items) > 1:
+        if len(items) > 1 or alias in unsure:
             raise Choose("choose_calendar", [{"account": alias, **item} for item in items])
         return alias, items[0]["calendar"]
 
@@ -643,11 +668,11 @@ class _Scope:
                 return self.task_target(args["task_list"])
             name = self.name(alias)
             _, entry = accounts.connection(self.hass, name)
-            call = _Call(self.hass, self.context, "search", {
-                "kind": "lists", "account": alias, "source": source,
-            })
             target = TaskList(name, entry.data["binding"], source, list_id, "")
-            return {"account": alias, "source": source, "task_list": call.remember("list", target)}
+            return {
+                "account": alias, "source": source,
+                "task_list": self.remember(alias, "list", target),
+            }
         if "task_list" in args:
             return self.task_target(args["task_list"])
         sources = self.task_sources(args, propose=True)

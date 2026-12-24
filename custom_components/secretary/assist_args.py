@@ -219,11 +219,11 @@ def _value(name, value, variant):
     return value
 
 
-def _timestamp(value, zone):
+def _timestamp(value, zone, field="start"):
     _require(re.fullmatch(
         r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(?::[0-9]{2})?"
         r"(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])", value,
-    ), "Use ISO dates and times")
+    ), f"Invalid value: {field}, use an ISO date or time")
     stamp = datetime.fromisoformat(value)
     if zone:
         here = stamp.astimezone(zone)
@@ -251,7 +251,8 @@ def validate(tool: str, args: dict) -> dict:
     if extra := sorted(args.keys() - allowed):
         known = set(fields(tool))
         problems.append("Not used here: " + ", ".join(
-            name if name in known else "unknown field" for name in extra
+            name if name in known or re.fullmatch("[a-z_]+", name) else "unknown field"
+            for name in extra
         ))
     _require(not problems, ". ".join(problems))
     values = {}
@@ -313,7 +314,7 @@ def validate(tool: str, args: dict) -> dict:
             zone = meeting_api.zone(args["time_zone"]) if "time_zone" in args else None
             values["start"] = _timestamp(args["start"], zone)
             if "end" in args:
-                values["end"] = _timestamp(args["end"], zone)
+                values["end"] = _timestamp(args["end"], zone, "end")
                 window(values, values["start"])
         if "first_hour" in args or "last_hour" in args:
             _require(

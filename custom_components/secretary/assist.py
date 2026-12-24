@@ -339,9 +339,11 @@ class _Source:
 class _Call:
     """Pin one invocation to its caller, settings and selected provider runtimes."""
 
-    def __init__(self, hass, context, tool, args, *, refresh=True, guests_only=False):
-        self.hass, self.context, self.refresh = hass, context, refresh
-        self.guests_only = guests_only
+    def __init__(self, hass, context, tool, args, *, raw=False, events=None, guests_only=False):
+        self.hass, self.context = hass, context
+        # Several raw reads are combined before anything gets a handle.
+        self.raw, self.events, self.guests_only = raw, events, guests_only
+        self.guards = []
         self.user = getattr(context, "user_id", None)
         self.service = current_service(hass)
         if self.service is None or type(self.user) is not str or not self.user:
@@ -456,7 +458,7 @@ class _Call:
             # bindings, but release only the coverage error during recovery.
             await self.users(local_only=True)
             raise Problem(result.status)
-        guards = [
+        guards = self.guards = [
             accounts.calendar_review_guard(self.hass, source.account, self.calendar(source).calendar)
             for source in self.sources if "calendar_read" in source.required
         ]
@@ -755,22 +757,26 @@ class _Call:
 
     async def agenda(self, offset, limit):
         selected = self.read_calendars()
-        result = await self.checked(
-            calendars.async_agenda(
-                self.hass, self.user, list(selected), self.args["start"], self.args["end"],
-                refresh=self.refresh,
+        rows = self.events
+        if rows is None:
+            result = await self.checked(
+                calendars.async_agenda(
+                    self.hass, self.user, list(selected), self.args["start"], self.args["end"],
+                    refresh=True,
+                )
             )
-        )
-        rows = result.events
+            rows = result.events
+            if self.raw:
+                return {"events": rows, "guards": self.guards}
         if "calendars" not in self.args:
             # The single-calendar form disambiguates even same-calendar copies.
             rows = [row for event in rows for row in event["sources"]]
         if words := folded(self.args.get("query", "")).split():
-            # A hidden title must not answer guesses about its words.
+            # Hidden titles and redacted addresses must not answer guesses about their words.
             rows = [
                 row for row in rows
                 if not any(self.hidden(copy) for copy in row.get("sources", [row]))
-                and all(word in folded(row["title"]) for word in words)
+                and all(word in folded(_preview(row["title"])) for word in words)
             ]
         items = [self.agenda_item(selected, row) for row in rows[offset:offset + limit]]
         return _page(items, offset, len(rows) > offset + limit)
@@ -806,9 +812,8 @@ class _Call:
                     "scheduled": row.scheduled, "deadline": row.deadline,
                 }
                 if not row.done and not row.assigned:
-                    item["task"] = self.remember(
-                        "task", (target.source, target.list_id, row.task_id, row.revision)
-                    )
+                    task = target.source, target.list_id, row.task_id, row.revision
+                    item["task"] = task if self.raw else self.remember("task", task)
                 items.append(item)
         return _page(items, offset, len(rows) > limit)
 
