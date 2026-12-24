@@ -9,5 +9,8 @@
     "provider": "github",
     "recursive": false
   },
-  "version": 2
+  "version": 2,
+  "workflow": {
+    "worktrees": true
+  }
 }
