@@ -28,6 +28,7 @@ _SEARCH = {
     "lists": ("", "account source offset limit"),
     "tasks": ("", "account source task_list query view on offset limit"),
     "mail": ("", "account sender topic since before unread limit details"),
+    "message": ("message", "account"),
 }
 _PREPARE = {
     "create": (

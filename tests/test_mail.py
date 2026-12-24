@@ -1,7 +1,7 @@
 """Synthetic HA lifecycles, private reviews and mail wire contracts. No network."""
 
 import asyncio
-from base64 import b64encode, urlsafe_b64decode
+from base64 import b64encode, urlsafe_b64decode, urlsafe_b64encode
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import date, datetime
@@ -22,6 +22,7 @@ from custom_components.secretary import (
     async_unload_entry,
     mail,
     mail_google,
+    mail_text,
     mail_yandex,
     meetings,
     task_data,
@@ -80,6 +81,16 @@ def received(**changes):
             "headers": [{"name": k, "value": v} for k, v in headers.items()],
             "parts": [{"mimeType": "text/html", "body": {"data": "<a>approve</a>"}}],
         },
+    }
+
+
+def gmail_text(data, *, kind="text/plain", charset="utf-8", attachment=False):
+    headers = [{"name": "Content-Type", "value": f"{kind}; charset={charset}"}]
+    if attachment:
+        headers.append({"name": "Content-Disposition", "value": "attachment"})
+    return {
+        "mimeType": kind, "headers": headers,
+        "body": {"data": urlsafe_b64encode(data).decode("ascii").rstrip("=")},
     }
 
 
@@ -243,6 +254,9 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
 
     async def search(self, name="blue", **kwargs):
         return await mail.async_search(self.hass, name, self.t.owner.id, **kwargs)
+
+    async def text(self, hit, account="blue"):
+        return await mail.async_text(self.hass, account, self.t.owner.id, ref=hit.ref)
 
     async def reply(self, hit, name="blue", **changes):
         values = {"ref": hit.ref, "recipient": AUTHOR, "body": "Approved text"}
@@ -631,6 +645,272 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         google.hook = rotate
         with self.assertRaisesRegex(Problem, "no_access"):
             await self.search(limit=2)
+
+    async def test_gmail_text_requires_grant_and_prefers_plain_mime_parts(self):
+        hit, = await self.search()
+        calls = len(self.google.calls)
+        with self.assertRaisesRegex(Problem, "^no_access$"):
+            await self.text(hit)
+        self.assertEqual(len(self.google.calls), calls)
+        self.t.profile["mail_text"] = [self.t.owner.id]
+        await self.t.reload()
+        payload = self.google.inbox["payload"]
+        payload.update(mimeType="multipart/mixed", parts=[
+            gmail_text(b"Attachment text", attachment=True),
+            {
+                "mimeType": "multipart/alternative",
+                "parts": [
+                    {"mimeType": "text/plain", "headers": None},
+                    gmail_text(b"<p>HTML alternative</p>", kind="text/html"),
+                    gmail_text(b"Caf\xe9\r\nPlain text", charset="iso-8859-1"),
+                ],
+            },
+        ])
+        self.assertEqual(await self.text(hit), {
+            "untrusted_sender": "Writer", "untrusted_subject": "January report",
+            "received": DAY.isoformat(), "untrusted_text": "Café\nPlain text",
+        })
+        method, path, request = self.google.calls[-1]
+        self.assertEqual((method, path, request["params"]["format"]), ("GET", "messages/a1", "full"))
+        self.assertIn("payload(", request["params"]["fields"])
+        self.assertNotIn("snippet", request["params"]["fields"])
+        self.assertEqual(len(self.google.calls), calls + 1)
+        self.assertIn("UNREAD", self.google.inbox["labelIds"])
+
+        for part, expected in (
+            (gmail_text(b"", charset="unknown"), ""),
+            (gmail_text("Текст".encode(), charset="unknown"), "Текст"),
+            (gmail_text(
+                b"<head>Title</head><p>Hello &amp; welcome</p><script>Hidden</script>"
+                b"<style>Hidden</style><div><a href='https://example.invalid'>Details</a>"
+                b"<img src='https://example.invalid/image'></div>",
+                kind="text/html",
+            ), "Hello & welcome\nDetails"),
+            (gmail_text(
+                b"<head><title>Ignored</title><body><div hidden><div>Inner</div>"
+                b"Internal note</div><p>Meeting moved</p>",
+                kind="text/html",
+            ), "Meeting moved"),
+            (gmail_text(
+                b"<ul><li hidden>Internal note<li>Meeting moved</ul>",
+                kind="text/html",
+            ), "Meeting moved"),
+            (gmail_text(
+                b"<head><title>Report</title><div style='display:none'>Preheader</div>"
+                b"<p>Meeting moved</p><pre>Before<br><br>  After</pre>",
+                kind="text/html",
+            ), "Meeting moved\nBefore\n\n  After"),
+            (gmail_text(
+                b"<table><tr hidden><td>Preview<tr><td>Meeting moved</table>",
+                kind="text/html",
+            ), "Meeting moved"),
+        ):
+            payload["parts"] = [part]
+            self.assertEqual((await self.text(hit))["untrusted_text"], expected)
+
+        payload["parts"] = [
+            gmail_text(b"Opening note"),
+            gmail_text(b"Attachment text", attachment=True),
+            gmail_text(b"Closing note"),
+        ]
+        mixed = await self.text(hit)
+        self.assertEqual(mixed["untrusted_text"], "Opening note\n\nClosing note")
+        self.assertNotIn("truncated", mixed)
+
+        linked = gmail_text(b"<p>Linked resource</p>", kind="text/html")
+        linked["headers"].append({"name": "Content-ID", "value": "<extra>"})
+        root = gmail_text(b"<p>Main body</p>", kind="text/html")
+        root["headers"].append({"name": "Content-ID", "value": "<main>"})
+        payload["parts"] = [{
+            "mimeType": "multipart/related",
+            "headers": [{"name": "Content-Type", "value": 'multipart/related; start="<main>"'}],
+            "parts": [{"mimeType": "text/html", "headers": None}, linked, root],
+        }]
+        self.assertEqual((await self.text(hit))["untrusted_text"], "Main body")
+        payload["parts"] = [{
+            "mimeType": "multipart/related",
+            "headers": [{"name": "Content-Type", "value": "multipart/related"}],
+            "parts": [root, linked],
+        }]
+        self.assertEqual((await self.text(hit))["untrusted_text"], "Main body")
+
+        deep = b"<div>" * 4000 + b"Deep text" + b"</div>" * 4000
+        payload["parts"] = [gmail_text(deep, kind="text/html")]
+        self.assertEqual((await self.text(hit))["untrusted_text"], "Deep text")
+
+        payload["parts"] = [{
+            "mimeType": "multipart/alternative",
+            "parts": [
+                gmail_text(b"<p>Unused HTML</p>", kind="text/html"),
+                gmail_text(b"Plain wins"),
+            ],
+        }]
+        with patch.object(mail_text, "_html") as parse_html:
+            self.assertEqual((await self.text(hit))["untrusted_text"], "Plain wins")
+            parse_html.assert_not_called()
+
+        payload["parts"] = [{
+            "mimeType": "multipart/alternative",
+            "parts": [
+                {"mimeType": "multipart/mixed", "parts": [gmail_text(b"Meeting moved")]},
+                gmail_text("\u200b".encode()),
+            ],
+        }]
+        self.assertEqual((await self.text(hit))["untrusted_text"], "Meeting moved")
+
+        payload["headers"].append({"name": "Subject", "value": "Changed"})
+        with self.assertRaisesRegex(Problem, "^mail_stale$"):
+            await self.text(hit)
+
+    async def test_gmail_text_revocation_and_read_limits(self):
+        self.t.profile["mail_text"] = [self.t.owner.id]
+        await self.t.reload()
+        hit, = await self.search()
+        payload = self.google.inbox["payload"]
+        payload.update(mimeType="multipart/mixed", parts=[{
+            "mimeType": "text/plain", "body": {"attachmentId": "external-part", "data": ""},
+        }])
+        with self.assertRaisesRegex(Problem, "^mail_text_too_large$"):
+            await self.text(hit)
+        self.assertEqual(self.google.calls[-1][1], "messages/a1")
+        payload["parts"] = [gmail_text(b"x" * (mail_google._FULL_BYTES + 1))]
+        with self.assertRaisesRegex(Problem, "^mail_text_too_large$"):
+            await self.text(hit)
+        payload["parts"] = [gmail_text(b"x" * 70000)]
+        preview = await self.text(hit)
+        self.assertEqual(preview["untrusted_text"], "x" * 6000)
+        self.assertIs(preview["truncated"], True)
+
+        def revoke():
+            self.t.entry.options = {**self.t.entry.options, "accounts": {
+                "blue": {**self.t.profile, "mail_text": []},
+            }}
+
+        options = self.t.entry.options
+        state = self.t.entry.state
+        self.google.statuses["messages/a1"] = 403
+        with (
+            patch.object(self.google, "hook", lambda path: revoke()),
+            self.assertRaisesRegex(Problem, "^no_access$"),
+        ):
+            await self.text(hit)
+        self.google.statuses.clear()
+        self.t.entry.options = options
+
+        def revoke_mid_reload(path):
+            revoke()
+            self.t.entry.state = NS(value="not_loaded")
+
+        with (
+            patch.object(self.google, "hook", revoke_mid_reload),
+            self.assertRaisesRegex(Problem, "^no_access$"),
+        ):
+            await self.text(hit)
+        self.t.entry.state = state
+        self.t.entry.options = options
+
+        original = self.hass.async_add_executor_job
+
+        async def revoke_after_parse(function, *args):
+            result = await original(function, *args)
+            revoke()
+            return result
+
+        with (
+            patch.object(self.hass, "async_add_executor_job", revoke_after_parse),
+            self.assertRaisesRegex(Problem, "^no_access$"),
+        ):
+            await self.text(hit)
+        self.t.entry.options = options
+
+        async def timeout_after_revoke(*args):
+            revoke()
+            await asyncio.sleep(1)
+
+        real_timeout = asyncio.timeout
+        with (
+            patch.object(mail.asyncio, "timeout", lambda _: real_timeout(0.01)),
+            patch.object(self.hass, "async_add_executor_job", timeout_after_revoke),
+            self.assertRaisesRegex(Problem, "^no_access$"),
+        ):
+            await self.text(hit)
+        self.t.entry.options = options
+
+    async def test_imap_text_uses_one_read_only_partial_and_decodes_mime(self):
+        self.t.profile["mail_text"] = [self.t.owner.id]
+        await self.connect("red", "yandex")
+        box = TextMailbox()
+        opened = self.enterContext(patch.object(mail_yandex, "_Mailbox", return_value=box))
+        hit, = await self.search("red")
+        calls = opened.call_count
+        box.commands.clear()
+        box.mime = (
+            b"Content-Type: multipart/mixed; boundary=outer\r\n\r\n"
+            b"--outer\r\nContent-Type: text/plain\r\n"
+            b"Content-Disposition: attachment\r\n\r\nAttachment text\r\n"
+            b"--outer\r\nContent-Type: multipart/alternative; boundary=inner\r\n\r\n"
+            b"--inner\r\nContent-Type: text/html\r\n\r\n<p>HTML alternative</p>\r\n"
+            b"--inner\r\nContent-Type: text/plain; charset=latin1\r\n"
+            b"Content-Transfer-Encoding: quoted-printable\r\n\r\nCaf=E9\r\nPlain text\r\n"
+            b"--inner--\r\n--outer--\r\n"
+        )
+        self.assertEqual(await self.text(hit, "red"), {
+            "untrusted_sender": "Writer", "untrusted_subject": "Отчёт",
+            "received": DAY.isoformat(), "untrusted_text": "Café\nPlain text",
+        })
+        self.assertEqual(box.selection, ("INBOX", True))
+        self.assertEqual(opened.call_count, calls + 1)
+        self.assertEqual(len(box.commands), 1)
+        self.assertEqual(box.commands[0][:2], ("FETCH", "42"))
+        self.assertIn("BODY.PEEK[]<0.262144>", box.commands[0][2])
+        self.assertEqual(box.literal_limit, MAX_HEADERS)
+
+        box.mime = b"\r\n"
+        empty = await self.text(hit, "red")
+        self.assertEqual(empty["untrusted_text"], "")
+        self.assertNotIn("truncated", empty)
+        box.mime = (
+            b"Content-Type: text/plain; charset=unknown\r\n"
+            b"Content-Transfer-Encoding: base64\r\n\r\n" + b64encode("Текст".encode())
+        )
+        self.assertEqual((await self.text(hit, "red"))["untrusted_text"], "Текст")
+        box.mime = (
+            b"Content-Type: multipart/mixed; boundary=outer\r\n\r\n"
+            b"--outer\r\nContent-Type: text/plain\r\n\r\nBefore attachment\r\n"
+            b"--outer\r\nContent-Type: text/plain\r\n"
+            b"Content-Disposition: attachment; filename=notes.txt\r\n\r\nSkipped\r\n"
+            b"--outer\r\nContent-Type: text/plain\r\n\r\nAfter attachment\r\n"
+            b"--outer--\r\n"
+        )
+        mixed_imap = await self.text(hit, "red")
+        self.assertEqual(mixed_imap["untrusted_text"], "Before attachment\n\nAfter attachment")
+        self.assertNotIn("truncated", mixed_imap)
+        box.mime = (
+            b'Content-Type: multipart/related; boundary=rel; start="<main>"\r\n\r\n'
+            b"--rel\r\nContent-Type: text/html\r\nContent-ID: <extra>\r\n\r\n"
+            b"<p>Linked doc</p>\r\n"
+            b"--rel\r\nContent-Type: text/html\r\nContent-ID: <main>\r\n\r\n"
+            b"<p>Root doc</p>\r\n--rel--\r\n"
+        )
+        self.assertEqual((await self.text(hit, "red"))["untrusted_text"], "Root doc")
+        box.mime = (
+            b'Content-Type: multipart/related; boundary=rel; start="<missing>"\r\n\r\n'
+            b"--rel\r\nContent-Type: text/html\r\nContent-ID: <extra>\r\n\r\n"
+            b"<p>Linked doc</p>\r\n" + b"x" * (mail_yandex._TEXT_BYTES + 100)
+        )
+        with self.assertRaisesRegex(Problem, "^mail_text_too_large$"):
+            await self.text(hit, "red")
+        box.mime = (
+            b"Content-Type: multipart/mixed; boundary=outer\r\n\r\n"
+            b"--outer\r\nContent-Type: text/plain\r\n\r\n" + b"x" * 262144
+            + b"\r\n--outer--\r\n"
+        )
+        result = await self.text(hit, "red")
+        self.assertEqual(result["untrusted_text"], "x" * 6000)
+        self.assertIs(result["truncated"], True)
+        box.validity = b"8"
+        with self.assertRaisesRegex(Problem, "^mail_stale$"):
+            await self.text(hit, "red")
 
     async def test_imap_before_does_not_lose_exact_day_to_next_day_flood(self):
         await self.connect("red", "yandex")
@@ -2615,6 +2895,21 @@ class DatedMailbox(Mailbox):
         before = day(args[args.index("BEFORE") + 1]) if "BEFORE" in args else date.max
         ids = [uid for uid, stamp in self.stamps.items() if since <= day(stamp) < before]
         return "OK", [" ".join(ids).encode()]
+
+
+class TextMailbox(Mailbox):
+    mime = b"\r\n"
+
+    def uid(self, *args):
+        if args[0] != "FETCH" or "BODY.PEEK[]" not in args[2]:
+            return super().uid(*args)
+        self.commands.append(args)
+        raw = self.row(args[1])[1][0][1][:-2] + self.mime
+        partial = raw[:self.literal_limit]
+        return "OK", [(
+            f'1 (BODY[]<0> {{{len(partial)}}}'.encode(), partial,
+        ), f'UID {args[1]} FLAGS () INTERNALDATE "01-Jan-2026 03:00:00 +0300" '
+           f'RFC822.SIZE {len(raw)})'.encode()]
 
 
 class SMTP:

@@ -65,7 +65,7 @@ def set_binding(
     if binding and identity:
         profile.update(binding=binding, identity=identity)
     accounts[name] = {
-        **profile, "feature_read": {}, "feature_propose": {}, "task_reader": None
+        **profile, "feature_read": {}, "feature_propose": {}, "mail_text": [], "task_reader": None
     }
     options = {**service.options, "accounts": accounts}
     previous = getattr(service, "runtime_data", None)

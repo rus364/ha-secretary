@@ -93,6 +93,7 @@ class _Scope:
         method = {
             ("search", "calendars"): self.calendars, ("search", "agenda"): self.agenda,
             ("search", "contact"): self.contact, ("search", "mail"): self.mail,
+            ("search", "message"): self.message,
             ("search", "lists"): self.lists, ("search", "tasks"): self.tasks,
             ("availability", None): self.availability,
         }.get((tool, args.get("kind")))
@@ -537,6 +538,11 @@ class _Scope:
             items.sort(key=lambda item: item["received"], reverse=True)
             result["items"] = items[:args.get("limit", 5)]
         return {**result, **self.failures(failed)}
+
+    async def message(self, args, values):
+        alias, _ = self.owner("mail", args["message"])
+        target = _consistent(args, {"account": alias})
+        return await self.one("search", {**values, **target})
 
     def task_sources(self, args, *, propose=False):
         """List the accounts and sources that can serve this read or proposal."""

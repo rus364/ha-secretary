@@ -1,6 +1,7 @@
 """Selectors shared by service and provider flows."""
 
 from collections import Counter
+from collections.abc import Mapping
 
 import voluptuous as vol
 from homeassistant.helpers import selector
@@ -70,32 +71,41 @@ def calendar_labels(found) -> dict[str, str]:
 def _grant_keys(features):
     for feature in features:
         yield "read", feature
+        if feature == "mail":
+            yield "text", feature
         if feature in BUILTIN_ACTIONS:
             yield "propose", feature
 
 
 def grant_fields(users, features):
-    # Seven checkbox lists of every user would bury the suggested owner.
+    # Checkbox lists of every user would bury the suggested owner.
     return {
         vol.Optional(f"{action}_{feature}"): choices(users, multiple=True, compact=True)
         for action, feature in _grant_keys(features)
     }
 
 
-def grant_values(users, read, propose):
-    return {
+def grant_values(users, read, propose, mail_text=()):
+    grants = {
         f"{action}_{feature}": [uid for uid in group if uid in users]
         for action, mapping in (("read", read), ("propose", propose))
         for feature, group in mapping.items()
     }
+    if mail_text:
+        grants["text_mail"] = [uid for uid in mail_text if uid in users]
+    return grants
 
 
 def selected_grants(form, features):
     """Read flat wizard fields or the editor's per-feature sections."""
-    result = {"feature_read": {}, "feature_propose": {}}
+    result = {"feature_read": {}, "feature_propose": {}, "mail_text": []}
     for action, feature in _grant_keys(features):
         group = form.get(f"access_{feature}", form)
         key = f"{action}_{feature}"
-        if key in group:
+        if not isinstance(group, Mapping) or key not in group:
+            continue
+        if action == "text":
+            result["mail_text"] = group[key]
+        else:
             result[f"feature_{action}"][feature] = group[key]
     return result

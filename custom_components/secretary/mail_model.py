@@ -345,8 +345,10 @@ class Message:
     moment: datetime | None = None
 
     def hit(
-        self, binding: str, query: Query | None = None, *, subject_preview=None,
+        self, binding: str, query: Query | None = None, *, subject_preview=None, ref=None,
     ) -> MailHit | None:
+        if ref is not None and self._ref(binding) != ref:
+            raise Problem("mail_stale")
         msg = _parse(self.headers)
         senders = _addresses(msg, "From")
         if len(senders) != 1:

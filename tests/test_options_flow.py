@@ -489,7 +489,10 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
             "access_contacts": {"read_contacts": [self.user.id]},
             "access_tasks": {"read_tasks": [kiosk.id]},
             "access_calendars": {"read_calendars": [kiosk.id]},
-            "access_mail": {"read_mail": [self.user.id], "propose_mail": [self.user.id]},
+            "access_mail": {
+                "read_mail": [self.user.id], "propose_mail": [self.user.id],
+                "text_mail": [self.user.id, kiosk.id],
+            },
             "advanced": {
                 "calendars": "team\nproject", "default_calendar": "team",
                 "local_tasks": True, "default_task_list": "queue", "task_reader": kiosk.id,
@@ -525,6 +528,7 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(profile.readers("calendars"), (kiosk.id,))
         self.assertEqual(profile.readers("tasks"), (kiosk.id,))
         self.assertEqual(profile.readers("mail"), (self.user.id,))
+        self.assertEqual(profile.mail_text, (self.user.id,))
         self.assertEqual(profile.proposers("mail"), (self.user.id,))
         self.assertFalse(profile.proposers("contacts"))
         self.assertEqual(profile.calendars, ("team", "project"))
@@ -538,7 +542,13 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         menu = await reopened.async_step_manage_account()
         self.assertIn("discover", menu["menu_options"])
         self.assertEqual(menu["description_placeholders"]["note"], "")
+        form = await reopened.async_step_account()
+        mail_section = form["data_schema"].schema["access_mail"]
+        fields = mail_section.schema.schema
+        text = next(key for key in fields if key == "text_mail")
+        self.assertEqual(text.description["suggested_value"], [self.user.id])
         disabled = await reopened.async_step_account(self.grants)
+        self.assertEqual(reopened._draft["accounts"]["blue"]["mail_text"], [])
         self.assertNotIn("discover", disabled["menu_options"])
         self.assertEqual(disabled["description_placeholders"]["note"], "")
 

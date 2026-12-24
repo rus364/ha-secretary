@@ -265,7 +265,7 @@ class SecretaryOptionsFlow(OptionsFlow):
             vol.Optional("local_tasks"): selector.BooleanSelector(),
             vol.Optional("task_reader"): choices(users),
         })
-        grants = grant_values(users, account.feature_read, account.feature_propose)
+        grants = grant_values(users, account.feature_read, account.feature_propose, account.mail_text)
         groups = {}
         for feature in FEATURES:
             key = f"access_{feature}"
