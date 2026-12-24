@@ -800,8 +800,7 @@ class MeetingAdapter:
 
     @staticmethod
     def menu_name(calendar, name):
-        # Assist also imports the meeting adapter for proposal preparation.
-        from .assist import _redact_emails
+        from .previews import _redact_emails
 
         if not isinstance(name, str) or name == calendar:
             return ""
