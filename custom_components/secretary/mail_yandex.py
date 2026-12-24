@@ -16,6 +16,7 @@ from .mail_model import FIELDS, MAX_HEADERS, Message, locator
 from .planner import Problem
 
 _MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
+_ATTEMPTS = 3
 _FETCH = "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (" + " ".join(
     FIELDS
 ) + f")]<0.{MAX_HEADERS}>)"
@@ -151,10 +152,21 @@ def _open(box, sasl):
     return box.authenticate(mechanism, lambda challenge: b"" if challenge else response.encode())
 
 
+def _connect(check=lambda: None):
+    """Yandex drops some new connections before the sign-in. The next one usually works."""
+    for attempt in range(_ATTEMPTS):
+        check()
+        try:
+            return _Mailbox(
+                "imap.yandex.ru", 993, ssl_context=ssl.create_default_context(), timeout=10
+            )
+        except (imaplib.IMAP4.abort, ConnectionError, ssl.SSLEOFError):
+            if attempt == _ATTEMPTS - 1:
+                raise
+
+
 def _verify(user, password):
-    with _Mailbox(
-        "imap.yandex.ru", 993, ssl_context=ssl.create_default_context(), timeout=10
-    ) as box:
+    with _connect() as box:
         try:
             _ok(_open(box, _sasl(user, password, True)))
         except imaplib.IMAP4.abort:
@@ -175,10 +187,7 @@ async def verify_mail(hass, user, password):
 
 
 def _read(check, user, sasl, section, query, receipt, location):
-    check()
-    with _Mailbox(
-        "imap.yandex.ru", 993, ssl_context=ssl.create_default_context(), timeout=10
-    ) as box:
+    with _connect(check) as box:
         check()
         _ok(_open(box, sasl))
         folder = _folder(box, section, check)

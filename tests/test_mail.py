@@ -2488,6 +2488,27 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
                 await self.t.tap("Reject")
 
 
+class Connecting(unittest.TestCase):
+    def test_a_connection_dropped_before_the_sign_in_is_opened_again(self):
+        drop = mail_yandex.imaplib.IMAP4.abort("dropped")
+        box, check = Mailbox(), Mock()
+        with patch.object(mail_yandex, "_Mailbox", side_effect=[drop, ConnectionResetError(), box]):
+            self.assertIs(mail_yandex._connect(check), box)
+        self.assertEqual(check.call_count, 3)
+        for errors in ([drop] * 3, [TimeoutError()], [mail_yandex.ssl.SSLCertVerificationError()]):
+            with self.subTest(errors=errors), patch.object(
+                mail_yandex, "_Mailbox", side_effect=errors,
+            ) as connect:
+                with self.assertRaises(type(errors[0])):
+                    mail_yandex._connect()
+                self.assertEqual(connect.call_count, len(errors))
+        # A lost access stops the next attempt.
+        check.side_effect = [None, Problem("no_access")]
+        with patch.object(mail_yandex, "_Mailbox", side_effect=[drop, box]):
+            with self.assertRaisesRegex(Problem, "no_access"):
+                mail_yandex._connect(check)
+
+
 class Mailbox:
     def __init__(self):
         self.validity = b"7"

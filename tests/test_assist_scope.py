@@ -124,7 +124,7 @@ class Scheduling(base.Calls):
             denied = await self.call(tool, **SPAN, **args, error=True)
             self.assertEqual(denied["status"], "no_access")
 
-    async def test_grant_lost_during_a_wide_read_discards_the_answer(self):
+    async def test_grant_lost_during_a_wide_read_removes_its_rows(self):
         self.f.blue.existing()
         original = calendars.async_agenda
 
@@ -144,13 +144,18 @@ class Scheduling(base.Calls):
             return await original(hass, user, refs, *args, **kwargs)
 
         with patch.object(calendars, "async_agenda", side_effect=revoke) as read:
-            change = changes[1]
-            found = await self.agenda()
-            self.assertEqual([row["untrusted_title"] for row in found["items"]], ["Dentist"])
-            self.assertEqual(found["not_checked"], {"blue": "no_access"})
-            # Copies are merged from the answers without another request.
-            self.assertEqual(read.await_count, 2)
-            change = changes[0]
+            for change in reversed(changes):
+                read.reset_mock()
+                found = await self.agenda()
+                self.assertEqual([row["untrusted_title"] for row in found["items"]], ["Dentist"])
+                self.assertEqual(found["not_checked"], {"blue": "no_access"})
+                # Copies are merged from the answers without another request.
+                self.assertEqual(read.await_count, 2)
+            blue.status = "ready"
+
+            def change():
+                self.f.service.options = dict(self.f.service.options)
+
             failed = await self.call("search", kind="agenda", **SPAN, error=True)
         self.assertEqual(failed["status"], "no_access")
 
@@ -279,11 +284,15 @@ class Scheduling(base.Calls):
         choice = await self.call("prepare", **fields)
         self.assertEqual(choice["status"], "choose_account")
         self.assertEqual([c["account"] for c in choice["choices"]], ["blue", "green"])
+        named = await self.call("prepare", **fields, account="blue")
         self.f.green.writable = False
-        choice = await self.call("prepare", **fields)
-        self.assertEqual(choice["status"], "choose_calendar")
-        self.assertEqual([c["position"] for c in choice["choices"]], [1])
+        for choice in (named, await self.call("prepare", **fields)):
+            self.assertEqual(choice["status"], "choose_calendar")
+            self.assertEqual([c["position"] for c in choice["choices"]], [1])
         self.assertFalse(self.f.sent)
+        chosen = choice["choices"][0]["calendar"]
+        pending = await self.call("prepare", **fields, calendar=chosen)
+        self.assertEqual(pending["status"], "pending")
 
     async def test_an_unreachable_account_prevents_an_automatic_target(self):
         fields = {"action": "create", "title": "Dentist", "start": START, "minutes": 30}
@@ -323,6 +332,16 @@ class Scheduling(base.Calls):
         fields = {"action": "create", "title": "Dentist", "start": START, "minutes": 30}
         self.assertEqual((await self.call("prepare", **fields))["status"], "pending")
 
+    @staticmethod
+    def paid_guests(original):
+        """The provider sells the schedules of other people only."""
+        async def slots(hass, user, refs, people, *args, **kwargs):
+            if people:
+                return calendars.Result("calendar_plan")
+            return await original(hass, user, refs, people, *args, **kwargs)
+
+        return slots
+
     async def test_guest_outage_keeps_the_callers_openings(self):
         person = (await self.call("search", kind="contact", query="Lee"))["person"]
         args = {**SPAN, "minutes": 30, "people": [person]}
@@ -335,6 +354,11 @@ class Scheduling(base.Calls):
         chosen = [listed["items"][0]["calendar"]]
         found = await self.call("availability", **args, calendars=chosen)
         self.assertEqual((found["slots"], found["calendars"]), ([[START, END]], chosen))
+        with patch.object(
+            calendars, "async_common_slots", side_effect=self.paid_guests(calendars.async_common_slots),
+        ):
+            found = await self.call("availability", **args, calendars=chosen)
+        self.assertEqual((found["slots"], found["people_status"]), ([[START, END]], "calendar_plan"))
         with patch.object(self.f.providers["green"].runtime_data, "retry_at", float("inf")):
             failed = await self.call("availability", **args, calendars=chosen, error=True)
         self.assertEqual(failed["status"], "rate_limited")
@@ -743,7 +767,7 @@ class MailCalls(base.Calls):
         self.assertEqual((found["count"], found["not_checked"]), (1, {"red": "unavailable"}))
         self.assertNotIn("private", json.dumps(found))
 
-    async def test_account_lost_while_a_slower_one_is_read_discards_the_answer(self):
+    async def test_account_lost_while_a_slower_one_is_read_is_left_out(self):
         original = mail.async_search
         first = asyncio.Event()
 
@@ -760,8 +784,10 @@ class MailCalls(base.Calls):
             return result
 
         with patch.object(assist.mail, "async_search", side_effect=slow):
-            failed = await self.call("search", kind="mail", error=True)
-        self.assertEqual(failed["status"], "no_access")
+            found = await self.call("search", kind="mail", details=True)
+        self.assertEqual(found["not_checked"], {"blue": "no_access"})
+        self.assertEqual(set(found["counts"]), {"red"})
+        self.assertEqual({row["account"] for row in found["items"]}, {"red"})
 
     async def test_token_refresh_during_a_read_keeps_the_answer(self):
         entry = self.f.primary
@@ -875,7 +901,10 @@ class Arguments(unittest.TestCase):
             ("search", {"kind": "mail", "since": "secret"}, "Invalid value: since"),
             ("search", {"kind": "mail", "query": "secret"}, "Not used here: query"),
             ("search", {"kind": "mail", "from": "secret"}, "Not used here: from"),
+            ("search", {"kind": "mail", "timeZone": "secret"}, "Not used here: timeZone"),
             ("search", {"kind": "mail", "secret value": 1}, "Not used here: unknown field"),
+            ("search", {"kind": "agenda", "start": START, "end": "2027-02-30T10:00Z"},
+             "Invalid value: end"),
             ("search", {"kind": "agenda", "start": "secret", "end": END}, "Invalid value: start"),
             ("search", {"kind": "agenda", "start": START, "end": "secret"}, "Invalid value: end"),
             ("search", {"kind": "tasks", "view": "secret"}, "Invalid value: view"),
@@ -885,6 +914,14 @@ class Arguments(unittest.TestCase):
                 assist_args.validate(tool, args)
             self.assertTrue(caught.exception.hint.startswith(hint), caught.exception.hint)
             self.assertNotIn("secret", caught.exception.hint)
+
+    def test_availability_names_the_wrong_boundary(self):
+        for bad in ("secret", "2027-02-30T10:00Z"):
+            for field in ("start", "end"):
+                args = {"start": START, "end": END, "minutes": 30, "time_zone": "UTC", field: bad}
+                with self.subTest(args=args), self.assertRaises(Problem) as caught:
+                    assist._arguments("availability", args)
+                self.assertTrue(caught.exception.hint.startswith(f"Invalid value: {field}"))
 
     def test_similar_names_share_a_whole_word_and_stay_few(self):
         book = [("Pat Lee",), ("Pat Reed", "Patty"), ("Lee Wong",)]

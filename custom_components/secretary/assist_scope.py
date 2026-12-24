@@ -30,7 +30,7 @@ _MAX_CALENDARS = 20
 _MAX_LISTS = 40
 _ALL_SLOTS = 10000
 _REUSE_SECONDS = 300
-_OUTAGES = ("unavailable", "rate_limited", "partial", "stale", "denied", "no_access")
+_OUTAGES = ("unavailable", "rate_limited", "partial", "stale", "denied", "no_access", "calendar_plan")
 _NOT_FOUND = ("unknown_person", "clarify_person", "clarify_address")
 
 
@@ -82,7 +82,7 @@ class _Scope:
             call.check(recovery=True)
         return result
 
-    async def plain(self, tool, args, **options):
+    async def perform(self, tool, args, **options):
         call = _Call(self.hass, self.context, tool, args, **options)
         try:
             result = await call.run(tool)
@@ -93,7 +93,10 @@ class _Scope:
             raise
         call.check()
         self.calls.append(call)
-        return result
+        return call, result
+
+    async def plain(self, tool, args, **options):
+        return (await self.perform(tool, args, **options))[1]
 
     async def one(self, tool, args, **options):
         return (await self.plain(tool, args, **options))[0]
@@ -107,7 +110,7 @@ class _Scope:
         async def read(job):
             tool, args, options = job if type(job) is tuple else ("search", job, {})
             async with asyncio.timeout(_SOURCE_SECONDS):
-                return await self.one(tool, args, **options)
+                return await self.perform(tool, args, **options)
 
         found = await asyncio.gather(*map(read, jobs.values()), return_exceptions=True)
         done, failed = {}, {}
@@ -119,7 +122,17 @@ class _Scope:
             elif isinstance(result, BaseException):
                 raise result
             else:
-                done[key] = result
+                call, (data, _) = result
+                try:
+                    # This account may have lost its access while a slower one was read.
+                    call.check(recovery=True)
+                    if call.raw and any(not unchanged() for unchanged in call.guards):
+                        raise Problem("no_access")
+                except Problem as err:
+                    self.calls.remove(call)
+                    failed[key] = err
+                else:
+                    done[key] = data
         if failed and not partial and (strict or not done):
             raise next(iter(failed.values()))
         return done, failed
@@ -300,12 +313,6 @@ class _Scope:
                 alias: ("search", {**base, "calendars": tuple(group)}, {"raw": True})
                 for alias, group in groups.items()
             })
-            for alias, page in tuple(done.items()):
-                if any(not unchanged() for unchanged in page["guards"]):
-                    failed[alias] = Problem("no_access")
-                    del done[alias]
-            if not done:
-                raise next(iter(failed.values()))
             keys = tuple(key for alias in done for key in groups[alias])
             events = merge([
                 copy for page in done.values() for row in page["events"] for copy in row["sources"]
@@ -629,9 +636,15 @@ class _Scope:
         """Use the only writable or default calendar. Never guess between several."""
         if len(names) == 1:
             profile = self.settings.accounts[self.name(names[0])]
-            refs = self.readable(names[0])
-            if profile.default_calendar or len(refs) == 1:
+            if len(self.readable(names[0])) == 1:
                 return names[0], self.position(names[0])
+            if profile.default_calendar:
+                default, = (await self.one("search", {
+                    "kind": "calendars", "account": names[0], "limit": 1,
+                    "offset": profile.calendars.index(profile.default_calendar),
+                }))["items"]
+                if _writable(default):
+                    return names[0], default["calendar"]
         done, failed = await self.each({
             alias: {
                 "kind": "calendars", "account": alias,
@@ -641,10 +654,7 @@ class _Scope:
         targets, unsure = {}, set()
         for alias, page in done.items():
             profile = self.settings.accounts[self.name(alias)]
-            items = [
-                item for item in page["items"]
-                if "calendar" in item and not item.keys() & {"read_only", "contact_only"}
-            ]
+            items = [item for item in page["items"] if _writable(item)]
             if profile.default_calendar:
                 place = profile.calendars.index(profile.default_calendar) + 1
                 # Another calendar never replaces a default that takes no events.
@@ -696,6 +706,10 @@ class Choose(Problem):
         super().__init__(code)
         self.choices = choices
         self.failed = dict(failed)
+
+
+def _writable(item):
+    return "calendar" in item and not item.keys() & {"read_only", "contact_only"}
 
 
 def _continuation(pages):

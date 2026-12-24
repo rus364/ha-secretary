@@ -268,7 +268,7 @@ def _arguments(tool, args):
     try:
         for key in ("start", "end"):
             _string(key, args.get(key))
-            fields[key] = _timestamp(args[key], None).astimezone(tz).isoformat()
+            fields[key] = _timestamp(args[key], None, key).astimezone(tz).isoformat()
     except (ValueError, OverflowError):
         raise Problem("invalid_arguments") from None
     return validate(tool, fields)
@@ -767,7 +767,7 @@ class _Call:
             )
             rows = result.events
             if self.raw:
-                return {"events": rows, "guards": self.guards}
+                return {"events": rows}
         if "calendars" not in self.args:
             # The single-calendar form disambiguates even same-calendar copies.
             rows = [row for event in rows for row in event["sources"]]
