@@ -1,7 +1,7 @@
 """The summary a script can ask for."""
 
 import asyncio
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from importlib.util import find_spec
 import json
 from types import SimpleNamespace as NS
@@ -125,7 +125,7 @@ class Agenda(Briefing):
 
         with patch.object(assist, "async_call", revoke):
             found = await self.read()
-        self.assertEqual(found["agenda"], {"status": "no_access"})
+        self.assertEqual(found["agenda"], {"status": "unavailable"})
 
     async def test_a_disabled_user_gets_nothing_that_was_read_before(self):
         self.f.blue.existing()
@@ -259,13 +259,22 @@ class Mail(Briefing):
         self.assertEqual(call.await_args.args[3]["since"], "2027-03-15")
 
     async def test_recent_unread_mail(self):
+        class Day(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2026, 1, 1, 12, tzinfo=UTC).astimezone(tz)
+
         search = mail.async_search
-        with patch.object(mail, "async_search", side_effect=search) as call:
+        with (
+            patch.object(briefing, "datetime", Day),
+            patch.object(mail, "async_search", side_effect=search) as call,
+        ):
             found = (await self.read(sections=["mail"]))["mail"]
         query = call.await_args.kwargs
         self.assertTrue(query["unread"])
         self.assertEqual(found["status"], "ok")
-        self.assertEqual(found["unread"], {"blue": len(found["items"])})
+        self.assertEqual(found["unread"], {"blue": 1})
+        self.assertEqual(len(found["items"]), 1)
         for row in found["items"]:
             self.assertEqual(set(row), {"sender", "subject", "received", "account"})
 

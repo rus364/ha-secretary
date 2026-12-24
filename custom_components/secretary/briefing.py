@@ -100,14 +100,18 @@ async def async_briefing(hass, context, days=1, sections=SECTIONS) -> dict:
     try:
         await accounts.active_user(hass, context.user_id)
     except Problem:
-        found = {name: {"status": "no_access"} for name in chosen}
+        return {
+            "date": today.isoformat(), "days": days,
+            **{name: {"status": "no_access"} for name in chosen},
+        }
     for name in chosen:
         try:
             # Access can end while a slower section is still being read.
             for call in calls[name]:
                 call.check(recovery=True)
         except Problem:
-            found[name] = {"status": "no_access"}
+            # Scripts skip no_access. This section exists but was not checked.
+            found[name] = {"status": "unavailable"}
     return {"date": today.isoformat(), "days": days, **found}
 
 
