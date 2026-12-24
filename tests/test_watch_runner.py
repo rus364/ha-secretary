@@ -694,6 +694,29 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
                     instructions = self.entity.respond.call_args.args[0].instructions
                     self.assertIn("Leave out time_zone unless the owner names another zone.", instructions)
 
+    async def test_due_tasks_follow_the_day_of_a_message_answered_after_midnight(self):
+        self.f.hass.config.time_zone = "Europe/Minsk"
+        before = NOW.replace(hour=20, minute=59)
+
+        async def respond(task, chat_log):
+            await chat_log.llm_api.async_call_tool(llm.ToolInput("secretary__search", {
+                "kind": "tasks", "view": "due",
+            }))
+            return "Sample tasks."
+
+        self.entity.respond.side_effect = respond
+        incoming = self.f.message("What tasks are due today?")
+        incoming["message"]["date"] = int(before.timestamp())
+        with (
+            patch("custom_components.secretary.watch_chat.utcnow", return_value=before + timedelta(minutes=2)),
+            patch.object(assist_scope, "normalize_arguments", wraps=assist_scope.normalize_arguments) as normalize,
+        ):
+            self.reads.side_effect = self.real_scope
+            await self.f.emit(incoming)
+            await self.drain()
+        self.assertEqual(normalize.call_args.args[3], before.astimezone(self.runner.zone).date())
+        self.assertEqual(normalize.call_args.args[1]["view"], "due")
+
     async def test_empty_check_and_unchanged_after_restart_use_no_model(self):
         await self.check()
         self.generate.assert_not_awaited()
@@ -1457,6 +1480,8 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
             await self.drain()
             self.assertEqual(len(self.f.sent), before + 1)
             self.assertIn("Details changed. Review again.", self.f.text)
+            self.assertTrue(self.f.text.endswith("To correct it, reply to this message by text."))
+            self.assertNotIn("Edit", self.f.buttons())
             self.assertEqual(list(self.f.reviews._book.pending), [key])
             expected_text = correction
             change = {"subject": "Schedule update"}
@@ -1499,11 +1524,11 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.f.reviews._book.pending[key].proposal.content, "A newer draft")
         self.assertFalse(self.f.writes)
 
-    async def prepare_prompt_meeting(self, backend):
+    async def prepare_prompt_meeting(self, backend, *, start=schedule.START.replace(hour=8)):
         target = await schedule.meetings.async_select(self.f.hass, self.owner, backend.ref, scope="single")
         prepared = await schedule.meetings.async_prepare(
             self.f.hass, self.owner, target, action="create", notification="all",
-            title="Sample meeting", start=schedule.START.replace(hour=8), minutes=30, time_zone="UTC",
+            title="Sample meeting", start=start, minutes=30, time_zone="UTC",
         )
         self.assertEqual(prepared.status, "pending")
         return prepared.request_id
@@ -1512,6 +1537,25 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         await self.tap("Edit")
         await self.tap(label)
         return self.f.mid
+
+    async def legacy_edit_prompt(self, key, label):
+        # Open a card with the old keyboard, then tap it with chat enabled.
+        with patch.object(self.runner.chat, "enabled", return_value=False):
+            await self.f.open_request(key)
+        return await self.edit_prompt(label)
+
+    async def test_verified_time_conflict_card_offers_text_reply_with_chat_enabled(self):
+        backend = await self.calendar_provider()
+        key = await self.prepare_prompt_meeting(backend, start=schedule.START)
+        old = self.f.callback(self.f.buttons()["Approve"])
+        backend.existing()
+        await self.f.open_request(key)
+        self.assertTrue(self.f.text.startswith("Time is busy. Choose another opening."), self.f.text)
+        self.assertTrue(self.f.text.endswith("To correct it, reply to this message by text."))
+        self.assertEqual(set(self.f.buttons()), {"Reject", "Decide later", "Pending requests", "Secretary"})
+        await self.f.assert_stale_alert(old)
+        await self.tap("Reject")
+        self.assertFalse(backend.writes)
 
     async def test_strict_and_literal_edit_prompt_replies_skip_the_model(self):
         backend = await self.calendar_provider()
@@ -1523,19 +1567,21 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
             ("Location", "  Ask to book a room  ", "content", "  Ask to book a room  "),
         ):
             with self.subTest(field=field):
-                await self.f.emit(self.f.reply(await self.edit_prompt(field), reply, quote=True))
+                prompt = await self.legacy_edit_prompt(key, field)
+                await self.f.emit(self.f.reply(prompt, reply, quote=True))
                 self.assertEqual(getattr(self.f.reviews._book.pending[key].proposal, attr), expected)
                 self.assertIn("Details changed. Review again.", self.f.text)
 
         original = self.f.reviews._book.pending[key]
         backend.existing()
         for field, reply, error in (
-            ("Time and duration", "12:00 30", "Time is busy."),
+            ("Time and duration", "12:00 30", "That time is busy."),
             ("Time and duration", "0", "Enter 1 to 1440 minutes"),
             ("Add guest", schedule.GUEST, "already on the guest list"),
         ):
             with self.subTest(reply=reply):
-                await self.f.emit(self.f.reply(await self.edit_prompt(field), reply, quote=True))
+                prompt = await self.legacy_edit_prompt(key, field)
+                await self.f.emit(self.f.reply(prompt, reply, quote=True))
                 self.assertIn(error, self.f.text)
                 self.assertIn("Approve", self.f.buttons())
                 self.assertIs(self.f.reviews._book.pending[key], original)
@@ -1564,7 +1610,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
             enqueue(*args)
 
         self.enterContext(patch.object(self.runner.chat, "enqueue", side_effect=enqueue_unlocked))
-        active_time_prompt = await self.edit_prompt("Time and duration")
+        active_time_prompt = await self.legacy_edit_prompt(key, "Time and duration")
 
         async def respond(task, chat_log):
             payload = json.loads(task.instructions.splitlines()[-1])
@@ -1597,7 +1643,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
             ("add_guest", "add Leslie Reed", {}),
         ):
             with self.subTest(reply=reply):
-                prompt = await self.edit_prompt("Add guest") if field == "add_guest" else active_time_prompt
+                prompt = await self.legacy_edit_prompt(key, "Add guest") if field == "add_guest" else active_time_prompt
                 current_start = self.f.reviews._book.pending[key].proposal.start
                 before = len(self.f.sent)
                 await self.f.emit(self.f.reply(prompt, reply, quote=True))
