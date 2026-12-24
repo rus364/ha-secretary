@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager, suppress
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 import json
@@ -800,7 +800,7 @@ class MeetingAdapter:
 
     @staticmethod
     def _signature(p):
-        snapshot = asdict(p)
+        snapshot = p.dump()
         # The meeting payload predates the shared adapter marker and some fields of tasks.
         for key in ("builtin", *PREVIOUS):
             del snapshot[key]

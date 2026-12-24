@@ -181,6 +181,7 @@
           "read_calendars": "Read calendars",
           "propose_calendars": "Propose calendar changes",
           "read_contacts": "Read contacts",
+          "propose_contacts": "Propose contact changes",
           "read_mail": "Read mail",
           "text_mail": "Read message text",
           "propose_mail": "Propose sending mail",
@@ -191,6 +192,7 @@
           "read_calendars": "Only these users can read this feature through Secretary.",
           "propose_calendars": "Allows requests for owner approval. Reading needs a separate grant.",
           "read_contacts": "Only these users can read this feature through Secretary.",
+          "propose_contacts": "Allows contact change requests for owner approval. A contact read grant is also required.",
           "read_mail": "Only these users can read this feature through Secretary.",
           "text_mail": "Only selected mail readers can read message text.",
           "propose_mail": "Allows requests for owner approval. Reading needs a separate grant.",
@@ -330,10 +332,12 @@
           "access_contacts": {
             "name": "Contacts",
             "data": {
-              "read_contacts": "Read contacts"
+              "read_contacts": "Read contacts",
+              "propose_contacts": "Propose contact changes"
             },
             "data_description": {
-              "read_contacts": "Only these users can read this feature through Secretary."
+              "read_contacts": "Only these users can read this feature through Secretary.",
+              "propose_contacts": "Allows contact change requests for owner approval. A contact read grant is also required."
             }
           },
           "access_mail": {

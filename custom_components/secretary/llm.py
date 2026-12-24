@@ -93,6 +93,8 @@ _DESCRIPTIONS = {
         " For a correction use action revise, the pending request handle and only the changed fields, "
         "using a complete corrected mail body as written. Lists replace the whole group, so keep "
         "unchanged members in that group and reuse exact current guest addresses or use person handles. "
+        "For pending contact cards, supply a replacement field or one address or number per add or remove field. "
+        "Use empty text to clear a contact text field. "
         "If card_delivered is false, relay the saved revision and recovery instructions in message. "
         "If the request is unclear, list with status and ask one question if needed. "
         "Withdraw with action withdraw and request. Approval needs the approve button on the card."

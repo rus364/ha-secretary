@@ -25,6 +25,7 @@ from .assist_args import (
     normalize_arguments,
 )
 from .calendar_api import CalendarRef
+from .contact_review import revise_contact, visible_values
 from .mail_model import MAIL_REPLY, Recipients, body, draft_targets, draft_values, subject
 from .meetings import _duration
 from .planner import Problem, address, folded, instant, merge, provider_datetime
@@ -889,8 +890,15 @@ class _Scope:
                 values.pop("notes", None)
             if "title" not in supplied:
                 values["title"] = _preview(p.title)
+        elif p.contact and status == "pending":
+            values = visible_values(
+                p.contact.change, None if owner else request.requester_contact_fields,
+            )
+            name = p.contact.name if owner else p.contact.selected_name
+            if name:
+                result["untrusted_title"] = _preview(name)
         result["untrusted_values"] = values
-        if status == "pending" and p.builtin and p.feature != "mail" and "title" not in values:
+        if status == "pending" and p.builtin and p.feature not in ("mail", "contacts") and "title" not in values:
             result["untrusted_title"] = _preview(p.title)
         if status == "pending" and action == "custom":
             result["untrusted_action"] = _preview(p.action)
@@ -947,6 +955,10 @@ class _Scope:
             task_data.validate_fields(draft.title, draft.content, draft.scheduled, draft.deadline)
             _, entry = accounts.connection(self.hass, p.account)
             await entry.runtime_data.tasks.can_propose(request.proposer, p.source)
+        elif p.contact:
+            draft = replace(p, contact=revise_contact(p.contact, changes))
+            if not draft.dispatchable():
+                raise Problem("invalid_contact")
         else:
             targets = draft_targets(p)
             to = (changes["recipient"],) if "recipient" in changes else changes.get("to", targets.to)

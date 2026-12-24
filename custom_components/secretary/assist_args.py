@@ -7,6 +7,8 @@ import re
 from unicodedata import normalize
 
 from . import meeting_api, schedule, watch
+from .contact_fields import SINGLE, note_text, text
+from .contact_review import EDIT_FIELDS
 from .mail_model import mailbox
 from .planner import Problem, window
 from .task_data import day
@@ -45,6 +47,8 @@ REVISION_FIELDS = {
     "reply": {"recipient": None, "cc": None, "bcc": None, "body": "content"},
     "create_task": _TASK_FIELDS,
     "edit_task": _TASK_FIELDS,
+    "create_contact": dict.fromkeys(EDIT_FIELDS),
+    "edit_contact": dict.fromkeys(EDIT_FIELDS),
 }
 _REVISABLE = frozenset().union(*REVISION_FIELDS.values())
 REVIEW_ACTIONS = ("revise", "withdraw")
@@ -176,7 +180,7 @@ def normalize_arguments(tool, args, tz, today):
             continue
         if tool == "status" and name == "offset" and args.get("request"):
             continue
-        if name in ("body", "notes", "wishes", "text", "schedule"):
+        if name in ("body", "notes", "wishes", "text", "schedule", *EDIT_FIELDS):
             pass
         elif type(value) is str:
             value = value.strip()
@@ -258,6 +262,12 @@ def _string(name, value):
 
 def _value(name, value, variant):
     """Check one field alone and return its immutable form."""
+    if variant == "revise" and name in EDIT_FIELDS:
+        if name == "note":
+            return note_text(value)
+        value = text(value)
+        _require(name in SINGLE or bool(value.strip()))
+        return value
     if variant == "revise" and value == "" and name in (*_CLEARABLE, *_REVISION_DEFAULTS):
         return value
     if name in ("wishes", "text"):

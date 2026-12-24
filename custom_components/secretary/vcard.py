@@ -245,6 +245,30 @@ class VCard:
                 unreadable.add(key)
         return {**result, "unreadable": frozenset(unreadable)}
 
+    def adjusted_name(self, key):
+        part = self._names()[2][NAME_PARTS.index(key)]
+        return text(" ".join(map(_decode, _parts(part, ","))))
+
+    def deletion_details(self):
+        """Show provider properties that have no normalized approval field."""
+        extra = []
+        for line in self.lines[1:-1]:
+            group, _, prop = line.property
+            if prop in ("VERSION", "UID", "REV", "PRODID"):
+                continue
+            if prop in ("PHOTO", "SOUND", "LOGO", "KEY"):
+                raise _unsafe()
+            if prop == "N" and not group and ";" in line.unfolded:
+                if self._names()[2][2:] == ["", "", ""] and ";" not in line.unfolded.split(":", 1)[0]:
+                    continue
+            elif prop in _SINGLE and not group and ";" not in line.unfolded.split(":", 1)[0]:
+                if prop != "ORG" or len(_parts(line.parse()[1], ";")) == 1:
+                    continue
+            elif prop in _MULTIPLE and not group and ";" not in line.unfolded.split(":", 1)[0]:
+                continue
+            extra.append(line.unfolded)
+        return "\n".join(extra)
+
     def edit(self, change):
         fields = self.fields()
         singles = change.singles()

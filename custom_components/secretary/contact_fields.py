@@ -1,6 +1,6 @@
 """Bounded private contact cards and changes shared by both providers."""
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from itertools import groupby, pairwise
 import json
 import re
@@ -152,6 +152,39 @@ class ContactKey:
 
 
 @dataclass(frozen=True, repr=False)
+class ContactReceipt:
+    """Private verification evidence and bounded digests of the sent managed fields."""
+
+    key: ContactKey
+    provider: str
+    action: Literal["create", "update", "delete"]
+    revision: str = ""
+    fingerprint: str | tuple[tuple[str, str], ...] = ""
+    source_id: str = ""
+    sent_fields: tuple[tuple[str, str], ...] = ()
+
+    def __post_init__(self):
+        text(self.key.binding, 128)
+        text(self.key.resource, 2048)
+        text(self.revision)
+        text(self.source_id)
+        if self.provider not in ("google", "yandex") or self.action not in ("create", "update", "delete"):
+            raise ValueError("Invalid contact receipt")
+        if isinstance(self.fingerprint, str):
+            if self.fingerprint and not re.fullmatch("[0-9a-f]{64}", self.fingerprint):
+                raise ValueError("Invalid contact fingerprint")
+            proof = ()
+        else:
+            proof = self.fingerprint
+        for pairs in (proof, self.sent_fields):
+            if not isinstance(pairs, tuple) or len(pairs) > 32:
+                raise ValueError("Invalid contact fingerprint")
+            for key, value in pairs:
+                if not re.fullmatch("[A-Za-z_.]{1,32}", key) or not re.fullmatch("[0-9a-f]{64}", value):
+                    raise ValueError("Invalid contact fingerprint")
+
+
+@dataclass(frozen=True, repr=False)
 class ContactBook:
     key: ContactKey
     name: str
@@ -166,7 +199,10 @@ class ContactValue:
     slot: int | None = None
 
     def __post_init__(self):
-        if not text(self.value) or not isinstance(self.types, tuple) or len(self.types) > 20:
+        if (
+            not text(self.value) or not isinstance(self.types, tuple) or len(self.types) > 20
+            or self.slot is not None and (type(self.slot) is not int or self.slot < 0)
+        ):
             raise Problem("invalid_contact")
         text(self.label, 128)
         for kind in self.types:
@@ -260,6 +296,40 @@ class ContactChange:
         if len(kept) > MAX_ENTRIES:
             raise Problem("invalid_contact")
         return kept
+
+    def on_card(self, card):
+        """Resolve removal intent against a fresh card without trusting stale slots."""
+        patch = self.singles()
+        touched = set(patch)
+        for field in MULTIPLE:
+            if not self.changes_entries(field):
+                continue
+            touched.add(field)
+            existing = list(getattr(card, field)) if card else []
+            removed = []
+            for entry in getattr(self, f"remove_{field}"):
+                choices = [
+                    item for item in existing
+                    if _comparison(field, item.value) == _comparison(field, entry.value)
+                ]
+                if not choices:
+                    continue
+                if entry.slot is not None or entry.types or entry.label:
+                    choices = [
+                        item for item in choices if
+                        replace(item, slot=None) == replace(entry, slot=None)
+                    ]
+                if len(choices) != 1:
+                    raise Problem("stale_contact")
+                removed.append(choices[0])
+                existing.remove(choices[0])
+            patch[f"remove_{field}"] = tuple(removed)
+            patch[f"add_{field}"] = getattr(self, f"add_{field}")
+        if card and touched & card.unreadable:
+            raise Problem("contact_card_format")
+        if any(value != () for value in patch.values()):
+            return ContactChange(**patch)
+        return None
 
 
 def _comparison(field, value):

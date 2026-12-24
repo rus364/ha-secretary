@@ -5,7 +5,8 @@ import re
 
 from .bounded import read_json, single_attempt
 from .contact_fields import (
-    MAX_ENTRIES, NAME_PARTS, ContactValue, field_fingerprints, note_text, text, update_display_name,
+    MAX_ENTRIES, NAME_PARTS, ContactValue, field_fingerprints, format_name, note_text, text,
+    update_display_name,
 )
 from .planner import Problem
 from .providers import digest
@@ -22,6 +23,11 @@ _FIELDS = {
     "phoneNumbers": {"phones": "value"},
 }
 _MASK = "names,nicknames,emailAddresses,phoneNumbers,organizations,biographies,metadata"
+_DELETE_MASK = _MASK + (
+    ",addresses,ageRanges,birthdays,calendarUrls,clientData,coverPhotos,events,externalIds,"
+    "genders,imClients,interests,locales,locations,memberships,miscKeywords,occupations,"
+    "photos,relations,sipAddresses,skills,urls,userDefined"
+)
 _NAME_PARTS = ("familyName", "givenName", "middleName", "honorificPrefix", "honorificSuffix")
 _OUTPUT = {
     "names": {"displayName", "displayNameLastFirst"},
@@ -37,11 +43,13 @@ def resource_key(value):
     return value
 
 
-async def request(session, token, resource, *, method="GET", fields=None, source=None):
+async def request(session, token, resource, *, method="GET", fields=None, source=None, full=False):
     params, body = {}, None
     write = method != "GET"
     if method in ("GET", "POST", "PATCH"):
-        params["personFields"] = _MASK
+        params["personFields"] = _DELETE_MASK if full else _MASK
+        if full:
+            params["sources"] = "READ_SOURCE_TYPE_CONTACT"
     if method == "POST":
         endpoint = "people:createContact"
         body = fields
@@ -321,6 +329,65 @@ class GoogleContact:
                 values.insert(index, row)
             updated[field] = values
         return updated
+
+    def preview(self, change):
+        updated = self.edit(change)
+        if not updated:
+            return {}
+        if rows := updated.get("names"):
+            row = rows[0]
+            row["displayName"] = row.get("unstructuredName") or format_name(
+                tuple(text(row.get(key, "")) for key in _NAME_PARTS)
+            )
+        keys = {key for group in updated for key in _FIELDS[group]}
+        return {key: value for key, value in GoogleContact(updated).fields().items() if key in keys}
+
+    def adjusted_value(self, key):
+        for group, keys in _FIELDS.items():
+            if key in keys or group == "names" and key in NAME_PARTS:
+                rows = self._values(group)
+                if key in ("emails", "phones"):
+                    return tuple(
+                        ContactValue(
+                            row["value"], row.get("displayName", ""),
+                            (row["type"],) if row.get("type") else (),
+                        )
+                        for row in rows
+                    )
+                values = _strict_values(group, rows)[key]
+                return note_text("\n".join(map(note_text, values)))
+        raise Problem("invalid_contact")
+
+    def deletion_details(self):
+        """Include extra contact-source values returned by the full deletion read."""
+        extra = {}
+        for key in self.person.keys() - {"resourceName", "etag", "metadata"}:
+            rows = self._values(key)
+            if (
+                key == "photos" and any(not row.get("default") for row in rows)
+                or key == "coverPhotos" and rows
+            ):
+                raise Problem("contact_card_format")
+            if key == "photos":
+                continue
+            if key in _FIELDS:
+                managed = set(_FIELDS[key].values())
+                if key in ("emailAddresses", "phoneNumbers"):
+                    managed.add("type")
+                if key == "biographies":
+                    managed.add("contentType")
+                if key in ("organizations", "nicknames") and len(rows) > 1:
+                    managed.clear()
+                values = [
+                    {name: value for name, value in _projection(key, row).items()
+                     if name not in managed and name != "metadata" and value}
+                    for row in rows
+                ]
+            else:
+                values = [_projection(key, row) for row in rows]
+            if values := [value for value in values if value]:
+                extra[key] = values
+        return json.dumps(extra, ensure_ascii=False, sort_keys=True, indent=2) if extra else ""
 
     def _read_fingerprint(self, key):
         field, _, attribute = key.partition(".")

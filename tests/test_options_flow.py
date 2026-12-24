@@ -530,7 +530,7 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(profile.readers("mail"), (self.user.id,))
         self.assertEqual(profile.mail_text, (self.user.id,))
         self.assertEqual(profile.proposers("mail"), (self.user.id,))
-        self.assertFalse(profile.proposers("contacts"))
+        self.assertEqual(profile.proposers("contacts"), (self.user.id,))
         self.assertEqual(profile.calendars, ("team", "project"))
         self.assertEqual(profile.default_calendar, "team")
         self.assertEqual(profile.published, ("team",))

@@ -199,7 +199,7 @@ class WizardTests(unittest.TestCase):
         read, propose = default_owner_grants(iter(FEATURES), self.owner)
         self.assertEqual(read, {key: [self.owner] for key in FEATURES})
         self.assertEqual(propose, {
-            key: [self.owner] for key in ("calendars", "mail", "tasks")
+            key: [self.owner] for key in FEATURES
         })
         for missing in (None, ""):
             self.assertEqual(default_owner_grants(FEATURES, missing), ({}, {}))

@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
 from . import accounts, task_data, telegram_bot_api as api
-from .approvals import BUILTIN_ACTIONS, SECTIONS, Book, Handler, Proposal, Registration
+from .approvals import BUILTIN_ACTIONS, FEATURES, Book, Handler, Proposal, Registration
 from .planner import DOMAIN, Problem
 from .providers import digest
 from .review import Reviews
@@ -60,7 +60,7 @@ def _register(hass, account, feature, profile, registration):
     handler = registration.handler
     if (
         (prior is not None and (prior.builtin or not registration.builtin))
-        or feature not in SECTIONS.values()
+        or feature not in FEATURES or feature == "contacts" and not registration.builtin
         or not all(
             callable(f) for f in (handler.refresh, handler.execute, handler.reconcile)
         )

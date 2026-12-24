@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING
 
 from . import meetings
 from .accounts import Connection, bound, remove, service_entry
+from .contacts import setup_provider as setup_contacts
 from .planner import DOMAIN
 from .settings import Account, Settings
 from .tasks import setup_provider as setup_tasks
@@ -57,6 +58,8 @@ def _bind_adapters(hass: HomeAssistant, service: ConfigEntry, entry: ConfigEntry
         runtime.unregister_mail = setup_mail(hass, entry, profile)
     if profile.readers("tasks"):
         setup_tasks(hass, service, entry, profile)
+    if profile.readers("contacts"):
+        setup_contacts(hass, service, entry, profile)
     if (
         profile.readers("calendars")
         and profile.calendars and "calendar_read" in operations
@@ -197,7 +200,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """Drain only the work owned by this entry."""
     runtime = getattr(entry, "runtime_data", None)
     if isinstance(runtime, Connection):
-        async with runtime.task_lock, runtime.meeting_lock, runtime.lock:
+        async with runtime.task_lock, runtime.meeting_lock, runtime.contact_lock, runtime.lock:
             runtime.detach_adapters()
             runtime.reset_calendars()
     elif isinstance(runtime, Settings):

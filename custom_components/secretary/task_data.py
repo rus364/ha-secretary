@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import date, datetime
 import json
 import re
@@ -222,7 +222,7 @@ def has_receipt(data: dict, key: str, proposal) -> bool:
 
 def rejection_signature(proposal) -> str:
     """Bind a confirmed precondition failure to the reviewed snapshot."""
-    return digest(json.dumps(asdict(proposal), sort_keys=True))
+    return digest(json.dumps(proposal.dump(), sort_keys=True))
 
 
 def store(hass, entry):

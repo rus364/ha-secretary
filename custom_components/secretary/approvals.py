@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from . import task_data
+from .contact_review import ACTIONS as CONTACT_ACTIONS, ContactReview, valid_author
 from .mail_model import (
     MAIL_REPLY,
     MAIL_SEND,
@@ -27,6 +28,7 @@ from .providers import digest
 from .settings import PROVIDERS, Settings, _identifier
 
 if TYPE_CHECKING:
+    from .contact_data import ContactResult
     from .telegram_ui import Listing
 
 MAX_PENDING = 20
@@ -36,6 +38,7 @@ BUILTIN_ACTIONS = {
     "calendars": MEETING_ACTIONS,
     "mail": (MAIL_SEND, MAIL_REPLY),
     "tasks": ("create", "edit", "complete", "delete"),
+    "contacts": CONTACT_ACTIONS,
 }
 SECTIONS = {
     "agenda": "calendars",
@@ -44,6 +47,7 @@ SECTIONS = {
     "mail": "mail",
     "tasks": "tasks",
 }
+FEATURES = frozenset((*SECTIONS.values(), "contacts"))
 
 # Fields of a proposal that hold the current values of an edited task.
 PREVIOUS = ("previous_title", "previous_scheduled", "previous_deadline", "previous_content")
@@ -52,6 +56,16 @@ _REQUESTER_FIELDS = {
     "requester_mail_fields": ("to", "cc", "bcc", "subject", "body", "recipient"),
     "requester_task_fields": TASK_REQUESTER_FIELDS,
 }
+
+
+def _stored_fields(items):
+    """Keep fields introduced for contacts out of older review shapes."""
+    return {
+        name: value for name, value in items
+        if (name not in _REQUESTER_FIELDS or value is not None)
+        and (name != "requester_contact_fields" or value)
+        and (name != "contact" or value is not None)
+    }
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -150,6 +164,7 @@ class Proposal(ProfileScope):
     previous_deadline: str | None = None
     previous_content: str | None = None
     meeting: Meeting | None = None
+    contact: ContactReview | None = field(default=None, repr=False)
     builtin: bool | None = False  # None only for legacy tasks with unknown ownership.
 
     def __post_init__(self) -> None:
@@ -166,7 +181,7 @@ class Proposal(ProfileScope):
                 and not (self.feature == "tasks" and self.builtin is None)
             )
             or self.provider not in PROVIDERS
-            or self.feature not in SECTIONS.values()
+            or self.feature not in FEATURES
             or any(not isinstance(s, str) or not s.strip() for s in required)
             or any(
                 not isinstance(s, str)
@@ -215,6 +230,8 @@ class Proposal(ProfileScope):
             values["meeting"] = Meeting(**details)
             if values["feature"] == "calendars":
                 values.setdefault("builtin", True)
+        if values.get("contact") is not None:
+            values["contact"] = ContactReview.load(values["contact"])
         proposal = cls(**values)
         # Pre-marker mail was always custom. Task shape can rule out the old
         # built-in, but a custom handler could produce any matching snapshot.
@@ -224,6 +241,10 @@ class Proposal(ProfileScope):
         ):
             return replace(proposal, builtin=None)
         return proposal
+
+    def dump(self) -> dict[str, Any]:
+        """Use the same field layout for the Store and provider receipts."""
+        return asdict(self, dict_factory=_stored_fields)
 
     def _possible_builtin_task(self) -> bool:
         if (
@@ -252,10 +273,14 @@ class Proposal(ProfileScope):
             yield from ("attendees", "start", "end", "time_zone", "meeting")
         if self.feature != "tasks":
             yield from ("list_title", "scheduled", "deadline", *PREVIOUS)
+        if self.feature != "contacts":
+            yield "contact"
 
     def fields_match_feature(self) -> bool:
         """Keep legacy snapshots loadable without authorizing mixed fields."""
         if self.meeting is not None and type(self.meeting) is not Meeting:
+            return False
+        if self.contact is not None and type(self.contact) is not ContactReview:
             return False
         return not any(getattr(self, name) for name in self._foreign_fields())
 
@@ -285,6 +310,21 @@ class Proposal(ProfileScope):
                 draft_targets(self)
             except Problem:
                 return False
+        if self.feature == "contacts":
+            contact = self.contact
+            return (
+                self.builtin is True and contact is not None and self.action in CONTACT_ACTIONS
+                and self.source == self.provider and not (self.title or self.content or self.conflicts)
+                and len(self.destination) <= 2048 and self.destination.isprintable()
+                and len(self.resource) <= 2048 and (not self.resource or self.resource.isprintable())
+                and len(self.revision) <= 512 and self.revision.isprintable()
+                and bool(self.resource) == (self.action != "create")
+                and (self.action != "create" or self.revision == "new")
+                and (contact.change is None) == (self.action == "delete")
+                and (self.action != "create" or not (
+                    contact.change.remove_emails or contact.change.remove_phones
+                ))
+            )
         return True
 
     def blocks_retry(self, other: Proposal, *, uncertain: bool = True) -> bool:
@@ -317,6 +357,8 @@ class Proposal(ProfileScope):
             ])
         elif self.feature == "tasks":
             payloads.append(["v1", "tasks", *write, self.scheduled, self.deadline])
+        elif self.contact:
+            payloads.append(["v1", "contacts", *write, self.contact.retry_key()])
         elif self.feature == "mail":
             revision = self.revision if self.builtin else ""
             payloads.append(["v1", "mail:exact", *write, revision])
@@ -421,6 +463,13 @@ class Proposal(ProfileScope):
                 self, list_title=other.list_title,
                 **{name: getattr(other, name) for name in PREVIOUS},
             )
+        elif self.feature == "contacts":
+            if (
+                self.contact is None or other.contact is None
+                or self.contact.retry_key() != other.contact.retry_key()
+            ):
+                return False
+            candidate = replace(self, contact=other.contact)
         return replace(
             candidate,
             account=other.account,
@@ -455,6 +504,8 @@ class Proposal(ProfileScope):
                 for user in (owner, proposer)
             ):
                 return False
+        if self.contact is not None and not self.readable(settings, proposer):
+            return False
         return (
             self.builtin is not None
             and self.readable(settings, owner)
@@ -478,8 +529,8 @@ class Handler:
     """One trusted account/feature adapter. Only execute may perform a write."""
 
     refresh: Callable[[Proposal], Awaitable[Proposal | None]]
-    execute: Callable[[str, Proposal], Awaitable[Outcome]]
-    reconcile: Callable[[str, Proposal], Awaitable[Outcome]]
+    execute: Callable[[str, Proposal], Awaitable[Outcome | ContactResult]]
+    reconcile: Callable[[str, Proposal], Awaitable[Outcome | ContactResult]]
     browse: Callable[[str, str | None], Awaitable[str | Listing]] | None = None
     calendar_names: Callable[[], Mapping[str, str]] | None = None
     refresh_calendar_names: Callable[[], Awaitable[None]] | None = None
@@ -513,6 +564,7 @@ class Request:
     # Older drafts have no proof of which fields the requester wrote.
     requester_mail_fields: tuple[str, ...] | None = None
     requester_task_fields: tuple[str, ...] | None = None
+    requester_contact_fields: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -568,6 +620,10 @@ class Book:
                     ):
                         raise ValueError("Invalid draft field authorship")
                     saved[key] = tuple(fields)
+            known = saved.pop("requester_contact_fields", ())
+            if not isinstance(known, (tuple, list)) or len(known) > 407 or not all(map(valid_author, known)):
+                raise ValueError("Invalid contact field authorship")
+            saved["requester_contact_fields"] = tuple(known)
             request = Request(**saved)
             book.pending[request.id] = request
         book.history = [Decision(**d) for d in data["history"][:MAX_HISTORY]]
@@ -616,13 +672,9 @@ class Book:
 
     def dump(self) -> dict[str, Any]:
         return {
-            "pending": [
-                {key: value for key, value in asdict(r).items()
-                 if key not in _REQUESTER_FIELDS or value is not None}
-                for r in self.pending.values()
-            ],
+            "pending": [asdict(r, dict_factory=_stored_fields) for r in self.pending.values()],
             "history": [asdict(d) for d in self.history],
-            "unresolved": {key: asdict(p) for key, p in self.unresolved.items()},
+            "unresolved": {key: p.dump() for key, p in self.unresolved.items()},
             **(
                 {"blocked": {key: list(digests) for key, digests in self.blocked.items()}}
                 if self.blocked else {}

@@ -12,6 +12,7 @@ import re
 from unicodedata import normalize
 
 from .approvals import BUILTIN_ACTIONS, Decision, Proposal, Request
+from .contact_fields import MULTIPLE
 from .emoji import SELECTABLE
 from .mail_model import Recipients
 from .planner import MINUTE, Problem
@@ -30,6 +31,7 @@ _BOT_COMMAND = re.compile(r"/[A-Za-z0-9_]{1,32}(?:@[A-Za-z0-9_]+)?(?=\s|$)")
 ICONS = {
     "secretary": "🗓", "pending": "📥", "recent": "🕘",
     "agenda": "📅", "invitations": "🤝", "drafts": "📝", "mail": "✉️", "tasks": "☑️", "watch_title": "🔔",
+    "contacts": "📇",
     "approve": "✅", "reject": "❌", "edit": "✏️", "edit_fields": "✏️", "defer": "⏳", "check": "🔎",
 }
 
@@ -443,6 +445,8 @@ class Menu:
             ):
                 return ""
             return self.label("task_" + item.action)
+        if item.feature == "contacts" and item.action in BUILTIN_ACTIONS["contacts"]:
+            return self.label("contact_" + item.action)
         return ""
 
     def pending(self, requests: list[Request], notice: str = "") -> Screen:
@@ -459,7 +463,7 @@ class Menu:
             line = f"{i}. {name}"
             action = self.action(p)
             title = f"{action} · {name}" if request.uncertain else action
-            if p.meeting:
+            if p.meeting or p.contact:
                 # Details wait for a fresh check of the event and the owner's access.
                 line = f"{i}. {title}"
             elif self.known(p) and p.builtin is not None:
@@ -507,6 +511,10 @@ class Menu:
             menu = Menu(replace(self.settings, language=language), language, self.tz)
             if not menu.detail(request, "changed").fits():
                 return False
+            if request.proposal.contact and request.proposal.action != "delete":
+                screen = menu.detail(request, "changed")
+                if not replace(screen, text=f"{screen.text}\n\n{menu.label('review_reply_hint')}").fits():
+                    return False
             if not menu.detail(replace(request, uncertain=True)).fits():
                 return False
         return True
@@ -519,6 +527,9 @@ class Menu:
                 f"{self.label(label)}\n{quoted(p.account[:24])} · {quoted(self.action(p))}"
             )
         lines = [self.label(notice)] if notice else []
+        if p.contact:
+            lines.extend(self.contact_card(request))
+            return self.back("\n".join(lines))
         if p.builtin and not (request.uncertain and p.meeting):
             if conflict and notice != "meeting_conflict":
                 lines.insert(0, self.label("meeting_conflict"))
@@ -568,6 +579,76 @@ class Menu:
         expires = datetime.fromtimestamp(request.expires, UTC)
         lines.append(f"{self.label('expires')} · {expires:%Y-%m-%d %H:%M} UTC")
         return self.back("\n".join(lines))
+
+    def contact_value(self, key, value):
+        if not value:
+            return self.label("contact_empty")
+        if key in MULTIPLE:
+            return "\n".join(
+                " · ".join(map(exact, filter(None, (entry.value, entry.label, *entry.types))))
+                for entry in value
+            )
+        return block(value) if key in ("note", "other") or "\n" in value else exact(value)
+
+    def contact_card(self, request):
+        p, review = request.proposal, request.proposal.contact
+        lines = [f"{ICONS['contacts']} <b>{self.action(p)}</b>"]
+        if request.uncertain:
+            return [*lines, self.label("contact_uncertain")]
+        lines.append(self.label("contact_already" if review.unchanged else "review"))
+        lines.append(f"{self.label('account')}: {exact(p.account)}")
+        lines.append(f"{self.label('contact_book')}: {exact(review.book or p.destination)}")
+        name = exact(review.name) if review.name else self.label("untitled")
+        lines.append(f"{self.label('name')}: {name}")
+        if review.incomplete:
+            lines.append(self.label("contact_incomplete"))
+        old, new = dict(review.before), dict(review.after)
+        for key in dict.fromkeys((*old, *new)):
+            lines.append(f"\n<b>{self.label('contact_field_' + key)}</b>")
+            if p.action == "edit":
+                lines.append(self.label("contact_before"))
+            if key in old:
+                lines.append(self.contact_value(key, old[key]))
+            if p.action == "edit":
+                lines.append(self.label("contact_after"))
+            if key in new:
+                lines.append(self.contact_value(key, new[key]))
+        lines.append(f"\n{self.label('expires')}: {self.timestamp(request.expires, relative=False)}")
+        return lines
+
+    def contact_result(self, proposal, result):
+        header = [self.label("applied"), self.label("contact_adjusted"),
+                  f"{self.label('account')}: {exact(proposal.account)}"]
+        lines = list(header)
+        stored = dict(result.stored)
+        for key in result.adjusted:
+            label = self.label("contact_field_" + key)
+            value = self.contact_value(key, stored[key]) if key in stored else self.label("unavailable")
+            lines.extend((f"<b>{label}</b>", value))
+        screen = self.back("\n".join(lines))
+        if screen.fits():
+            yield screen
+            return
+        for key in result.adjusted:
+            title = f"<b>{self.label('contact_field_' + key)}</b>"
+            value = stored.get(key)
+            if isinstance(value, tuple) and value:
+                parts = (
+                    exact(part) for entry in value
+                    for part in (entry.value, entry.label, *entry.types) if part
+                )
+            elif isinstance(value, str) and value:
+                # Split the source before escaping HTML so each message stays valid.
+                parts = (block(value[i:i + 256]) for i in range(0, len(value), 256))
+            else:
+                parts = (self.label("unavailable" if value is None else "contact_empty"),)
+            lines = [*header, title]
+            for part in parts:
+                if not Screen("\n".join((*lines, part))).fits():
+                    yield self.back("\n".join(lines))
+                    lines = [*header, title]
+                lines.append(part)
+            yield self.back("\n".join(lines))
 
     def task_day(self, value: str) -> str:
         if not value:

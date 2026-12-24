@@ -116,6 +116,7 @@ class Connection:
         self._card_failed = False
         self.contact_cards = {}
         self.contact_lock = asyncio.Lock()
+        self.contacts = None
         self._invalid = False
         self.meetings = None
         self.meeting_lock = asyncio.Lock()
@@ -138,6 +139,9 @@ class Connection:
         if self.meetings is not None:
             self.meetings.unregister()
             self.meetings = None
+        if self.contacts is not None:
+            self.contacts.unregister()
+            self.contacts = None
 
     def invalidate_calendar(self, calendar):
         """Discard every range and published projection for one calendar."""

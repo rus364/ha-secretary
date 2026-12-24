@@ -453,8 +453,8 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         access = await flow.async_step_wizard_calendars({"calendars": ["team"]})
         self.assertEqual(access["step_id"], "wizard_access")
         fields = access["data_schema"].schema
-        self.assertNotIn("propose_contacts", fields)
-        self.assertEqual(len(fields), 8)
+        self.assertIn("propose_contacts", fields)
+        self.assertEqual(len(fields), 9)
         self.assertIn("text_mail", fields)
         for key in fields:
             if key == "text_mail":
@@ -465,6 +465,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         flow._abort_if_unique_id_configured.reset_mock()
         saved = await flow.async_step_wizard_access({
             "read_calendars": [self.user.id, self.kiosk.id], "read_mail": [self.user.id],
+            "read_contacts": [self.user.id], "propose_contacts": [self.user.id],
             "text_mail": [self.user.id, self.kiosk.id],
             "read_tasks": [self.kiosk.id], "propose_tasks": [self.user.id],
         })
@@ -483,6 +484,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(self.kiosk.id, account.readers("tasks"))
         self.assertNotIn(self.kiosk.id, account.readers("mail"))
         self.assertEqual(account.mail_text, (self.user.id,))
+        self.assertEqual(account.proposers("contacts"), (self.user.id,))
         self.assertEqual(account.proposers("tasks"), (self.user.id,))
 
     async def test_free_busy_alone_accepts_manual_ids_without_event_read_access(self):
@@ -945,7 +947,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         self.discover.assert_awaited_once_with(self.hass, "yandex", self.token["access_token"])
         access = await flow.async_step_wizard_calendars({"calendars": ["team"]})
         self.assertEqual(set(access["data_schema"].schema), {
-            "read_calendars", "propose_calendars", "read_contacts",
+            "read_calendars", "propose_calendars", "read_contacts", "propose_contacts",
         })
         self.assertEqual(self.suggested(access, "read_contacts"), [self.user.id])
         saved = await flow.async_step_wizard_access({"read_contacts": [self.user.id]})
@@ -972,7 +974,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         access = await flow.async_step_wizard_calendars(values)
         self.assertEqual(access["step_id"], "wizard_access")
         self.assertEqual(access["description_placeholders"]["note"], "")
-        self.assertEqual(set(access["data_schema"].schema), {"read_contacts"})
+        self.assertEqual(set(access["data_schema"].schema), {"read_contacts", "propose_contacts"})
         self.assertEqual(self.suggested(access, "read_contacts"), [self.user.id])
         self.assertEqual(self.service.options, {})
         # Unexpected fields must not turn a local ID into calendar access.

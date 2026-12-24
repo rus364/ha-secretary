@@ -1,14 +1,18 @@
 """Trusted, account-bound contact reads, approved writes and read-only recovery."""
 
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
+from inspect import isawaitable
 from typing import Literal
 from urllib.parse import unquote, urlsplit
 from uuid import uuid4
 
 from . import accounts, contact_google
 from .calendars import _session
-from .contact_fields import ContactBook, ContactCard, ContactChange, ContactKey, ContactValue, text
+from .contact_fields import (
+    MULTIPLE, NAME_PARTS, SINGLE, ContactBook, ContactCard, ContactChange, ContactKey, ContactReceipt, ContactValue, text,
+)
+from .contact_review import ContactReview, DISPLAY_FIELDS, Values
 from .planner import Problem
 from .providers import digest
 from .settings import Settings
@@ -22,19 +26,12 @@ __all__ = (
 )
 
 _GOOGLE_BOOK = "google-contacts"
+Authorize = Callable[[], Awaitable[None] | None]
 
 
-@dataclass(frozen=True, repr=False)
-class ContactReceipt:
-    """Private verification evidence and bounded digests of the sent managed fields."""
-
-    key: ContactKey
-    provider: str
-    action: Literal["create", "update", "delete"]
-    revision: str = ""
-    fingerprint: str | tuple[tuple[str, str], ...] = ""
-    source_id: str = ""
-    sent_fields: tuple[tuple[str, str], ...] = ()
+async def _authorize(guard):
+    if isawaitable(check := guard()):
+        await check
 
 
 @dataclass(frozen=True, repr=False)
@@ -45,6 +42,7 @@ class ContactResult:
     card: ContactCard | None = None
     receipt: ContactReceipt | None = None
     adjusted: tuple[str, ...] = ()
+    stored: Values = ()
 
 
 @dataclass(repr=False)
@@ -58,7 +56,21 @@ def _applied(receipt, snapshot):
         return ContactResult("applied")
     stored = dict(snapshot.data.strict_fingerprints()) if receipt.sent_fields else {}
     adjusted = tuple(key for key, value in receipt.sent_fields if stored.get(key) != value)
-    return ContactResult("applied", snapshot.card, adjusted=adjusted)
+    values = []
+    for key in adjusted:
+        if key in snapshot.card.unreadable:
+            continue
+        try:
+            if receipt.provider == "google":
+                value = snapshot.data.adjusted_value(key)
+            elif key in NAME_PARTS and key not in SINGLE:
+                value = snapshot.data.adjusted_name(key)
+            else:
+                value = getattr(snapshot.card, key)
+        except (KeyError, Problem):
+            continue
+        values.append((key, value))
+    return ContactResult("applied", snapshot.card, adjusted=adjusted, stored=tuple(values))
 
 
 def _card_path(book_url, key):
@@ -101,6 +113,9 @@ class _ContactAccess:
 
     async def current(self, *, write=False):
         await accounts.active_user(self.hass, self.user_id)
+        self.verified(write=write)
+
+    def verified(self, *, write=False):
         service, entry = accounts.connection(self.hass, self.account)
         if (
             service is not self.service or entry is not self.entry
@@ -170,10 +185,12 @@ class _ContactAccess:
         contact_google.resource_key(key.resource)
         return None
 
-    async def read(self, key, book):
+    async def read(self, key, book, *, full=False):
         await self.current()
         if self.provider == "google":
-            payload = await contact_google.request(self.session, self.access.credential, key.resource)
+            payload = await contact_google.request(
+                self.session, self.access.credential, key.resource, **({"full": True} if full else {}),
+            )
             await self.current()
             if payload is None:
                 return None
@@ -242,7 +259,8 @@ class _ContactAccess:
 
     async def send(self, receipt, book, body, source, authorize):
         await self.current(write=True)
-        authorize()
+        await _authorize(authorize)
+        self.verified(write=True)
         try:
             if self.provider == "google":
                 method = {"create": "POST", "update": "PATCH", "delete": "DELETE"}[receipt.action]
@@ -298,16 +316,95 @@ async def async_read_contact(hass, user_id: str, account: str, key: ContactKey) 
     return snapshot.card
 
 
+async def async_preview_contact(hass, user_id, account, target, resource, review):
+    """Compute a private review using the same provider translation as execution."""
+    access = _ContactAccess(hass, user_id, account)
+    access.bound_key(target)
+    await access.start(write=True)
+    snapshot = None
+    if resource is None:
+        destination = await access.destination(target)
+        book = access._google_book() if destination is None else access._yandex_book(destination)
+        if book.editable == "no":
+            raise Problem("contact_read_only")
+        data = contact_google.GoogleContact({}) if destination is None else VCard.new("preview")
+        revision = "new"
+    else:
+        destination = await access.card_book(resource)
+        book = access._google_book() if destination is None else access._yandex_book(destination)
+        if book.key != target:
+            raise Problem("stale_contact")
+        snapshot = await access.read(resource, destination, full=review.change is None)
+        if snapshot is None or (
+            review.change is None and destination is None and not snapshot.data.contact_sources
+        ):
+            if review.change is None:
+                return replace(review, unchanged=True, incomplete=False), "absent"
+            raise Problem("stale_contact")
+        capability = snapshot.card.deletable if review.change is None else snapshot.card.editable
+        if capability == "no":
+            raise Problem("contact_read_only")
+        data, revision = snapshot.data, snapshot.card.revision
+
+    card = snapshot.card if snapshot else None
+    defaults = {key: () if key in MULTIPLE else "" for key in DISPLAY_FIELDS}
+    before = {key: getattr(card, key, default) for key, default in defaults.items()}
+    after, incomplete, unchanged = {}, False, False
+    if review.change is None:
+        try:
+            before["other"] = text(data.deletion_details(), 4096, multiline=True)
+        except Problem:
+            incomplete = True
+        incomplete |= bool(card.unreadable)
+        keys = [key for key, value in before.items() if value]
+    else:
+        patch = review.change.on_card(card)
+        if patch is None:
+            projected = {}
+        elif access.provider == "google":
+            projected = data.preview(patch)
+        else:
+            edited = data.edit(patch)
+            _vcard_payload(edited)
+            projected = VCard(edited).fields() if edited != data.source else {}
+            if set(patch.singles()) & projected.get("unreadable", ()):
+                raise Problem("contact_card_format")
+        unchanged = not projected
+        if resource is None and unchanged:
+            raise Problem("invalid_contact")
+        after = {**before, **projected}
+        for key in MULTIPLE:
+            if patch and patch.changes_entries(key):
+                after[key] = tuple(patch.entries(key, before[key]))
+        for key in MULTIPLE:
+            before[key] = tuple(replace(entry, slot=None) for entry in before[key])
+            after[key] = tuple(replace(entry, slot=None) for entry in after[key])
+        keys = [key for key in DISPLAY_FIELDS if before[key] != after[key]]
+        incomplete = not unchanged and not keys
+
+    values = before if card else after
+    name = values["display_name"] or " ".join(filter(None, (values["given_name"], values["family_name"])))
+    try:
+        current = replace(
+            review, name=name[:512], book=book.name, incomplete=incomplete, unchanged=unchanged,
+            before=tuple((key, before[key]) for key in keys) if card else (),
+            after=tuple((key, after[key]) for key in keys) if after else (),
+        )
+    except ValueError:
+        current = replace(review, name=name[:512], book=book.name, before=(), after=(), incomplete=True)
+    return current, revision
+
+
 async def async_create_contact(
     hass, user_id: str, account: str, book: ContactKey, change: ContactChange, *,
-    authorize: Callable[[], None],
+    authorize: Authorize,
 ) -> ContactResult:
     """Create once. The trusted approval adapter supplies its execution guard."""
     if not isinstance(change, ContactChange):
         raise Problem("invalid_contact")
     access = _ContactAccess(hass, user_id, account)
     access.bound_key(book)
-    authorize()
+    await _authorize(authorize)
     async with access.runtime.contact_lock:
         await access.start(write=True)
         destination = await access.destination(book)
@@ -348,10 +445,10 @@ def _vcard_payload(edited):
     return body
 
 
-async def _change_contact(hass, user_id, account, key, revision, change, authorize):
+async def _change_contact(hass, user_id, account, key, revision, change, authorize, *, reviewed=False):
     access = _ContactAccess(hass, user_id, account)
     access.bound_key(key)
-    authorize()
+    await _authorize(authorize)
     async with access.runtime.contact_lock:
         await access.start(write=True)
         book = await access.card_book(key)
@@ -361,6 +458,10 @@ async def _change_contact(hass, user_id, account, key, revision, change, authori
         capability = before.card.deletable if change is None else before.card.editable
         if capability == "no":
             raise Problem("contact_read_only")
+        if reviewed and change is not None:
+            change = change.on_card(before.card)
+            if change is None:
+                return ContactResult("unchanged", before.card)
         body, source, fingerprint, source_id, sent_fields = None, None, "", "", ()
         if change is None:
             action = "delete"
@@ -390,17 +491,17 @@ async def _change_contact(hass, user_id, account, key, revision, change, authori
 
 async def async_update_contact(
     hass, user_id: str, account: str, key: ContactKey, revision: str, change: ContactChange, *,
-    authorize: Callable[[], None],
+    authorize: Authorize, reviewed=False,
 ) -> ContactResult:
     """Apply a nonempty patch once after checking the selected revision and approval."""
     if not isinstance(change, ContactChange):
         raise Problem("invalid_contact")
-    return await _change_contact(hass, user_id, account, key, revision, change, authorize)
+    return await _change_contact(hass, user_id, account, key, revision, change, authorize, reviewed=reviewed)
 
 
 async def async_delete_contact(
     hass, user_id: str, account: str, key: ContactKey, revision: str, *,
-    authorize: Callable[[], None],
+    authorize: Authorize,
 ) -> ContactResult:
     """Delete once after checking the selected revision and approval."""
     return await _change_contact(hass, user_id, account, key, revision, None, authorize)
