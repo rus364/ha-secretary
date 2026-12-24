@@ -47,7 +47,7 @@ _PENDING_LIMIT = 5
 
 async def run(
     hass, context, tool, args, *, seconds=None, calls=None, watch_read=False, watch_edit=None,
-    watch_handoff=None, replied_request=None,
+    watch_handoff=None, replied_request=None, today=None,
 ):
     """Run one validated request. Return its data and feature like a plain call.
 
@@ -55,11 +55,12 @@ async def run(
     collect the finished calls to check them again. The Watch snapshot accepts
     an empty section without grants and keeps private identities for digests.
     Assist and Telegram turns can require confirmation for validated notebook edits.
+    A queued chat turn passes the local date of its message as today.
     """
     tz = ZoneInfo(hass.config.time_zone)
     if tool == "watch":
         return await _watch(hass, context, args, tz, watch_edit, watch_handoff), "watch"
-    args = normalize_arguments(tool, args, tz, datetime.now(tz).date())
+    args = normalize_arguments(tool, args, tz, today or datetime.now(tz).date())
     values = _arguments(tool, args)
     scope = _Scope(hass, context, tz, seconds or _SOURCE_SECONDS, watch_read=watch_read)
     result = await scope.run(tool, args, values, replied_request=replied_request)

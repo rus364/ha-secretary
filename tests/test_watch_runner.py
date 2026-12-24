@@ -685,6 +685,29 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
                     instructions = self.entity.respond.call_args.args[0].instructions
                     self.assertIn("Leave out time_zone unless the owner names another zone.", instructions)
 
+    async def test_due_tasks_follow_the_day_of_a_message_answered_after_midnight(self):
+        self.f.hass.config.time_zone = "Europe/Minsk"
+        before = NOW.replace(hour=20, minute=59)
+
+        async def respond(task, chat_log):
+            await chat_log.llm_api.async_call_tool(llm.ToolInput("secretary__search", {
+                "kind": "tasks", "view": "due",
+            }))
+            return "Sample tasks."
+
+        self.entity.respond.side_effect = respond
+        incoming = self.f.message("What tasks are due today?")
+        incoming["message"]["date"] = int(before.timestamp())
+        with (
+            patch("custom_components.secretary.watch_chat.utcnow", return_value=before + timedelta(minutes=2)),
+            patch.object(assist_scope, "normalize_arguments", wraps=assist_scope.normalize_arguments) as normalize,
+        ):
+            self.reads.side_effect = self.real_scope
+            await self.f.emit(incoming)
+            await self.drain()
+        self.assertEqual(normalize.call_args.args[3], before.astimezone(self.runner.zone).date())
+        self.assertEqual(normalize.call_args.args[1]["view"], "due")
+
     async def test_empty_check_and_unchanged_after_restart_use_no_model(self):
         await self.check()
         self.generate.assert_not_awaited()
@@ -1432,7 +1455,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         original = self.f.reviews._book.pending[key]
         backend.existing()
         for field, reply, error in (
-            ("Time and duration", "12:00 30", "Time is busy."),
+            ("Time and duration", "12:00 30", "That time is busy."),
             ("Time and duration", "0", "Enter 1 to 1440 minutes"),
             ("Add guest", schedule.GUEST, "already on the guest list"),
         ):
