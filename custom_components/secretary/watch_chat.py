@@ -10,7 +10,7 @@ from uuid import uuid4
 from . import accounts, schedule, watch_reads
 from .planner import Problem
 from .telegram_bot_api import MessageRejected
-from .telegram_ui import MESSAGE_LIMIT, WATCH_CALLBACK, Screen, block, exact
+from .telegram_ui import MESSAGE_LIMIT, WATCH_CALLBACK, Screen, block, exact, is_bot_command
 from .watch import BUILTIN_TASK, REPORT_LIMIT, append_wish
 from .watch_runner import counts, output_text, utcnow
 
@@ -485,10 +485,17 @@ class WatchChat:
         finally:
             self.feedback.remove(owner)
 
+    @staticmethod
+    def accepts(incoming):
+        return bool(incoming.value.strip()) and (incoming.forwarded or not is_bot_command(incoming.value))
+
     def enqueue(self, owner, incoming):
-        if not incoming.value.strip() or not incoming.forwarded and incoming.value.lstrip().startswith("/"):
+        if not self.accepts(incoming):
             return
-        turn = incoming, utcnow().astimezone(self.runner.zone).isoformat()
+        now = utcnow()
+        sent = incoming.date
+        at = datetime.fromtimestamp(sent, UTC) if sent is not None and sent <= now.timestamp() else now
+        turn = incoming, at.astimezone(self.runner.zone).isoformat()
         if owner in self.queues:
             if len(self.queues[owner]) < 8:
                 self.queues[owner].append(turn)
@@ -517,6 +524,9 @@ class WatchChat:
             await asyncio.sleep(max(0, due - loop.time()))
 
     async def _turn(self, owner, incoming, at):
+        from homeassistant.core import Context
+
+        from .assist_scope import replied_review
         from .watch_model import SecretaryWatchAPI, generate
 
         evidence = watch_reads.Evidence()
@@ -538,18 +548,34 @@ class WatchChat:
                 "home_time": at,
                 "home_time_zone": zone.key,
                 "untrusted_earlier_turns": [
-                    {key: value for key, value in turn.items() if key != "tainted"} for turn in history
+                    {key: value for key, value in turn.items() if key not in ("tainted", "linked_review")}
+                    for turn in history
                 ],
                 **({"quoted_message": incoming.reply_text[:4096]} if incoming.reply_text is not None else {}),
                 kind: request,
             }
-            api = SecretaryWatchAPI(self.runner, owner, mode, evidence, payload, history=history)
+            snapshot = None
+            if not incoming.forwarded:
+                handle = history[-1].get("linked_review") if history and incoming.reply_to is None else None
+                if incoming.reply_to is not None or handle is not None:
+                    review_context, snapshot = await replied_review(
+                        self.runner.hass, Context(user_id=owner), incoming.reply_to, handle=handle,
+                    )
+                    payload.update(review_context)
+                    if review_context and review_context["replied_request"]["status"] != "pending":
+                        payload.pop("quoted_message", None)
+            api = SecretaryWatchAPI(
+                self.runner, owner, mode, evidence, payload, history=history, replied_request=snapshot,
+            )
             typing = asyncio.create_task(self._typing(owner), name="Secretary Watch typing")
             try:
                 result = await generate(self.runner, owner, mode, payload, evidence, api=api)
             finally:
                 typing.cancel()
                 await asyncio.gather(typing, return_exceptions=True)
+            if isinstance(result, str):
+                for key in api.review_keys:
+                    result = result.replace(key, "")
             reply = output_text(result, 1500)
             if reply and (not api.edits.pending_sent or reply != self.label("watch_edit_pending")):
                 self.runner.alive(owner, evidence)
@@ -563,4 +589,9 @@ class WatchChat:
         finally:
             if api is not None:
                 tainted = api.edits.direct_taint or (api.edits.inherited_taint and bool(answer))
-                history.append({kind: request, "secretary": answer, "tainted": tainted, "at": at})
+                turn = {kind: request, "secretary": answer, "tainted": tainted, "at": at}
+                if len(api.prepared_reviews) == 1:
+                    turn["linked_review"], = api.prepared_reviews
+                elif not api.prepared_reviews and api.linked_review:
+                    turn["linked_review"] = api.linked_review
+                history.append(turn)

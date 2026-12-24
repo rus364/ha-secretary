@@ -156,6 +156,30 @@ class CardDAVTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn(b"<href>/home/book/one</href>", self.calls[-1][2])
         self.assertNotIn(b"LEE", self.calls[-1][2])
 
+    async def test_blank_email_lines_do_not_change_contact_matching(self):
+        listing, cards = self.book(
+            phone=("a", "FN:Lee\nTEL:5550100\nEMAIL:"),
+            mixed=("a", "FN:Robin\nEMAIL:   \nEMAIL:robin@example.invalid"),
+            malformed=("a", "FN:Casey\nEMAIL:casey"),
+        )
+        cache = {}
+        self.responses.extend([*self.discovery(), listing, cards("phone", "mixed", "malformed")])
+        phone = await self.lookup("Lee", cache=cache)
+        with self.assertRaises(UnknownPerson) as caught:
+            _match("Lee", phone)
+        self.assertTrue(caught.exception.no_email)
+
+        self.responses.extend([*self.discovery(), listing])
+        (key, names, emails), = await self.lookup("Robin", cache=cache)
+        self.assertEqual(emails, ["", "robin@example.invalid"])
+        self.assertEqual(_match("Robin", [(key, names, emails)]),
+                         _match("Robin", [(key, names, ["robin@example.invalid"])]))
+
+        self.responses.extend([*self.discovery(), listing])
+        malformed = await self.lookup("Casey", cache=cache)
+        with self.assertRaisesRegex(Problem, "invalid_email"):
+            _match("Casey", malformed)
+
     async def test_matches_either_name_order_and_both_scripts(self):
         listing, cards = self.book(
             four=("d", "FN:Robin\\nLee\nEMAIL:four@example.invalid"),
@@ -199,6 +223,19 @@ class CardDAVTest(unittest.IsolatedAsyncioTestCase):
         everyone = []
         self.assertEqual(await self.lookup("Кристинка", cache=cache, everyone=everyone), [])
         self.assertEqual(_similar("Кристинка", everyone), ("Кристина Орлова", "Кристина Соколова"))
+
+    async def test_display_name_distinguishes_namesakes_in_any_field_order(self):
+        listing, cards = self.book(**{
+            key: (key, f"N:Kim;Lee;;;\nNICKNAME:Lee from the chat\nFN:Lee Kim ({team})\n"
+                       f"EMAIL:{key}@example.invalid")
+            for key, team in (("one", "Finance"), ("two", "Engineering"))
+        })
+        self.responses.extend([*self.discovery(), listing, cards("one", "two")])
+        with self.assertRaises(ClarifyPerson) as caught:
+            _match("Lee Kim", await self.lookup("Lee Kim"))
+        expected = {"Lee Kim (Finance)", "Lee Kim (Engineering)"}
+        self.assertEqual(set(caught.exception.names), expected)
+        self.assertEqual({name for _, _, name in caught.exception.choices}, expected)
 
     async def test_cache_follows_changed_and_deleted_cards(self):
         cache = {}

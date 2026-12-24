@@ -20,6 +20,7 @@ from .settings import Settings
 from .telegram import all_reviews, get_reviews
 
 _CHOICE_SECONDS = 900
+_CALL_SECONDS = 90
 _MAX_CHOICES = 512
 _ERRORS = {
     "invalid_arguments", "select_again", "choose_calendar", "clarify_person",
@@ -31,6 +32,7 @@ _ERRORS = {
     "invalid_schedule", "invalid_wishes", "invalid_watch_text", "watch_builtin_task",
     "watch_no_undo", "watch_task_limit", "watch_task_missing", "watch_edit_limit",
     "watch_handoff_limit",
+    "revision_stale",
 }
 
 
@@ -174,6 +176,7 @@ class _Call:
         self.preparing = tool == "prepare"
         self.args = args
         self.sources = []
+        self.contact_sources = {}
         if "calendars" in args:
             # Handles live only in their issuing connection. Resolve the account
             # locally, then apply the same selection and grant checks as usual.
@@ -216,6 +219,13 @@ class _Call:
         else:
             self.feature = "calendars"
 
+    def read_sources(self):
+        """Yield each connection with the feature it contributed."""
+        for source in self.sources:
+            yield source, self.feature
+        for source in self.contact_sources.values():
+            yield source, "contacts"
+
     def check(self, *, recovery=False, local_only=False):
         if (
             self.context.user_id != self.user or current_service(self.hass) is not self.service
@@ -229,15 +239,17 @@ class _Call:
         ):
             # Another read has found that this calendar is no longer shared.
             raise Problem("no_access")
-        for source in self.sources:
+        for source, feature in self.read_sources():
+            # A separate address book can have an outage after contact verification.
+            contact_dependency = self.guests_only and feature == "contacts"
             if (
                 accounts.connection(self.hass, source.account)[1] is not source.entry
                 or source.entry.runtime_data is not source.runtime
                 or self.settings.accounts.get(source.account) != source.profile
                 or source.runtime.status in accounts.RENEW or source.runtime._invalid
                 or (
-                    self.feature != "profiles" and not self.new_mail
-                    and self.user not in source.profile.readers(self.feature)
+                    feature != "profiles" and not self.new_mail
+                    and self.user not in source.profile.readers(feature)
                 )
                 or (
                     self.args.get("kind") == "message"
@@ -254,8 +266,8 @@ class _Call:
                     raise Problem("no_access")
             elif any(
                 not accounts.operation_available(
-                    source.entry, op, recovery=recovery,
-                    retry_carddav=recovery and self.args.get("kind") == "contact",
+                    source.entry, op, recovery=recovery or contact_dependency,
+                    retry_carddav=contact_dependency or recovery and self.args.get("kind") == "contact",
                 )
                 for op in source.required
             ):
@@ -270,7 +282,7 @@ class _Call:
     async def users(self, *, local_only=False):
         """Recheck deletions, grants and binding after every adapter operation."""
         self.check(local_only=local_only)
-        data = [(source.entry, source.entry.data) for source in self.sources]
+        data = [(source.entry, source.entry.data) for source, _ in self.read_sources()]
         if self.preparing:
             users = await self.hass.auth.async_get_users()
             active = {u.id for u in users if u.is_active and not u.system_generated}
@@ -393,9 +405,10 @@ class _Call:
         self.check(recovery=True)
         return selected
 
-    def guests(self, via):
+    def guests(self, via, *, keys=None, bind_email=False):
         guests = []
-        keys = self.args.get("people", ())
+        if keys is None:
+            keys = self.args.get("people", ())
         entries = tuple(_providers(self.hass, self.service)) if keys else ()
         now = time.monotonic()
         for key in keys:
@@ -419,7 +432,7 @@ class _Call:
             if accounts.connection(self.hass, account)[1] is not entry:
                 raise Problem("no_access")
             if person.source == "email":
-                if self.preparing:
+                if self.preparing or bind_email:
                     person = replace(person, via=via, binding=self.primary.entry.data["binding"])
             else:
                 operation = "directory_read" if person.source == "directory" else "contacts_read"
@@ -430,6 +443,11 @@ class _Call:
                     raise Problem("no_access")
                 if account == via.account:
                     self.primary.required.add(operation)
+                elif self.guests_only:
+                    # Keep the address book proof beside the free/busy proof.
+                    if account not in self.contact_sources:
+                        self.contact_sources[account] = _Source(self.hass, self.settings, account, None)
+                    self.contact_sources[account].required.add(operation)
             guests.append(person)
         self.check(recovery=not self.preparing)
         return guests
@@ -515,12 +533,6 @@ class _Call:
             operation == "calendar_list" and profile.provider == "yandex"
             and self.user in profile.readers("contacts")
         )
-        owner = self.settings.owner_for(self.account)
-        cannot_invite_from = [
-            alias for alias, account in _account_aliases(self.settings).items()
-            if self.settings.can_read(account, self.user, "contacts")
-            and not self.settings.can_read(account, owner, "contacts")
-        ]
         for index, calendar in enumerate(allowed[offset:offset + limit], offset + 1):
             self.require_position(self.primary, calendar, OPERATIONS[operation].feature)
             via = calendars.CalendarRef(self.account, calendar)
@@ -572,8 +584,6 @@ class _Call:
                     and accounts.can_organize_invitation(entry)
                 ):
                     item["can_invite"] = True
-                    if cannot_invite_from:
-                        item["cannot_invite_from"] = cannot_invite_from
         return _page(items, offset, len(allowed) > offset + limit)
 
     async def contact(self):
@@ -946,6 +956,10 @@ def _response(settings, language, data, feature=None, *, error=False):
         label = "meeting_applied"
     if status == "ok" and feature == "watch":
         label = "watch_ok"
+    if status == "ok" and feature == "pending_reviews":
+        label = "pending_status"
+    if status == "pending" and data.get("revised"):
+        label = "revision_saved_without_card" if data.get("card_delivered") is False else "changed"
     data["message"] = settings.message(label, language)
     return data, error
 
@@ -957,13 +971,20 @@ async def async_call(hass, context, tool, args, **options) -> tuple[dict, bool]:
     settings = Settings.from_options({})
     language = getattr(hass.config, "language", "en")
     code, hint = "unavailable", ""
+    saved = None
+
+    def revision_saved(result, feature):
+        nonlocal saved
+        saved = result, feature
+
+    deadline = asyncio.timeout(_CALL_SECONDS)
     try:
         if service := current_service(hass):
             settings = service.runtime_data
-        async with asyncio.timeout(90):
-            data, feature = await assist_scope.run(hass, context, tool, args, **options)
+        async with deadline:
+            data, feature = await assist_scope.run(hass, context, tool, args, revision_saved=revision_saved, **options)
         # A watch list returns the entire notebook, including Unicode text.
-        limit = 65000 if feature == "watch" else 12000
+        limit = 65000 if feature in ("watch", "pending_reviews") else 12000
         if len(json.dumps(data, ensure_ascii=False).encode()) <= limit:
             return _response(settings, language, data, feature)
         code = "partial"
@@ -973,6 +994,9 @@ async def async_call(hass, context, tool, args, **options) -> tuple[dict, bool]:
         elif str(err) == "detached":
             code = "no_access"
         hint = getattr(err, "hint", "")
+    except TimeoutError:
+        if saved is not None and deadline.expired():
+            return _response(settings, language, *saved)
     except Exception:
         # Provider and parsing errors can contain correspondence or credentials.
         pass

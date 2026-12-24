@@ -178,6 +178,15 @@ class BotApiTest(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(api.parse_update(message(self.chat, edit, reply_to=reply_to)))
         self.assertIsNone(api.parse_update(message(self.chat, "sec-code replacement")))
 
+    def test_slash_text_and_bot_commands_are_distinct(self):
+        for text in ("/srv/reports is the new location", "/" + "a" * 33, "/doc.txt", "/"):
+            with self.subTest(text=text):
+                incoming = api.parse_update(message(self.chat, text), allow_text=True)
+                self.assertEqual(incoming, api.Incoming(self.chat, text))
+        for command in ("/unknown", " /Other_2@demo_bot next", "/" + "a" * 32):
+            with self.subTest(command=command):
+                self.assertIsNone(api.parse_update(message(self.chat, command), allow_text=True))
+
     def test_forward_provenance_and_quote_are_parsed_separately(self):
         for field in ("forward_origin", "forward_from", "forward_from_chat", "forward_sender_name",
                       "forward_date", "is_automatic_forward"):
@@ -194,6 +203,21 @@ class BotApiTest(unittest.IsolatedAsyncioTestCase):
         update = message(self.chat, "Owner text", reply_to=7)
         update["message"]["reply_to_message"]["forward_origin"] = {"type": "user"}
         self.assertFalse(api.parse_update(update).forwarded)
+
+    def test_message_date_is_a_positive_integer_from_the_incoming_message(self):
+        timestamp = 1800000000
+        reply = message(self.chat, "Sample reply", reply_to=7)
+        reply["message"].update(date=timestamp, forward_date=timestamp - 60)
+        reply["message"]["reply_to_message"]["date"] = timestamp - 120
+        self.assertEqual(api.parse_update(reply).date, timestamp)
+
+        update = message(self.chat, "Sample chat")
+        self.assertIsNone(api.parse_update(update, allow_text=True).date)
+        for value, expected in ((timestamp, timestamp), (True, None), (0, None),
+                                (-1, None), (str(timestamp), None), (float(timestamp), None)):
+            with self.subTest(value=value):
+                update["message"]["date"] = value
+                self.assertEqual(api.parse_update(update, allow_text=True).date, expected)
 
     async def test_transport_groups_number_buttons_and_sends_a_separate_forced_reply(self):
         self.result = {"chat": {"id": self.chat}, "message_id": 7}
@@ -1482,6 +1506,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         )
         submit = self.enterContext(patch.object(mail_google.Gmail, "submit"))
         key = await self.propose(draft)
+        self.assertNotIn("To correct it, reply to this message by text.", self.text)
         approve = self.callback(self.buttons()["Approve"])
         await self.tap("Edit")
         self.assertEqual(set(self.buttons()), {"Subject", "Body", "Back"})
@@ -1500,6 +1525,51 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         await self.assert_stale_alert(approve)
         submit.assert_not_awaited()
         self.assertIn("Approve", self.buttons())
+
+    async def test_chat_enabled_mail_card_omits_edit_and_drops_hint_at_size_limit(self):
+        await self.reload(language="ru", watch={self.owner.id: {"enabled": True}})
+        telegram.register_builtin(
+            self.hass, "blue", "mail", self.handler,
+            profile=self.entry.runtime_data.accounts["blue"],
+        )
+        key = await self.propose(replace(self.mail_proposal(), content="Sample update 🧪"))
+        hint = "\n\nЧтобы исправить, ответьте на это сообщение."
+        self.assertTrue(self.text.endswith(hint), self.text)
+        card = self.text.removesuffix(hint)
+        buttons = {"Подтвердить", "Отклонить", "Отложить", "Ожидают решения", "Секретарь"}
+        self.assertEqual(set(self.buttons()), buttons)
+
+        limit = len(self.text.encode("utf-16-le")) // 2
+        for cap, expected in ((limit, card + hint), (limit - 1, card)):
+            with self.subTest(cap=cap), patch("custom_components.secretary.telegram_ui.MESSAGE_LIMIT", cap):
+                await self.open_request(key)
+                self.assertEqual(self.text, expected)
+                self.assertEqual(set(self.buttons()), buttons)
+
+        self.execute.side_effect = TimeoutError
+        await self.tap("Подтвердить")
+        self.assertEqual(set(self.buttons()), {"Проверить результат", "Ожидают решения", "Секретарь"})
+        self.assertNotIn(hint, self.text)
+
+    async def test_chat_enabled_mail_reply_has_hint_and_custom_keeps_edit(self):
+        await self.reload(watch={self.owner.id: {"enabled": True}})
+        telegram.register_builtin(
+            self.hass, "blue", "mail", self.handler,
+            profile=self.entry.runtime_data.accounts["blue"],
+        )
+        draft = replace(
+            self.mail_proposal(), action=MAIL_REPLY,
+            resource="<original@example.invalid>", revision="message-id:thread-id",
+        )
+        await self.propose(draft)
+        hint = "To correct it, reply to this message by text."
+        self.assertTrue(self.text.endswith("\n\n" + hint), self.text)
+        self.assertNotIn("Edit content", self.buttons())
+        self.assertIn("Approve", self.buttons())
+
+        await self.propose(replace(self.proposal, action="create"))
+        self.assertNotIn(hint, self.text)
+        self.assertIn("Edit content", self.buttons())
 
     async def test_send_card_rejects_invalid_and_duplicate_field_edits(self):
         telegram.register_builtin(
@@ -1540,7 +1610,8 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             self.mail_proposal(), action=MAIL_REPLY,
             resource="<original@example.invalid>", revision="message-id:thread-id",
         )
-        key = await self.propose(draft)
+        with patch.object(self.reviews, "_watch_runner", return_value=None):
+            key = await self.propose(draft)
         self.assertNotIn("Edit", self.buttons())
         for value, error in ((" ", "The reply was empty"), ("x" * 3201, "Use a short plain-text subject")):
             with self.subTest(error=error):
@@ -4155,6 +4226,26 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         await self.emit(self.reply(prompt, "Late replacement"))
         self.assertIn("That prompt has expired", self.text)
         self.assertEqual(self.store.data["pending"][0]["proposal"]["content"], self.proposal.content)
+        self.execute.assert_not_awaited()
+
+    async def test_forwarded_field_reply_does_not_consume_the_prompt_with_watch_off(self):
+        telegram.register_builtin(
+            self.hass, "blue", "mail", self.handler,
+            profile=self.entry.runtime_data.accounts["blue"],
+        )
+        draft = self.mail_proposal()
+        key = await self.propose(draft)
+        await self.tap("Edit")
+        await self.tap("Subject")
+        prompt = self.mid
+        incoming = self.reply(prompt, "Forwarded subject", quote=True)
+        incoming["message"]["forward_origin"] = {"type": "hidden_user", "sender_user_name": "Sample"}
+        before = list(self.calls)
+        await self.emit(incoming)
+        self.assertEqual(self.calls, before)
+        self.assertEqual(self.reviews._book.pending[key].proposal, draft)
+        await self.emit(self.reply(prompt, "Add that I will be late", quote=True))
+        self.assertEqual(self.reviews._book.pending[key].proposal.title, "Add that I will be late")
         self.execute.assert_not_awaited()
 
     async def test_mixed_proposal_fields_denied_at_intake_and_refresh(self):

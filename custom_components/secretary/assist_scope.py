@@ -9,20 +9,29 @@ several targets.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from datetime import datetime, timedelta
 import time
 from zoneinfo import ZoneInfo
 
-from . import _providers, accounts, meeting_api, people, watch
+from . import _providers, accounts, meeting_api, people, task_data, watch
 from .assist import (
-    _ERRORS, _Call, _account_aliases, _arguments, _calendar_operations, _pick, _preview,
-    current_service,
+    _ERRORS, _Call, _account_aliases, _arguments, _calendar_operations, _page, _pick, _preview,
+    _profile_features, current_service,
 )
-from .assist_args import InvalidArguments, normalize_arguments
+from .approvals import status_key
+from .assist_args import (
+    HANDLES, REVIEW_ACTIONS, REVISION_FIELDS, InvalidArguments, _hinted, _localized, _timestamp,
+    normalize_arguments,
+)
 from .calendar_api import CalendarRef
-from .planner import Problem, instant, merge
+from .mail_model import MAIL_REPLY, Recipients, body, draft_targets, draft_values, subject
+from .meetings import _duration
+from .planner import Problem, address, folded, instant, merge, provider_datetime
+from .providers import organizer_key
+from .review import request_action
 from .tasks import TaskList
-from .telegram import get_reviews
+from .telegram import all_reviews, get_reviews
 
 # A voice client gives up after about twenty seconds. Report a slow account instead.
 _SOURCE_SECONDS = 14
@@ -34,11 +43,12 @@ _OUTAGES = (
     "calendar_plan", "contact_server", "invalid_response",
 )
 _NOT_FOUND = ("unknown_person", "clarify_person", "clarify_address")
+_PENDING_LIMIT = 5
 
 
 async def run(
     hass, context, tool, args, *, seconds=None, calls=None, watch_read=False, watch_edit=None,
-    watch_handoff=None,
+    watch_handoff=None, replied_request=None, revision_saved=None, today=None,
 ):
     """Run one validated request. Return its data and feature like a plain call.
 
@@ -46,17 +56,40 @@ async def run(
     collect the finished calls to check them again. The Watch snapshot accepts
     an empty section without grants and keeps private identities for digests.
     Assist and Telegram turns can require confirmation for validated notebook edits.
+    A queued chat turn passes the local date of its message as today.
     """
     tz = ZoneInfo(hass.config.time_zone)
     if tool == "watch":
         return await _watch(hass, context, args, tz, watch_edit, watch_handoff), "watch"
-    args = normalize_arguments(tool, args, tz, datetime.now(tz).date())
+    args = normalize_arguments(tool, args, tz, today or datetime.now(tz).date())
     values = _arguments(tool, args)
     scope = _Scope(hass, context, tz, seconds or _SOURCE_SECONDS, watch_read=watch_read)
-    result = await scope.run(tool, args, values)
+    result = await scope.run(tool, args, values, replied_request=replied_request, revision_saved=revision_saved)
     if calls is not None:
         calls.extend(scope.calls)
     return result
+
+
+async def replied_review(hass, context, message_id=None, *, handle=None):
+    """Resolve the card, edit prompt or previous turn to the current private draft."""
+    reviews = get_reviews(hass, owner_id=context.user_id)
+    if reviews is None:
+        return {}, None
+    tz = ZoneInfo(hass.config.time_zone)
+    scope = _Scope(hass, context, tz, _SOURCE_SECONDS)
+    if scope.service is None:
+        return {}, None
+    linked = await reviews.replied_request(context.user_id, message_id, handle=handle)
+    if linked is None:
+        return {}, None
+    status, request, field = linked
+    if request is None or current_service(hass) is not scope.service:
+        return {"replied_request": {"status": "revision_stale"}}, None
+    scope.settings = scope.service.runtime_data
+    payload = {"replied_request": scope.describe_review(request, status)}
+    if field is not None:
+        payload["prompt_field"] = field
+    return payload, request
 
 
 async def _watch(hass, context, args, tz, watch_edit, watch_handoff):
@@ -100,13 +133,16 @@ class _Scope:
         self.missing = {}
         self.watch_read = watch_read
 
-    async def run(self, tool, args, values):
+    async def run(self, tool, args, values, *, replied_request=None, revision_saved=None):
         if self.service is None or type(self.user) is not str or not self.user:
             raise Problem("no_access")
         await accounts.active_user(self.hass, self.user)
         if current_service(self.hass) is not self.service:
             raise Problem("no_access")
         self.settings = self.service.runtime_data
+        if "account" in args:
+            account = self.resolve_account(args["account"], has_selection=bool(args.keys() & HANDLES))
+            args, values = {**args, "account": account}, {**values, "account": account}
         method = {
             ("search", "calendars"): self.calendars, ("search", "agenda"): self.agenda,
             ("search", "contact"): self.contact, ("search", "mail"): self.mail,
@@ -115,8 +151,12 @@ class _Scope:
             ("availability", None): self.availability,
         }.get((tool, args.get("kind")))
         try:
-            if tool == "prepare":
+            if tool == "prepare" and values["action"] in REVIEW_ACTIONS:
+                result = await self.change_review(values, replied_request, revision_saved)
+            elif tool == "prepare":
                 result = await self.prepare(args, values)
+            elif tool == "status" and "request" not in values:
+                result = await self.pending_reviews(values.get("offset", 0)), "pending_reviews"
             elif method:
                 result = await method(args, values), None
             else:
@@ -206,6 +246,46 @@ class _Scope:
         return {"not_checked": missing} if missing else {}
 
     # Accounts and handles
+
+    def resolve_account(self, requested, *, has_selection):
+        """Prefer exact names and resolve inflections among all visible profiles."""
+        aliases = _account_aliases(self.settings)
+        if requested in aliases:
+            return requested
+
+        normalized = folded(requested)
+        exact = [alias for alias in aliases if folded(alias) == normalized]
+        if len(exact) == 1:
+            return exact[0]
+
+        visible = []
+        for alias, name in aliases.items():
+            try:
+                _, entry = accounts.connection(self.hass, name)
+            except Problem:
+                continue
+            if _profile_features(self.settings, name, entry, self.user):
+                visible.append(alias)
+
+        words = normalized.split()
+
+        def matches(alias):
+            parts = folded(alias).split()
+            if len(words) != len(parts):
+                return False
+            for word, part in zip(words, parts, strict=True):
+                length = max(3, max(len(word), len(part)) - 3)
+                if word[:length] != part[:length]:
+                    return False
+            return True
+
+        found = [alias for alias in visible if alias in exact] if exact else [
+            alias for alias in visible if matches(alias)
+        ]
+        if len(found) == 1:
+            return found[0]
+        code = "select_again" if has_selection else "no_access"
+        raise _hinted(code, "Available accounts: " + (", ".join(visible) or "none"))
 
     def aliases(self, feature, *operations, propose=False):
         """List connected accounts where this caller may use the feature now.
@@ -329,8 +409,14 @@ class _Scope:
     # Reads
 
     async def calendars(self, args, values):
+        guests = [self.owner("person", key)[1] for key in args.get("people", ())]
+        if guests and not self.can_read_guest_books(self.user, guests):
+            raise Problem("no_access")
         if "account" in args:
-            return await self.one("search", values)
+            page = await self.one("search", values)
+            if guests:
+                self.filter_invites(args["account"], page["items"], guests)
+            return page
         names = dict.fromkeys((
             *self.aliases("calendars", "calendar_list", "calendar_read"),
             *self.aliases("contacts", "contacts_read", "directory_read"),
@@ -341,8 +427,22 @@ class _Scope:
         done, failed = await self.each({
             name: {"kind": "calendars", "account": name, **paging} for name in names
         })
-        items = [{"account": name, **item} for name, page in done.items() for item in page["items"]]
+        items = []
+        for name, page in done.items():
+            if guests:
+                self.filter_invites(name, page["items"], guests)
+            items.extend({"account": name, **item} for item in page["items"])
         return {"items": items, **_continuation(done), **self.failures(failed)}
+
+    def filter_invites(self, alias, items, guests):
+        name = self.name(alias)
+        _, entry = accounts.connection(self.hass, name)
+        can_read = self.can_read_guest_books(self.settings.owner_for(name), guests)
+        for item in items:
+            if item.get("can_invite") and (
+                not can_read or self.guest_is_organizer(entry, item, guests)
+            ):
+                del item["can_invite"]
 
     def selection(self, args):
         """Turn an account or nothing into calendar handles, grouped by account."""
@@ -756,6 +856,175 @@ class _Scope:
             found.append({"account": alias, **({"hint": hint} if hint else {})})
         return found
 
+    def describe_review(self, request, status="pending"):
+        p = request.proposal
+        action = request_action(p)
+        owner = self.user == self.settings.owner_for(p.account)
+        result = {
+            "request": status_key(request.id), "action": action, "account": self.alias(p.account),
+            "status": status, "expires": datetime.fromtimestamp(request.expires, self.tz).isoformat(),
+        }
+        if status == "withdraw_only":
+            result["message"] = self.settings.message(status, getattr(self.hass.config, "language", "en"))
+            return result
+        fields = REVISION_FIELDS.get(action, {}) if status == "pending" else {}
+        values = {field: getattr(p, attr) for field, attr in fields.items() if attr}
+        if fields and p.meeting:
+            values["minutes"] = _duration(provider_datetime(p.start), provider_datetime(p.end))
+            values["notification"] = p.meeting.notification
+            if "calendar" in fields:
+                values["calendar"] = self.handle(self.alias(p.account), CalendarRef(p.account, p.destination))
+            if "people" in fields:
+                values["people"] = list(p.attendees)
+        elif fields and p.feature == "mail":
+            values = {
+                name: value for name, value in draft_values(p).items()
+                if name in fields and (owner or name in (request.requester_mail_fields or ()))
+            }
+            if p.action == MAIL_REPLY and (owner or p.readable(self.settings, self.user)):
+                result["untrusted_subject"] = p.title if owner else _preview(p.title)
+        elif fields and p.feature == "tasks" and not owner:
+            supplied = request.requester_task_fields or ()
+            if "notes" not in supplied:
+                values.pop("notes", None)
+            if "title" not in supplied:
+                values["title"] = _preview(p.title)
+        result["untrusted_values"] = values
+        if status == "pending" and p.builtin and p.feature != "mail" and "title" not in values:
+            result["untrusted_title"] = _preview(p.title)
+        if status == "pending" and action == "custom":
+            result["untrusted_action"] = _preview(p.action)
+        return result
+
+    async def pending_reviews(self, offset):
+        visible_accounts = set(_account_aliases(self.settings).values())
+        batches = await asyncio.gather(*(reviews.pending_for(self.user) for reviews in all_reviews(self.hass)))
+        pending = [
+            (status, request) for batch in batches for status, request in batch
+            if request.proposal.account in visible_accounts
+        ]
+        if current_service(self.hass) is not self.service:
+            raise Problem("no_access")
+        pending.sort(key=lambda item: item[1].expires, reverse=True)
+        stop = offset + _PENDING_LIMIT
+        items = [self.describe_review(request, status) for status, request in pending[offset:stop]]
+        page = _page(items, offset, len(pending) > stop)
+        if "next_offset" in page:
+            page["more"] = True
+        return page
+
+    async def change_review(self, values, replied_request, revision_saved):
+        key, action = values["request"], values["action"]
+        for reviews in all_reviews(self.hass):
+            selected = await reviews.find_pending(self.user, key, withdrawing=action == "withdraw")
+            if selected:
+                break
+        else:
+            raise Problem("revision_stale")
+        request, registration = selected
+        if (
+            replied_request is not None and status_key(replied_request.id) == key
+            and replied_request is not request
+        ):
+            raise Problem("revision_stale")
+        p = request.proposal
+        if action == "withdraw":
+            await reviews.withdraw(self.user, request, registration)
+            return {"status": "rejected", "request": key}, p.feature
+        fields = REVISION_FIELDS.get(request_action(p), {})
+        changes = {name: value for name, value in values.items() if name not in ("request", "action")}
+        if extra := sorted(changes.keys() - fields.keys()):
+            raise InvalidArguments("Not used here: " + ", ".join(extra))
+
+        def on_saved():
+            if revision_saved is not None:
+                revision_saved(_revision_result(key, False), p.feature)
+
+        draft = replace(p, **{fields[name]: value for name, value in changes.items() if fields[name]})
+        if p.meeting:
+            return await self.change_meeting_review(reviews, request, registration, changes, key, on_saved), p.feature
+        elif p.feature == "tasks":
+            task_data.validate_fields(draft.title, draft.content, draft.scheduled, draft.deadline)
+            _, entry = accounts.connection(self.hass, p.account)
+            await entry.runtime_data.tasks.can_propose(request.proposer, p.source)
+        else:
+            targets = draft_targets(p)
+            to = (changes["recipient"],) if "recipient" in changes else changes.get("to", targets.to)
+            targets = Recipients.make(to, changes.get("cc", targets.cc), changes.get("bcc", targets.bcc))
+            draft = replace(draft, destination=targets.display(), title=subject(draft.title), content=body(draft.content))
+        delivered = await reviews.revise(self.user, request, registration, draft, changes=changes, on_saved=on_saved)
+        return _revision_result(key, delivered), p.feature
+
+    async def change_meeting_review(self, reviews, request, registration, changes, key, on_saved):
+        draft, adapter = self.meeting_draft(request.proposal, changes)
+        draft, *snapshot = await adapter.prepare_snapshot(request.proposer, draft)
+        conflict = await adapter.prepare_availability(request.proposer, draft, *snapshot)
+        if conflict is None:
+            try:
+                delivered = await reviews.revise(self.user, request, registration, draft, on_saved=on_saved)
+            except Problem as err:
+                if str(err) != "meeting_conflict":
+                    raise
+                # The owner's final refresh can find a conflict after the requester's check.
+                draft, *snapshot = await adapter.prepare_snapshot(adapter.owner, draft)
+                conflict = await adapter.prepare_availability(adapter.owner, draft, *snapshot)
+                if conflict is None:
+                    return {"status": "meeting_conflict", "alternatives": []}
+            else:
+                result = _revision_result(key, delivered)
+                if unchecked := reviews.unchecked_guests(request.id):
+                    result["unchecked_guests"] = len(unchecked)
+                return result
+        await reviews.check_current_pending(self.user, request, registration)
+        return {
+            "status": "meeting_conflict",
+            "alternatives": [list(pair) for pair in conflict.alternatives],
+            **({"unchecked_guests": len(conflict.unchecked)} if conflict.unchecked else {}),
+        }
+
+    def meeting_draft(self, p, changes):
+        call = _Call(self.hass, self.context, "status", {"account": self.alias(p.account)})
+        source = call.primary
+        adapter = source.runtime.meetings
+        via = CalendarRef(p.account, p.destination)
+        if "calendar" in changes:
+            if handle := changes["calendar"]:
+                via = call.selected("calendar", handle)
+            else:
+                calendars = source.profile.calendars
+                default = source.profile.default_calendar or (calendars[0] if len(calendars) == 1 else None)
+                if not default:
+                    raise Problem("choose_calendar")
+                via = CalendarRef(p.account, default)
+        name = changes.get("time_zone", p.time_zone) or str(self.tz.key)
+        zone = meeting_api.zone(name)
+        start = provider_datetime(p.start)
+        minutes = changes.get("minutes", _duration(start, provider_datetime(p.end)))
+        if "start" in changes:
+            value = _localized(changes["start"], name, self.tz, "start")
+            start = _timestamp(value, zone if changes.get("time_zone") else None, "start")
+        proofs = p.meeting.proofs
+        if "people" in changes:
+            existing = {proof[0]: proof for proof in proofs}
+            kept = [existing[key] for key in changes["people"] if key in existing]
+            new = [key for key in changes["people"] if key not in existing]
+            if any("@" in key for key in new):
+                raise InvalidArguments("Use a person handle for a new guest")
+            if len(new) > 5:
+                raise InvalidArguments("Use at most five new person handles")
+            guests = call.guests(via, keys=new, bind_email=True)
+            proofs = tuple(sorted(
+                [*kept, *(guest.proof_for(p.account) for guest in guests)],
+                key=lambda proof: address(proof[0]),
+            ))
+        draft = adapter.revision_draft(
+            p, via, start=start, minutes=minutes, time_zone=name,
+            notification=changes.get("notification", p.meeting.notification)
+            or ("all" if adapter.google else "provider"),
+            title=changes.get("title", p.title), location=changes.get("location", p.content), proofs=proofs,
+        )
+        return draft, adapter
+
     def proposer(self, args, feature, *operations):
         """Use the named account or the only one that accepts such proposals."""
         if "account" in args:
@@ -801,6 +1070,21 @@ class _Scope:
             extra["start"] = instant(values["start"]).astimezone(meeting_api.zone(zone))
         return {"account": alias, "calendar": calendar, **extra}
 
+    def can_read_guest_books(self, user, guests):
+        return all(
+            self.settings.can_read(guest.via.account, user, "contacts")
+            for guest in guests if guest.source != "email"
+        )
+
+    def guest_is_organizer(self, entry, item, guests):
+        if entry.data["provider"] == "google":
+            target = self.owner("calendar", item["calendar"])[1].calendar
+            return any(target.lower() == guest.email.lower() for guest in guests)
+        return any(
+            entry.runtime_data.calendar_organizer == organizer_key(entry.data["binding"], guest.email)
+            for guest in guests
+        )
+
     async def meeting_calendar(self, named, guests):
         if named and not guests:
             return await self.calendar_for([named])
@@ -809,18 +1093,14 @@ class _Scope:
         if guests:
             operations.append("free_busy")
         names = self.aliases("calendars", *operations, propose=True)
-        sources = {guest.via.account for guest in guests if guest.source != "email"}
         eligible = [
             name for name in names
-            if all(
-                self.settings.can_read(source, self.settings.owner_for(self.name(name)), "contacts")
-                for source in sources
-            )
+            if self.can_read_guest_books(self.settings.owner_for(self.name(name)), guests)
         ]
         if not named:
             if not eligible:
                 raise Problem("no_access")
-            return await self.calendar_for(eligible, invite=bool(guests))
+            return await self.calendar_for(eligible, guests=guests)
         try:
             if named not in eligible:
                 error = Problem("no_access")
@@ -830,7 +1110,7 @@ class _Scope:
                     "The selected account needs calendar proposal access and Check availability."
                 )
                 raise error
-            return await self.calendar_for([named], invite=True)
+            return await self.calendar_for([named], guests=guests)
         except Problem as err:
             if str(err) in ("no_access", "yandex_organizer") and any(
                 name != named and accounts.can_organize_invitation(
@@ -843,9 +1123,10 @@ class _Scope:
                 ).strip()
             raise
 
-    async def calendar_for(self, names, *, invite=False):
+    async def calendar_for(self, names, *, guests=()):
         """Use the only writable or default calendar. Never guess between several."""
-        entries = {}
+        invite, entries = bool(guests), {}
+
         if invite:
             for alias in names:
                 _, entry = accounts.connection(self.hass, self.name(alias))
@@ -865,10 +1146,10 @@ class _Scope:
                     "kind": "calendars", "account": names[0], "limit": 1,
                     "offset": profile.calendars.index(profile.default_calendar),
                 }))["items"]
-                if _writable(default):
-                    if invite and not accounts.can_organize_invitation(
-                        entries[names[0]], allow_unverified=True
-                    ):
+                if _writable(default) and (
+                    not invite or not self.guest_is_organizer(entries[names[0]], default, guests)
+                ):
+                    if invite and not accounts.can_organize_invitation(entries[names[0]], allow_unverified=True):
                         raise Problem("yandex_organizer")
                     return names[0], default["calendar"]
         done, failed = await self.each({
@@ -878,10 +1159,15 @@ class _Scope:
             } for alias in names
         })
         targets, defaults, unsure = {}, {}, set()
-        missing_organizer = False
+        missing_organizer = own_calendar = False
         for alias, page in done.items():
             profile = self.settings.accounts[self.name(alias)]
-            items = [item for item in page["items"] if _writable(item)]
+            writable = [item for item in page["items"] if _writable(item)]
+            items = [
+                item for item in writable
+                if not invite or not self.guest_is_organizer(entries[alias], item, guests)
+            ]
+            own_calendar = own_calendar or len(items) < len(writable)
             if items and invite and not accounts.can_organize_invitation(
                 entries[alias], allow_unverified=True
             ):
@@ -898,7 +1184,9 @@ class _Scope:
             if items:
                 targets[alias] = items
         if not targets:
-            reason = "yandex_organizer" if missing_organizer else "denied"
+            reason = (
+                "yandex_organizer" if missing_organizer else "clarify_person" if own_calendar else "denied"
+            )
             raise next(iter(failed.values()), Problem(reason))
         if len(targets) > 1 or failed:
             choices = self.choices(targets)
@@ -984,6 +1272,13 @@ def _common(schedules, minutes):
                 j += 1
         first = found
     return [[start.isoformat(), end.isoformat()] for start, end in first]
+
+
+def _revision_result(key, delivered):
+    result = {"status": "pending", "request": key, "revised": True}
+    if not delivered:
+        result["card_delivered"] = False
+    return result
 
 
 def _consistent(args, target):

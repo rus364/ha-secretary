@@ -251,6 +251,14 @@ def draft_targets(p: Proposal) -> Recipients:
     return targets
 
 
+def draft_values(p: Proposal) -> dict:
+    targets = draft_targets(p)
+    values = {"cc": list(targets.cc), "bcc": list(targets.bcc), "body": p.content}
+    if p.action == MAIL_SEND:
+        return {**values, "to": list(targets.to), "subject": p.title}
+    return {**values, "recipient": targets.to[0]}
+
+
 def _parse(data: bytes, *, receipt=False) -> EmailMessage:
     if (
         len(data) > MAX_HEADERS or not data.endswith((b"\n\n", b"\r\n\r\n"))

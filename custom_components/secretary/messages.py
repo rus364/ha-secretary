@@ -27,6 +27,13 @@ ENGLISH = {
     "setup_reconfigure_calendars": "To discover calendars, save any changes, then choose Reconfigure on the account and select “List calendars”.",
     "setup_save_calendars": "Choose Save & close to enable Calendars, then reopen Configure to discover calendars.",
     "assist_ok": "Search complete.",
+    "pending_status": "Pending requests.",
+    "withdraw_only": "You can withdraw this request. Changes are currently unavailable.",
+    "revision_stale": "That request is no longer current. Check the pending requests.",
+    "revision_saved_without_card": (
+        "The change was saved. Telegram did not confirm delivery of the new card. "
+        "The owner can open /secretary → Pending requests to review it."
+    ),
     "watch_title": "Watch",
     "watch_active": "Active",
     "watch_wishes_label": "Wishes",
@@ -258,6 +265,7 @@ ENGLISH = {
     "expires": "Expires",
     "approve": "Approve",
     "reject": "Reject",
+    "review_reply_hint": "To correct it, reply to this message by text.",
     "edit": "Edit content",
     "defer": "Decide later",
     "check": "Check result",
@@ -282,6 +290,7 @@ ENGLISH = {
     "edit_subject_prompt": "Reply with the new subject.",
     "edit_body_prompt": "Reply with the full replacement message body.",
     "edit_bad_title": "Enter a title with 1 to 1024 printable characters.",
+    "edit_busy": "The change was not saved. That time is busy.",
     "edit_bad_time": "Enter 1 to 1440 minutes, HH:MM MIN, or HH:MM-HH:MM. To change the date, put YYYY-MM-DD before the start time.",
     "edit_guest_duplicate": "That email address is already on the guest list.",
     "edit_guest_limit": "A meeting can have up to 25 guests.",
@@ -426,6 +435,13 @@ RUSSIAN = {
     "setup_reconfigure_calendars": "Чтобы найти календари, сохраните изменения, затем повторно настройте аккаунт и выберите «Список календарей».",
     "setup_save_calendars": "Нажмите «Сохранить и закрыть», чтобы включить «Календари». Затем снова откройте «Настроить», чтобы получить список календарей.",
     "assist_ok": "Поиск завершён.",
+    "pending_status": "Запросы на рассмотрении.",
+    "withdraw_only": "Этот запрос можно отозвать. Изменения сейчас недоступны.",
+    "revision_stale": "Этот запрос уже не актуален. Проверьте запросы на рассмотрении.",
+    "revision_saved_without_card": (
+        "Изменение сохранено. Telegram не подтвердил доставку новой карточки. "
+        "Владелец может открыть /secretary → Ожидают решения и проверить запрос там."
+    ),
     "assist_pending": "Запрос ждёт решения владельца в личном чате Telegram.",
     "invalid_arguments": "Проверьте выбранное действие и обязательные поля.",
     "select_again": "Повторите поиск и выберите нужный вариант заново.",
@@ -584,6 +600,7 @@ RUSSIAN = {
     "expires": "Срок действия",
     "approve": "Подтвердить",
     "reject": "Отклонить",
+    "review_reply_hint": "Чтобы исправить, ответьте на это сообщение.",
     "edit": "Изменить текст",
     "defer": "Отложить",
     "check": "Проверить результат",
@@ -608,6 +625,7 @@ RUSSIAN = {
     "edit_subject_prompt": "Пришлите в ответ новую тему письма.",
     "edit_body_prompt": "Пришлите в ответ полный новый текст письма.",
     "edit_bad_title": "Введите название длиной от 1 до 1024 печатных символов.",
+    "edit_busy": "Изменение не сохранено. Это время занято.",
     "edit_bad_time": "Укажите от 1 до 1440 минут, ЧЧ:ММ и длительность или ЧЧ:ММ-ЧЧ:ММ. Чтобы изменить дату, укажите ГГГГ-ММ-ДД перед временем начала.",
     "edit_guest_duplicate": "Этот адрес уже есть в списке гостей.",
     "edit_guest_limit": "На встречу можно пригласить до 25 гостей.",

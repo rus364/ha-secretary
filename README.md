@@ -34,6 +34,7 @@ Choose a conversation agent that supports tools and give it the built-in Assist 
 | “Any unread mail today?” “Who wrote?” “What does it say?” | A sampled count per account, then senders and subjects. Reading a selected message needs the account's **Read message text** grant. |
 | “What do I still have to do?” | Open tasks from all lists |
 | “Add a dentist visit tomorrow at three for an hour.” “Cancel tomorrow's planning.” | The change waits for the owner in Telegram |
+| “Move my pending dentist visit to eleven.” “Withdraw the letter I just drafted.” | Secretary updates or withdraws the pending request. Approve the latest card in Telegram to apply a change. |
 
 In the private `/secretary` menu, open a numbered task or event and choose an action. You can add, finish, postpone, rename or delete tasks, cancel eligible events and respond to invitations. Review the proposal and tap **Approve** to apply it. [Telegram menu](docs/telegram-approvals.md)
 
@@ -45,7 +46,7 @@ Reads never require choosing an account. A new event, message or task needs one 
 2. Give each account a short hint, such as “work” or “personal”. The agent uses it to match your words.
 3. If an account shows **Reconfigure** or a repair, renew it. Until then the answer names it as not checked.
 4. Let the agent reload its tools after an update. Restart the voice client or start a new conversation.
-5. If the agent has long instructions of its own that tell it to confirm everything, add this line: “For calendars, mail, contacts and tasks call the Secretary tools first and answer from the result. Ask only when a tool returns choices.” A client in which one model talks and another calls the tools may need the line in both.
+5. If the agent has long instructions of its own that tell it to confirm everything, add this line: “For calendars, mail, contacts and tasks call the Secretary tools first and answer from the result. Ask only when a tool returns choices or when a new meeting has no duration.” A client in which one model talks and another calls the tools may need the line in both.
 
 To hear events, tasks and mail as part of a morning routine, call the action `secretary.briefing` in a script. [Example](docs/assist.md#daily-briefing-in-scripts)
 

@@ -15,6 +15,10 @@ class Problem(Exception):
     """A short, non-sensitive user-facing error code."""
 
 
+class EditFormatError(Problem):
+    """An edit reply did not match the prompt's strict input format."""
+
+
 def literal_address(value: str) -> str:
     """Validate a simple address and preserve the local part for display and delivery."""
     if (

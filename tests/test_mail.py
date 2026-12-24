@@ -2117,6 +2117,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Approve", t.buttons())
         expected = original["pending"][1]["proposal"]
         expected["content"] = "First\nSecond "
+        original["pending"][1]["requester_mail_fields"].remove("body")
         self.assertEqual(t.store.data, original)
         await t.emit(stale)
         self.assertFalse(self.google.posts)

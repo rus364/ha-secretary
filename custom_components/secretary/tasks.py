@@ -166,6 +166,7 @@ async def async_propose(
         current = await adapter.item(adapter.owner, target.source, target.list_id, task_id)
         if current.revision != revision or (current.done and action != "delete") or current.assigned:
             raise Problem("stale_task")
+    task_fields = tuple(name for name, value in (("title", title), ("notes", notes)) if value is not None)
     title = current.title if title is None else title
     notes = current.notes if notes is None else notes
     scheduled = current.scheduled if scheduled is None else scheduled
@@ -179,7 +180,7 @@ async def async_propose(
         title=title, content=notes, scheduled=scheduled, deadline=deadline,
         resource=task_id, revision=current.revision, conflicts=(),
     )
-    return await reviews.propose(user_id, p)
+    return await reviews.propose(user_id, p, task_fields=task_fields)
 
 
 class TaskAdapter:
@@ -415,7 +416,7 @@ class TaskAdapter:
                 current, _, _ = await self._snapshot(p)
                 guard()
                 return current
-        except (Problem, TimeoutError):
+        except TimeoutError:
             return None
 
     def _write_dispatch(self, key, p):

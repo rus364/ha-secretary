@@ -73,7 +73,8 @@ class ClarifyAddress(Problem):
 
 
 def _display_name(names):
-    return max(names, key=lambda name: len(name.split()))
+    """Prefer the first full name. Providers list nicknames after the name itself."""
+    return next((name for name in names if len(name.split()) > 1), names[0])
 
 
 def _related(word, part):
@@ -114,7 +115,9 @@ def _match(query, rows, *, selected_email=None, selected_fingerprint=None):
         labels = sorted({_fold(n) for n in names})
         if folded(query) not in map(folded, labels):
             continue
-        values = sorted({literal_address(value) for value in emails})
+        values = sorted({
+            literal_address(value) for value in emails if not isinstance(value, str) or value.strip()
+        })
         name = _display_name(names)
         if values:
             matches.append((name, values, digest(json.dumps([key, labels, values]))))
