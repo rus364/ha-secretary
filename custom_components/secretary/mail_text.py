@@ -15,6 +15,14 @@ from .previews import _preview, _redact_emails
 
 _TEXT_TYPES = {"text/plain", "text/html"}
 _HIDDEN = {"head", "script", "style", "template"}
+_HEAD_ELEMENTS = {
+    "base", "basefont", "bgsound", "head", "html", "link", "meta",
+    "noframes", "noscript", "script", "style", "template", "title",
+}
+_INLINE_HIDDEN = re.compile(
+    r"(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\s*(?:!important)?\s*(?:;|$)",
+    re.IGNORECASE,
+)
 _VOID = {
     "area", "base", "br", "col", "embed", "hr", "img", "input",
     "link", "meta", "param", "source", "track", "wbr",
@@ -69,11 +77,15 @@ class _VisibleText(HTMLParser):
         self.pieces = []
         self.stack = []
         self.hidden = 0
+        self.pre = 0
 
     def _pop_to(self, index):
         while len(self.stack) > index:
-            if self.stack.pop()[1]:
+            tag, hidden = self.stack.pop()
+            if hidden:
                 self.hidden -= 1
+            if tag == "pre":
+                self.pre -= 1
 
     def _close_tag(self, target):
         for index in range(len(self.stack) - 1, -1, -1):
@@ -93,14 +105,20 @@ class _VisibleText(HTMLParser):
                     return
 
     def handle_starttag(self, tag, attrs):
-        if tag == "body":
+        if tag not in _HEAD_ELEMENTS:
             self._close_tag("head")
         self._close_implied(tag)
-        hide = tag in _HIDDEN or any(name == "hidden" for name, _ in attrs)
+        hide = tag in _HIDDEN or any(
+            name == "hidden"
+            or (name == "style" and isinstance(value, str) and _INLINE_HIDDEN.search(value))
+            for name, value in attrs
+        )
         if tag not in _VOID:
             self.stack.append((tag, hide))
             if hide:
                 self.hidden += 1
+            if tag == "pre":
+                self.pre += 1
         if not self.hidden and tag in _BLOCKS:
             self.pieces.append("\n")
 
@@ -112,7 +130,10 @@ class _VisibleText(HTMLParser):
 
     def handle_data(self, data):
         if not self.hidden:
-            self.pieces.append(re.sub(r"[ \t\r\n\f]+", " ", data))
+            if self.pre:
+                self.pieces.append(normalize_newlines(data).replace("\r", "\n"))
+            else:
+                self.pieces.append(re.sub(r"[ \t\r\n\f]+", " ", data))
 
 
 def _html(value):
@@ -154,6 +175,7 @@ def _related_root(children, start, cid_of):
         for child in children:
             if cid_of(child) == start:
                 return child
+        return None
     return children[0]
 
 

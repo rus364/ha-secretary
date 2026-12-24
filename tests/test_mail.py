@@ -694,6 +694,11 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
                 b"<ul><li hidden>Internal note<li>Meeting moved</ul>",
                 kind="text/html",
             ), "Meeting moved"),
+            (gmail_text(
+                b"<head><title>Report</title><div style='display:none'>Preheader</div>"
+                b"<p>Meeting moved</p><pre>Line 1\nLine 2</pre>",
+                kind="text/html",
+            ), "Meeting moved\nLine 1\nLine 2"),
         ):
             payload["parts"] = [part]
             self.assertEqual((await self.text(hit))["untrusted_text"], expected)
@@ -832,6 +837,13 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
             b"<p>Root doc</p>\r\n--rel--\r\n"
         )
         self.assertEqual((await self.text(hit, "red"))["untrusted_text"], "Root doc")
+        box.mime = (
+            b'Content-Type: multipart/related; boundary=rel; start="<missing>"\r\n\r\n'
+            b"--rel\r\nContent-Type: text/html\r\nContent-ID: <extra>\r\n\r\n"
+            b"<p>Linked doc</p>\r\n" + b"x" * (mail_yandex._TEXT_BYTES + 100)
+        )
+        with self.assertRaisesRegex(Problem, "^mail_text_too_large$"):
+            await self.text(hit, "red")
         box.mime = (
             b"Content-Type: multipart/mixed; boundary=outer\r\n\r\n"
             b"--outer\r\nContent-Type: text/plain\r\n\r\n" + b"x" * 262144
