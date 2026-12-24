@@ -822,7 +822,7 @@ class _Call:
                     "untrusted_title": row.title, "done": row.done,
                     "scheduled": row.scheduled, "deadline": row.deadline,
                 }
-                if not row.done and not row.assigned:
+                if not row.assigned:
                     task = target.source, target.list_id, row.task_id, row.revision
                     item["task"] = task if self.raw else self.remember("task", task)
                 items.append(item)

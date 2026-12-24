@@ -129,7 +129,7 @@ async def _pages(request, google, url, params, body=None, *, observe_page=None):
     raise Problem("partial")
 
 
-async def calendars(request, google, selected=None, observe=None):
+async def calendars(request, google, selected=None, observe=None, names=None):
     """Only the administrator's settings flow can omit the selection."""
     url = GOOGLE + "/users/me/calendarList" if google else YANDEX + "/user-calendars"
     result = []
@@ -155,16 +155,17 @@ async def calendars(request, google, selected=None, observe=None):
             # Check uniqueness across the complete list, including unselected pages.
             if google and item.get("primary", False) is not False:
                 primaries.append(cid if item["primary"] is True else None)
+            name = (item.get("summaryOverride") or item.get("summary")) if google else item.get("name")
+            if names is not None and isinstance(name, str) and name.strip():
+                names[cid] = name
             if selected is not None and cid != selected:
                 continue
             if google:
-                name = item.get("summaryOverride") or item.get("summary")
                 role = _id(item["accessRole"])
                 if role not in (*GOOGLE_EVENT_ROLES, "freeBusyReader", "none"):
                     raise Problem("denied")
                 create = edit = role in GOOGLE_WRITERS
             else:
-                name = item.get("name")
                 role = _id(item.get("relation_type"))
                 user_calendar = item.get("type") == "USER"
                 caps = item.get("capabilities") or {}

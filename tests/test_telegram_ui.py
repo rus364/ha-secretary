@@ -112,7 +112,7 @@ class TelegramScreenTest(unittest.TestCase):
         accounts = {"Home": NS(calendars=("c0ffee", "f00d@group.calendar.google.com"))}
         with patch.object(menu, "settings", NS(accounts=accounts, message=menu.settings.message)):
             text = menu.target("agenda", "Home", accounts["Home"].calendars[1], None, 1, 2).text
-        self.assertIn("Home\nCalendar 2\nUnavailable", text)
+        self.assertIn("Home\nHome · Calendar 2\nUnavailable", text)
 
     def test_mail_requests_read_the_same_in_every_language(self):
         mail = {

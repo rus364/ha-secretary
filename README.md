@@ -34,6 +34,8 @@ Choose a conversation agent that supports tools and give it the built-in Assist 
 | “What do I still have to do?” | Open tasks from all lists |
 | “Add a dentist visit tomorrow at three for an hour.” “Cancel tomorrow's planning.” | The change waits for the owner in Telegram |
 
+In the private `/secretary` menu, open a numbered task or event and choose an action. You can add, finish, postpone, rename or delete tasks, cancel eligible events and respond to invitations. Review the proposal and tap **Approve** to apply it. [Telegram menu](docs/telegram-approvals.md)
+
 Reads never require choosing an account. A new event, message or task needs one only when several accounts accept it. To avoid the calendar or list question, set **Default calendar ID** and **Default task list ID** in **Manage accounts → Features and access → Advanced**.
 
 **If the agent keeps asking or says it has no access:**

@@ -42,6 +42,7 @@ _PREPARE = {
     "create_task": ("title", "account source task_list notes scheduled deadline"),
     "edit_task": ("task", "account source task_list title notes scheduled deadline"),
     "complete_task": ("task", "account source task_list"),
+    "delete_task": ("task", "account source task_list"),
 }
 VARIANTS = {
     "search": _SEARCH,

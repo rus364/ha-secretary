@@ -581,8 +581,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
                 self.calendar_only(backend)
                 prepared = await self.prepare_solo(backend)
                 await self.tap("Edit content")
-                reviews = telegram.get_reviews(self.hass, account=backend.ref.account)
-                await self.reply_edit(reviews._cards[prepared.request_id].edit_code)
+                await self.reply_edit(self.sent[-1]["message_id"])
                 self.assertIn("New office", self.sent[-1]["message"])
                 self.assertFalse(backend.writes)
                 await self.tap("Approve")
@@ -1377,14 +1376,15 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
     async def test_menu_numbers_a_calendar_without_a_name(self):
         self.blue.existing()
         adapter = self.providers["blue"].runtime_data.meetings
+        random = calendars.CalendarRef("blue", "c0ffee")
+        made = calendars.CalendarRef("blue", "c0ffee@group.calendar.google.com")
+        adapter.settings = replace(adapter.settings, accounts={
+            "blue": replace(adapter.profile, calendars=(random.calendar, made.calendar, HOST)),
+        })
         with patch.object(calendars, "async_calendar", side_effect=Problem("denied")):
-            random = calendars.CalendarRef("blue", "c0ffee")
-            adapter.profile = NS(calendars=("c0ffee",))
-            self.assertEqual(await adapter.place(random), "Calendar 1")
-            self.assertEqual(await adapter.place(self.blue.ref), self.blue.ref.calendar)
-            made = calendars.CalendarRef("blue", "c0ffee@group.calendar.google.com")
-            adapter.profile = NS(calendars=("c0ffee", made.calendar))
-            self.assertEqual(await adapter.place(made), "Calendar 2")
+            self.assertEqual(await adapter.place(random), "blue · Calendar 1")
+            self.assertEqual(await adapter.place(self.blue.ref), "blue · Calendar 3")
+            self.assertEqual(await adapter.place(made), "blue · Calendar 2")
             async def stall(*args):
                 await asyncio.sleep(60)
 
@@ -1392,11 +1392,11 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
                 patch.object(calendars, "async_calendar", stall),
                 patch.object(meetings, "_NAME_SECONDS", 0.01),
             ):
-                self.assertEqual(await adapter.place(made), "Calendar 2")
+                self.assertEqual(await adapter.place(made), "blue · Calendar 2")
         # A provider without a name repeats the ID.
         for name in ("c0ffee", " ", 42):
             with patch.object(calendars, "async_calendar", return_value=NS(id="c0ffee", name=name)):
-                self.assertEqual(await adapter.place(random), "Calendar 1")
+                self.assertEqual(await adapter.place(random), "blue · Calendar 1")
 
     async def test_menu_reads_events_after_the_calendar_name(self):
         self.blue.existing()
@@ -1409,6 +1409,92 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
 
         with patch.object(adapter, "place", downgrade), self.assertRaises(Problem):
             await adapter.browse("agenda", self.blue.ref.calendar)
+
+    async def test_menu_cancels_only_the_occurrence_and_reviews_invitation_responses(self):
+        self.blue.existing(recurring=True)
+        await self.open_menu()
+        await self.tap("Agenda")
+        await self.tap("1")
+        self.assertIn("Design", self.sent[-1]["message"])
+        self.assertNotIn("Cancel meeting", self.buttons())
+
+        for profile in self.service.options["accounts"].values():
+            profile["feature_propose"]["calendars"].append(self.owner.id)
+        await self.restart()
+        for backend in (self.blue, self.green):
+            with self.subTest(account=backend.ref.account):
+                backend.existing(recurring=True)
+                sibling = dict(backend.row, summary="Sibling")
+                if backend.google:
+                    sibling["id"] = "sibling"
+                else:
+                    sibling["recurrence_id"] = "2026-01-14T09:00:00"
+                backend.more = [sibling]
+                await self.open_menu()
+                await self.tap("Agenda")
+                if not backend.google:
+                    await self.tap("green · Calendar 1")
+                number = next(
+                    line.partition(".")[0] for line in self.sent[-1]["message"].splitlines()
+                    if "Design" in line and line[0].isdigit()
+                )
+                await self.tap(number)
+                self.assertNotIn("Accept invitation", self.buttons())
+                await self.tap("Cancel meeting")
+                proposal = self.book.data["pending"][0]["proposal"]
+                self.assertEqual((proposal["action"], proposal["meeting"]["original"]),
+                                 ("cancel", backend.original))
+                self.assertFalse(backend.writes)
+                await self.tap("Approve")
+                self.assertEqual(self.book.data["history"][0]["status"], "applied")
+                self.assertEqual(backend.more, [sibling])
+                backend.more.clear()
+                self.assertEqual(backend.writes[0][0], "DELETE")
+
+        self.blue.use_primary_calendar()
+        labels = {
+            "Accept invitation": "accept",
+            "Respond tentatively": "tentative",
+            "Decline invitation": "decline",
+        }
+        for label, action in labels.items():
+            with self.subTest(action=action):
+                self.blue.existing(recurring=True, invited=True)
+                await self.open_menu()
+                await self.tap("Invitations")
+                await self.tap("1")
+                self.assertTrue(labels.keys() <= self.buttons().keys())
+                self.assertNotIn("Cancel meeting", self.buttons())
+                before = len(self.blue.writes)
+                await self.tap(label)
+                self.assertEqual(len(self.blue.writes), before)
+                self.assertEqual(self.book.data["pending"][0]["proposal"]["action"], action)
+                await self.tap("Approve")
+                self.assertEqual(self.book.data["history"][0]["status"], "applied")
+                self.assertEqual(len(self.blue.writes), before + 1)
+
+    async def test_calendar_buttons_use_the_names_from_one_inventory(self):
+        self.blue.name = "Design"
+        self.service.options["accounts"]["blue"]["calendars"].append("another")
+        await self.restart()
+        respond = self.blue.respond
+        inventory = GOOGLE + "/users/me/calendarList"
+
+        def names(method, url, *args):
+            status, data = respond(method, url, *args)
+            if url == inventory:
+                data["items"].append({"id": "another", "summary": "Team: design, planning",
+                                      "accessRole": "reader"})
+            return status, data
+
+        with patch.object(self.blue, "respond", names):
+            await self.open_menu()
+            await self.tap("Agenda")
+            self.assertIn("Design", self.buttons())
+            self.assertIn("Team: design, planning", self.buttons())
+            self.assertEqual(self.blue.calls.count(("GET", inventory)), 1)
+            for label in self.buttons():
+                self.assertNotIn(HOST, label)
 
     async def test_a_failed_calendar_keeps_its_name(self):
         adapter = self.providers["blue"].runtime_data.meetings
@@ -2238,18 +2324,15 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         await self.tap("Reject")
         self.assertFalse(self.blue.writes)
 
-    async def reply_edit(self, code):
-        await self.hass.data[telegram._SERVICE].receive(
-            harness.message(self.chat, code + " New office")
-        )
+    async def reply_edit(self, prompt):
+        await self.reply("New office", prompt)
 
     async def test_contact_edit_and_reopen_revalidate_identity(self):
         result = await self.prepare(self.blue, person=await self.resolve("Lee"))
         await self.tap("Edit content")
-        reviews = telegram.get_reviews(self.hass, owner_id=self.owner.id)
-        code = reviews._cards[result.request_id].edit_code
+        prompt = self.sent[-1]["message_id"]
         self.blue.searches.clear()
-        await self.reply_edit(code)
+        await self.reply_edit(prompt)
         self.assertIn("New office", self.sent[-1]["message"])
         self.assertEqual([p["query"] for _, p in self.blue.searches], ["", "Lee"])
         approve = self.decision("Approve")
@@ -2363,7 +2446,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         approve = self.decision("Approve")
         edit = self.decision("Edit content")
         await self.click(*edit)
-        code = telegram.get_reviews(self.hass, owner_id=self.owner.id)._cards[result.request_id].edit_code
+        prompt = self.sent[-1]["message_id"]
         await self.open_pending()
         link = self.decision("1. Calendars")
         self.assertEqual(link[0], self.actions()[VIEW + result.request_id])
@@ -2394,15 +2477,16 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         self.blue.search_error = None
         await self.click(*link)
         self.assertIn(GUEST, self.sent[-1]["message"])
+        current_edit = self.decision("Edit content")
         for stale in (approve, edit, reject):
             await self.click(*stale)
-        await self.reply_edit(code)
+        await self.reply_edit(prompt)
         self.assertNotIn("New office", self.sent[-1]["message"])
         self.assertFalse(self.blue.writes)
         self.assertFalse(self.book.data["history"])
 
         runtime._verify.side_effect = TimeoutError(secret)
-        await self.tap("Edit content")
+        await self.click(*current_edit)
         await self.assert_stale_alert(*link)
         link = self.decision("1. Calendars")
         self.assertNotIn("sec-", str(self.sent[-1]))

@@ -7,6 +7,7 @@ from datetime import date, datetime
 import re
 from urllib.parse import quote
 
+from .bounded import read_json
 from .planner import DOMAIN, Problem
 
 _ROOT = "https://tasks.googleapis.com/tasks/v1"
@@ -134,11 +135,14 @@ def _session(hass):
     return async_get_clientsession(hass)
 
 
-async def request(hass, token, path, *, params=None, body=None, revision=None):
+async def request(hass, token, path, *, params=None, body=None, revision=None, delete=False):
     """One authenticated call, with no redirect, replay or provider error text."""
     headers = {"Authorization": "Bearer " + token}
     method = "GET"
-    if body is not None:
+    if delete:
+        method = "DELETE"
+        headers["If-Match"] = etag(revision)
+    elif body is not None:
         method = "POST"
         if revision:
             method = "PATCH"
@@ -148,9 +152,13 @@ async def request(hass, token, path, *, params=None, body=None, revision=None):
             method, _ROOT + path, headers=headers, params=params,
             json=body, allow_redirects=False, timeout=12,
         ) as response:
+            if delete:
+                if response.status == 204:
+                    return None
+                raise Problem("unavailable")
             if response.status != 200 and not (method == "POST" and response.status == 201):
                 raise Problem("unavailable")
-            result = await response.json()
+            result = await read_json(response)
             if isinstance(result, dict) and "error" not in result:
                 return result
     except Exception:
@@ -165,12 +173,14 @@ def path(list_id: str, task_id: str = "") -> str:
     return result
 
 
-async def pages(get, list_id: str = "") -> list[dict]:
+async def pages(get, list_id: str = "", *, show_deleted: bool = False) -> list[dict]:
     """Fail closed on ambiguous IDs, paging loops and incomplete inventories."""
     endpoint = path(list_id) if list_id else "/users/@me/lists"
     params = {"maxResults": "100"}
     if list_id:
         params.update(showCompleted="true", showHidden="true", showAssigned="true")
+        if show_deleted:
+            params["showDeleted"] = "true"
     tokens = set()
     seen = set()
     rows = []

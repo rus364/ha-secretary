@@ -6,6 +6,7 @@ import asyncio
 from contextlib import asynccontextmanager, suppress
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
+from functools import partial
 import json
 import re
 
@@ -18,7 +19,7 @@ from .planner import (
 from .providers import EMAIL, digest, organizer_key, permissions, uses_caldav
 from .settings import Account
 from .telegram import get_reviews, register_builtin
-from .telegram_ui import Listing, Row, calendar_label
+from .telegram_ui import Listing, Menu, MenuAction, Row, button_label
 
 _NAME_SECONDS = 10
 _EVENTS_SECONDS = 40
@@ -276,7 +277,9 @@ class MeetingAdapter:
         self.profile = self.settings.accounts[self.name]
         self.google = self.profile.provider == "google"
         self.caldav = uses_caldav(entry.data)
-        self.handler = Handler(self.refresh, self.execute, self.reconcile, self.browse)
+        self.handler = Handler(
+            self.refresh, self.execute, self.reconcile, self.browse, self.menu_names,
+        )
         self.unregister = register_builtin(
             hass, self.name, "calendars", self.handler, profile=self.profile
         )
@@ -788,11 +791,68 @@ class MeetingAdapter:
         with suppress(Problem, TimeoutError):
             async with asyncio.timeout(_NAME_SECONDS):
                 info = await calendars.async_calendar(self.hass, self.owner, via)
-            if name := _calendar_name(info):
+            if name := self.menu_name(info.id, info.name):
                 return name
-        return calendar_label(
-            self.settings, self.profile.calendars, via.calendar, self.hass.config.language
-        )
+        return Menu(self.settings, self.hass.config.language).calendar_label(self.name, via.calendar)
+
+    @staticmethod
+    def menu_name(calendar, name):
+        if isinstance(name, str) and name != calendar:
+            label = button_label(name)
+            if "@" not in label or " " in label:
+                return label
+        return ""
+
+    def menu_names(self):
+        return {
+            cid: label for cid, name in self.runtime.calendar_names.items()
+            if (label := self.menu_name(cid, name))
+        }
+
+    async def menu_actions(self, via, row):
+        original = calendar_api.source_instance(row) or ""
+        if row["recurring"] and not original or not isinstance(row["start"], datetime):
+            return ()
+        try:
+            await accounts.async_check_proposal(
+                self.hass, self.name, "calendar_write", self.owner, calendar=via.calendar,
+            )
+            target = await async_select(
+                self.hass, self.owner, via, scope="instance" if original else "single",
+                event_id=row["id"], original=original,
+            )
+        except Problem as err:
+            if str(err) in ("no_access", "denied", "invalid_meeting"):
+                return ()
+            raise
+        event = target.event
+        if (
+            event is None or event.title != row["title"]
+            or instant(event.start) != instant(row["start"])
+            or instant(event.end) != instant(row["end"])
+        ):
+            raise Problem("stale")
+        notification = "all" if self.google else "provider"
+
+        async def submit(_, action):
+            self.current()
+            result = await async_prepare(
+                self.hass, self.owner, target, action=action, notification=notification,
+            )
+            if result.status != "pending":
+                raise Problem(result.status)
+
+        actions = []
+        for action in ("cancel",) if event.host else ("accept", "tentative", "decline"):
+            try:
+                _proposal(
+                    self, via, action, event, notification=notification, start=None,
+                    minutes=None, time_zone=None, title=None, location=None, proofs=(),
+                )
+            except Problem:
+                continue
+            actions.append(MenuAction("meeting_" + action, partial(submit, action=action)))
+        return tuple(actions)
 
     async def browse(self, section, calendar):
         self.current()
@@ -836,5 +896,5 @@ class MeetingAdapter:
                     value.astimezone(tz) if isinstance(value, datetime) else value
                     for value in (row["start"], row["end"])
                 ]
-                rows.append(Row(row["title"], *edges))
+                rows.append(Row(row["title"], *edges, item=partial(self.menu_actions, via, row)))
         return Listing(tuple(rows), place=place)

@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from functools import partial
 from unicodedata import normalize
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from . import accounts, task_data
 from .approvals import BUILTIN_ACTIONS, Handler, Outcome, Proposal
@@ -16,7 +18,7 @@ from .providers import digest, permissions
 from .settings import Account, Settings
 from .task_data import Task, day, identifier
 from .telegram import get_reviews, register_builtin
-from .telegram_ui import Listing, Row, plain
+from .telegram_ui import Listing, MenuAction, Row, plain
 
 _LOCAL_TASK_LIMIT = 10_000
 
@@ -148,10 +150,10 @@ async def async_propose(
     if action == "create":
         if task_id != "" or revision != "":
             raise Problem("invalid_task")
-    elif action in ("edit", "complete"):
+    elif action in ("edit", "complete", "delete"):
         identifier(task_id)
         identifier(revision)
-        if action == "complete" and any(
+        if action != "edit" and any(
             v is not None for v in (title, notes, scheduled, deadline)
         ):
             raise Problem("invalid_task")
@@ -162,7 +164,7 @@ async def async_propose(
     current = Task("", "new", "", "", "", "", False)
     if task_id:
         current = await adapter.item(adapter.owner, target.source, target.list_id, task_id)
-        if current.revision != revision or current.done or current.assigned:
+        if current.revision != revision or (current.done and action != "delete") or current.assigned:
             raise Problem("stale_task")
     title = current.title if title is None else title
     notes = current.notes if notes is None else notes
@@ -372,7 +374,7 @@ class TaskAdapter:
             before = await self.item(
                 self.owner, p.source, target.list_id, identifier(p.resource)
             )
-            if before.done or before.assigned or p.revision != before.revision:
+            if (before.done and p.action != "delete") or before.assigned or p.revision != before.revision:
                 raise Problem("stale_task")
             if p.action == "complete" and (
                 p.title != before.title or p.scheduled != before.scheduled
@@ -388,6 +390,10 @@ class TaskAdapter:
             p.resource, p.revision, p.title, p.content, p.scheduled, p.deadline,
             p.action == "complete",
         )
+        if p.action == "delete":
+            if replace(after, done=before.done, completed=before.completed) != before:
+                raise Problem("invalid_task")
+            return replace(p, list_title=target.label), before, None
         if before == after:
             raise Problem("invalid_task")
         previous = {
@@ -449,12 +455,19 @@ class TaskAdapter:
             if current != p:
                 return Outcome.UNKNOWN
             token, check = await self._authorize_write(p, reviews, proposer, guard)
-            if p.source == "local":
+            if p.source == "local" and p.action == "delete":
+                del data["items"][p.resource]
+            elif p.source == "local":
                 item_id = p.resource or uuid4().hex
                 row = {**after.fields(), "id": item_id, "etag": uuid4().hex}
                 if after.done:
                     row["completed"] = datetime.now(UTC).isoformat()
                 data["items"][item_id] = row
+            elif p.action == "delete":
+                await task_data.request(
+                    self.hass, token, task_data.path(p.destination, p.resource),
+                    revision=before.revision, delete=True,
+                )
             else:
                 fields = after.fields()
                 previous = before.fields() if before else {}
@@ -491,13 +504,77 @@ class TaskAdapter:
                 return Outcome.UNKNOWN
             if task_data.has_receipt(data, key, p):
                 return Outcome.APPLIED
+            if p.action == "delete" and p.source == "google":
+                rows = await task_data.pages(
+                    lambda path, params: self._get(self.owner, path, params),
+                    p.destination, show_deleted=True,
+                )
+                if self.reviews() is reviews and any(
+                    row["id"] == p.resource and row.get("deleted") is True for row in rows
+                ):
+                    return Outcome.APPLIED
             return Outcome.UNKNOWN
+
+    async def menu_actions(self, target, task):
+        if task.assigned:
+            return ()
+        try:
+            await self.can_propose(self.owner, target.source)
+        except Problem:
+            return ()
+        propose = partial(
+            async_propose, self.hass, self.owner, target, task_id=task.id, revision=task.revision,
+        )
+
+        async def remove(_):
+            await propose(action="delete")
+
+        if task.done:
+            return (MenuAction("menu_delete", remove),)
+
+        async def complete(_):
+            await propose(action="complete")
+
+        async def rename(title):
+            await propose(action="edit", title=title)
+
+        async def postpone(value):
+            try:
+                chosen = day(value)
+            except Problem:
+                chosen = None
+            if not chosen:
+                raise Problem("menu_bad_day")
+            key = "deadline" if task.deadline and not task.scheduled else "scheduled"
+            await propose(action="edit", **{key: value})
+
+        today = datetime.now(ZoneInfo(self.hass.config.time_zone)).date()
+        shortcuts = []
+        for label, days in (("tomorrow", 1), ("menu_next_week", 7)):
+            value = (today + timedelta(days=days)).isoformat()
+            if value != (task.scheduled or task.deadline):
+                async def shortcut(_, value=value):
+                    await postpone(value)
+
+                shortcuts.append(MenuAction(label, shortcut))
+        return (
+            MenuAction("menu_finish", complete), *shortcuts,
+            MenuAction("menu_choose_day", postpone, "menu_day_prompt"),
+            MenuAction("menu_rename", rename, "menu_title_prompt"),
+            MenuAction("menu_delete", remove),
+        )
+
+    def menu_add(self, target):
+        async def create(title):
+            await async_propose(self.hass, self.owner, target, action="create", title=title)
+
+        return target.label, MenuAction("menu_add", create, "menu_title_prompt")
 
     async def browse(self, section, calendar):
         if section != "tasks" or calendar is not None:
             raise Problem("no_access")
         reviews = self.reviews()
-        entries, notes = [], []
+        entries, notes, writable = [], [], []
         if self.profile.provider == "yandex":
             notes.append(self.label("task_yandex"))
         for source in self.sources:
@@ -505,6 +582,12 @@ class TaskAdapter:
             try:
                 async with asyncio.timeout(30):
                     targets = await self.lists(self.owner, source)
+                    try:
+                        await self.can_propose(self.owner, source)
+                    except Problem:
+                        pass
+                    else:
+                        writable.extend(targets)
                     rows = []
                     for target in targets[:10]:
                         for task in await self.items(self.owner, target):
@@ -518,6 +601,7 @@ class TaskAdapter:
                                 task.title, day(task.scheduled),
                                 group=f"{target.label} · {store}",
                                 marked=task.done, deadline=day(task.deadline),
+                                item=partial(self.menu_actions, target, task),
                             ) for place, task in shown if place == target
                         )
                     if len(rows) > _MENU_TASKS or len(targets) > 10:
@@ -526,7 +610,11 @@ class TaskAdapter:
                 notes.append(f"{store}: {self.label('telegram_unavailable')}")
         if self.reviews() is not reviews:
             raise Problem("no_access")
-        return Listing(tuple(entries), notes=tuple(notes))
+        if default := self.profile.default_task_list:
+            writable = [target for target in writable if target.list_id == default]
+            if len(writable) != 1:
+                writable = []
+        return Listing(tuple(entries), notes=tuple(notes), add=tuple(map(self.menu_add, writable)))
 
 
 def setup_provider(hass, service, entry, profile):

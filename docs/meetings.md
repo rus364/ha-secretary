@@ -58,6 +58,8 @@ When a chat change detached an uncertain attempt, an authorized matching prepara
 
 ### Existing meetings
 
+In the private Telegram menu, choose a calendar by name under **Agenda** or **Invitations** and tap the event number. The detail view offers cancellation to an eligible organizer and available responses to an eligible invitee. Each action opens a proposal. Changes to a repeating event apply to the selected occurrence.
+
 Read a fresh `calendars.async_agenda(..., refresh=True)` and verify `status == "ok"`. Let the user select one exact source, including the account and calendar. Never use the combined event's title or iCalendar UID as a target. Pass `event_id=source["id"]` to `async_select`. For a non-recurring event use `scope="single"`. For one explicitly selected occurrence use `scope="instance"` and supply the original occurrence identifier.
 
 ```python

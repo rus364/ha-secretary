@@ -14,7 +14,7 @@ from time import monotonic
 from .bounded import read_json
 from .planner import DOMAIN, Problem
 from .settings import TelegramBotConfig, _positive
-from .telegram_ui import COMMAND, PREFIX
+from .telegram_ui import CALLBACK, COMMAND, PREFIX, split_button
 
 _LOGGER = logging.getLogger(__name__)
 _PAIRING = f"{DOMAIN}.pairing"
@@ -78,16 +78,22 @@ async def async_set_my_commands(hass, token: str, commands: list[dict]) -> bool:
     return await _post(hass, token, "setMyCommands", {"commands": commands}) is True
 
 
-async def _message(hass, token, chat_id, text, rows, message_id=None):
+async def _message(hass, token, chat_id, text, rows, message_id=None, *, force_reply=False):
     if not _positive(chat_id) or (message_id is not None and not _positive(message_id)):
         return None
     keyboard = []
     for row in rows:
-        label, data = row.rsplit(":", 1)
-        keyboard.append([{"text": label, "callback_data": data}])
+        buttons = []
+        for button in (row,) if isinstance(row, str) else row:
+            label, data = split_button(button)
+            if not 1 <= len(data.encode("utf-8")) <= 64:
+                return None
+            buttons.append({"text": label, "callback_data": data})
+        keyboard.append(buttons)
     payload = {
         "chat_id": chat_id, "text": text, "parse_mode": "HTML",
-        "disable_web_page_preview": True, "reply_markup": {"inline_keyboard": keyboard},
+        "disable_web_page_preview": True,
+        "reply_markup": {"force_reply": True} if force_reply else {"inline_keyboard": keyboard},
     }
     method = "sendMessage"
     if message_id is not None:
@@ -108,8 +114,8 @@ async def _message(hass, token, chat_id, text, rows, message_id=None):
     return None
 
 
-async def async_send_message(hass, token, chat_id, text, rows) -> int | None:
-    return await _message(hass, token, chat_id, text, rows)
+async def async_send_message(hass, token, chat_id, text, rows, *, force_reply=False) -> int | None:
+    return await _message(hass, token, chat_id, text, rows, force_reply=force_reply)
 
 
 async def async_edit_message_text(hass, token, chat_id, message_id, text, rows) -> int | None:
@@ -181,6 +187,7 @@ class Incoming:
     value: str
     message_id: int | None = None
     callback_id: str | None = None
+    reply_to: int | None = None
 
 
 def parse_update(update: dict) -> Incoming | None:
@@ -194,16 +201,17 @@ def parse_update(update: dict) -> Incoming | None:
         if (
             _positive(message.get("message_id"))
             and isinstance(callback, str) and callback
-            and isinstance(value, str) and (value == COMMAND or value.startswith(PREFIX))
+            and isinstance(value, str) and (value == COMMAND or value.startswith((CALLBACK, PREFIX)))
         ):
             return Incoming(chat, value, message["message_id"], callback)
     else:
         value = update["message"].get("text")
         if isinstance(value, str):
+            reply = update["message"].get("reply_to_message")
+            if isinstance(reply, dict) and _positive(reply.get("message_id")):
+                return Incoming(chat, value, reply_to=reply["message_id"])
             if value.strip() == COMMAND:
                 return Incoming(chat, COMMAND)
-            if value.startswith("sec-"):
-                return Incoming(chat, value)
     return None
 
 

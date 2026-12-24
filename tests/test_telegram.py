@@ -5,7 +5,6 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 import json
 from pathlib import Path
-import re
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace as NS
 import unittest
@@ -91,10 +90,13 @@ def mock_channels(test, book):
     return stores
 
 
-def message(chat, text, **sender):
-    return {"message": {
+def message(chat, text, *, reply_to=None, **sender):
+    update = {"message": {
         "chat": {"id": chat, "type": "private"}, "from": {"id": chat, **sender}, "text": text,
     }}
+    if reply_to is not None:
+        update["message"]["reply_to_message"] = {"message_id": reply_to}
+    return update
 
 
 def callback(chat, value, mid, *, user_id=None, kind="private"):
@@ -156,9 +158,30 @@ class BotApiTest(unittest.IsolatedAsyncioTestCase):
                 api.parse_update(message(self.chat, value)), api.Incoming(self.chat, COMMAND)
             )
         self.assertIsNone(api.parse_update(message(self.chat, "/secretary extra")))
-        edit = "sec-code  body with trailing space "
-        self.assertEqual(api.parse_update(message(self.chat, edit)), api.Incoming(self.chat, edit))
-        self.assertIsNone(api.parse_update(message(self.chat, " " + edit)))
+        edit = " body with trailing space "
+        self.assertEqual(
+            api.parse_update(message(self.chat, edit, reply_to=7)),
+            api.Incoming(self.chat, edit, reply_to=7),
+        )
+        for reply_to in (None, False, "7", -1):
+            self.assertIsNone(api.parse_update(message(self.chat, edit, reply_to=reply_to)))
+        self.assertIsNone(api.parse_update(message(self.chat, "sec-code replacement")))
+
+    async def test_transport_groups_number_buttons_and_sends_a_separate_forced_reply(self):
+        self.result = {"chat": {"id": self.chat}, "message_id": 7}
+        args = self.hass, self.bot.token, self.chat
+        rows = [("1:sec:p1", "2:sec:p2"), "Team: design, planning:sec:n3"]
+        self.assertEqual(await api.async_send_message(*args, "Page", rows), 7)
+        self.assertEqual(self.requests[-1][1]["reply_markup"]["inline_keyboard"], [[
+            {"text": "1", "callback_data": "sec:p1"},
+            {"text": "2", "callback_data": "sec:p2"},
+        ], [{"text": "Team: design, planning", "callback_data": "sec:n3"}]])
+        self.assertEqual(await api.async_send_message(*args, "Reply", [], force_reply=True), 7)
+        self.assertTrue(self.requests[-1][0].endswith("/sendMessage"))
+        self.assertEqual(self.requests[-1][1]["reply_markup"], {"force_reply": True})
+        total = len(self.requests)
+        self.assertIsNone(await api.async_send_message(*args, "Page", ["X:" + "x" * 65]))
+        self.assertEqual(len(self.requests), total)
 
     async def test_identity_commands_and_strict_delivery(self):
         token = self.bot.token
@@ -394,7 +417,7 @@ class BotApiTest(unittest.IsolatedAsyncioTestCase):
         expected = [
             {"update_id": 15, **message(self.chat, COMMAND)},
             {"update_id": 120, **callback(self.chat, PREFIX + "pending", 1)},
-            {"update_id": 220, **message(self.chat, "sec-code replacement")},
+            {"update_id": 220, **message(self.chat, "Replacement", reply_to=7)},
             {"update_id": 240, **callback(self.chat, COMMAND, 2)},
         ]
         for row in expected:
@@ -1159,6 +1182,9 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
     def message(self, text):
         return message(self.chat, text)
 
+    def reply(self, prompt, text):
+        return message(self.chat, text, reply_to=prompt)
+
     def callback(self, value, mid=None, **kwargs):
         return callback(self.chat, value, self.mid if mid is None else mid, **kwargs)
 
@@ -1176,7 +1202,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
     def buttons(self, mid=None):
         return {
             plain(button["text"]): button["callback_data"]
-            for row in self.sent[mid or self.mid]["reply_markup"]["inline_keyboard"]
+            for row in self.sent[mid or self.mid]["reply_markup"].get("inline_keyboard", [])
             for button in row
         }
 
@@ -3261,7 +3287,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         first_view = self.buttons()["1. Calendars"]
         first_home = self.buttons()["Secretary"]
         self.assertTrue(first_view.startswith(NAV))
-        self.assertEqual(len(first_view.encode()), 31)
+        self.assertLessEqual(len(first_view.encode()), 64)
         self.assertNotIn(key, first_view)
         await self.emit(self.callback(first_view, mid))
         self.assertEqual(self.mid, mid)
@@ -3313,7 +3339,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
 
         await self.assert_menu()
         await self.tap("Invitations")
-        next_page = self.callback(self.buttons()["Next"])
+        next_page = self.callback(self.buttons()["blue · Calendar 2"])
         await self.assert_menu()
         old = self.buttons()["Pending requests"]
         await self.tap("Pending requests")
@@ -3467,7 +3493,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
                 expired = await self.propose()
                 await self.assert_menu()
                 await self.tap("Agenda")
-                next_page = self.buttons()["Next"]
+                next_page = self.buttons()["green · Calendar 1"]
                 with patch.object(self.store, "drop", True):
                     async with self.reviews._lock:
                         tap = self.callback(next_page)
@@ -3529,7 +3555,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         async def post(hass, token, method, data):
             result = await self.post(hass, token, method, data)
             if method in ("sendMessage", "editMessageText"):
-                for label in ("Approve", "Next"):
+                for label in ("Approve", "blue · Calendar 2"):
                     if value := self.buttons().get(label):
                         tap = api.parse_update(self.callback(value))
                         stale[label] = self.reviews.is_known_stale(tap)
@@ -3539,7 +3565,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             await self.propose()
             await self.assert_menu()
             await self.tap("Agenda")
-        self.assertEqual(stale, {"Approve": False, "Next": False})
+        self.assertEqual(stale, {"Approve": False, "blue · Calendar 2": False})
 
     async def test_tap_before_send_returns_waits_for_the_new_screen(self):
         published, finish = asyncio.Event(), asyncio.Event()
@@ -3724,13 +3750,13 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         key = await self.propose()
         original = self.callback(self.buttons()["Approve"])
         await self.tap("Edit content")
-        code = re.search(r"<code>(sec-[^<]+)</code>", self.text)[1]
+        prompt = self.mid
         content = "Revised <description>\nSecond line"
-        await self.emit(self.message(code + " " + content))
+        await self.emit(self.reply(prompt, content))
         self.assertIn("Revised &lt;description&gt;", self.text)
         self.assertIn("Second line", self.text)
         edited = self.callback(self.buttons()["Approve"])
-        await self.emit(self.message(code + " overwritten"))
+        await self.emit(self.reply(prompt, "overwritten"))
         await self.emit(original)
         self.refresh.side_effect = lambda p: replace(p, conflicts=("New conflict",))
         await self.emit(edited)
@@ -3848,8 +3874,8 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(profile["adapter"]["private"], str(self.store.data))
         self.assertNotIn(new["identity"], self.text)
         await self.tap("Edit content")
-        code = re.search(r"<code>(sec-[^<]+)</code>", self.text)[1]
-        await self.emit(self.message(code + " Revised"))
+        prompt = self.mid
+        await self.emit(self.reply(prompt, "Revised"))
         await self.reload(accounts={"blue": profile})
         await self.open_request(key)
         await self.tap("Approve")
@@ -3898,13 +3924,13 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         await self.tap("Approve")
         self.execute.assert_awaited_once_with(key, self.proposal)
 
-    async def test_reusing_handler_cannot_reuse_registration_or_edit_code(self):
+    async def test_reusing_handler_invalidates_the_edit_prompt(self):
         key = await self.propose()
         await self.tap("Edit content")
-        code = re.search(r"<code>(sec-[^<]+)</code>", self.text)[1]
+        prompt = self.mid
         self.unregister["calendars"]()
         self.register(self.profile, self.handler)
-        await self.emit(self.message(code + " Replaced"))
+        await self.emit(self.reply(prompt, "Replaced"))
         self.refresh.assert_awaited_once()
         await self.open_request(key)
         await self.tap("Approve")
@@ -4378,8 +4404,8 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
                 self.chat = self.other
             other = await self.propose(replace(retry, content="Different"))
             await self.tap("Edit content")
-            code = re.search(r"<code>(sec-[^<]+)</code>", self.text)[1]
-            edit = self.message(code + " " + retry.content)
+            prompt = self.mid
+            edit = self.reply(prompt, retry.content)
             await self.emit(edit)
             self.assertIn("Unavailable", self.text)
             await self.open_request(other)
@@ -4721,32 +4747,47 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             self.execute.await_args_list[0], self.execute.await_args_list[1]
         )
 
-    async def test_eleven_calendar_pages_fit_and_navigate_in_both_languages(self):
-        calendars = [f"calendar-{n}" for n in range(11)]
+    async def test_many_calendars_open_directly_by_distinct_names(self):
+        calendars = [f"calendar-{n}" for n in range(24)]
         accounts = {"blue": {**self.profile, "calendars": calendars}}
-        self.browse.side_effect = lambda section, cal: f"<{cal}>" + "x" * 400
-        for language, title, forward, back in (
+        shared = "Design, meetings: " + "x" * 100
+        self.unregister["calendars"]()
+        self.register(self.profile, replace(
+            self.handler, calendar_names=lambda: dict.fromkeys(calendars, shared),
+        ))
+        self.browse.side_effect = lambda section, cal: f"Summary for {cal}"
+        for language, section, forward, back in (
             ("en", "Agenda", "Next", "Previous"),
             ("ru", "Расписание", "Далее", "Назад"),
         ):
             await self.reload(accounts=accounts, language=language)
             await self.emit(self.message(COMMAND))
-            await self.tap(title)
-            self.assertNotIn(back, self.buttons())
-            for index, calendar in enumerate(calendars, 1):
-                if index > 1:
-                    await self.tap(forward)
-                self.assertIn(f"{title}</b> · {index}/11", self.text)
-                self.assertIn(f"&lt;{calendar}&gt;" + "x" * 400, self.text)
-                self.assertLessEqual(len(self.text.encode("utf-16-le")), 4096 * 2)
-                for token in self.buttons().values():
-                    self.assertLessEqual(len(token.encode()), 64)
-                    self.assertNotIn(calendar, token)
-                self.browse.assert_awaited_with("agenda", calendar)
-            self.assertNotIn(forward, self.buttons())
+            await self.tap(section)
+            first = self.buttons()
+            named = [label for label in first if shared[:30] in label]
+            self.assertEqual(len(named), 20)
+            self.assertTrue(any(
+                button["text"].startswith("✓ ") for row in
+                self.sent[self.mid]["reply_markup"]["inline_keyboard"] for button in row
+            ))
+            self.assertNotIn(back, first)
+            await self.tap(forward)
+            second = self.buttons()
+            later = [label for label in second if shared[:30] in label]
+            self.assertEqual(len(later), 4)
+            self.assertFalse(set(named) & set(later))
+            self.assertNotIn(forward, second)
+            await self.tap(later[-1])
+            self.assertIn("24/24", self.text)
+            self.browse.assert_awaited_with("agenda", calendars[-1])
+            for token in self.buttons().values():
+                self.assertTrue(token.startswith("sec:"))
+                self.assertLessEqual(len(token.encode()), 64)
+                self.assertNotIn("calendar-", token)
             await self.tap(back)
-            self.assertIn("&lt;calendar-9&gt;", self.text)
-        self.assertEqual(self.browse.await_count, 24)
+            await self.tap(named[3])
+            self.browse.assert_awaited_with("agenda", calendars[3])
+        self.assertEqual(self.browse.await_count, 6)
         self.execute.assert_not_awaited()
 
     async def test_browse_rejects_stale_forged_or_unauthorized_navigation(self):
@@ -4754,7 +4795,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         await self.reload(accounts={"blue": profile})
         await self.emit(self.message(COMMAND))
         await self.tap("Invitations")
-        token = self.buttons()["Next"]
+        token = self.buttons()["blue · Calendar 2"]
         next_page = self.callback(token)
         await self.emit(self.callback(token, mid=self.mid + 1))
         await self.emit(self.callback(PAGE + uuid4().hex))
@@ -4766,7 +4807,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(self.emit(next_page), self.emit(next_page))
         self.assertEqual(self.browse.await_count, 2)
         self.browse.assert_awaited_with("invitations", "other")
-        back = self.callback(self.buttons()["Previous"])
+        back = self.callback(self.buttons()["blue · Calendar 1"])
         await self.reload()
         await self.emit(back)
         self.assertEqual(self.answered[-1]["text"], "Menu expired — send /secretary")
@@ -4790,14 +4831,14 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         await self.reload(accounts={"blue": profile})
         await self.emit(self.message(COMMAND))
         await self.tap("Agenda")
-        stale = self.callback(self.buttons()["Next"])
+        stale = self.callback(self.buttons()["blue · Calendar 2"])
         self.unregister["calendars"]()
         self.register(profile, self.handler)
         await self.emit(stale)
         self.browse.assert_awaited_once_with("agenda", "team")
         await self.tap("Secretary")
         await self.tap("Agenda")
-        await self.tap("Next")
+        await self.tap("blue · Calendar 2")
         self.browse.assert_awaited_with("agenda", "other")
 
     async def test_mixed_accounts_and_one_oversized_summary_leave_navigation(self):
@@ -4821,7 +4862,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Сводка слишком длинная", self.text)
         self.assertNotIn("hidden", self.text)
         other.assert_not_awaited()
-        await self.tap("Далее")
+        await self.tap("green")
         other.assert_awaited_once_with("mail", None)
         self.assertIn("green", self.text)
         self.assertIn("Other summary", self.text)
@@ -4916,9 +4957,9 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             await self.open_request(key)
             self.assertIn(custom.title, self.text)
             await self.tap("Edit content")
-            code = re.search(r"<code>(sec-[^<]+)</code>", self.text)[1]
+            prompt = self.mid
             content = "First\r\nSecond"
-            await self.emit(self.message(code + " " + content))
+            await self.emit(self.reply(prompt, content))
             self.assertIn(r"First\r\nSecond", self.text)
             self.assertIs(self.store.data["pending"][0]["proposal"]["builtin"], False)
             await self.tap("Approve")
@@ -4947,7 +4988,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         key = await self.propose(lookalike)
         old = self.callback(self.buttons()["Approve"])
         await self.tap("Edit content")
-        code = re.search(r"<code>(sec-[^<]+)</code>", self.text)[1]
+        prompt = self.mid
         row, = self.store.data["pending"]
         self.assertIs(row["proposal"].pop("builtin"), False)
         for changes in (
@@ -4964,7 +5005,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.refresh.reset_mock()
         await self.reload()
         await self.emit(old)
-        await self.emit(self.message(code + " changed"))
+        await self.emit(self.reply(prompt, "changed"))
         await self.open_request(key)
         self.assertNotIn("Private", self.text)
         self.assertNotIn("Approve", self.buttons())

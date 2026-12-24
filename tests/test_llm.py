@@ -351,7 +351,7 @@ class Scheduling(Calls):
 
         for chat, decision in ((self.f.chat, "Approve"), (second_chat, "Reject")):
             screen = screens[chat]
-            rows = (row.rsplit(":", 1) for row in screen["inline_keyboard"])
+            rows = (schedule.harness.split_button(row) for row in screen["inline_keyboard"])
             buttons = {schedule.harness.plain(label): data for label, data in rows}
             event = schedule.harness.callback(chat, buttons[decision], screen["message_id"])
             await self.hass.data[telegram._SERVICE].receive(event)
@@ -1431,6 +1431,21 @@ class TaskCalls(Calls):
         await self.call("prepare", **fields, action="complete_task", error=True)
         self.assertFalse(self.f.google.writes)
 
+    async def test_assist_deletes_a_selected_completed_task_after_approval(self):
+        fields, _ = await self.select()
+        self.f.google.row.update(status="completed", etag='"completed"')
+        await self.call("prepare", **fields, action="delete_task", error=True)
+        query = {key: value for key, value in fields.items() if key != "task"}
+        result = await self.call("search", **query, kind="tasks", view="done")
+        task = next(item for item in result["items"] if item["untrusted_title"] == "Open")
+        await self.call("prepare", **query, task=task["task"], action="delete_task", notes="extra", error=True)
+        result = await self.call("prepare", **query, task=task["task"], action="delete_task")
+        await self.status(result["request"], "pending")
+        self.assertFalse(self.f.google.writes)
+        await self.f.tap("Approve")
+        await self.status(result["request"], "applied")
+        self.assertEqual(self.f.google.writes[0][0], "DELETE")
+
     async def test_edit_local_task_clears_notes_and_dates_separately_and_together(self):
         args = {"account": "home", "source": "local"}
         lists = await self.call("search", **args, kind="lists")
@@ -1539,8 +1554,7 @@ class MailCalls(Calls):
             self.assertNotIn(private, json.dumps(result))
             self.assertIn(private, self.t.text)
         await self.t.tap("Edit content")
-        code = self.t.text.split("<code>")[1].split("</code>")[0]
-        await self.t.emit(self.t.message(code + " Owner revision"))
+        await self.t.emit(self.t.reply(self.t.mid, "Owner revision"))
         self.assertIn("Owner revision", self.t.text)
         await self.status(key, "pending")
         await self.t.tap("Reject")

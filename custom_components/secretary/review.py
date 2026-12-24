@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, replace
+from functools import partial
 import secrets
 import time
 from typing import TYPE_CHECKING, Never
@@ -27,7 +28,8 @@ from .mail_model import MAIL_SEND, body
 from .planner import Problem
 from .providers import digest
 from .settings import Settings
-from .telegram_ui import COMMAND, DECIDE, NAV, PAGE, PREFIX, VIEW, Screen
+from .telegram_menu import Page, Pages, Submission
+from .telegram_ui import COMMAND, DECIDE, NAV, PAGE, PREFIX, VIEW, MenuAction, Screen, split_button
 
 if TYPE_CHECKING:
     from .telegram import Telegram
@@ -71,18 +73,16 @@ class Card:
     message_id: int
     buttons: dict[str, str]
     registration: Registration | None
-    edit_code: str = ""
 
 
 @dataclass(frozen=True)
-class Page:
-    """Only the latest delivered browse screen can advance to a new target."""
-
+class Prompt:
     message_id: int
-    section: str
     account: str
-    registration: Registration | None
-    buttons: dict[str, tuple[int, Registration | None]]
+    feature: str
+    registration: Registration
+    request: Request | None = None
+    action: MenuAction | None = None
 
 
 class _Dispatch:
@@ -116,7 +116,8 @@ class Reviews:
         self._screens: dict[int, dict[str, str]] = {}
         self._inflight: frozenset[str] = frozenset()
         self._cards: dict[str, Card] = {}
-        self._page: Page | None = None
+        self._pages = Pages(channel, self._send, self._retire_buttons, self._menu_action)
+        self._text_prompt: Prompt | None = None
         self._reply_to: int | None = None
         self._lock = lock
         self._dispatch: _Dispatch | None = None
@@ -216,7 +217,8 @@ class Reviews:
             self._channel.closed = True
             self._screens.clear()
             self._cards.clear()
-            self._page = None
+            self._pages.retire()
+            self._text_prompt = None
 
     def _retire_buttons(self, screen: Card | Page) -> None:
         # Navigation on the same message can remain valid.
@@ -227,11 +229,9 @@ class Reviews:
     def _retire_card(self, key: str) -> None:
         if card := self._cards.pop(key, None):
             self._retire_buttons(card)
-
-    def _retire_page(self) -> None:
-        if self._page is not None:
-            self._retire_buttons(self._page)
-            self._page = None
+        prompt = self._text_prompt
+        if prompt and prompt.request and prompt.request.id == key:
+            self._text_prompt = None
 
     async def expire(self) -> None:
         async with self._lock:
@@ -612,11 +612,11 @@ class Reviews:
 
     async def _send(self, screen: Screen) -> int | None:
         """Only a callback under the queue lock can replace a delivered screen."""
-        target = self._reply_to
+        target = None if screen.force_reply else self._reply_to
         if target is not None:
             # Invalidate even on fallback. The original keyboard might still be visible.
-            if self._page and self._page.message_id == target:
-                self._retire_page()
+            if self._pages.current and self._pages.current.message_id == target:
+                self._pages.retire()
             for key, card in list(self._cards.items()):
                 if card.message_id == target:
                     self._retire_card(key)
@@ -624,15 +624,18 @@ class Reviews:
         rows = []
         mapping = {}
         for row in screen.rows:
-            label, action = row.rsplit(":", 1)
-            token = action if action.startswith((DECIDE, PAGE)) else NAV + secrets.token_urlsafe(12)
-            mapping[token] = action
-            rows.append(f"{label}:{token}")
+            buttons = []
+            for button in (row,) if isinstance(row, str) else row:
+                label, action = split_button(button)
+                token = action if action.startswith((DECIDE, PAGE)) else NAV + secrets.token_urlsafe(12)
+                mapping[token] = action
+                buttons.append(f"{label}:{token}")
+            rows.append(buttons[0] if isinstance(row, str) else tuple(buttons))
 
         # Telegram can deliver a tap before we get the message ID back.
         self._inflight = frozenset(mapping)
         try:
-            sent = await self._channel.send(Screen(screen.text, rows), target)
+            sent = await self._channel.send(replace(screen, rows=rows), target)
             if sent is not None:
                 # Retire the original keyboard on fallback and renew an edited screen's place.
                 if target is not None:
@@ -687,7 +690,9 @@ class Reviews:
             if not screen.fits() or not menu.can_display(request):
                 # Apply the same size limits to reopened drafts as to new proposals.
                 screen = menu.back(menu.label("too_long"))
-            elif p.meeting and p.action != "create":
+            elif (p.meeting and p.action != "create") or (
+                p.builtin and p.feature == "tasks" and p.action == "delete"
+            ):
                 verbs = ("approve", "reject", "defer")
             elif p.builtin is not None:
                 verbs = ("approve", "reject", "edit", "defer")
@@ -706,60 +711,18 @@ class Reviews:
             ]
             await self._send(self._channel.menu.pending(visible, notice))
 
-    def _targets(self, feature: str):
-        for account, profile in self._settings.accounts.items():
-            if profile.owner_id != self._owner:
-                continue
-            calendars = profile.calendars if feature == "calendars" else (None,)
-            for calendar in calendars:
-                if self._settings.can_read(
-                    account, self._owner, feature, calendar=calendar
-                ):
-                    yield account, calendar
-
-    async def _browse(
-        self, section: str, index: int = 0, *,
-        previous: Page | None = None, expected: Registration | None = None,
-    ) -> None:
-        self._retire_page()
+    async def _menu_action(self, section, account, registration, action) -> Submission | None:
         feature = SECTIONS[section]
-        targets = list(self._targets(feature))
-        if not 0 <= index < len(targets) or not await self._channel.users(self._owner):
-            return
-        account, calendar = targets[index]
-        registration = self._channel.registration(account, feature)
-        if previous and (
-            registration is not expected
-            or self._channel.registration(previous.account, feature) is not previous.registration
-        ):
-            return
-        result = None
-        if registration and registration.handler.browse:
-            try:
-                result = await registration.handler.browse(section, calendar)
-            except Exception:
-                result = None
-        if (
-            not await self._channel.users(self._owner)
-            or self._channel.registration(account, feature) is not registration
-        ):
-            return
-        menu = self._channel.menu
-        screen = menu.target(section, account, calendar, result, index, len(targets))
-        buttons = {}
-        for label, target in (("next", index + 1), ("previous", index - 1)):
-            if 0 <= target < len(targets):
-                token = PAGE + secrets.token_urlsafe(18)
-                buttons[token] = target, self._channel.registration(targets[target][0], feature)
-                screen.rows.insert(0, f"{menu.label(label)}:{token}")
-        if message_id := await self._send(screen):
-            self._page = Page(message_id, section, account, registration, buttons)
+        if action.prompt:
+            await self._send_prompt(action.prompt, account, feature, registration, action=action)
+            return None
+        return partial(self._submit_menu, account, feature, registration, action, "")
 
     def _stale_section(self, value: str) -> bool:
         if value in (COMMAND, PREFIX + "pending", PREFIX + "recent"):
             return False
         feature = SECTIONS.get(value[len(PREFIX):])
-        return not feature or not any(self._targets(feature))
+        return not feature or not any(self._pages.targets(feature))
 
     def _stale_request(self, key: str, card: Card | None = None) -> bool:
         request = self._book.pending.get(key)
@@ -769,19 +732,6 @@ class Reviews:
         return (
             card is not None
             and card.registration is not self._channel.registration(p.account, p.feature)
-        )
-
-    def _stale_page(self, message_id: int | None, value: str) -> bool:
-        page = self._page
-        if not page or page.message_id != message_id or value not in page.buttons:
-            return True
-        target, expected = page.buttons[value]
-        feature = SECTIONS[page.section]
-        targets = list(self._targets(feature))
-        return (
-            target >= len(targets)
-            or self._channel.registration(targets[target][0], feature) is not expected
-            or self._channel.registration(page.account, feature) is not page.registration
         )
 
     def is_known_stale(self, incoming: Incoming) -> bool:
@@ -801,7 +751,7 @@ class Reviews:
                     return self._stale_request(key, card)
             return True
         if logical.startswith(PAGE):
-            return self._stale_page(incoming.message_id, logical)
+            return self._pages.stale(incoming.message_id, logical)
         if logical.startswith(VIEW):
             return self._stale_request(logical[len(VIEW):])
         return self._stale_section(logical)
@@ -843,29 +793,34 @@ class Reviews:
             if not users:
                 return self._channel.closed or self._channel.selected(self._owner)
             self._reply_to = incoming.message_id
+            submit = None
             try:
-                await self._handle(incoming, users)
+                if incoming.reply_to is not None:
+                    submit = await self._receive_reply(incoming, users)
+                elif incoming.callback_id is not None or incoming.value == COMMAND:
+                    self._text_prompt = None
+                    submit = await self._handle(incoming, users)
             finally:
                 self._reply_to = None
-            return True
+        # Intake owns the queue lock. A menu capability is consumed before intake starts.
+        if submit is not None:
+            await submit()
+        return True
 
-    async def _handle(self, incoming: Incoming, users: set[str]) -> None:
+    async def _handle(self, incoming: Incoming, users: set[str]) -> Submission | None:
         value = incoming.value
-        if value.startswith(DECIDE) or value.startswith("sec-"):
+        if value.startswith(DECIDE):
             await self._consume(incoming, users)
             return
 
         menu = self._channel.menu
-        page = self._page
         request = None
         stale = False
         if value.startswith(VIEW):
             request = self._book.pending.get(value[len(VIEW):])
             stale = not request or not self._visible(request, users)
         elif value.startswith(PAGE):
-            stale = self._stale_page(incoming.message_id, value)
-            if not stale:
-                target, expected = page.buttons[value]
+            stale = self._pages.stale(incoming.message_id, value)
         else:
             stale = self._stale_section(value)
 
@@ -875,10 +830,10 @@ class Reviews:
                 return
 
         if value == COMMAND:
-            self._retire_page()
+            self._pages.retire()
             sections = [
                 key for key, feature in SECTIONS.items()
-                if any(self._targets(feature))
+                if any(self._pages.targets(feature))
             ]
             await self._send(menu.home(sections))
         elif value == PREFIX + "pending":
@@ -903,22 +858,19 @@ class Reviews:
         elif request:
             await self._show(request)
         elif value.startswith(PAGE):
-            await self._browse(page.section, target, previous=page, expected=expected)
+            try:
+                return await self._pages.open(incoming.message_id, value)
+            except (Problem, TimeoutError) as err:
+                await self._menu_error(err)
         else:
-            await self._browse(value[len(PREFIX):])
+            await self._pages.browse(value[len(PREFIX):])
 
     async def _consume(self, incoming: Incoming, users: set[str]) -> None:
         value, message_id = incoming.value, incoming.message_id
         for key, card in self._cards.items():
-            if message_id is None:
-                code, space, content = value.partition(" ")
-                if code != card.edit_code or not space or not content.strip():
-                    continue
-                verb = "replace"
-            elif card.message_id == message_id and value in card.buttons:
-                verb = card.buttons[value]
-            else:
+            if card.message_id != message_id or value not in card.buttons:
                 continue
+            verb = card.buttons[value]
             request = self._book.pending[key]
             p = request.proposal
             self._retire_card(key)
@@ -951,8 +903,6 @@ class Reviews:
                 await self._pending("rejected")
             elif verb == "edit":
                 await self._prompt(request)
-            elif verb == "replace":
-                await self._edit(request, content)
             elif verb == "approve":
                 await self._approve(request)
             return
@@ -971,11 +921,61 @@ class Reviews:
             ):
                 await self._pending("unavailable")
                 return
-        code = "sec-" + secrets.token_urlsafe(18)
-        menu = self._channel.menu
-        prompt = menu.back(f"{menu.label('edit_prompt')}\n<code>{code}</code>")
+        p = request.proposal
+        await self._send_prompt("edit_prompt", p.account, p.feature, registration, request=request)
+
+    async def _send_prompt(self, label, account, feature, registration, **details):
+        prompt = Screen(self._channel.menu.label(label), force_reply=True)
         if message_id := await self._send(prompt):
-            self._cards[request.id] = Card(message_id, {}, registration, code)
+            self._text_prompt = Prompt(message_id, account, feature, registration, **details)
+
+    async def _receive_reply(self, incoming, users) -> Submission | None:
+        prompt = self._text_prompt
+        if prompt is not None and prompt.message_id == incoming.reply_to:
+            self._text_prompt = None
+            if self._channel.registration(prompt.account, prompt.feature) is prompt.registration:
+                if not incoming.value.strip():
+                    await self._menu_error(Problem("menu_empty_reply"))
+                    return None
+                if prompt.action:
+                    return partial(
+                        self._submit_menu, prompt.account, prompt.feature, prompt.registration,
+                        prompt.action, incoming.value,
+                    )
+                request = prompt.request
+                if (
+                    request and self._book.pending.get(request.id) is request
+                    and self._visible(request, users, recovery=False)
+                ):
+                    await self._edit(request, incoming.value)
+                    return None
+        await self._menu_error(Problem("menu_stale_reply"))
+        return None
+
+    async def _submit_menu(self, account, feature, registration, action, text):
+        try:
+            if (
+                not self._channel.selected(self._owner)
+                or self._channel.registration(account, feature) is not registration
+            ):
+                raise Problem("stale")
+            await action.submit(text)
+        except (Problem, TimeoutError) as err:
+            async with self._lock:
+                if await self._channel.users(self._owner):
+                    await self._menu_error(err)
+
+    async def _menu_error(self, err):
+        menu = self._channel.menu
+        key = str(err)
+        if key in ("stale", "stale_task", "select_again"):
+            key = "telegram_stale"
+        elif key not in (
+            "invalid_task", "menu_bad_day", "menu_empty_reply", "menu_stale_reply",
+            "meeting_conflict", "too_long", "uncertain",
+        ):
+            key = "unavailable"
+        await self._send(menu.back(menu.label(key)))
 
     async def _edit(self, request: Request, content: str) -> None:
         registration = self._registration(request.proposal)

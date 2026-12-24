@@ -368,6 +368,11 @@ class Telegram:
         """Only arm buttons on an acknowledged message in this private chat."""
         if not screen.fits() or not self.selected(self.owner):
             return None
+        if screen.force_reply:
+            sent = await api.async_send_message(
+                self.hass, self.bot.token, self.chat_id, screen.text, [], force_reply=True,
+            )
+            return sent if self.selected(self.owner) else None
         sent = None
         if message_id is not None:
             sent = await api.async_edit_message_text(

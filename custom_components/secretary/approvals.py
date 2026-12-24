@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from enum import Enum
@@ -35,7 +35,7 @@ LIFETIME = 24 * 60 * 60
 BUILTIN_ACTIONS = {
     "calendars": MEETING_ACTIONS,
     "mail": (MAIL_SEND, MAIL_REPLY),
-    "tasks": ("create", "edit", "complete"),
+    "tasks": ("create", "edit", "complete", "delete"),
 }
 SECTIONS = {
     "agenda": "calendars",
@@ -211,7 +211,10 @@ class Proposal(ProfileScope):
         proposal = cls(**values)
         # Pre-marker mail was always custom. Task shape can rule out the old
         # built-in, but a custom handler could produce any matching snapshot.
-        if "builtin" not in values and proposal._possible_builtin_task():
+        if (
+            "builtin" not in values and proposal.action != "delete"
+            and proposal._possible_builtin_task()
+        ):
             return replace(proposal, builtin=None)
         return proposal
 
@@ -459,6 +462,7 @@ class Handler:
     execute: Callable[[str, Proposal], Awaitable[Outcome]]
     reconcile: Callable[[str, Proposal], Awaitable[Outcome]]
     browse: Callable[[str, str | None], Awaitable[str | Listing]] | None = None
+    calendar_names: Callable[[], Mapping[str, str]] | None = None
 
 
 @dataclass(frozen=True, eq=False)

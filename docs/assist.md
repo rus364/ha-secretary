@@ -196,7 +196,7 @@ Without a selection, `tasks` reads the lists of every source, `google` and `loca
   "untrusted_label":"Office"}]}
 ```
 
-A `query` of up to 200 characters searches titles and notes case-insensitively. Assist omits the notes from results. Choose `open` (default), `done`, `all`, `due` or `overdue`. Supply `on` only for the last two. It defaults to today. `due` matches the chosen day and `overdue` matches earlier days. Both use the deadline of an open task, falling back to its scheduled day. Only open, unassigned items return a `task` handle.
+A `query` of up to 200 characters searches titles and notes case-insensitively. Assist omits the notes from results. Choose `open` (default), `done`, `all`, `due` or `overdue`. Supply `on` only for the last two. It defaults to today. `due` matches the chosen day and `overdue` matches earlier days. Both use the deadline of an open task, falling back to its scheduled day. Unassigned items return a `task` handle. A completed task's handle allows deletion.
 
 ```json
 {"kind":"tasks","account":"demo","source":"google","task_list":"ffffffffffff4fff8fffffffffffffff",
@@ -243,6 +243,7 @@ Supply `action` and the applicable fields below. `account` is optional. A `pendi
 | `create_task` | `title` | `source`, `task_list`, `notes`, `scheduled`, `deadline` |
 | `edit_task` | `task` and at least one replacement | `source`, `task_list`, `title`, `notes`, `scheduled`, `deadline` |
 | `complete_task` | `task` | `source`, `task_list` |
+| `delete_task` | `task` | `source`, `task_list` |
 
 These examples are independent choices. Use only changes the user requested. Titles and locations allow up to 1,024 characters each. Bodies and notes may contain LF or CRLF line breaks. The full formatted review must fit one Telegram message (4,096 UTF-16 units) in both supported languages, so long proposals may need shortening.
 
@@ -360,7 +361,7 @@ A `task` handle determines its list. For a new task, name the list only if the u
 {"status":"pending","request":"88888888888888888888888888888888"}
 ```
 
-For edits, supply only replacements. Omitted fields keep their full values. An empty string clears notes or either date. An edit or completion uses the item revision behind the `task` handle. If it has changed, search again and confirm the new selection.
+For edits, supply only replacements. Omitted fields keep their full values. An empty string clears notes or either date. An edit, completion or deletion uses the item revision behind the `task` handle. Use `delete_task` with the same fields as `complete_task` to prepare a permanent deletion. This also works with completed tasks. If it has changed, search again and confirm the new selection.
 
 ```json
 {"action":"edit_task","account":"demo","source":"google",

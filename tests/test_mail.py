@@ -693,7 +693,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.search("red", limit=3), [hit])
         await self.t.emit(self.t.message("/secretary"))
         await self.t.tap("Mail")
-        await self.t.tap("Next")
+        await self.t.tap("red")
         self.assertEqual(self.t.text.count(hit.subject), 1)
         for missing in (box.row("42", r"\Deleted"), ("OK", [None])):
             box.extra = {"42": missing}
@@ -725,7 +725,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         box.extra["42"] = box.row("42")
         await self.t.emit(self.t.message("/secretary"))
         await self.t.tap("Drafts")
-        await self.t.tap("Next")
+        await self.t.tap("red")
         self.assertEqual(box.selection, (b'"Drafts"', True))
         self.assertEqual(self.t.text.count(hit.subject), 1)
 
@@ -953,8 +953,8 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
             await t.propose(replace(proposal, content=proposal.content + "!"))
         await t.open_request(row["id"])
         await t.tap("Изменить текст")
-        code = re.search(r"<code>(sec-[^<]+)</code>", t.text)[1]
-        await t.emit(t.message(code + " " + proposal.content))
+        prompt = t.mid
+        await t.emit(t.reply(prompt, proposal.content))
         self.assertEqual(len(t.text.encode("utf-16-le")) // 2, 4096)
         self.assertIn(proposal.content, t.text)
         self.assertIn("Подтвердить", t.buttons())
@@ -1141,15 +1141,16 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         stale = t.callback(t.buttons()["Approve"])
         await t.open_request(sender["id"])
         await t.tap("Edit content")
-        code = re.search(r"<code>(sec-[^<]+)</code>", t.text)[1]
+        prompt = t.mid
         await t.open_request(sent["id"])
         t.check.return_value = Outcome.APPLIED
         await t.tap("Check result")
         t.check.assert_awaited_once_with(sent["id"], Proposal.load(sent["proposal"]))
         before = t.mid
         await t.emit(stale)
-        await t.emit(t.message(code + " replacement"))
-        self.assertEqual(t.mid, before)
+        await t.emit(t.reply(prompt, "replacement"))
+        self.assertGreater(t.mid, before)
+        self.assertIn("prompt has expired", t.text)
         self.assertEqual(
             t.store.data["pending"],
             [
@@ -1187,15 +1188,16 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         stale = t.callback(t.buttons()["Approve"])
         await t.open_request(action["id"])
         await t.tap("Edit content")
-        code = re.search(r"<code>(sec-[^<]+)</code>", t.text)[1]
+        prompt = t.mid
         await t.open_request(sent["id"])
         t.check.return_value = Outcome.APPLIED
         await t.tap("Check result")
         t.check.assert_awaited_once_with(sent["id"], Proposal.load(sent["proposal"]))
         before = t.mid
         await t.emit(stale)
-        await t.emit(t.message(code + " replacement"))
-        self.assertEqual(before, t.mid)
+        await t.emit(t.reply(prompt, "replacement"))
+        self.assertGreater(t.mid, before)
+        self.assertIn("prompt has expired", t.text)
         t.refresh.assert_not_awaited()
         t.execute.assert_not_awaited()
         await t.reload()
@@ -1320,9 +1322,9 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
             for content in (custom.content, "Line 1\r\nLine 2"):
                 await t.open_request(other)
                 await t.tap("Edit content")
-                code = re.search(r"<code>(sec-[^<]+)</code>", t.text)[1]
+                prompt = t.mid
                 self.google.calls.clear()
-                await t.emit(t.message(code + " " + content))
+                await t.emit(t.reply(prompt, content))
                 self.assertFalse(self.google.calls)
                 self.assertIn("Unavailable", t.text)
             await t.open_request(other)
@@ -1355,8 +1357,8 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
             await self.prepare(body=custom.content)
         other = await self.prepare(body="Line 1\nLine 2 ")
         await t.tap("Edit content")
-        code = re.search(r"<code>(sec-[^<]+)</code>", t.text)[1]
-        await t.emit(t.message(code + " Line 1\nLine 2"))
+        prompt = t.mid
+        await t.emit(t.reply(prompt, "Line 1\nLine 2"))
         self.assertIn("Unavailable", t.text)
         await t.open_request(other)
         await t.tap("Reject")
@@ -1459,8 +1461,8 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(t.store.data["pending"]), 2)
         await t.open_request(other)
         await t.tap("Edit content")
-        code = re.search(r"<code>(sec-[^<]+)</code>", t.text)[1]
-        await t.emit(t.message(code + " First\r\nSecond"))
+        prompt = t.mid
+        await t.emit(t.reply(prompt, "First\r\nSecond"))
         self.assertIn(r"First\r\nSecond", t.text)
         t.execute.side_effect = t.write
         await t.tap("Approve")
@@ -1772,8 +1774,8 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         await t.tap("Approve")
         other = await self.prepare(to=[BILLING.lower()], body="Separate message")
         await t.tap("Edit content")
-        code = re.search(r"<code>(sec-[^<]+)</code>", t.text)[1]
-        await t.emit(t.message(code + " Line 1\nLine 2"))
+        prompt = t.mid
+        await t.emit(t.reply(prompt, "Line 1\nLine 2"))
         self.assertIn("Unavailable", t.text)
         saved = t.store.data["pending"][1]["proposal"]
         self.assertEqual(saved["content"], "Separate message")
@@ -1811,20 +1813,20 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
             with self.subTest(length=len(invalid)):
                 await t.open_request(key)
                 await t.tap("Edit content")
-                code = re.search(r"<code>(sec-[^<]+)</code>", t.text)[1]
+                prompt = t.mid
                 self.google.calls.clear()
-                await t.emit(t.message(code + " " + invalid))
+                await t.emit(t.reply(prompt, invalid))
                 self.assertFalse(self.google.calls)
                 self.assertEqual(t.store.data, original)
                 self.assertNotIn("Approve", t.buttons())
-                await t.emit(t.message(code + " retry"))
+                await t.emit(t.reply(prompt, "retry"))
                 self.assertEqual(t.store.data, original)
 
         await t.open_request(key)
         stale = t.callback(t.buttons()["Approve"])
         await t.tap("Edit content")
-        code = re.search(r"<code>(sec-[^<]+)</code>", t.text)[1]
-        await t.emit(t.message(code + " First\r\nSecond "))
+        prompt = t.mid
+        await t.emit(t.reply(prompt, "First\r\nSecond "))
         self.assertIn("<pre>First\nSecond </pre>", t.text)
         self.assertIn("Approve", t.buttons())
         expected = original["pending"][1]["proposal"]
@@ -1844,8 +1846,8 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         t = self.t
         before = Proposal.load(t.store.data["pending"][0]["proposal"])
         await t.tap("Edit content")
-        code = re.search(r"<code>(sec-[^<]+)</code>", t.text)[1]
-        await t.emit(t.message(code + " First\r\nSecond"))
+        prompt = t.mid
+        await t.emit(t.reply(prompt, "First\r\nSecond"))
         self.assertIn("<pre>First\nSecond</pre>", t.text)
         self.assertEqual(
             Proposal.load(t.store.data["pending"][0]["proposal"]),
@@ -1870,9 +1872,9 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(Problem):
             await handler.execute(key, stored)
         await t.tap("Edit content")
-        code = re.search(r"<code>(sec-[^<]+)</code>", t.text)[1]
+        prompt = t.mid
         content = "Revised <b>body</b>\n\nSecond line\n"
-        await t.emit(t.message(code + " " + content))
+        await t.emit(t.reply(prompt, content))
         self.assertIn("&lt;b&gt;body&lt;/b&gt;", t.text)
         await self.restart()
         await t.emit(old)

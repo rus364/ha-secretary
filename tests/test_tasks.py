@@ -3,7 +3,7 @@
 import asyncio
 from copy import deepcopy
 from dataclasses import replace
-from datetime import date
+from datetime import UTC, date, datetime, timedelta
 from importlib.util import find_spec
 import json
 from types import SimpleNamespace as NS
@@ -25,7 +25,7 @@ from custom_components.secretary.approvals import Outcome, Proposal
 from custom_components.secretary.planner import DOMAIN, Problem
 from custom_components.secretary.providers import GOOGLE
 from custom_components.secretary.settings import account_options
-from custom_components.secretary.telegram_ui import COMMAND, PREFIX, VIEW
+from custom_components.secretary.telegram_ui import COMMAND, PREFIX, VIEW, split_button
 
 if __package__:
     from .test_telegram import (
@@ -48,6 +48,7 @@ class Response:
     def __init__(self, body, status=200):
         self.body = body
         self.status = status
+        self.content = NS(iter_chunked=self.chunks)
 
     async def __aenter__(self):
         return self
@@ -55,8 +56,10 @@ class Response:
     async def __aexit__(self, *args):
         pass
 
-    async def json(self):
-        return deepcopy(self.body)
+    async def chunks(self, _size):
+        if self.status == 204:
+            raise AssertionError("Unexpected read from a DELETE response")
+        yield json.dumps(self.body).encode()
 
 
 class Google:
@@ -65,6 +68,8 @@ class Google:
         self.writes = []
         self.failure = None
         self.on_write = None
+        self.deleted = {}
+        self.show_tombstones = True
         self.row = {
             "id": "i#d", "etag": '"v1"', "title": "Open", "notes": "Window",
             "status": "needsAction", "due": "2026-02-02T00:00:00+14:00",
@@ -88,7 +93,9 @@ class Google:
             if url == ITEMS:
                 assert params["showCompleted"] == params["showHidden"] == "true"
                 if "pageToken" in params:
-                    return Response({"items": [self.row]})
+                    return Response({"items": [] if self.row["id"] in self.deleted else [self.row]})
+                if params.get("showDeleted") == "true" and self.show_tombstones:
+                    return Response({"items": list(self.deleted.values())})
                 return Response({"nextPageToken": "two", "items": [{
                     "id": "closed", "title": "Closed", "status": "completed",
                     "etag": '"v0"', "hidden": True, "completed": "2026-02-01T10:00:00Z",
@@ -96,6 +103,16 @@ class Google:
             assert url == ITEM
             return Response(self.row)
         self.writes.append((method, url, json))
+        if method == "DELETE":
+            assert url == ITEM and json is None
+            if headers["If-Match"] != self.row["etag"] or self.failure == "race":
+                return Response({}, 412)
+            self.deleted[self.row["id"]] = {"id": self.row["id"], "deleted": True}
+            if self.on_write:
+                self.on_write()
+            if self.failure == "lost":
+                raise TimeoutError
+            return Response(None, 204)
         if method == "PATCH":
             assert url == ITEM
             if headers["If-Match"] != self.row["etag"] or self.failure == "race":
@@ -130,16 +147,17 @@ class ProviderChat:
         self.sent = []
         destinations = {}
 
-        def render(chat_id, mid, text, rows):
+        def render(chat_id, mid, text, rows, force_reply=False):
             self.sent.append({
                 "chat_id": chat_id, "message_id": mid, "message": text, "inline_keyboard": rows,
+                "force_reply": force_reply,
             })
             return mid
 
-        async def send(hass, token, chat_id, text, rows):
+        async def send(hass, token, chat_id, text, rows, *, force_reply=False):
             mid = len(destinations) + 1
             destinations[mid] = chat_id
-            return render(chat_id, mid, text, rows)
+            return render(chat_id, mid, text, rows, force_reply)
 
         async def edit(hass, token, chat_id, message_id, text, rows):
             self.assertEqual(destinations[message_id], chat_id)
@@ -152,8 +170,16 @@ class ProviderChat:
         )
 
     def buttons(self):
-        rows = (row.rsplit(":", 1) for row in self.sent[-1]["inline_keyboard"])
-        return {plain(label): data for label, data in rows}
+        return {
+            plain(label): data for row in self.sent[-1]["inline_keyboard"]
+            for button in ((row,) if isinstance(row, str) else row)
+            for label, data in (split_button(button),)
+        }
+
+    async def reply(self, text, prompt=None):
+        if prompt is None:
+            prompt = self.sent[-1]["message_id"]
+        await self.hass.data[telegram._SERVICE].receive(message(self.chat, text, reply_to=prompt))
 
     def actions(self):
         return rendered_actions(self.hass, self.chat, self.sent[-1]["message_id"], self.buttons())
@@ -238,7 +264,7 @@ class TaskTest(ProviderChat, unittest.IsolatedAsyncioTestCase):
 
         self.enterContext(patch.object(task_data, "_session", return_value=NS(request=request)))
         self.hass = NS(
-            data={}, config=NS(language="en"),
+            data={}, config=NS(language="en", time_zone="UTC"),
             auth=NS(
                 async_get_user=AsyncMock(side_effect=self.users.get),
                 async_get_users=AsyncMock(side_effect=lambda: list(self.users.values())),
@@ -309,6 +335,150 @@ class TaskTest(ProviderChat, unittest.IsolatedAsyncioTestCase):
 
     async def propose(self, target, **kwargs):
         return await tasks.async_propose(self.hass, self.writer.id, target, **kwargs)
+
+    async def menu_tasks(self, account):
+        await self.open_menu()
+        await self.tap("Tasks")
+        if account != "one":
+            await self.tap(account)
+
+    async def test_menu_add_rename_postpone_finish_and_delete_on_each_source(self):
+        for profile in self.service.options["accounts"].values():
+            profile["feature_propose"]["tasks"].append(self.owner.id)
+        await self.restart()
+        for account, source in (("one", "google"), ("home", "local")):
+            with self.subTest(source=source):
+                target = (await self.lists(account, source))[-1]
+                await self.menu_tasks(account)
+                await self.tap("Add")
+                if source == "google":
+                    self.assertFalse(self.sent[-1]["force_reply"])
+                    await self.tap(target.label)
+                prompt = self.sent[-1]["message_id"]
+                self.assertTrue(self.sent[-1]["force_reply"])
+                await self.hass.data[telegram._SERVICE].receive(message(self.chat, "Ordinary text"))
+                self.assertFalse(self.book.data and self.book.data["pending"])
+                await self.reply("Check window", prompt)
+                self.assertIn("Check window", self.sent[-1]["message"])
+                self.assertEqual(self.book.data["pending"][0]["proposer"], self.owner.id)
+                before = await self.search(target)
+                self.assertNotIn("Check window", [task.title for task in before])
+                approve = self.decision("Approve")
+                await self.reply("Wrong title", prompt)
+                self.assertIn("prompt has expired", self.sent[-1]["message"])
+                await self.click(*approve)
+
+                await self.menu_tasks(account)
+                await self.tap("1")
+                await self.tap("Edit title")
+                await self.reply("Check side window")
+                self.assertEqual((await self.search(target))[0].title, "Check window")
+                await self.tap("Approve")
+                await self.menu_tasks(account)
+                await self.tap("1")
+                await self.tap("Choose a date")
+                await self.reply("2027-02-05")
+                await self.tap("Approve")
+                task, = await self.search(target)
+                self.assertEqual((task.title, task.scheduled), ("Check side window", "2027-02-05"))
+
+                await self.menu_tasks(account)
+                await self.tap("1")
+                await self.tap("Finish")
+                await self.tap("Approve")
+                await self.menu_tasks(account)
+                await self.tap("1")
+                self.assertNotIn("Finish", self.buttons())
+                self.assertNotIn("Edit title", self.buttons())
+                await self.tap("Delete")
+                self.assertIn("Permanently delete task", self.sent[-1]["message"])
+                self.assertIn("Check side window", self.sent[-1]["message"])
+                self.assertNotIn("Edit content", self.buttons())
+                self.assertTrue(any(t.task_id == task.task_id for t in await self.search(target, view="done")))
+                await self.tap("Approve")
+                self.assertFalse(any(t.task_id == task.task_id for t in await self.search(target, view="all")))
+                self.assertEqual(self.book.data["history"][0]["status"], "applied")
+
+    async def test_menu_permissions_default_list_and_stale_delete(self):
+        await self.menu_tasks("one")
+        self.assertNotIn("Add", self.buttons())
+        await self.tap("1")
+        self.assertNotIn("Delete", self.buttons())
+        profile = self.service.options["accounts"]["one"]
+        profile["feature_propose"]["tasks"].append(self.owner.id)
+        profile["default_task_list"] = "a/b?"
+        await self.restart()
+        await self.menu_tasks("one")
+        await self.tap("Add")
+        self.assertTrue(self.sent[-1]["force_reply"])
+        stale = self.sent[-1]["message_id"]
+        await self.menu_tasks("one")
+        await self.reply("Old prompt", stale)
+        self.assertIn("prompt has expired", self.sent[-1]["message"])
+        await self.menu_tasks("one")
+        await self.tap("1")
+        self.google.row["etag"] = '"changed"'
+        await self.tap("Delete")
+        self.assertIn("Menu expired", self.sent[-1]["message"])
+        self.assertFalse(self.google.writes)
+        self.assertFalse(self.book.data and self.book.data["pending"])
+        self.google.row["assignmentInfo"] = {}
+        await self.menu_tasks("one")
+        await self.tap("1")
+        self.assertNotIn("Delete", self.buttons())
+
+    async def test_conditional_delete_and_lost_acknowledgement_reconcile_without_retry(self):
+        target = (await self.lists())[-1]
+        task, = await self.search(target)
+        fields = {"action": "delete", "task_id": task.task_id, "revision": task.revision}
+        with self.assertRaisesRegex(Problem, "invalid_task"):
+            await self.propose(target, **fields, title="Unreviewed change")
+        self.google.failure = "lost"
+        key = await self.propose(target, **fields)
+        approve = self.decision("Approve")
+        await self.click(*approve)
+        self.assertTrue(self.book.data["pending"][0]["uncertain"])
+        await self.restart()
+        await self.open_request(key)
+        self.google.show_tombstones = False
+        await self.tap("Check result")
+        self.assertTrue(self.book.data["pending"][0]["uncertain"])
+        self.google.show_tombstones = True
+        await self.tap("Check result")
+        await self.click(*approve)
+        self.assertEqual(self.book.data["history"][0]["status"], "applied")
+        self.assertEqual(self.google.writes, [("DELETE", ITEM, None)])
+        self.assertTrue(any(params and params.get("showDeleted") == "true"
+                            for _, _, params in self.google.calls))
+
+    async def test_postpone_shortcuts_move_the_deadline_when_it_is_the_only_date(self):
+        profile = self.service.options["accounts"]["home"]
+        profile["feature_propose"]["tasks"].append(self.owner.id)
+        await self.restart()
+        target, = await self.lists("home", "local")
+        await self.propose(target, action="create", title="Check window", deadline="2026-02-04")
+        await self.tap("Approve")
+        today = datetime.now(UTC).date()
+        for label, days in (("tomorrow", 1), ("Next week", 7)):
+            await self.menu_tasks("home")
+            await self.tap("1")
+            await self.tap(label)
+            draft = self.book.data["pending"][0]["proposal"]
+            self.assertEqual(draft["deadline"], (today + timedelta(days=days)).isoformat())
+            self.assertFalse(draft["scheduled"])
+            await self.tap("Approve")
+
+    async def test_delete_provider_precondition_refuses_a_concurrent_change(self):
+        target = (await self.lists())[-1]
+        task, = await self.search(target)
+        await self.propose(target, action="delete", task_id=task.task_id, revision=task.revision)
+        self.google.failure = "race"
+        await self.tap("Approve")
+        self.assertFalse(self.google.deleted)
+        await self.tap("Check result")
+        self.assertTrue(self.book.data["pending"][0]["uncertain"])
+        self.assertEqual(self.google.writes, [("DELETE", ITEM, None)])
+        self.assertEqual(await self.search(target), [task])
 
     async def test_lists_that_look_the_same_get_a_tag(self):
         adapter = self.providers["one"].runtime_data.tasks
@@ -435,10 +605,7 @@ class TaskTest(ProviderChat, unittest.IsolatedAsyncioTestCase):
         await self.restart()
         await self.open_request(key)
         await self.tap("Edit content")
-        code = self.sent[-1]["message"].split("<code>")[1].split("</code>")[0]
-        await self.hass.data[telegram._SERVICE].receive(
-            message(self.chat, code + " Revised")
-        )
+        await self.reply("Revised")
         self.assertFalse(self.google.writes)
         for value in ("Revised", "Deadline: Tuesday, 3 March 2026\n", "Scheduled day: Sunday, 1 March 2026\n"):
             self.assertIn(value, self.sent[-1]["message"])

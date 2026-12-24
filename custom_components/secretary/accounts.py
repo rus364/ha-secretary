@@ -104,6 +104,7 @@ class Connection:
         self.calendar_lock = asyncio.Lock()
         self.calendar_cache = {}
         self.calendar_roles = {}
+        self.calendar_names = {}
         self.calendar_settings = None
         self.retry_at = 0.0
         self.on_calendar_reset = None
@@ -160,6 +161,7 @@ class Connection:
     def reset_calendars(self):
         # A new object also tells finished reads of Yandex calendars, which have no roles.
         self.calendar_roles = {}
+        self.calendar_names = {}
         self.calendar_settings = None
         self.invalidate_events()
 

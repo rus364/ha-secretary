@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections import Counter
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta, tzinfo
 from html import escape
 import json
 import re
+from unicodedata import normalize
 
 from .approvals import BUILTIN_ACTIONS, Decision, Proposal, Request
 from .emoji import SELECTABLE
@@ -17,10 +19,11 @@ from .settings import Settings
 
 COMMAND = "/secretary"
 PREFIX = COMMAND + "_"
-NAV = PREFIX + "nav_"
+CALLBACK = "sec:"
+NAV = CALLBACK + "n"
 VIEW = PREFIX + "view_"
-DECIDE = PREFIX + "do_"
-PAGE = PREFIX + "page_"
+DECIDE = CALLBACK + "d"
+PAGE = CALLBACK + "p"
 ICONS = {
     "secretary": "🗓", "pending": "📥", "recent": "🕘",
     "agenda": "📅", "invitations": "🤝", "drafts": "📝", "mail": "✉️", "tasks": "☑️",
@@ -101,6 +104,13 @@ def block(value: str) -> str:
 
 
 @dataclass(frozen=True)
+class MenuAction:
+    label: str
+    submit: Callable[[str], Awaitable[None]] = field(repr=False)
+    prompt: str = ""
+
+
+@dataclass(frozen=True)
 class Row:
     """One entry of a list. Rows with the same day or group share a heading.
 
@@ -114,6 +124,7 @@ class Row:
     group: str = ""
     marked: bool = False
     deadline: date | None = None
+    item: Callable[[], Awaitable[tuple[MenuAction, ...]]] | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True)
@@ -123,25 +134,55 @@ class Listing:
     rows: tuple[Row, ...] = ()
     place: str = ""
     notes: tuple[str, ...] = ()
+    add: tuple[tuple[str, MenuAction], ...] = ()
 
 
 @dataclass
 class Screen:
     text: str
-    rows: list[str] = field(default_factory=list)
+    rows: list[str | tuple[str, ...]] = field(default_factory=list)
+    force_reply: bool = False
 
     def fits(self) -> bool:
         # Leave room for the bot's formatting. Never let a split detach approval.
         return len(self.text.encode("utf-16-le")) <= 4096 * 2
 
 
-def calendar_label(
-    settings: Settings, calendars: tuple[str, ...], calendar: str, language: str,
-) -> str:
-    """Name a calendar whose name is unknown. A random ID says nothing to its owner."""
-    if "@" in calendar and not calendar.endswith(".calendar.google.com"):
-        return calendar
-    return f"{settings.message('calendar_place', language)} {calendars.index(calendar) + 1}"
+def split_button(button: str) -> tuple[str, str]:
+    """Split the callback suffix independently of punctuation in the label."""
+    label, sep, token = button.rpartition(":" + CALLBACK)
+    if sep and ":" not in token:
+        return label, CALLBACK + token
+    label, token = button.rsplit(":", 1)
+    return label, token
+
+
+def button_label(value: str) -> str:
+    return " ".join("".join(char if shown else " " for char, shown in _marked(value)).split())
+
+
+def choice_labels(names: Iterable[str]) -> list[str]:
+    """Fit button labels while distinguishing names with the same visible prefix."""
+    labels = [button_label(name)[:60] or "…" for name in names]
+    keys = [normalize("NFKC", label).casefold() for label in labels]
+    counts = Counter(keys)
+    used = set()
+    numbers = {}
+    result = []
+    for label, key in zip(labels, keys, strict=True):
+        number = numbers.get(key, 1)
+        candidate = label
+        if counts[key] > 1:
+            while True:
+                candidate = f"{number}. {label}"
+                candidate_key = f"{number}. {key}"
+                number += 1
+                if candidate_key not in counts and candidate_key not in used:
+                    break
+            numbers[key] = number
+            used.add(candidate_key)
+        result.append(candidate)
+    return result
 
 
 class Menu:
@@ -235,20 +276,20 @@ class Menu:
         result: str | Listing | None,
         index: int,
         total: int,
+        numbered: list[Row] | None = None,
     ) -> Screen:
         """Keep navigation available even for a single oversized target."""
         heading = f"<b>{self.titled(section)}</b>"
         if total > 1:
             heading += f" · {index + 1}/{total}"
         if isinstance(result, Listing):
-            return self.back(self.listing(f"{heading}\n{plain(account, 128)}", section, result))
+            return self.back(self.listing(
+                f"{heading}\n{plain(account, 128)}", section, result, numbered
+            ))
         lines = [heading, plain(account)]
         if calendar:
             if not isinstance(result, str):
-                calendar = calendar_label(
-                    self.settings, self.settings.accounts[account].calendars, calendar,
-                    self.language,
-                )
+                calendar = self.calendar_label(account, calendar)
             lines.append(plain(calendar))
         if isinstance(result, str):
             text = "\n".join(map(plain, result.splitlines()))
@@ -266,7 +307,13 @@ class Menu:
                 screen.text = f"{heading}\n{lines[-1]}"
         return screen
 
-    def listing(self, heading: str, section: str, listing: Listing) -> str:
+    def calendar_label(self, account: str, calendar: str) -> str:
+        number = self.settings.accounts[account].calendars.index(calendar) + 1
+        return f"{account} · {self.label('calendar_place')} {number}"
+
+    def listing(
+        self, heading: str, section: str, listing: Listing, numbered: list[Row] | None = None,
+    ) -> str:
         """Group the rows by day or list. Cut only between entries."""
         text = heading + (f" · {plain(listing.place, 128)}" if listing.place else "")
         notes = "".join(f"\n\n{plain(note)}" for note in listing.notes)
@@ -277,6 +324,9 @@ class Menu:
         previous = None
         for index, row in enumerate(listing.rows):
             group, entry = self.entry(section, row)
+            is_numbered = numbered is not None and row.item is not None
+            if is_numbered:
+                entry = f"{len(numbered) + 1}. {entry.removeprefix('• ')}"
             # Names of different lists can look the same without invisible characters.
             if (group, row.group) != previous:
                 entry = (f"<b>{group}</b>\n" if group else "") + entry
@@ -287,8 +337,25 @@ class Menu:
             note = f"\n\n{self.label('more_rows')} · {left}"
             if not Screen(text + space + entry + notes + note).fits():
                 return text + note + notes
+            if is_numbered and len(numbered) >= 40:
+                return text + note + notes
             text += space + entry
+            if is_numbered:
+                numbered.append(row)
         return text + notes
+
+    def item(self, row: Row, place: str) -> Screen:
+        lines = [exact(row.title) if row.title else self.label("untitled"), exact(place)]
+        for key, value in (("scheduled" if row.group else "start", row.start),
+                           ("end", row.end), ("deadline", row.deadline)):
+            if isinstance(value, datetime):
+                shown = self.moment(value.isoformat())
+            elif isinstance(value, date):
+                shown = self.day(value, relative=False)
+            else:
+                continue
+            lines.append(f"{self.label(key)}: {shown}")
+        return self.back("\n".join(lines))
 
     def entry(self, section: str, row: Row) -> tuple[str, str]:
         title = plain(row.title, 160) or self.label(
@@ -353,6 +420,10 @@ class Menu:
                 return self.label("meeting_create_solo")
             return self.label("meeting_" + item.action)
         if item.feature == "tasks" and item.action in BUILTIN_ACTIONS["tasks"]:
+            if item.action == "delete" and not (
+                item.caller_key if isinstance(item, Decision) else item.builtin
+            ):
+                return ""
             return self.label("task_" + item.action)
         return ""
 
@@ -510,12 +581,12 @@ class Menu:
             add("list_title", " · ".join(filter(None, (exact(p.list_title), store))))
             for key in ("scheduled", "deadline"):
                 value, previous = getattr(p, key), getattr(p, "previous_" + key)
-                if value or p.action == "edit":
+                if value or p.action in ("edit", "delete"):
                     now = "" if previous is None else (
                         f" · {self.label('previous_day')}: {self.task_day(previous)}"
                     )
                     add(key, self.task_day(value) + now)
-            if p.content or p.action == "edit":
+            if p.content or p.action in ("edit", "delete"):
                 lines.append(f"{self.label('content')}: {'' if p.content else '—'}".rstrip())
                 if p.content:
                     lines.append(block(p.content))
