@@ -107,6 +107,12 @@ class TelegramScreenTest(unittest.TestCase):
             "✅ Done — 1 December\n▫️ Later\n\nMore tasks"
         ))
 
+    def test_long_names_of_lists_stay_different(self):
+        names = [f"{'Quarterly office maintenance ' * 3}{side}{' with others' * 5}" for side in "NS"]
+        text = self.page("tasks", *(Row("Bread", group=name) for name in names))
+        for name in names:
+            self.assertIn(f"<b>{name}</b>\n▫️ Bread", text)
+
     def test_provider_text_cannot_format_link_or_command(self):
         text = "<b>x</b> & https://evil.invalid t.me/evil @bot /secretary #tag\nnext\u202e"
         screen = self.menu().target("mail", "Home", None, Listing((
@@ -187,7 +193,10 @@ class TelegramScreenTest(unittest.TestCase):
         self.assertEqual(exact("Budget\ufe0f"), '<code>"Budget\\ufe0f"</code>')
         self.assertEqual(exact("№\ufe0f 1"), '<code>"№\\ufe0f 1"</code>')
         self.assertEqual(exact("Love ❤️"), "<code>Love ❤️</code>")
-        self.assertEqual(plain("Project " * 9 + "one", 12, tail=3), "Project …one")
+        for char in "№⌀…a":
+            self.assertIn("\\ufe0f", exact(f"{char}\ufe0f"))
+        for char in "🌡✔©↔":
+            self.assertEqual(exact(f"{char}\ufe0f"), f"<code>{char}\ufe0f</code>")
 
     def request(self, **changes):
         proposal = Proposal(
