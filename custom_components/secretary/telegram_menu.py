@@ -43,6 +43,13 @@ class Pages:
         self._send = send
         self._retire_buttons = retire_buttons
         self._begin_action = begin_action
+        self._refreshes: dict[Registration, asyncio.Task[None]] = {}
+
+    def _finish_refresh(self, registration: Registration, task: asyncio.Task[None]) -> None:
+        if self._refreshes.get(registration) is task:
+            self._refreshes.pop(registration, None)
+        if not task.cancelled():
+            task.exception()
 
     def retire(self) -> None:
         if self.current is not None:
@@ -96,25 +103,22 @@ class Pages:
             name for name, cid in targets[page * _PAGE_SIZE:(page + 1) * _PAGE_SIZE]
             if cid is not None
         )
-        refreshes = []
+        tasks = []
         for name in visible_accounts:
             other = self._channel.registration(name, feature)
             refresh = other.handler.refresh_calendar_names if other else None
-            if refresh is not None:
-                refreshes.append(refresh)
-        if refreshes:
-            tasks = [asyncio.create_task(refresh()) for refresh in refreshes]
-            try:
-                async with asyncio.timeout(_NAME_REFRESH_SECONDS):
-                    await asyncio.gather(*tasks, return_exceptions=True)
-            except TimeoutError:
-                pass
-            finally:
-                pending = [task for task in tasks if not task.done()]
-                for task in pending:
-                    task.cancel()
-                if pending:
-                    await asyncio.gather(*pending, return_exceptions=True)
+            if other is None or refresh is None:
+                continue
+            task = self._refreshes.get(other)
+            if task is None or task.done():
+                task = asyncio.create_task(refresh())
+                self._refreshes[other] = task
+                task.add_done_callback(
+                    lambda done, reg=other: self._finish_refresh(reg, done)
+                )
+            tasks.append(task)
+        if tasks:
+            await asyncio.wait(tasks, timeout=_NAME_REFRESH_SECONDS)
             if (
                 not await self._channel.users(self._owner)
                 or self._channel.registration(account, feature) is not registration

@@ -4854,15 +4854,21 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             "fast": fast_profile,
         }
         await self.reload(accounts=accounts)
+        release = asyncio.Event()
+        started = []
         cancelled = []
+        blue_names = {"b0": "Blue Cached"}
+        green_names = {"g0": "Green Cached"}
         fast_names = {"f0": "Old Fast"}
 
-        async def stalled(name):
+        async def slow(name, store, updated):
+            started.append(name)
             try:
-                await asyncio.Event().wait()
+                await release.wait()
             except asyncio.CancelledError:
                 cancelled.append(name)
                 raise
+            store[next(iter(store))] = updated
 
         async def fast_refresh():
             fast_names["f0"] = "New Fast"
@@ -4870,15 +4876,15 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.unregister["calendars"]()
         self.register(accounts["blue"], replace(
             self.handler,
-            calendar_names=lambda: {"b0": "Blue Cached"},
-            refresh_calendar_names=lambda: stalled("blue"),
+            calendar_names=lambda: dict(blue_names),
+            refresh_calendar_names=lambda: slow("blue", blue_names, "Blue Updated"),
         ))
         telegram.register_builtin(
             self.hass, "green", "calendars",
             replace(
                 self.handler,
-                calendar_names=lambda: {"g0": "Green Cached"},
-                refresh_calendar_names=lambda: stalled("green"),
+                calendar_names=lambda: dict(green_names),
+                refresh_calendar_names=lambda: slow("green", green_names, "Green Updated"),
             ),
             profile=self.entry.runtime_data.accounts["green"],
         )
@@ -4894,11 +4900,25 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(telegram_menu, "_NAME_REFRESH_SECONDS", 0.02):
             await self.emit(self.message(COMMAND))
             await self.tap("Agenda")
+            buttons = self.buttons()
+            self.assertIn("Blue Cached", buttons)
+            self.assertIn("Green Cached", buttons)
+            self.assertIn("New Fast", buttons)
+            self.assertEqual(cancelled, [])
+            # Re-opening while slow refreshes are still running reuses them without starting duplicates.
+            await self.emit(self.message(COMMAND))
+            await self.tap("Agenda")
+            self.assertEqual(started.count("blue"), 1)
+            self.assertEqual(started.count("green"), 1)
+            release.set()
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            await self.emit(self.message(COMMAND))
+            await self.tap("Agenda")
         buttons = self.buttons()
-        self.assertIn("Blue Cached", buttons)
-        self.assertIn("Green Cached", buttons)
-        self.assertIn("New Fast", buttons)
-        self.assertEqual(set(cancelled), {"blue", "green"})
+        self.assertIn("Blue Updated", buttons)
+        self.assertIn("Green Updated", buttons)
+        self.assertEqual(cancelled, [])
 
     async def test_calendar_name_with_check_mark_cannot_duplicate_the_current_choice(self):
         names = {"work": "Work", "marked": "✓ Work", "numbered": "1. ✓ Work"}

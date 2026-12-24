@@ -1503,6 +1503,68 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
                 await self.tap("Agenda")
                 self.assertIn("Renamed Sibling", self.buttons())
 
+    async def test_picker_timeout_lets_slow_identity_check_finish_without_clearing_cache(self):
+        from custom_components.secretary import telegram_menu
+
+        self.blue.existing()
+        self.green.existing()
+        green_runtime = self.providers["green"].runtime_data
+        green_name = "Initial Green"
+        green_respond = self.green.respond
+
+        def green_named(method, url, headers, params, body):
+            status, result = green_respond(method, url, headers, params, body)
+            if url == YANDEX + "/user-calendars" and status == 200:
+                result["items"][0]["name"] = green_name
+            return status, result
+
+        verify_entered = asyncio.Event()
+        release_verify = asyncio.Event()
+        real_verify = green_runtime._verify
+
+        async def slow_verify(*args, **kwargs):
+            verify_entered.set()
+            await release_verify.wait()
+            return await real_verify(*args, **kwargs)
+
+        with patch.object(self.green, "respond", green_named):
+            warm = await calendars.async_agenda(
+                self.hass, self.writer.id, [self.green.ref], START, END
+            )
+            self.assertEqual(warm.status, "ok")
+            self.assertTrue(green_runtime.calendar_cache)
+            await self.open_menu()
+            await self.tap("Agenda")
+            await self.tap("green · Calendar 1")
+            self.assertIn("Initial Green", self.buttons())
+
+            green_name = "Fresh Green"
+            green_runtime.checked_at = 0.0
+            green_runtime.calendar_names_at -= meetings._NAME_CACHE_SECONDS + 1
+            green_runtime._verify = slow_verify
+            try:
+                with patch.object(telegram_menu, "_NAME_REFRESH_SECONDS", 0.02):
+                    await self.open_menu()
+                    await self.tap("Agenda")
+                self.assertTrue(verify_entered.is_set())
+                self.assertIn("Initial Green", self.buttons())
+                self.assertEqual(green_runtime.status, "ready")
+                self.assertIn("calendar_read", green_runtime.granted)
+                self.assertTrue(green_runtime.calendar_cache)
+                release_verify.set()
+                reviews = telegram.get_reviews(self.hass, owner_id=self.owner.id)
+                pending = list(reviews._pages._refreshes.values())
+                if pending:
+                    await asyncio.gather(*pending)
+            finally:
+                green_runtime._verify = real_verify
+            self.assertEqual(green_runtime.status, "ready")
+            self.assertIn("calendar_read", green_runtime.granted)
+            self.assertTrue(green_runtime.calendar_cache)
+            await self.open_menu()
+            await self.tap("Agenda")
+            self.assertIn("Fresh Green", self.buttons())
+
     async def test_menu_reads_events_after_the_calendar_name(self):
         self.blue.existing()
         adapter = self.providers["blue"].runtime_data.meetings
