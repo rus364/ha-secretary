@@ -260,6 +260,8 @@ def _arguments(tool, args):
         return validate(tool, args)
     # Normalize before validation so the 62-day limit uses the same local
     # clock as the planner, even when the interval crosses a DST transition.
+    if any(type(args.get(key)) is not str for key in ("time_zone", "start", "end")):
+        return validate(tool, args)
     _string("time_zone", args["time_zone"])
     tz = zone(args["time_zone"])
     fields = args.copy()

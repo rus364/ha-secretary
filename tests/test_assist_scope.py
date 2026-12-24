@@ -267,6 +267,63 @@ class Scheduling(base.Calls):
         self.assertEqual(choice["not_checked"], {"green": "unavailable"})
         self.assertFalse(self.f.sent)
 
+    async def test_a_target_beyond_the_first_page_still_needs_a_choice(self):
+        self.add_calendar("team@example.invalid")
+        for number in range(25):
+            self.add_calendar(f"read-only-{number}@example.invalid", writable=False)
+        names = self.profile("blue")["calendars"]
+        names.append(names.pop(1))
+        await self.f.restart()
+        choice = await self.call(
+            "prepare", action="create", title="Dentist", start=START, minutes=30, account="blue",
+        )
+        self.assertEqual(choice["status"], "choose_calendar")
+        self.assertEqual([c["position"] for c in choice["choices"]], [1, 27])
+
+    async def test_an_owner_without_a_paired_chat_is_no_target(self):
+        other = schedule.harness.user()
+        self.f.users[other.id] = other
+        self.profile("green")["owner_id"] = other.id
+        self.profile("green")["feature_read"]["calendars"].append(other.id)
+        await self.f.restart()
+        fields = {"action": "create", "title": "Dentist", "start": START, "minutes": 30}
+        self.assertEqual((await self.call("prepare", **fields))["status"], "pending")
+
+    async def test_guest_outage_keeps_the_callers_openings(self):
+        person = (await self.call("search", kind="contact", query="Lee"))["person"]
+        args = {**SPAN, "minutes": 30, "people": [person]}
+        self.f.blue.partial = True
+        found = await self.call("availability", **args)
+        self.assertEqual((found["slots"], found["unchecked"]), ([[START, END]], [person]))
+        self.assertEqual(found["people_status"], "partial")
+        self.assertNotIn("people_slots", found)
+        self.f.blue.partial = False
+        self.f.blue.contacts = [dict(schedule.CONTACT, resourceName="changed")]
+        failed = await self.call("availability", **args, error=True)
+        self.assertEqual(failed["status"], "clarify_person")
+
+    async def test_literal_address_offers_the_accounts(self):
+        address = {"source": "email", "query": schedule.GUEST, "confirmed_email": schedule.GUEST}
+        choice = await self.call("search", kind="contact", **address)
+        self.assertEqual(choice["status"], "choose_account")
+        self.assertEqual([c["account"] for c in choice["choices"]], ["blue", "green"])
+        found = await self.call("search", kind="contact", **address, account="blue")
+        self.assertEqual(found["email"], schedule.GUEST)
+
+    async def test_both_books_of_one_account_failing_is_an_outage(self):
+        with patch.object(people, "async_resolve", side_effect=Problem("contact_server")), \
+                patch.object(accounts, "operation_available", return_value=True):
+            failed = await self.call("search", kind="contact", query="Lee", error=True)
+        self.assertEqual(failed["status"], "unavailable")
+
+    async def test_a_calendar_limits_the_lookup_and_keeps_suggestions(self):
+        blue = (await self.call("search", kind="calendars", account="blue"))["items"][0]["calendar"]
+        for source in ({}, {"source": "contacts"}):
+            unknown = await self.call(
+                "search", kind="contact", query="Leslie", calendar=blue, **source,
+            )
+            self.assertEqual(unknown["suggestions"], ["Leslie Reed"])
+
     async def test_account_without_allowed_calendars_does_not_break_the_rest(self):
         self.f.blue.existing()
         self.profile("green")["calendars"] = []
@@ -529,6 +586,32 @@ class TaskCalls(base.Calls):
                 self.assertEqual([r["untrusted_title"] for r in found["items"]], ["Last list"])
                 self.assertEqual("more" in found, more)
 
+    async def test_failure_on_a_later_page_keeps_the_other_accounts(self):
+        original = tasks.async_lists
+
+        async def lists(hass, user, account, *, source, offset, limit):
+            if account != "two":
+                return await original(
+                    hass, user, account, source=source, offset=offset, limit=limit,
+                )
+            if offset:
+                raise Problem("unavailable")
+            target, *_ = await original(hass, user, account, source=source, offset=0, limit=1)
+            return [replace(target, list_id=f"list-{n}") for n in range(limit)]
+
+        search = tasks.async_search
+
+        async def rows(hass, user, target, **kwargs):
+            return [] if target.account == "two" else await search(hass, user, target, **kwargs)
+
+        with (
+            patch.object(tasks, "async_lists", side_effect=lists),
+            patch.object(tasks, "async_search", side_effect=rows),
+        ):
+            found = await self.call("search", kind="tasks", limit=10)
+        self.assertEqual(found["not_checked"], {"two": "unavailable"})
+        self.assertIn("one", {row["account"] for row in found["items"]})
+
     async def test_new_task_uses_the_only_or_the_default_list(self):
         fields = {"action": "create_task", "title": "Buy milk"}
         choice = await self.call("prepare", **fields)
@@ -686,6 +769,20 @@ class Arguments(unittest.TestCase):
             "search", kind="agenda", start="2027-03-15T09:00", end="2027-03-15T10:00", time_zone=" ",
         )
         self.assertEqual(found["start"], "2027-03-15T09:00:00+01:00")
+
+    def test_a_skipped_local_time_is_refused(self):
+        with self.assertRaisesRegex(Problem, "bad_interval") as caught:
+            self.normal(
+                "prepare", action="create", title="Call", start="2027-03-28T02:30", minutes=30,
+            )
+        self.assertIn("start", caught.exception.hint)
+        found = self.normal("search", kind="agenda", start="2027-10-31T02:30", end="2027-11-01")
+        self.assertEqual(found["start"], "2027-10-31T02:30:00+02:00")
+
+    def test_missing_dates_are_named_next_to_a_zone(self):
+        with self.assertRaises(Problem) as caught:
+            assist._arguments("availability", {"time_zone": "UTC", "minutes": 30, "end": END})
+        self.assertEqual(caught.exception.hint, "Missing: start")
 
     def test_hints_name_fields_and_never_values(self):
         for tool, args, hint in (

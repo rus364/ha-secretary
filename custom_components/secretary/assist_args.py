@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 import re
 from unicodedata import normalize
 
@@ -150,11 +150,11 @@ def normalize_arguments(tool, args, tz, today):
     zone = zone.strip() if type(zone) is str else zone
     for name in ("start", "end"):
         if type(value := fields.get(name)) is str and name in allowed:
-            fields[name] = _localized(value, zone or None, tz)
+            fields[name] = _localized(value, zone or None, tz, name)
     if fields.get("start") == fields.get("end") and re.fullmatch(_DATE, str(args.get("end"))):
         # One plain day given as both ends means that whole day.
         end = datetime.fromisoformat(fields["end"]).replace(tzinfo=None) + timedelta(days=1)
-        fields["end"] = _localized(end.isoformat(), zone or None, tz)
+        fields["end"] = _localized(end.isoformat(), zone or None, tz, "end")
     if variant == "tasks" and fields.get("view") in ("due", "overdue"):
         fields.setdefault("on", today.isoformat())
     return fields
@@ -163,7 +163,7 @@ def normalize_arguments(tool, args, tz, today):
 _DATE = "[0-9]{4}-[0-9]{2}-[0-9]{2}"
 
 
-def _localized(value, name, tz):
+def _localized(value, name, tz, field):
     """Read a date or a time without an offset as local time."""
     if re.fullmatch(_DATE + " [0-9]{2}:.*", value):
         value = value.replace(" ", "T", 1)
@@ -171,9 +171,19 @@ def _localized(value, name, tz):
         return value
     try:
         zone = meeting_api.zone(name) if type(name) is str else tz
-        return datetime.fromisoformat(value).replace(tzinfo=zone).isoformat()
+        stamp = datetime.fromisoformat(value).replace(tzinfo=zone)
+        actual = stamp.astimezone(UTC).astimezone(zone)
     except (Problem, ValueError, OverflowError):
         return value
+    if "T" in value and actual.replace(tzinfo=None) != stamp.replace(tzinfo=None):
+        raise _hinted("bad_interval", f"The clock skips this time: {field}")
+    return stamp.isoformat()
+
+
+def _hinted(code, hint):
+    err = Problem(code)
+    err.hint = hint
+    return err
 
 
 def _string(name, value):

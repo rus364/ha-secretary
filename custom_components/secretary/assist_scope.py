@@ -22,6 +22,7 @@ from .assist_args import InvalidArguments, normalize_arguments
 from .calendar_api import CalendarRef
 from .planner import Problem, instant
 from .tasks import TaskList
+from .telegram import get_reviews
 
 # A voice client gives up after about twenty seconds. Report a slow account instead.
 _SOURCE_SECONDS = 14
@@ -29,6 +30,7 @@ _MAX_CALENDARS = 20
 _MAX_LISTS = 40
 _ALL_SLOTS = 10000
 _REUSE_SECONDS = 300
+_OUTAGES = ("unavailable", "rate_limited", "partial", "stale", "denied", "no_access")
 _NOT_FOUND = ("unknown_person", "clarify_person", "clarify_address")
 
 
@@ -64,12 +66,17 @@ class _Scope:
             ("search", "lists"): self.lists, ("search", "tasks"): self.tasks,
             ("availability", None): self.availability,
         }.get((tool, args.get("kind")))
-        if tool == "prepare":
-            result = await self.prepare(args, values)
-        elif method:
-            result = await method(args, values), None
-        else:
-            result = await self.plain(tool, values)
+        try:
+            if tool == "prepare":
+                result = await self.prepare(args, values)
+            elif method:
+                result = await method(args, values), None
+            else:
+                result = await self.plain(tool, values)
+        except Choose as choose:
+            result = {
+                "status": str(choose), "choices": choose.choices, **self.failures(choose.failed),
+            }, None
         # Slower sources can finish long after the first one was checked.
         for call in self.calls:
             call.check(recovery=True)
@@ -91,8 +98,12 @@ class _Scope:
     async def one(self, tool, args, **options):
         return (await self.plain(tool, args, **options))[0]
 
-    async def each(self, jobs, *, strict=False):
-        """Read independent sources together and name those that failed."""
+    async def each(self, jobs, *, strict=False, partial=False):
+        """Read independent sources together and name those that failed.
+
+        An error is raised for any failure if strict, for none if partial and
+        otherwise only if nothing succeeded.
+        """
         async def read(job):
             tool, args, options = job if type(job) is tuple else ("search", job, {})
             async with asyncio.timeout(_SOURCE_SECONDS):
@@ -109,7 +120,7 @@ class _Scope:
                 raise result
             else:
                 done[key] = result
-        if failed and (strict or not done):
+        if failed and not partial and (strict or not done):
             raise next(iter(failed.values()))
         return done, failed
 
@@ -133,6 +144,8 @@ class _Scope:
                 continue
             if feature in ("calendars", "contacts") and not profile.calendars:
                 continue
+            if propose and not self.reviewed(name, feature):
+                continue
             try:
                 _, entry = accounts.connection(self.hass, name)
                 runtime = entry.runtime_data
@@ -153,6 +166,16 @@ class _Scope:
                 # The user chose this operation, but its last check failed.
                 self.missing[alias] = "no_access"
         return found
+
+    def reviewed(self, name, feature):
+        """A proposal needs an owner who can read it in a paired private chat."""
+        owner = self.settings.owner_for(name)
+        reviews = get_reviews(self.hass, account=name)
+        return bool(
+            reviews and self.settings.telegram_for(owner)
+            and owner in self.settings.accounts[name].readers(feature)
+            and reviews.serving(name, feature, builtin=True, owner=owner)
+        )
 
     def selected(self, args, feature, *operations):
         """Keep a named account, even if it fails later with a precise reason."""
@@ -307,8 +330,9 @@ class _Scope:
             }, {"guests_only": True})
         done, failed = await self.each(jobs, strict=chosen)
         guests = done.pop(None, None)
-        if None in failed:
-            raise failed[None]
+        lost = failed.pop(None, None)
+        if lost and str(lost) not in _OUTAGES:
+            raise lost
         if not done:
             raise next(iter(failed.values()))
         limit = args.get("limit", 5)
@@ -320,7 +344,10 @@ class _Scope:
         }
         if "calendars" in args:
             result["calendars"] = args["calendars"]
-        if guests:
+        if lost:
+            # The caller's own openings remain true. The people may still be busy.
+            result.update(unchecked=args["people"], people_status=str(lost))
+        elif guests:
             unchecked = guests.get("unchecked", [])
             if unchecked:
                 result["unchecked"] = unchecked
@@ -334,7 +361,7 @@ class _Scope:
             # A calendar handle selects its account and nothing else.
             target = {"account": self.owner("calendar", args["calendar"])[0]}
             args, values = ({**fields, **_consistent(args, target)} for fields in (args, values))
-        if source == "email" or "calendar" in args and source:
+        if source == "email":
             return await self.one("search", self.contact_target(args, values))
         if "@" in args["query"]:
             raise Problem("clarify_address")
@@ -360,7 +387,7 @@ class _Scope:
         return await self.people(jobs)
 
     def contact_target(self, args, values):
-        """A literal address or an explicit book still belongs to one account."""
+        """A literal address still belongs to one account."""
         if "calendar" in args:
             return values
         names = self.selected(args, "calendars", "calendar_read")
@@ -380,7 +407,7 @@ class _Scope:
                 return err
 
         found = await asyncio.gather(*map(look, jobs.values()))
-        matches, names, unclear, failed = [], {}, None, {}
+        matches, names, unclear, failed, misses = [], {}, None, {}, 0
         for (alias, source), result in zip(jobs, found, strict=True):
             if not isinstance(result, Problem):
                 if not any(m["email"] == result["email"] and m["account"] == alias for m in matches):
@@ -388,6 +415,7 @@ class _Scope:
                         {"account": alias, "source": source, **_pick(result, "person email")}
                     )
             elif str(result) == "unknown_person":
+                misses += 1
                 names.update(dict.fromkeys(map(_preview, getattr(result, "names", ()))))
             elif str(result) in ("clarify_person", "clarify_address"):
                 unclear = result
@@ -402,7 +430,7 @@ class _Scope:
         if matches:
             rest = {"matches": matches} if len(matches) > 1 else {}
             return {**matches[0], **rest, **self.failures(failed)}
-        if len(failed) == len(jobs):
+        if not misses:
             raise next(iter(failed.values()))
         similar = {"suggestions": list(names)[:5]} if names else {}
         return {"status": "unknown_person", **similar, **self.failures(failed)}
@@ -446,11 +474,11 @@ class _Scope:
             raise Problem("no_access")
         return found
 
-    async def list_page(self, sources, paging):
+    async def list_page(self, sources, paging, *, partial=False):
         done, failed = await self.each({
             key: {"kind": "lists", "account": key[0], "source": key[1], **paging}
             for key in sources
-        })
+        }, partial=partial)
         items = [
             {"account": alias, "source": source, **item}
             for (alias, source), page in done.items() for item in page["items"]
@@ -469,7 +497,10 @@ class _Scope:
         """Follow the pages of every source. Tell whether some lists are left out."""
         lists, missing, offset = {}, {}, 0
         while sources:
-            items, done, failed = await self.list_page(sources, {"offset": offset, "limit": 10})
+            # A failure on a later page must not discard the accounts already read.
+            items, done, failed = await self.list_page(
+                sources, {"offset": offset, "limit": 10}, partial=offset > 0,
+            )
             lists.update((item["task_list"], item) for item in items)
             missing.update(failed)
             offset += 10
@@ -528,19 +559,14 @@ class _Scope:
 
     async def prepare(self, args, values):
         action = args["action"]
-        try:
-            if action == "send":
-                target = {"account": self.proposer(args, "mail", "mail_send")}
-            elif action == "reply":
-                target = {"account": self.owner("mail", args["message"])[0]}
-            elif action.endswith("_task"):
-                target = await self.task_proposal(args)
-            else:
-                target = await self.meeting(args, values)
-        except Choose as choose:
-            return {
-                "status": str(choose), "choices": choose.choices, **self.failures(choose.failed),
-            }, None
+        if action == "send":
+            target = {"account": self.proposer(args, "mail", "mail_send")}
+        elif action == "reply":
+            target = {"account": self.owner("mail", args["message"])[0]}
+        elif action.endswith("_task"):
+            target = await self.task_proposal(args)
+        else:
+            target = await self.meeting(args, values)
         return await self.plain("prepare", {**values, **_consistent(args, target)})
 
     async def meeting(self, args, values):
@@ -584,8 +610,10 @@ class _Scope:
             if profile.default_calendar or len(refs) == 1:
                 return names[0], self.position(names[0])
         done, failed = await self.each({
-            alias: {"kind": "calendars", "account": alias, "limit": _MAX_CALENDARS}
-            for alias in names
+            alias: {
+                "kind": "calendars", "account": alias,
+                "limit": len(self.settings.accounts[self.name(alias)].calendars),
+            } for alias in names
         })
         targets = {}
         for alias, page in done.items():
