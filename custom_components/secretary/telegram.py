@@ -381,7 +381,7 @@ class Telegram:
         active = self.active_snapshot(owner) if allow_closed else self.selected(owner)
         return users if owner in users and active else set()
 
-    async def send(self, screen: Screen, message_id: int | None = None) -> int | None:
+    async def send(self, screen: Screen, message_id: int | None = None, *, raise_rejected=False) -> int | None:
         """Only arm buttons on an acknowledged message in this private chat."""
         if not screen.fits() or not self.selected(self.owner):
             return None
@@ -398,8 +398,9 @@ class Telegram:
         if sent is None and self.selected(self.owner) and (
             message_id is None or await self.users(self.owner)
         ):
+            options = {"raise_rejected": True} if raise_rejected else {}
             sent = await api.async_send_message(
-                self.hass, self.bot.token, self.chat_id, screen.text, screen.rows
+                self.hass, self.bot.token, self.chat_id, screen.text, screen.rows, **options,
             )
         return sent if self.selected(self.owner) else None
 

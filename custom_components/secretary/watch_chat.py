@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from . import schedule, watch_reads
 from .planner import Problem
+from .telegram_bot_api import MessageRejected
 from .telegram_ui import WATCH_CALLBACK, Screen, block, exact
 from .watch import BUILTIN_TASK, append_wish
 from .watch_runner import REPORT_LIMIT, counts, output_text, utcnow
@@ -19,7 +20,6 @@ _REPORT_BUTTONS = {"ni": "watch_not_interesting", "lat": "watch_later", "why": "
 _FEEDBACK_LIMIT = 20
 _FEEDBACK_ERRORS = ("watch_wishes_same", "watch_wishes_limit")
 _EDIT_ERRORS = ("watch_edit_changed", "watch_task_missing", "watch_task_limit", "watch_no_undo")
-_NOTICE_AGE = timedelta(days=1)
 
 
 def _preview(value, size=120, *, collapse=True):
@@ -85,7 +85,7 @@ class WatchChat:
     def button(self, key, verb, target="0"):
         return f"{self.label(key)}:{WATCH_CALLBACK}{verb}:{target}"
 
-    async def _send(self, owner, text, rows=None, *, enabled_only=True, guard=None):
+    async def _send(self, owner, text, rows=None, *, enabled_only=True, guard=None, raise_rejected=False):
         try:
             await self.runner.authorize(owner, enabled_only=enabled_only)
             channel = self.runner.channel(owner)
@@ -93,18 +93,20 @@ class WatchChat:
                 return
             if guard:
                 guard()
-            return await channel.send(Screen(text, rows or []))
+            return await channel.send(Screen(text, rows or []), raise_rejected=raise_rejected)
+        except MessageRejected:
+            raise
         except Problem:
             return
 
     async def send_notice(self, owner, key, **options):
         await self._send(owner, self.label(key), **options)
 
-    async def send_report(self, owner, report, *, guard=None):
+    async def send_report(self, owner, report, *, guard=None, raise_rejected=False):
         return await self._send(
             owner, escape(report["message"], quote=False),
             [tuple(self.button(label, verb, report["id"]) for verb, label in _REPORT_BUTTONS.items())],
-            guard=guard,
+            guard=guard, raise_rejected=raise_rejected,
         )
 
     def _task_line(self, task, size=140):
@@ -213,27 +215,20 @@ class WatchChat:
             if data is None:
                 return
             audience = self.runner.audience(owner)
-            cutoff = utcnow() - _NOTICE_AGE
-            finished = set()
             for notice in data["state"].get("pending_notices", ()):
-                change = notice["change_id"]
-                undoable = change is not None and change == data["change_id"]
-                if notice["audience"] != audience or (
-                    not undoable and datetime.fromisoformat(notice["at"]) < cutoff
-                ):
-                    finished.add(notice["id"])
-                    continue
-                rows = [self.button("watch_undo_button", "u", change)] if undoable else []
-                try:
-                    sent = await self._send(owner, notice["text"], rows, enabled_only=False)
-                except Exception:
-                    # The notice is already saved. Retry when Telegram is available.
-                    continue
-                if sent is not None:
-                    finished.add(notice["id"])
-            if finished:
+                if notice["audience"] == audience:
+                    change = notice["change_id"]
+                    latest = await book.async_latest_change_id(caller=owner, enabled_only=False)
+                    rows = [self.button("watch_undo_button", "u", change)] if change and change == latest else []
+                    try:
+                        sent = await self._send(owner, notice["text"], rows, enabled_only=False)
+                    except Exception:
+                        return
+                    if sent is None:
+                        return
+
                 def clear(state, _tasks):
-                    pending = [notice for notice in state.get("pending_notices", ()) if notice["id"] not in finished]
+                    pending = [item for item in state.get("pending_notices", ()) if item["id"] != notice["id"]]
                     if pending:
                         state["pending_notices"] = pending
                     else:

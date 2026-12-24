@@ -247,6 +247,22 @@ class BotApiTest(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(await api.async_send_message(*args, "Body", rows))
             self.assertIsNone(await api.async_edit_message_text(*args, 7, "Body", rows))
 
+    async def test_send_can_surface_telegram_rejection_without_treating_lost_replies_as_rejection(self):
+        args = self.hass, self.bot.token, self.chat, "Body", []
+        for status in (200, 400, 429, 503):
+            with self.subTest(status=status):
+                self.status = status
+                with patch.object(self, "encode", return_value=b'{"ok": false}'):
+                    self.assertIsNone(await api.async_send_message(*args))
+                    with self.assertRaises(api.MessageRejected) as caught:
+                        await api.async_send_message(*args, raise_rejected=True)
+                    self.assertIsNone(caught.exception.__context__)
+        for status, failure in ((200, TimeoutError()), (200, OSError()), (503, ValueError())):
+            with self.subTest(status=status, failure=type(failure)):
+                self.status = status
+                self.result = failure
+                self.assertIsNone(await api.async_send_message(*args, raise_rejected=True))
+
     async def test_errors_never_expose_request_url_or_chain(self):
         token = self.bot.token
         for status, code in ((401, "invalid_token"), (409, "conflict"), (302, "unavailable"),
@@ -3959,6 +3975,20 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         await self.tap("Approve")
         self.execute.assert_awaited_once_with(key, self.proposal)
 
+    async def test_reply_to_ordinary_bot_message_is_silent_with_watch_off(self):
+        await self.assert_menu()
+        for label in (None, "Agenda"):
+            if label:
+                await self.tap(label)
+            before = list(self.calls)
+            await self.emit(self.reply(self.mid, "Sample follow-up text"))
+            self.assertEqual(self.calls, before)
+
+        await self.propose()
+        before = list(self.calls)
+        await self.emit(self.reply(self.mid, "Sample reply to an approval card"))
+        self.assertEqual(self.calls, before)
+
     async def test_menu_command_sent_as_a_reply_expires_the_edit_prompt(self):
         await self.propose()
         await self.tap("Edit content")
@@ -4782,6 +4812,22 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             self.execute.await_args_list[0], self.execute.await_args_list[1]
         )
+
+    async def test_plain_calendar_heading_uses_picker_name_or_number(self):
+        calendars = ["first@example.invalid", "second@example.invalid"]
+        profile = {**self.profile, "calendars": calendars}
+        self.unregister["calendars"]()
+        self.register(profile, replace(self.handler, calendar_names=lambda: {calendars[0]: "Sample calendar"}))
+        await self.reload(accounts={"blue": profile})
+        await self.assert_menu()
+        await self.tap("Agenda")
+        for index, heading in enumerate(("Sample calendar", "blue · Calendar 2")):
+            if index:
+                await self.tap(heading)
+            self.browse.assert_awaited_with("agenda", calendars[index])
+            self.assertEqual(self.text.splitlines()[2], heading)
+            for calendar in calendars:
+                self.assertNotIn(calendar, self.text.replace("\u2060", ""))
 
     async def test_many_calendars_open_directly_by_distinct_names(self):
         calendars = [f"calendar-{n}" for n in range(24)]

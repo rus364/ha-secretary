@@ -9,7 +9,7 @@ from homeassistant.helpers import llm
 import probatio
 
 from . import assist
-from .llm import SecretaryTool
+from .llm import SecretaryTool, WatchEditTurn
 from .planner import Problem
 
 _POLICY = (
@@ -69,7 +69,6 @@ _STRUCTURES = {
 }
 _STRUCTURES["standing"] = _STRUCTURES["check"]
 _READS = ("search", "availability")
-_EDIT_DRAFTS_PER_TURN = 3
 
 
 class SecretaryWatchAPI(llm.API):
@@ -78,8 +77,10 @@ class SecretaryWatchAPI(llm.API):
     def __init__(self, runner, owner, mode, evidence, payload):
         super().__init__(hass=runner.hass, id="secretary_watch", name="Secretary Watch")
         self.runner, self.owner, self.mode, self.evidence = runner, owner, mode, evidence
-        self.tainted = bool(payload.get("untrusted_earlier_turns") or "quoted_message" in payload)
-        self.drafts = 0
+        self.edits = WatchEditTurn(
+            runner, evidence=evidence,
+            tainted=bool(payload.get("untrusted_earlier_turns") or "quoted_message" in payload),
+        )
 
     async def async_get_api_instance(self, llm_context):
         if getattr(llm_context.context, "user_id", None) != self.owner:
@@ -92,10 +93,8 @@ class SecretaryWatchAPI(llm.API):
     async def call(self, hass, context, operation, args):
         if operation not in _TOOLS[self.mode] or context.user_id != self.owner:
             raise Problem("no_access")
-        if operation != "watch" or (isinstance(args, dict) and args.get("operation") == "recent"):
-            self.tainted = True
+        options = self.edits.options(context, operation, args)
         await self.runner.authorize(self.owner)
-        options = {"watch_edit": self._draft_edit} if self.tainted and operation == "watch" else {}
         calls = []
         data, error = await assist.async_call(hass, context, operation, args, calls=calls, **options)
         await self.runner.authorize(self.owner)
@@ -104,22 +103,6 @@ class SecretaryWatchAPI(llm.API):
             self.evidence.tool_result(operation, args, data)
             return {"untrusted_data": data}, error
         return data, error
-
-    async def _draft_edit(self, book, operation, **fields):
-        if self.drafts >= _EDIT_DRAFTS_PER_TURN:
-            raise Problem("watch_edit_limit")
-        self.drafts += 1
-
-        def guard():
-            self.runner.alive(self.owner, self.evidence)
-
-        try:
-            key, preview = await book.async_draft_edit(operation, caller=self.owner, guard=guard, **fields)
-        except Problem:
-            self.drafts -= 1
-            raise
-        await self.runner.chat.send_edit_draft(self.owner, key, preview, guard=guard)
-        return {"status": "pending_confirmation"}
 
 
 async def generate(runner, owner, mode, payload, evidence):

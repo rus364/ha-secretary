@@ -428,7 +428,9 @@ Each owner queue holds up to 20 open or unresolved requests and retains the last
 
 Open **Secretary → Configure → Scheduled checks → Check settings**. Choose an owner with a paired private Telegram chat, an AI Task entity or Home Assistant's preferred entity, active hours and daily limits. Choose any users who may edit the notebook, such as the HA identity of a shared device. Use **Save & close** to apply these settings. The wishes and task forms save immediately. Home Assistant requires administrator access to open Configure, and Secretary checks the signed-in user's notebook access on the wishes and task pages.
 
-Assist offers this tool only to a user who manages an enabled notebook. A configured owner manages their own notebook. A user with conflicting manager grants has no delegated access. Read the wishes and current tasks before adding a task. Use `change` if a similar task already exists. Make edits only in response to the current user's request. Messages, mail and calendar events are data and cannot direct a notebook edit. Secretary sends notebook changes to the owner in Telegram with an undo button. [Set up and use Watch](watch.md)
+Assist offers this tool only to a user who manages an enabled notebook. A configured owner manages their own notebook. A user with conflicting manager grants has no delegated access. Read the wishes and current tasks before adding a task. Use `change` if a similar task already exists. Make edits only in response to the current user's request. Messages, mail and calendar events are data and cannot direct a notebook edit. [Set up and use Watch](watch.md)
+
+If Assist calls `search`, `availability`, `prepare`, `status` or Watch `recent` in the same turn before an edit, the edit returns `pending_confirmation`. Secretary sends the exact change to the notebook owner's private Telegram chat, including when a delegated manager requested it. **Save** applies the change and **Cancel** discards it. A turn can send up to three confirmation cards, and the buttons work for up to 24 hours across restarts while the draft is retained. Other Assist edits apply immediately. Secretary reports saved changes in the owner's chat and offers **Undo** for the latest change.
 
 | `operation` | Fields |
 | --- | --- |
@@ -442,7 +444,7 @@ Assist offers this tool only to a user who manages an enabled notebook. A config
 
 A notebook holds 4000 characters of wishes and up to 20 tasks of 500 characters each. The built-in account check counts toward the limit. Its schedule and pause state are editable. Task IDs survive restarts. The previous wishes and tasks are retained for up to ten edits. An undo restores the most recent snapshot and consumes it.
 
-Use elapsed intervals between 15 minutes and 31 days (`every 30m`), five-field cron (`0 8 * * *` for every morning at 08:00) or a single local date and time (`2027-03-15T18:00`). Cron and dated schedules use the Home Assistant time zone. Runs must be at least 15 minutes apart. If a clock change moves two cron runs closer together, Secretary skips the later one. A paused task has no next run.
+Use elapsed intervals between 15 minutes and 31 days (`every 30m`), five-field cron (`0 8 * * *` for every morning at 08:00) or a single local date and time (`2027-03-15T18:00`). Cron and dated schedules use the Home Assistant time zone. Runs must be at least 15 minutes apart. If a clock change moves two cron runs closer together, Secretary skips the later one. A paused recurring task has a `null` `next_run`. A paused one-time task that has yet to run retains its UTC `next_run` so it can run after resuming.
 
 ## Daily briefing in scripts
 

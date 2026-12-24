@@ -42,7 +42,7 @@ async def run(hass, context, tool, args, *, seconds=None, calls=None, watch_read
     A caller that holds the answer back can shorten the time for each source and
     collect the finished calls to check them again. The Watch snapshot accepts
     an empty section without grants and keeps private identities for digests.
-    Telegram Watch can require confirmation for validated notebook edits.
+    Assist and Telegram turns can require confirmation for validated notebook edits.
     """
     tz = ZoneInfo(hass.config.time_zone)
     if tool == "watch":

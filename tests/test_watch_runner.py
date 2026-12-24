@@ -2,6 +2,7 @@
 
 import asyncio
 from collections import defaultdict
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from importlib.util import find_spec
 import json
@@ -13,6 +14,7 @@ from uuid import uuid4
 
 from custom_components.secretary import assist, assist_scope, mail_google, watch
 from custom_components.secretary.planner import Problem
+from custom_components.secretary.telegram_bot_api import _post as telegram_post
 from custom_components.secretary.watch_runner import counts
 
 if __package__:
@@ -33,6 +35,7 @@ if HAS_HA:
     from homeassistant.helpers import llm
     import probatio
 
+    from custom_components.secretary import llm as secretary_llm
     from custom_components.secretary.config_flow import SecretaryOptionsFlow
 
     class SyntheticTask(ai_task.AITaskEntity):
@@ -155,6 +158,84 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
             self.assertRegex(buttons[label], rf"^sec:w:{verb}:[0-9a-f]{{32}}$")
             self.assertLessEqual(len(buttons[label].encode()), 64)
         return mid
+
+    def assist_turn(self, user):
+        context = NS(context=Context(user_id=user))
+        api = secretary_llm.async_get_tools(self.f.hass, context, llm.LLM_API_ASSIST)
+        tools = {tool.name: tool for tool in api.tools}
+
+        async def call(tool, **args):
+            name = f"secretary__{tool}"
+            return await tools[name].async_call(self.f.hass, llm.ToolInput(tool_name=name, tool_args=args), context)
+
+        return call
+
+    async def test_assist_after_tool_calls_sends_owner_confirmation_and_survives_restart(self):
+        manager = self.f.proposer.id
+        await self.configure(managers=[manager])
+        triggers = (
+            (self.owner, "search", {"kind": "mail"}),
+            (manager, "availability", {"start": "2027-03-12", "end": "2027-03-13", "minutes": 30}),
+            (manager, "prepare", {"action": "create"}),
+            (manager, "status", {"request": uuid4().hex}),
+            (self.owner, "watch", {"operation": "recent"}),
+        )
+        for caller, tool, args in triggers:
+            with self.subTest(tool=tool, caller_is_owner=caller == self.owner):
+                before = (await self.book.async_read())["wishes"]
+                call = self.assist_turn(caller)
+                await call(tool, **args)
+                wishes = f"Sample preference after {tool}."
+                result = await call("watch", operation="set_wishes", wishes=wishes)
+                self.assertFalse(result.error)
+                self.assertEqual(result.data, {
+                    "status": "pending_confirmation",
+                    "message": "Use Save or Cancel on the notebook confirmation card.",
+                })
+                card = self.draft_card()
+                self.assertEqual(self.f.sent[card]["chat_id"], self.f.chat)
+                self.assertIn(wishes, self.f.sent[card]["text"])
+                self.assertEqual((await self.book.async_read())["wishes"], before)
+                cancel = tool in ("prepare", "watch")
+                await self.f.reload()
+                await self.tap("Cancel" if cancel else "Save", card)
+                data = await self.book.async_read()
+                self.assertNotIn("edit_drafts", data["state"])
+                self.assertEqual(data["wishes"], before if cancel else wishes)
+                if cancel:
+                    self.assertEqual(self.f.answered[-1]["text"], "Notebook change discarded.")
+                else:
+                    self.assertEqual(self.f.buttons()["Undo"], "sec:w:u:" + data["change_id"])
+
+    async def test_assist_clean_turn_is_independent_and_sends_undo_immediately(self):
+        manager = self.f.proposer.id
+        await self.configure(managers=[manager])
+        for caller, wishes in ((self.owner, "Sample owner preference."), (manager, "Sample manager preference.")):
+            earlier = self.assist_turn(caller)
+            await earlier("search", kind="mail")
+            clean = self.assist_turn(caller)
+            await clean("watch", operation="list")
+            result = await clean("watch", operation="set_wishes", wishes=wishes)
+            self.assertEqual(result.data["status"], "ok")
+            data = await self.book.async_read()
+            self.assertEqual(data["wishes"], wishes)
+            self.assertNotIn("edit_drafts", data["state"])
+            self.assertEqual(self.f.sent[self.f.mid]["chat_id"], self.f.chat)
+            self.assertEqual(self.f.buttons()["Undo"], "sec:w:u:" + data["change_id"])
+
+    async def test_tainted_assist_does_not_send_confirmation_for_an_inactive_owner(self):
+        manager = self.f.proposer.id
+        await self.configure(managers=[manager])
+        call = self.assist_turn(manager)
+        await call("search", kind="mail")
+        with patch.object(self.f.hass.auth, "async_get_user", side_effect=lambda uid: (
+            NS(is_active=False, system_generated=False) if uid == self.owner else self.f.proposer
+        )):
+            result = await call("watch", operation="set_wishes", wishes="Sample change.")
+        self.assertTrue(result.error)
+        self.assertEqual(result.data["status"], "no_access")
+        self.assertFalse(self.f.sent)
+        self.assertNotIn("edit_drafts", await self.state())
 
     async def test_empty_check_and_unchanged_after_restart_use_no_model(self):
         await self.check()
@@ -313,6 +394,49 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(changed["task"]["next_run"], second.isoformat())
         await self.runner.run_owner(self.owner, now=second)
         self.assertEqual(self.generate.await_count, 2)
+
+    async def test_builtin_cron_waits_for_active_hours_but_check_now_can_run(self):
+        await self.configure(first_hour=8, last_hour=22)
+        await self.book.async_edit("change", task=watch.BUILTIN_TASK, schedule="0 3 * * *", notify=False)
+        early = NOW.replace(hour=0)
+        await self.due(when=early)
+        self.fill()
+        await self.runner.run_owner(self.owner, now=early)
+        self.generate.assert_not_awaited()
+        self.assertFalse(self.f.sent)
+        await self.check(now=early)
+        self.generate.assert_awaited_once()
+        self.assertEqual(self.f.text, REPORT["message"])
+
+    async def test_builtin_report_ready_after_active_hours_waits_and_survives_restart(self):
+        await self.configure(first_hour=8, last_hour=22, messages=1)
+        await self.book.async_edit("change", task=watch.BUILTIN_TASK, schedule="59 21 * * *", notify=False)
+        before = NOW.replace(hour=18, minute=59)
+        after = before + timedelta(minutes=2)
+        current = before
+        await self.due(when=before)
+        self.fill()
+
+        async def respond(task, chat_log):
+            nonlocal current
+            current = after
+            return REPORT
+
+        self.entity.respond.side_effect = respond
+        with patch.object(self.runner, "_now", side_effect=lambda: current):
+            await self.runner.run_owner(self.owner)
+        self.generate.assert_awaited_once()
+        self.assertFalse(self.f.sent)
+        self.assertEqual(len((await self.state())["pending_reports"]), 1)
+        await self.f.reload()
+        await self.runner.run_owner(self.owner, now=after + timedelta(minutes=1))
+        self.assertFalse(self.f.sent)
+        opening = (before + timedelta(days=1)).replace(hour=5, minute=0)
+        await self.runner.run_owner(self.owner, now=opening)
+        self.assertEqual(self.f.text, REPORT["message"])
+        self.generate.assert_awaited_once()
+        self.assertNotIn("pending_reports", await self.state())
+        self.assertEqual(counts(await self.state(), opening, self.runner.zone)["messages"], 1)
 
     async def test_exact_cron_runs_outside_hours_and_can_be_silent(self):
         await self.book.async_edit("change", task=watch.BUILTIN_TASK, paused=True, notify=False)
@@ -1048,6 +1172,58 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.f.text, second["message"])
         self.assertFalse((await self.state())["reminders"])
 
+    async def test_proactive_report_retries_http_429_after_restart_without_model(self):
+        await self.configure(first_hour=8, last_hour=22)
+        await self.book.async_edit("change", task=watch.BUILTIN_TASK, paused=True, notify=False)
+        early = NOW.replace(hour=0)
+        task = await self.standing("Report the sample deadline.", "2027-03-12T03:00", when=early)
+        attempts = []
+
+        @asynccontextmanager
+        async def limited(_url, *, json, **kwargs):
+            attempts.append(json)
+            yield NS(status=429)
+
+        with (
+            patch.object(tg.api, "_post", telegram_post),
+            patch.object(tg.api, "_session", return_value=NS(post=limited)),
+        ):
+            await self.runner.run_owner(self.owner, now=early)
+        self.assertEqual(len(attempts), 1)
+        self.assertFalse(self.f.sent)
+        snapshot = await self.book.async_read()
+        standing = next(item for item in snapshot["tasks"] if item["id"] == task)
+        self.assertTrue(standing["completed"])
+        pending, = snapshot["state"]["pending_reports"]
+        self.assertEqual(pending["report"]["message"], REPORT["message"])
+
+        await self.f.reload()
+        self.assertEqual((await self.state())["pending_reports"], [pending])
+        await self.runner.run_owner(self.owner, now=early + timedelta(minutes=1))
+        self.assertEqual(self.f.sent[self.f.mid], attempts[0])
+        self.assertNotIn("pending_reports", await self.state())
+        await self.runner.run_owner(self.owner, now=early + timedelta(minutes=2))
+        self.assertEqual(len(self.f.sent), 1)
+        self.generate.assert_awaited_once()
+
+    async def test_proactive_report_with_lost_acknowledgment_is_never_retried(self):
+        await self.book.async_edit("change", task=watch.BUILTIN_TASK, paused=True, notify=False)
+        await self.standing("Report the sample deadline.", "2027-03-12T11:00")
+
+        async def lose_ack(*args, **kwargs):
+            await send(*args, **kwargs)
+            raise TimeoutError("Synthetic acknowledgment timeout")
+
+        send = tg.api.async_send_message
+        with patch.object(tg.api, "async_send_message", side_effect=lose_ack) as attempt:
+            await self.runner.run_owner(self.owner, now=NOW)
+            await self.f.reload()
+            await self.runner.run_owner(self.owner, now=NOW + timedelta(minutes=1))
+        attempt.assert_awaited_once()
+        self.assertEqual(len(self.f.sent), 1)
+        self.assertNotIn("pending_reports", await self.state())
+        self.generate.assert_awaited_once()
+
     async def test_later_reminder_retries_after_unconfirmed_delivery_and_restart(self):
         self.fill()
         await self.check()
@@ -1247,6 +1423,32 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         await self.runner.tick(NOW)
         await self.drain()
         self.assertEqual(len(self.f.sent), 1)
+
+    async def test_superseded_manager_notices_survive_a_thirty_hour_outage(self):
+        manager = self.f.proposer.id
+        await self.configure(managers=[manager])
+        book = await self.runner.runtime.async_notebook_for(manager)
+        with patch.object(tg.api, "async_send_message", return_value=None):
+            with patch("custom_components.secretary.watch_chat.utcnow", return_value=NOW):
+                first = await book.async_edit("change", caller=manager, task=watch.BUILTIN_TASK, schedule="every 1h")
+            with patch("custom_components.secretary.watch_chat.utcnow", return_value=NOW + timedelta(hours=1)):
+                second = await book.async_edit("set_wishes", caller=manager, wishes="Keep sample alerts.")
+        self.assertFalse(self.f.sent)
+        self.assertEqual(
+            [notice["change_id"] for notice in (await self.state())["pending_notices"]],
+            [first["change_id"], second["change_id"]],
+        )
+
+        await self.f.reload()
+        recovered = NOW + timedelta(hours=30)
+        with patch("custom_components.secretary.watch_chat.utcnow", return_value=recovered):
+            await self.runner.run_owner(self.owner, now=recovered)
+        first_mid, second_mid = self.f.sent
+        self.assertIn("every 30m → every 1h", self.f.sent[first_mid]["text"])
+        self.assertNotIn("Undo", self.f.buttons(first_mid))
+        self.assertIn("Keep sample alerts.", self.f.sent[second_mid]["text"])
+        self.assertEqual(self.f.buttons(second_mid)["Undo"], "sec:w:u:" + second["change_id"])
+        self.assertNotIn("pending_notices", await self.state())
 
     async def test_disabled_watch_recovers_delegated_settings_notice_and_undo(self):
         manager = self.f.proposer

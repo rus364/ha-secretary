@@ -165,8 +165,8 @@ class TelegramScreenTest(unittest.TestCase):
 
     def test_plain_text_from_a_custom_handler_keeps_its_lines(self):
         menu = self.menu()
-        text = shown(menu.target("agenda", "Home", "team", "One <x>\nTwo", 1, 3))
-        self.assertEqual(text, "<b>📅 Agenda</b> · 2/3\nHome\nteam\nOne &lt;x&gt;\nTwo")
+        text = shown(menu.target("agenda", "Home", "team", "One <x>\nTwo", 1, 3, calendar_label="Team calendar"))
+        self.assertEqual(text, "<b>📅 Agenda</b> · 2/3\nHome\nTeam calendar\nOne &lt;x&gt;\nTwo")
         self.assertIn("Nothing here yet", menu.target("mail", "Home", None, "", 0, 1).text)
         self.assertIn("Nothing here yet", menu.target("mail", "Home", None, Listing(), 0, 1).text)
         self.assertIn("Unavailable", menu.target("mail", "Home", None, None, 0, 1).text)

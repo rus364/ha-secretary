@@ -285,6 +285,8 @@ class Menu:
         index: int,
         total: int,
         numbered: list[Row] | None = None,
+        *,
+        calendar_label: str | None = None,
     ) -> Screen:
         """Keep navigation available even for a single oversized target."""
         heading = f"<b>{self.titled(section)}</b>"
@@ -296,9 +298,7 @@ class Menu:
             ))
         lines = [heading, plain(account)]
         if calendar:
-            if not isinstance(result, str):
-                calendar = self.calendar_label(account, calendar)
-            lines.append(plain(calendar))
+            lines.append(plain(calendar_label or self.calendar_label(account, calendar)))
         if isinstance(result, str):
             text = "\n".join(map(plain, result.splitlines()))
             lines.append(text or self.label("empty"))

@@ -141,7 +141,7 @@ class Pages:
         screen = (
             menu.target(
                 section, account, calendar, result, index, len(targets),
-                numbered if interactive else None,
+                numbered if interactive else None, calendar_label=labels[index],
             )
             if picker is None else menu.back(menu.label("choose_calendar" if calendar else "choose_account"))
         )

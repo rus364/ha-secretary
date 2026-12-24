@@ -835,15 +835,13 @@ class Reviews:
             submit = None
             try:
                 if incoming.reply_to is not None:
-                    if (
-                        runner and runner.chat.enabled(self._owner)
-                        and (incoming.forwarded or (
-                            incoming.reply_to not in self._prompt_messages
-                            and incoming.reply_text not in _PROMPT_TEXTS
-                        ))
-                    ):
+                    watch_enabled = runner and runner.chat.enabled(self._owner)
+                    prompt_reply = incoming.reply_to in self._prompt_messages or (
+                        watch_enabled and incoming.reply_text in _PROMPT_TEXTS
+                    )
+                    if watch_enabled and (incoming.forwarded or not prompt_reply):
                         converse = True
-                    elif not incoming.forwarded:
+                    elif prompt_reply and not incoming.forwarded:
                         submit = await self._receive_reply(incoming, users)
                 elif incoming.callback_id is not None or incoming.value == COMMAND:
                     self._text_prompt = None

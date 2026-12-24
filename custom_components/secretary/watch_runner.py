@@ -12,11 +12,17 @@ from zoneinfo import ZoneInfo
 from . import accounts, schedule, watch_reads
 from .planner import Problem
 from .providers import digest
+from .telegram_bot_api import MessageRejected
 from .watch import BUILTIN_TASK
 
 REPORT_LIMIT = 50
+_PENDING_REPORT_LIMIT = 20
 _FAILURE_LIMIT = 3
 _LOGGER = logging.getLogger(__name__)
+
+
+class OutsideActiveHours(Exception):
+    """A scheduled report reached the send boundary outside active hours."""
 
 
 def utcnow():
@@ -54,6 +60,13 @@ class Run:
     @property
     def general(self):
         return self.task_id == BUILTIN_TASK
+
+    @property
+    def respect_hours(self):
+        return self.task is not None and (
+            self.general or schedule.interval(self.task["schedule"]) is not None
+            or self.reminder is not None and self.reminder.get("respect_hours", True)
+        )
 
     def current(self, state, tasks):
         if self.reminder is not None:
@@ -197,6 +210,9 @@ class WatchRunner:
         if manual:
             await self._check(book, Run(), data, clock)
             return
+        if pending := data["state"].get("pending_reports"):
+            await self._retry_reports(book, pending, clock)
+            data = await book.async_read(caller=owner)
         for reminder in data["state"].get("reminders", ()):
             now = clock()
             if datetime.fromisoformat(reminder["at"]) > now or reminder not in data["state"].get("reminders", ()):
@@ -210,12 +226,10 @@ class WatchRunner:
                 if task is None or task["paused"]:
                     await self._drop_follow_up(book, reminder, task_id)
                 else:
-                    respect_hours = (
-                        reminder.get("respect_hours", True) or task["builtin"] or schedule.interval(task["schedule"])
-                    )
-                    if respect_hours and not self._active_hours(owner, now):
+                    run = Run(task=task, reminder=reminder)
+                    if run.respect_hours and not self._active_hours(owner, now):
                         continue
-                    await self._check(book, Run(task=task, reminder=reminder), data, clock)
+                    await self._check(book, run, data, clock)
             data = await book.async_read(caller=owner)
         for task_id in [task["id"] for task in data["tasks"]]:
             task = next((item for item in data["tasks"] if item["id"] == task_id), None)
@@ -225,14 +239,14 @@ class WatchRunner:
             due = datetime.fromisoformat(task["next_run"])
             if due > now:
                 continue
-            text = task["schedule"]
-            if schedule.interval(text):
-                if not self._active_hours(owner, now):
-                    continue
-                skip = False
-            else:
-                skip = not schedule.moment(text, self.zone) and now - due > timedelta(hours=3)
             run = Run(task=task)
+            if run.respect_hours and not self._active_hours(owner, now):
+                continue
+            text = task["schedule"]
+            skip = (
+                now - due > timedelta(hours=3) and not schedule.interval(text)
+                and not schedule.moment(text, self.zone)
+            )
             if skip:
                 await self._finish(book, run, clock, watch_reads.Evidence())
             else:
@@ -259,7 +273,10 @@ class WatchRunner:
 
         def reserve(state, tasks):
             nonlocal reserved
-            today = counts(state, clock(), self.zone)
+            now = clock()
+            if run is not None and run.respect_hours and not self._active_hours(book.owner, now):
+                return {}
+            today = counts(state, now, self.zone)
             config = self.config(book.owner)
             if (run is None or run.current(state, tasks)) and today["calls"] < config.calls:
                 today["calls"] += 1
@@ -369,13 +386,13 @@ class WatchRunner:
         self, book, run, clock, evidence, *, known=None, report=None, follow=None, success=False,
     ):
         owner = book.owner
-        sent = False
+        delivery = None
 
         def guard():
             self.alive(owner, evidence)
 
         def commit(state, tasks):
-            nonlocal sent
+            nonlocal delivery
             if not run.current(state, tasks):
                 return {}
             if success:
@@ -409,18 +426,89 @@ class WatchRunner:
                 if run.general:
                     today["messages"] += 1
                     state["counts"] = today
-                sent = True
+                delivery = {
+                    "report": report, "respect_hours": run.respect_hours,
+                    "day": today["day"] if run.general else None,
+                }
             return runs
 
         try:
             await self.authorize(owner)
             next_run = await self._next_run(run, clock())
             await book.async_update_checks(commit, guard=guard)
-            if sent:
-                await self.chat.send_report(owner, report, guard=guard)
+            if delivery is not None:
+                await self._deliver_report(book, delivery, clock, evidence=evidence)
         except Problem:
             # A changed setting, revoked grant or removed chat invalidates the result.
             return
+
+    async def _deliver_report(self, book, delivery, clock, *, evidence=None):
+        owner = book.owner
+        report = delivery["report"]
+
+        def alive():
+            self.alive(owner, evidence)
+            if report["audience"] != self.audience(owner):
+                raise Problem("no_access")
+
+        def send_guard():
+            alive()
+            if delivery["respect_hours"] and not self._active_hours(owner, clock()):
+                raise OutsideActiveHours
+
+        def defer(state, _tasks):
+            pending = state.setdefault("pending_reports", [])
+            pending.append(delivery)
+            del pending[:-_PENDING_REPORT_LIMIT]
+            return {}
+
+        try:
+            await self.chat.send_report(owner, report, guard=send_guard, raise_rejected=True)
+        except (MessageRejected, OutsideActiveHours):
+            await book.async_update_checks(defer, guard=alive)
+        except OSError:
+            # A lost response can follow a successful delivery.
+            return
+
+    async def _retry_reports(self, book, pending, clock):
+        owner = book.owner
+
+        def alive():
+            self.alive(owner)
+
+        for delivery in pending:
+            if delivery["respect_hours"] and not self._active_hours(owner, clock()):
+                continue
+            current_audience = delivery["report"]["audience"] == self.audience(owner)
+            claimed = False
+
+            def claim(state, _tasks):
+                nonlocal claimed
+                queued = state.get("pending_reports", [])
+                if delivery not in queued:
+                    return {}
+                if current_audience and delivery["day"] is not None:
+                    today = counts(state, clock(), self.zone)
+                    if delivery["day"] != today["day"]:
+                        if today["messages"] >= self.config(owner).messages:
+                            return {}
+                        today["messages"] += 1
+                        state["counts"] = today
+                # Claim durably before sending so a lost response cannot cause a repeat.
+                queued.remove(delivery)
+                if not queued:
+                    state.pop("pending_reports", None)
+                if current_audience and delivery["day"] is not None:
+                    delivery["day"] = today["day"]
+                claimed = current_audience
+                return {}
+
+            try:
+                await book.async_update_checks(claim, guard=alive)
+                if claimed:
+                    await self._deliver_report(book, delivery, clock)
+            except Problem:
+                return
 
     async def _failure(self, book, run, clock, evidence):
         owner = book.owner

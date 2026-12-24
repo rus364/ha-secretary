@@ -26,6 +26,10 @@ _MAX_BUFFERED = _UPDATE_LIMIT * _PROBE_PAGES
 _USERNAME = re.compile(r"[a-zA-Z0-9_]+")
 
 
+class MessageRejected(Problem):
+    """Telegram explicitly declined a sendMessage request."""
+
+
 def _session(hass):
     from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
@@ -43,6 +47,7 @@ async def _post(hass, token, method, payload, *, wait=0):
     if not isinstance(token, str) or not re.fullmatch(r"[a-zA-Z0-9_:-]+", token):
         raise Problem("invalid_token")
     error = "unavailable"
+    rejected = False
     try:
         async with _session(hass).post(
             f"https://api.telegram.org/bot{token}/{method}",
@@ -52,17 +57,21 @@ async def _post(hass, token, method, payload, *, wait=0):
                 error = "conflict"
             elif response.status in (401, 404):
                 error = "invalid_token"
-            elif response.status == 200:
+            if method == "sendMessage" and response.status == 429:
+                rejected = True
+            elif response.status == 200 or method == "sendMessage" and 400 <= response.status < 600:
                 body = await read_json(response)
-                if isinstance(body, dict) and body.get("ok") is True and "result" in body:
-                    return body["result"]
+                if isinstance(body, dict):
+                    if response.status == 200 and body.get("ok") is True and "result" in body:
+                        return body["result"]
+                    rejected = method == "sendMessage" and body.get("ok") is False
     except Problem as err:
         if str(err) == "partial":
             error = "too_large"
     except Exception:
         pass
     # Raise outside the exception handler. Even __context__ can contain the URL.
-    raise Problem(error)
+    raise (MessageRejected if rejected else Problem)(error)
 
 
 async def async_get_me(hass, token: str) -> tuple[int, str]:
@@ -78,7 +87,7 @@ async def async_set_my_commands(hass, token: str, commands: list[dict]) -> bool:
     return await _post(hass, token, "setMyCommands", {"commands": commands}) is True
 
 
-async def _message(hass, token, chat_id, text, rows, message_id=None, *, force_reply=False):
+async def _message(hass, token, chat_id, text, rows, message_id=None, *, force_reply=False, raise_rejected=False):
     if not _positive(chat_id) or (message_id is not None and not _positive(message_id)):
         return None
     keyboard = []
@@ -101,7 +110,9 @@ async def _message(hass, token, chat_id, text, rows, message_id=None, *, force_r
         payload["message_id"] = message_id
     try:
         result = await _post(hass, token, method, payload)
-    except Problem:
+    except Problem as err:
+        if raise_rejected and isinstance(err, MessageRejected):
+            raise
         return None
     if not isinstance(result, dict):
         return None
@@ -114,8 +125,11 @@ async def _message(hass, token, chat_id, text, rows, message_id=None, *, force_r
     return None
 
 
-async def async_send_message(hass, token, chat_id, text, rows, *, force_reply=False) -> int | None:
-    return await _message(hass, token, chat_id, text, rows, force_reply=force_reply)
+async def async_send_message(
+    hass, token, chat_id, text, rows, *, force_reply=False, raise_rejected=False,
+) -> int | None:
+    """Return the confirmed message ID, optionally surfacing a definite rejection."""
+    return await _message(hass, token, chat_id, text, rows, force_reply=force_reply, raise_rejected=raise_rejected)
 
 
 async def async_edit_message_text(hass, token, chat_id, message_id, text, rows) -> int | None:
