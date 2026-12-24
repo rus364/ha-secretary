@@ -1480,7 +1480,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
             await self.drain()
             self.assertEqual(len(self.f.sent), before + 1)
             self.assertIn("Details changed. Review again.", self.f.text)
-            self.assertTrue(self.f.text.endswith("To correct it, reply to this message by text."))
+            self.assertTrue(self.f.text.endswith("To correct it, reply to this message by text or voice."))
             self.assertNotIn("Edit", self.f.buttons())
             self.assertEqual(list(self.f.reviews._book.pending), [key])
             expected_text = correction
@@ -1551,7 +1551,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         backend.existing()
         await self.f.open_request(key)
         self.assertTrue(self.f.text.startswith("Time is busy. Choose another opening."), self.f.text)
-        self.assertTrue(self.f.text.endswith("To correct it, reply to this message by text."))
+        self.assertTrue(self.f.text.endswith("To correct it, reply to this message by text or voice."))
         self.assertEqual(set(self.f.buttons()), {"Reject", "Decide later", "Pending requests", "Secretary"})
         await self.f.assert_stale_alert(old)
         await self.tap("Reject")

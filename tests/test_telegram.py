@@ -1497,7 +1497,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         )
         submit = self.enterContext(patch.object(mail_google.Gmail, "submit"))
         key = await self.propose(draft)
-        self.assertNotIn("To correct it, reply to this message by text.", self.text)
+        self.assertNotIn("To correct it", self.text)
         approve = self.callback(self.buttons()["Approve"])
         await self.tap("Edit")
         self.assertEqual(set(self.buttons()), {"Subject", "Body", "Back"})
@@ -1524,7 +1524,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             profile=self.entry.runtime_data.accounts["blue"],
         )
         key = await self.propose(replace(self.mail_proposal(), content="Sample update 🧪"))
-        hint = "\n\nЧтобы исправить, ответьте на это сообщение."
+        hint = "\n\nЧтобы исправить, ответьте на это сообщение текстом или голосом."
         self.assertTrue(self.text.endswith(hint), self.text)
         card = self.text.removesuffix(hint)
         buttons = {"Подтвердить", "Отклонить", "Отложить", "Ожидают решения", "Секретарь"}
@@ -1543,7 +1543,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(hint, self.text)
 
     async def test_chat_enabled_mail_reply_has_hint_and_custom_keeps_edit(self):
-        await self.reload(watch={self.owner.id: {"enabled": True}})
+        await self.reload(watch={self.owner.id: {"enabled": True, "voice": "off"}})
         telegram.register_builtin(
             self.hass, "blue", "mail", self.handler,
             profile=self.entry.runtime_data.accounts["blue"],

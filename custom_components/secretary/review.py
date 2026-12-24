@@ -900,7 +900,9 @@ class Reviews:
             runner = self._watch_runner()
             if runner and runner.chat.enabled(self._owner):
                 verbs = tuple(verb for verb in verbs if verb not in ("edit", "edit_fields"))
-                hinted = replace(screen, text=f"{screen.text}\n\n{menu.label('review_reply_hint')}")
+                voice = runner.config(self._owner).voice != "off"
+                hint = menu.label("review_reply_voice_hint" if voice else "review_reply_hint")
+                hinted = replace(screen, text=f"{screen.text}\n\n{hint}")
                 if hinted.fits():
                     screen = hinted
         await self._send_card(request, registration, screen, verbs)
