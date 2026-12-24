@@ -22,6 +22,7 @@ from custom_components.secretary import (
     async_unload_entry,
     mail,
     mail_google,
+    mail_text,
     mail_yandex,
     meetings,
     task_data,
@@ -696,9 +697,13 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
             ), "Meeting moved"),
             (gmail_text(
                 b"<head><title>Report</title><div style='display:none'>Preheader</div>"
-                b"<p>Meeting moved</p><pre>Line 1\nLine 2</pre>",
+                b"<p>Meeting moved</p><pre>Before\n\n  After</pre>",
                 kind="text/html",
-            ), "Meeting moved\nLine 1\nLine 2"),
+            ), "Meeting moved\nBefore\n\n  After"),
+            (gmail_text(
+                b"<table><tr hidden><td>Preview<tr><td>Meeting moved</table>",
+                kind="text/html",
+            ), "Meeting moved"),
         ):
             payload["parts"] = [part]
             self.assertEqual((await self.text(hit))["untrusted_text"], expected)
@@ -719,7 +724,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         payload["parts"] = [{
             "mimeType": "multipart/related",
             "headers": [{"name": "Content-Type", "value": 'multipart/related; start="<main>"'}],
-            "parts": [linked, root],
+            "parts": [{"mimeType": "text/html", "headers": None}, linked, root],
         }]
         self.assertEqual((await self.text(hit))["untrusted_text"], "Main body")
         payload["parts"] = [{
@@ -728,6 +733,20 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
             "parts": [root, linked],
         }]
         self.assertEqual((await self.text(hit))["untrusted_text"], "Main body")
+
+        deep = b"<div>" * 4000 + b"Deep text" + b"</div>" * 4000
+        payload["parts"] = [gmail_text(deep, kind="text/html")]
+        self.assertEqual((await self.text(hit))["untrusted_text"], "Deep text")
+
+        payload["parts"] = [{
+            "mimeType": "multipart/alternative",
+            "parts": [
+                gmail_text(b"<p>Unused HTML</p>", kind="text/html"),
+                gmail_text(b"Plain wins"),
+            ],
+        }]
+        with patch.object(mail_text, "_html", side_effect=AssertionError("HTML parsed")):
+            self.assertEqual((await self.text(hit))["untrusted_text"], "Plain wins")
 
         payload["headers"].append({"name": "Subject", "value": "Changed"})
         with self.assertRaisesRegex(Problem, "^mail_stale$"):
@@ -758,6 +777,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
             }}
 
         options = self.t.entry.options
+        state = self.t.entry.state
         self.google.statuses["messages/a1"] = 403
         with (
             patch.object(self.google, "hook", lambda path: revoke()),
@@ -765,6 +785,18 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         ):
             await self.text(hit)
         self.google.statuses.clear()
+        self.t.entry.options = options
+
+        def revoke_mid_reload(path):
+            revoke()
+            self.t.entry.state = NS(value="not_loaded")
+
+        with (
+            patch.object(self.google, "hook", revoke_mid_reload),
+            self.assertRaisesRegex(Problem, "^no_access$"),
+        ):
+            await self.text(hit)
+        self.t.entry.state = state
         self.t.entry.options = options
 
         original = self.hass.async_add_executor_job

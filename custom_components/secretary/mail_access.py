@@ -64,6 +64,10 @@ class Gate:
         return result
 
     def check_local(self):
+        if self.text and not Settings.from_options(self.service.options).can_read_text(
+            self.name, self.reader
+        ):
+            raise Problem("no_access")
         service, entry = accounts.connection(self.hass, self.name)
         settings = Settings.from_options(service.options)
         if self.text and not settings.can_read_text(self.name, self.reader):

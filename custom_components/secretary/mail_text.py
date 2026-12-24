@@ -64,6 +64,10 @@ _IMPLIED_SCOPE = {
     "rt": {"ruby", "template"},
     "rp": {"ruby", "template"},
 }
+_CLOSES_BY = {}
+for _open_tag, _closers in _IMPLIED_CLOSE.items():
+    for _closer in _closers:
+        _CLOSES_BY.setdefault(_closer, []).append(_open_tag)
 _MAX_DEPTH = 32
 _BLOCKS = set((
     "address article aside blockquote br dd div dl dt footer h1 h2 h3 h4 h5 h6 "
@@ -76,33 +80,48 @@ class _VisibleText(HTMLParser):
         super().__init__()
         self.pieces = []
         self.stack = []
+        self.positions = {}
         self.hidden = 0
         self.pre = 0
 
     def _pop_to(self, index):
         while len(self.stack) > index:
             tag, hidden = self.stack.pop()
+            self.positions[tag].pop()
             if hidden:
                 self.hidden -= 1
             if tag == "pre":
                 self.pre -= 1
 
     def _close_tag(self, target):
-        for index in range(len(self.stack) - 1, -1, -1):
-            if self.stack[index][0] == target:
-                self._pop_to(index)
-                return
+        pos = self.positions.get(target)
+        if pos:
+            self._pop_to(pos[-1])
 
     def _close_implied(self, tag):
-        for index in range(len(self.stack) - 1, -1, -1):
-            open_tag = self.stack[index][0]
-            if tag in _IMPLIED_CLOSE.get(open_tag, ()):
-                if not any(
-                    self.stack[j][0] in _IMPLIED_SCOPE.get(open_tag, ())
-                    for j in range(index + 1, len(self.stack))
-                ):
-                    self._pop_to(index)
-                    return
+        candidates = _CLOSES_BY.get(tag)
+        if not candidates:
+            return
+        while True:
+            best = -1
+            for open_tag in candidates:
+                pos = self.positions.get(open_tag)
+                if not pos or pos[-1] <= best:
+                    continue
+                idx = pos[-1]
+                scope_top = max(
+                    (
+                        self.positions[s][-1]
+                        for s in _IMPLIED_SCOPE.get(open_tag, ())
+                        if self.positions.get(s)
+                    ),
+                    default=-1,
+                )
+                if idx > scope_top:
+                    best = idx
+            if best < 0:
+                return
+            self._pop_to(best)
 
     def handle_starttag(self, tag, attrs):
         if tag not in _HEAD_ELEMENTS:
@@ -114,34 +133,64 @@ class _VisibleText(HTMLParser):
             for name, value in attrs
         )
         if tag not in _VOID:
+            self.positions.setdefault(tag, []).append(len(self.stack))
             self.stack.append((tag, hide))
             if hide:
                 self.hidden += 1
             if tag == "pre":
                 self.pre += 1
         if not self.hidden and tag in _BLOCKS:
-            self.pieces.append("\n")
+            self.pieces.append(("\n", False))
 
     def handle_endtag(self, tag):
         was_hidden = self.hidden > 0
         self._close_tag(tag)
         if not was_hidden and not self.hidden and tag in _BLOCKS:
-            self.pieces.append("\n")
+            self.pieces.append(("\n", False))
 
     def handle_data(self, data):
         if not self.hidden:
             if self.pre:
-                self.pieces.append(normalize_newlines(data).replace("\r", "\n"))
+                self.pieces.append((normalize_newlines(data).replace("\r", "\n"), True))
             else:
-                self.pieces.append(re.sub(r"[ \t\r\n\f]+", " ", data))
+                self.pieces.append((re.sub(r"[ \t\r\n\f]+", " ", data), False))
 
 
 def _html(value):
     parser = _VisibleText()
     parser.feed(value)
     parser.close()
-    lines = (re.sub(" +", " ", line).strip() for line in "".join(parser.pieces).split("\n"))
-    return "\n".join(line for line in lines if line)
+    lines = []
+    normal = []
+    pre = []
+
+    def flush_normal():
+        if not normal:
+            return
+        for raw in "".join(normal).split("\n"):
+            cleaned = re.sub(" +", " ", raw).strip()
+            if cleaned:
+                lines.append(cleaned)
+        normal.clear()
+
+    def flush_pre():
+        if not pre:
+            return
+        block = "".join(pre).strip("\n")
+        if block:
+            lines.extend(block.split("\n"))
+        pre.clear()
+
+    for chunk, is_pre in parser.pieces:
+        if is_pre:
+            flush_normal()
+            pre.append(chunk)
+        else:
+            flush_pre()
+            normal.append(chunk)
+    flush_normal()
+    flush_pre()
+    return "\n".join(lines)
 
 
 def _decode(data, charset):
@@ -181,7 +230,10 @@ def _related_root(children, start, cid_of):
 
 def _gmail_headers(payload):
     headers = Message()
-    for header in payload.get("headers", []):
+    raw = payload.get("headers") if isinstance(payload, dict) else None
+    if not isinstance(raw, list):
+        return headers
+    for header in raw:
         if isinstance(header, dict) and isinstance(name := header.get("name"), str):
             value = header.get("value")
             if (
@@ -297,15 +349,33 @@ def _extract(node):
         except Exception:
             # HTMLParser can reject a malformed declaration.
             return "", False, False
-    results = [_extract(child) for child in content]
     if kind == "multipart/alternative":
-        for text, missing, is_plain in results:
-            if text and is_plain:
-                return text, missing, True
-        for text, missing, _ in results:
-            if text:
-                return text, missing, False
-        return "", any(missing for _, missing, _ in results), False
+        missing = False
+        fallback = None
+        for child in content:
+            if child[0] == "text/plain":
+                text, child_missing, _ = _extract(child)
+                if text:
+                    return text, child_missing, True
+                missing = missing or child_missing
+        for child in content:
+            if child[0].startswith("multipart/"):
+                text, child_missing, is_plain = _extract(child)
+                if text and is_plain:
+                    return text, child_missing, True
+                if text and fallback is None:
+                    fallback = (text, child_missing)
+                missing = missing or child_missing
+        if fallback is not None:
+            return fallback[0], fallback[1], False
+        for child in content:
+            if child[0] == "text/html":
+                text, child_missing, _ = _extract(child)
+                if text:
+                    return text, child_missing, False
+                missing = missing or child_missing
+        return "", missing, False
+    results = [_extract(child) for child in content]
     sections = [text for text, _, _ in results if text]
     missing = any(missing for _, missing, _ in results)
     all_plain = bool(sections) and all(is_plain for text, _, is_plain in results if text)
