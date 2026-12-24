@@ -458,6 +458,71 @@ class Scheduling(Calls):
             self.assertEqual(len(self.f.sent), sent)
         self.assertFalse(backend.writes)
 
+    async def test_revise_moves_a_pending_invitation_between_accounts(self):
+        pending = await self.call("prepare", **await self.invitation())
+        original, = self.f.book.data["pending"]
+        old_button = self.f.decision("Approve")
+        key = pending["request"]
+        target = await self.calendar("green")
+        reviews = telegram.get_reviews(self.hass, account="blue")
+
+        async def fail_before_save(book):
+            request, = reviews._book.pending.values()
+            self.assertEqual(request.proposal.account, "blue")
+            replacement, = book.pending.values()
+            self.assertEqual(replacement.proposal.account, "green")
+            raise OSError
+
+        revision = dict(action="revise", request=key, calendar=target["calendar"])
+        with patch.object(reviews._channel, "save", side_effect=fail_before_save):
+            failure = await self.call("prepare", **revision, error=True)
+        self.assertEqual(failure["status"], "unavailable")
+        self.assertEqual(self.f.book.data["pending"], [original])
+        self.assertEqual(self.f.decision("Approve"), old_button)
+
+        revised = await self.call("prepare", **revision)
+        self.assertEqual((revised["request"], revised["account"], revised["calendar_label"]), (key, "green", "Home"))
+        moved, = self.f.book.data["pending"]
+        self.assertEqual((moved["id"], moved["expires"]), (original["id"], original["expires"]))
+        self.assertEqual(moved["proposal"]["meeting"]["proofs"][0][4:], ["blue"])
+        self.assertEqual(moved["proposal"]["meeting"]["notification"], "provider")
+        await self.f.assert_stale_alert(*old_button)
+        self.assertFalse(self.f.blue.writes + self.f.green.writes)
+        # Resetting the calendar uses the book again and restores a local proof.
+        reset = await self.call("prepare", action="revise", request=key, calendar="", user=self.f.owner.id)
+        self.assertEqual((reset["request"], reset["account"]), (key, "blue"))
+        restored, = self.f.book.data["pending"]
+        self.assertEqual(restored["proposal"]["meeting"]["proofs"], original["proposal"]["meeting"]["proofs"])
+        await self.f.tap("Reject")
+
+    async def test_revise_cannot_move_to_another_owner_or_move_an_existing_event(self):
+        other = schedule.harness.user()
+        self.f.users[other.id] = other
+        profiles = self.f.service.options["accounts"]
+        profiles["green"]["owner_id"] = other.id
+        profiles["green"]["feature_read"]["calendars"].append(other.id)
+        self.f.service.options["telegram_channels"].update(
+            schedule.harness.telegram_options(other.id, schedule.harness.private_chat())["telegram_channels"]
+        )
+        await self.f.restart()
+        target = await self.calendar("green")
+        pending = await self.call("prepare", **await self.invitation())
+        refused = await self.call(
+            "prepare", action="revise", request=pending["request"], calendar=target["calendar"], error=True,
+        )
+        self.assertEqual(refused["status"], "meeting_other_owner")
+        await self.f.tap("Reject")
+
+        self.f.blue.existing()
+        event, = (await self.call("search", kind="agenda", account="blue", start=START, end=END))["items"]
+        pending = await self.call("prepare", action="cancel", event=event["event"])
+        refused = await self.call(
+            "prepare", action="revise", request=pending["request"], calendar=target["calendar"], error=True,
+        )
+        self.assertEqual(refused["status"], "meeting_fixed_account")
+        await self.f.tap("Reject")
+        self.assertFalse(self.f.blue.writes + self.f.green.writes)
+
     async def test_solo_event_conflict_review_and_status_without_contact_or_guest_access(self):
         for backend in (self.f.blue, self.f.green):
             with self.subTest(provider=backend.ref.account):
@@ -2285,15 +2350,17 @@ class Contracts(unittest.TestCase):
             with self.subTest(hour=hour, tail=tail):
                 self.assertEqual(_is_clock_time(hour + tail, 0, len(hour)), expected)
 
-    def test_localized_assist_prompts_read_first_and_ask_before_a_change(self):
+    def test_localized_assist_prompts_read_first_and_describe_meeting_defaults(self):
         for messages, fragments in (
             (ENGLISH, (
-                "without asking first", "ask which one", "first name", "diminutive", "before asking for an email",
-                "without invitations", "calendars", "availability", "one concise question", "duration if omitted",
+                "without asking first", "marked accounts first", "first name", "diminutive", "before asking for an email",
+                "without invitations", "leave the account and calendar open", "availability", "one concise question",
+                "duration if omitted",
             )),
             (RUSSIAN, (
-                "не переспрашивайте", "спросите, какой использовать", "уменьшительная форма", "после поиска",
-                "без приглашений", "календари и занятость", "одним коротким вопросом", "длительность, если она не указана",
+                "не переспрашивайте", "отмеченные аккаунты", "уменьшительная форма", "после поиска",
+                "без приглашений", "не указывайте аккаунт и календарь", "одним коротким вопросом",
+                "длительность, если она не указана",
             )),
         ):
             for fragment in fragments:
@@ -2306,14 +2373,14 @@ class Contracts(unittest.TestCase):
             ("search", (
                 "first name or diminutive", "clarify_person", "clarify_address", "unknown_person",
                 "no_email", "can_propose=true", "can_invite=true", "after a separate confirmation",
-                "pass their handles in people",
+                "guest handles in people", "suggested_by", "invitation_skipped",
             )),
             ("availability", ("duration when omitted", "multiple accounts",
                               "Leave out time_zone unless the user names another zone",
                               "an empty slots list for the exact interval means busy")),
             ("prepare", (
                 "check availability", "one concise question", "Never invent a duration", "same question",
-                "can_propose=true", "can_invite=true", "guest handles in people",
+                "can_propose=true", "guest handles in people", "account and calendar_label",
                 "Leave out time_zone unless the user names another zone",
                 "Mention only conflicts it reports.",
             )),

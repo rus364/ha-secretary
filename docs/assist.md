@@ -27,7 +27,7 @@ This synthetic example uses the Google profile `demo` and an allowed primary cal
 1. **You** — “On demo's Planning calendar, find 45 minutes with Review Desk on March 15, 2027, between 9 and noon UTC.”
 2. **Assist** confirms the profile and calendar, looks up the contact and checks availability. “I found desk@example.invalid. You're both free from 10 to 11 UTC.” If lookup returns a choice of names or addresses, offer those first. Ask for a literal email and separate confirmation only if none fits.
 3. **You** — “Use that address. Invite Review Desk to Project review at 10 UTC for 45 minutes in Room A. Notify all guests.”
-4. **Assist** calls `secretary__prepare`. “The invitation is pending private review.” Keep the returned `request` key privately. No invitation has gone out.
+4. **Assist** calls `secretary__prepare`. “The invitation is pending private review for Planning on demo.” Keep the returned `request` key privately. No invitation has gone out.
 5. **Owner in Telegram** opens `/secretary` → **Pending requests**, checks the account, guest, time, location and notifications, then taps **Approve**. Secretary rechecks the details before writing. A changed review needs a new decision.
 6. To correct a request that is still pending, say “Move my project review to eleven.” Assist can look it up after a restart. Check the fresh card in Telegram.
 7. To check a finished request, sign in as the original requester and provide the saved key privately. `secretary__status` can report “Calendar change verified. Notification delivery is unconfirmed.” If the owner chose **Reject**, the status is `rejected` instead.
@@ -39,7 +39,8 @@ A voice request rarely names an account or a calendar. Secretary fills in what t
 - **Reads** without `account`, `calendar`, `calendars`, `source` or `task_list` cover every source the caller may read. Rows name their `account` or `accounts`. If a source fails or its last access check did, the rest is returned and `not_checked` maps each account with a gap to a status such as `unavailable`. One lost calendar does not hide the others of its account. If all fail, the call fails. An account the caller cannot read is never mentioned.
 - A **message text read** uses one `message` handle, which determines the account. If the request also names a different account, the result is `select_again`.
 - **Changes** to an existing item need only its handle. An `event`, `task` or `message` determines the account, calendar, list and scope. If the request also names a different account, the result is `select_again`.
-- **New items** use the only account that accepts the proposal and whose owner has a paired chat. Within it they use the default calendar or list, or the only writable one. Otherwise the result is `choose_account`, `choose_calendar` or `choose_list` with `choices`, and nothing is queued. Secretary never picks between several targets.
+- **New invitations** use the account or calendar the user names. When both are omitted, Secretary selects a calendar using the guests' address books and organization domains. [Invitation choice rules](#meetings-and-invitation-replies)
+- **Other new items** use the only account that accepts the proposal and whose owner has a paired chat. Within it they use the default calendar or list, or the only writable one. Otherwise the result is `choose_account`, `choose_calendar` or `choose_list` with `choices`, and nothing is queued.
 - `notification` defaults to the provider's value, `time_zone` to the Home Assistant zone.
 - A date or a time without an offset means local time. A plain date as `end` is exclusive, except that the same date in `start` and `end` means that whole day. `on` defaults to today.
 - Empty optional fields, unused paging fields and a `limit` above the maximum are ignored or reduced. Other fields that do not belong to the operation fail with `invalid_arguments` and a `hint` that names the field and never repeats its value.
@@ -73,7 +74,7 @@ A voice request rarely names an account or a calendar. Secretary fills in what t
 Each example shows the input object followed by result data. Every result also has a localized `message`, omitted from most examples. A nested `items[].message` is a mail selection handle. The examples use synthetic keys. Always substitute the exact values returned to the current caller. Never guess a handle or pass a raw provider ID.
 
 - Use a flat JSON object with only the fields for that operation, at most 16 keys of up to 32 characters each. Omit unused fields. Use integers for numbers and JSON booleans for flags. Strings must be printable, nonempty and trimmed except as specified for bodies, notes, dates and location. The default string limit is 254 characters. For `account` (up to 128 characters), an exact normalized name takes precedence. An inflected name must match exactly one visible profile before Secretary checks access for the action. For older nicknames that fail these rules, Assist normalizes Unicode (NFKC) and collapses whitespace to single spaces, then skips all profiles with invalid or duplicate aliases.
-- Selection handles (`calendar`, `person`, `event`, `message`, `task_list`, `task`) are 32 lowercase hexadecimal characters. They belong to one caller, connection and kind. They live in memory for up to **15 minutes**. Each connection retains at most 512 across callers, evicting the oldest first. A service or account reload or HA restart clears affected selections. On `select_again`, search again. The [request key](#secretary__status) has a separate lifetime.
+- Selection handles (`calendar`, `person`, `event`, `message`, `task_list`, `task`) are 32 lowercase hexadecimal characters. They belong to one caller and kind and to the connections that supplied the selection. They live in memory for up to **15 minutes**. Each connection retains at most 512 across callers, evicting the oldest first. A service or account reload or HA restart clears affected selections. On `select_again`, search again. The [request key](#secretary__status) has a separate lifetime.
 - Use `YYYY-MM-DD` for dates. Timestamps use `YYYY-MM-DDTHH:MM[:SS]`, optionally followed by `Z` or a signed `HH:MM` offset, at most 25 characters. Ranges include `start` and exclude `end`, with a positive span of at most 62 days. When supplied, `time_zone` is an IANA name up to 128 characters. For meeting creation and rescheduling, the `start` offset must agree with that zone. `minutes` is 1–1440 elapsed whole minutes.
 - Where allowed, `limit` is 1–10 (default 5), except for calendars (1–3, default 3). Start at `offset` 0 and pass back `next_offset` as `offset` while present, up to 10000. Results can change between pages. Ask the caller to distinguish matches, including across pages.
 - Each call has a 90-second timeout. In a read across sources, one that takes over 14 seconds is reported in `not_checked`. Secretary checks for at most 12,000 bytes of UTF-8 JSON result data before adding the localized message and default status. The notebook and pending request list have a 65,000-byte limit to allow for full text. Oversized results return `partial`. Narrow the request. Tool errors carry a safe status and message.
@@ -100,9 +101,9 @@ Profiles list connected accounts with at least one readable feature. Each item g
 
 Calendars appear in configured order. `read_only: true` marks one that accepts no new events. **List calendars** allows labels. Listing alone returns no selection handle. With **Read calendar events** and no listing, only positions are available. If a label is missing or ambiguous, ask the user to confirm the configured position before using its handle.
 
-`can_propose: true` marks calendars that accept solo event proposals. For an invitation, pass the guest handles from contact search in `people`. Offer only calendars marked `can_invite: true`.
+`can_propose: true` marks calendars that accept solo event proposals. For invitation choices, pass the guest handles from contact search in `people`. Offer only calendars marked `can_invite: true`. When Secretary can choose a calendar, one row has `suggested: true` and `suggested_by` is `contact`, `domain` or `null`. A suggested calendar outside the page appears in `suggestion`. If there is a choice, `choices` lists the options and marks preferred accounts with `candidate: true`. Mention any accounts in `invitation_skipped`, which maps them to `cannot_invite`.
 
-`can_invite: true` requires **Check availability**. With `people`, it also requires the calendar owner to have read access to each guest's address book and the organizer to be distinct from every guest. A confirmed literal address has no address-book requirement. Without `people`, `can_invite` describes invitation capability before guest checks.
+`can_invite: true` requires **Check availability**. With `people`, the organizer must be distinct from every guest. For each contact, both the caller and the calendar owner need access to a book where Secretary found that address. A confirmed literal address has no address-book requirement. Without `people`, `can_invite` describes invitation capability before guest checks.
 
 For Yandex without a Calendar app password, enable Calendars and Contacts locally, enter an allowed calendar ID manually and authorize **Read contacts** with a Contacts app password. The profile can show only `contacts`. Still call `kind: "calendars"` and confirm the position. A `contact_only: true` handle supports contact search only. Agenda and availability require event reads on every selected calendar.
 
@@ -143,7 +144,7 @@ Agenda refreshes the selected calendars. Each item names its `accounts`. `query`
 
 ### Contact by name or confirmed address
 
-Search with the name the user gave, including a first name, nickname or diminutive (up to 254 characters). Without `source`, Secretary searches every readable address book, including personal contacts (`contacts`) and a separately authorized Google Workspace lookup (`directory`). With `directory`, Yandex uses its contacts book, which includes the company directory. A `calendar` limits the lookup to its account. The person handle belongs to the returned `account` and `source`. The same address in several books, ignoring case, is one person with all copies in `matches`.
+Search with the name the user gave, including a first name, nickname or diminutive (up to 254 characters). Without `source`, Secretary searches every readable address book, including personal contacts (`contacts`) and a separately authorized Google Workspace lookup (`directory`). With `directory`, Yandex uses its contacts book, which includes the company directory. A `calendar` limits the lookup to its account. Results name their `account` and `source`. The same address in several books, ignoring case, is one person with all copies in `matches`. Its handle remembers the books listed in `accounts`. Secretary checks access to the books when the handle is used and can use another copy if one book becomes unavailable.
 
 `clarify_person` can include up to five redacted display names in `suggestions`, with exact matches first. Suggestions can include contacts without an email address. In one book, several exact matches can return selectable `choices` when their cards have at most five addresses in total. When books disagree, the result can include both `matches` for single-address cards and `choices` for ambiguous cards or cards with several addresses. Each item in either list has an `account`, `source`, `email`, `person` handle and redacted display name as `untrusted_name`. Use those details to explain the options and pass the handle the user chooses. Copies of a card with the same addresses, ignoring case, can still return `clarify_address`.
 
@@ -158,10 +159,10 @@ For an exact contact with two to five distinct addresses, `clarify_address` incl
 
 ```json
 {"status":"ok","person":"bbbbbbbbbbbb4bbb8bbbbbbbbbbbbbbb","email":"desk@example.invalid",
-  "untrusted_name":"Review Desk"}
+  "account":"demo","source":"contacts","untrusted_name":"Review Desk"}
 ```
 
-If none of the contact choices fits, ask for a literal address. Ask for separate confirmation in voice. In WatchChat, an address the owner typed in the conversation is already confirmed, and so is one in a handoff draft the owner continues. The approval card shows the exact address. With `source: "email"`, supply the address as both `query` and `confirmed_email`. You can omit `account` and `calendar` during address lookup. Choose the destination when preparing the invitation. Preserve case before `@`. Only the domain is lowercased. A match records the caller's choice of address.
+If none of the contact choices fits, ask for a literal address. Ask for separate confirmation in voice. In WatchChat, an address the owner typed in the conversation is already confirmed, and so is one in a handoff draft the owner continues. The approval card shows the exact address. With `source: "email"`, supply the address as both `query` and `confirmed_email`. You can omit `account` and `calendar` during address lookup. The returned account issued the handle. Secretary chooses the invitation target by the usual rules. Preserve case before `@`. Only the domain is lowercased. A match records the caller's choice of address.
 
 ```json
 {"kind":"contact","source":"email",
@@ -169,7 +170,7 @@ If none of the contact choices fits, ask for a literal address. Ask for separate
 ```
 
 ```json
-{"status":"ok","person":"22222222222242228222222222222222","email":"Desk@example.invalid"}
+{"status":"ok","person":"22222222222242228222222222222222","email":"Desk@example.invalid","account":"demo"}
 ```
 
 ### Inbox
@@ -290,18 +291,22 @@ If supplied, `notification` must suit the provider, `all` for Google or `provide
   "minutes":30,"time_zone":"UTC"}
 ```
 
-For an invitation, supply 1–5 distinct person handles. The inviting calendar account needs **Check availability**. Both requester and owner need read access to each guest's address book. A confirmed literal address can be invited from any eligible calendar. The approval card shows the exact guest addresses and meeting time.
+For an invitation, supply 1–5 distinct person handles. The inviting calendar account needs **Check availability**. Both the requester and owner need access to a book where each contact was found. The approval card shows the exact guest addresses and meeting time.
 
-When more than one account can accept the proposal, `choose_account` lists eligible calendars for accounts that need a calendar choice. An eligible default is marked `"default": true` in that list. The user can choose the account and calendar together, or name just the account to use its eligible default. Before asking for missing details, search for contacts and calendars, and check availability when enough details are known. Use `search(kind="calendars")` with the guest handles in `people` and offer only calendars marked `can_invite: true`. For solo events, offer only calendars marked `can_propose: true`. Ask one question covering the choices and missing details, including the duration whenever the user omitted it.
+1. Use the account or calendar the user names. A unique profile hint can match words such as “work” or “home”.
+2. Otherwise prefer the account where the contact was found. When there are copies in several books, all of their accounts are candidates. For several contacts, prefer accounts shared by all of them.
+3. Use the guest's organization domain to break a tie or to choose when there is no shared book. A confirmed typed address follows the same domain rule. Common public mail domains do not count. The match uses the account address already known to Secretary.
+4. Skip accounts that cannot invite. `invitation_skipped` names any preferred accounts that were skipped. Inside the chosen account, use the configured default if it can invite, then the account's own primary calendar, then its only eligible writable calendar.
+
+When choices remain, `choose_account` puts the candidates first and marks them with `candidate: true`. It includes eligible calendars for accounts with more than one, with `default: true` on any that would be selected automatically. For a single account with several calendars and no default choice, `choose_calendar` lists the eligible calendars. Ask one question covering the choices and missing details, including duration if omitted. If required details are missing, calendar search with `people` can return the target choices before preparation. For solo events, offer calendars marked `can_propose: true`.
 
 ```json
-{"action":"create","account":"demo","calendar":"aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa",
-  "notification":"all","title":"Project review","location":"Room A","start":"2027-03-15T10:00Z",
+{"action":"create","title":"Project review","location":"Room A","start":"2027-03-15T10:00Z",
   "minutes":45,"time_zone":"UTC","people":["bbbbbbbbbbbb4bbb8bbbbbbbbbbbbbbb"]}
 ```
 
 ```json
-{"status":"pending","request":"33333333333333333333333333333333"}
+{"status":"pending","request":"33333333333333333333333333333333","account":"demo","calendar_label":"Planning"}
 ```
 
 Only the organizer can move or cancel a meeting. Copy the scope from [agenda](#agenda), `single` for a standalone event or `instance` for one occurrence. There is no whole-series operation. A move checks the existing guests' availability. `unchecked_guests` in a `pending` or `meeting_conflict` result counts the guests whose [availability is unknown](meetings.md#guests-with-unknown-availability). If creation or rescheduling conflicts, the result is `meeting_conflict` with an `alternatives` array of up to three verified time ranges and no request key.
@@ -423,13 +428,13 @@ Use the `request` from a Telegram card reply, a previous result or the pending l
 
 | Original action | Editable fields |
 | --- | --- |
-| `create` | `title`, `start`, `minutes`, `location`, `people`, `notification`, `time_zone`, `calendar` (within the same account) |
+| `create` | `title`, `start`, `minutes`, `location`, `people`, `notification`, `time_zone`, `account`, `calendar` |
 | `reschedule` | `start`, `minutes`, `notification`, `time_zone` |
 | `send` | `to`, `cc`, `bcc`, `subject`, `body` |
 | `reply` | `recipient` (must match the original sender), `body`, `cc`, `bcc` |
 | `create_task`, `edit_task` | `title`, `notes`, `scheduled`, `deadline` |
 
-Use `""` to clear location, notes or a date. Use `[]` to clear guests or copies. A supplied list replaces the group. In `people`, reuse an exact address from this request to keep a guest. Use a person handle to add a guest, including after confirming a new literal address. When `time_zone` is omitted, a local time uses the draft's time zone and an offset time is converted to that zone. An empty calendar, notification or time zone restores its usual default.
+Use `""` to clear location, notes or a date. Use `[]` to clear guests or copies. A supplied list replaces the group. In `people`, reuse an exact address from this request to keep a guest. Use a person handle to add a guest, including after confirming a new literal address. When `time_zone` is omitted, a local time uses the draft's time zone and an offset time is converted to that zone. An empty calendar, notification or time zone restores its usual default. An empty calendar reruns invitation selection using the current guests. To move a pending new meeting, supply an account or the exact destination's calendar handle. Both accounts must share the same approval owner. Existing events stay on their original calendars.
 
 ```json
 {"action":"revise","request":"33333333333333333333333333333333","start":"2027-03-15T11:00"}

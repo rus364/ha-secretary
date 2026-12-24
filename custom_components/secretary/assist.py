@@ -32,7 +32,7 @@ _ERRORS = {
     "invalid_schedule", "invalid_wishes", "invalid_watch_text", "watch_builtin_task",
     "watch_no_undo", "watch_task_limit", "watch_task_missing", "watch_edit_limit",
     "watch_handoff_limit",
-    "revision_stale",
+    "revision_stale", "meeting_other_owner", "meeting_fixed_account",
 }
 
 
@@ -142,6 +142,21 @@ class _Choice:
     contact_only: bool = False
 
 
+def _person_choice(entries, key, user):
+    now = time.monotonic()
+    for entry in entries:
+        choice = entry.runtime_data.assist_choices.get(key)
+        if not choice or choice.user != user or choice.kind != "person" or choice.expires <= now:
+            continue
+        person = choice.value
+        if isinstance(person, people.Person) and person.user_id == user and any(
+            copy.via.account == entry.data["profile"] and copy.binding == entry.data["binding"]
+            for copy in person.copies()
+        ):
+            return person
+    raise Problem("select_again")
+
+
 class _Source:
     """Pin a connection and its own required operations for this invocation."""
 
@@ -160,11 +175,15 @@ class _Source:
 class _Call:
     """Pin one invocation to its caller, settings and selected provider runtimes."""
 
-    def __init__(self, hass, context, tool, args, *, raw=False, events=None, guests_only=False, watch_read=False):
+    def __init__(
+        self, hass, context, tool, args, *, raw=False, events=None, guests_only=False, watch_read=False,
+        proposal_user=None,
+    ):
         self.hass, self.context = hass, context
         # Several raw reads are combined before anything gets a handle.
         self.raw, self.events, self.guests_only = raw, events, guests_only
         self.watch_read = watch_read
+        self.proposal_user = proposal_user
         self.roles = []
         self.user = getattr(context, "user_id", None)
         self.service = current_service(hass)
@@ -331,15 +350,17 @@ class _Call:
                 raise Problem("no_access")
         return result
 
-    def remember(self, kind, value, source=None, *, contact_only=False):
+    def remember(self, kind, value, source=None, *, contact_only=False, key=None):
         choices = (source or self.primary).runtime.assist_choices
+        if key in choices:
+            choices.pop(key).cleanup.cancel()
         now = time.monotonic()
         while choices:
             first = next(iter(choices))
             if len(choices) < _MAX_CHOICES and choices[first].expires > now:
                 break
             choices.pop(first).cleanup.cancel()
-        key = uuid4().hex
+        key = key or uuid4().hex
         # Expire even if the user abandons the conversation. Keep neither the
         # invocation nor its context alive in the timer.
         cleanup = asyncio.get_running_loop().call_later(
@@ -363,7 +384,9 @@ class _Call:
         owner = self.settings.owner_for(self.account)
         return (
             self.reviews is not None and self.settings.telegram_for(owner) is not None
-            and self.settings.can_propose(self.account, self.user, feature, calendar=calendar)
+            and self.settings.can_propose(
+                self.account, self.proposal_user or self.user, feature, calendar=calendar,
+            )
             and self.settings.can_read(self.account, owner, feature, calendar=calendar)
             and self.reviews.serving(self.account, feature, builtin=True, owner=owner)
         )
@@ -405,49 +428,38 @@ class _Call:
         self.check(recovery=True)
         return selected
 
-    def guests(self, via, *, keys=None, bind_email=False):
+    def guests(self, via, *, keys=None, bind_email=False, proof_users=()):
         guests = []
         if keys is None:
             keys = self.args.get("people", ())
         entries = tuple(_providers(self.hass, self.service)) if keys else ()
-        now = time.monotonic()
+        users = (self.user, *proof_users)
+        if self.preparing:
+            users += (self.settings.owner_for(via.account),)
         for key in keys:
-            for entry in entries:
-                choice = entry.runtime_data.assist_choices.get(key)
-                if (
-                    choice and choice.user == self.user and choice.kind == "person"
-                    and choice.expires > now
-                ):
-                    break
-            else:
-                raise Problem("select_again")
-            person = choice.value
-            if (
-                not isinstance(person, people.Person) or person.user_id != self.user
-                or person.via.account != entry.data["profile"]
-                or person.binding != entry.data["binding"]
-            ):
-                raise Problem("select_again")
-            account = person.via.account
-            if accounts.connection(self.hass, account)[1] is not entry:
+            selected = _person_choice(entries, key, self.user)
+            copies = selected.available(self.hass, self.settings, self.user, recovery=not self.preparing)
+            allowed = copies if len(users) == 1 else selected.available(
+                self.hass, self.settings, *users, recovery=not self.preparing,
+            )
+            if not allowed:
                 raise Problem("no_access")
+            person = next((copy for copy in allowed if copy.via.account == via.account), allowed[0])
             if person.source == "email":
                 if self.preparing or bind_email:
-                    person = replace(person, via=via, binding=self.primary.entry.data["binding"])
+                    _, entry = accounts.connection(self.hass, via.account)
+                    person = replace(person, via=via, binding=entry.data["binding"])
             else:
+                account = person.via.account
                 operation = "directory_read" if person.source == "directory" else "contacts_read"
-                if (
-                    not self.settings.can_read(account, self.user, "contacts")
-                    or not accounts.operation_available(entry, operation, recovery=not self.preparing)
-                ):
-                    raise Problem("no_access")
-                if account == via.account:
+                if account == self.primary.account:
                     self.primary.required.add(operation)
                 elif self.guests_only:
                     # Keep the address book proof beside the free/busy proof.
                     if account not in self.contact_sources:
                         self.contact_sources[account] = _Source(self.hass, self.settings, account, None)
                     self.contact_sources[account].required.add(operation)
+                person = person.with_copies(copies)
             guests.append(person)
         self.check(recovery=not self.preparing)
         return guests
@@ -864,7 +876,18 @@ class _Call:
             return {**response, **unchecked}
         if result.status != "pending" or not result.request_id:
             raise Problem("unavailable")
-        return {**self.pending(result.request_id), **unchecked}
+        return {
+            **self.pending(result.request_id), **unchecked,
+            **self.meeting_destination(via, result.calendar_name),
+        }
+
+    def meeting_destination(self, via, calendar_name):
+        label = _preview(calendar_name)
+        if not label:
+            position = self.settings.accounts[via.account].calendars.index(via.calendar) + 1
+            language = getattr(self.hass.config, "language", "en")
+            label = f"{self.settings.message('calendar_place', language)} {position}"
+        return {"account": self.args["account"], "calendar_label": label}
 
     async def prepare_task(self):
         target = self.task_list()
@@ -971,7 +994,7 @@ async def async_call(hass, context, tool, args, **options) -> tuple[dict, bool]:
     settings = Settings.from_options({})
     language = getattr(hass.config, "language", "en")
     code, hint = "unavailable", ""
-    saved = None
+    saved, skipped = None, None
 
     def revision_saved(result, feature):
         nonlocal saved
@@ -994,6 +1017,7 @@ async def async_call(hass, context, tool, args, **options) -> tuple[dict, bool]:
         elif str(err) == "detached":
             code = "no_access"
         hint = getattr(err, "hint", "")
+        skipped = getattr(err, "invitation_skipped", None)
     except TimeoutError:
         if saved is not None and deadline.expired():
             return _response(settings, language, *saved)
@@ -1003,4 +1027,6 @@ async def async_call(hass, context, tool, args, **options) -> tuple[dict, bool]:
     if tool == "status" and code != "invalid_arguments":
         code = "no_access"
     data = {"status": code, "hint": hint} if hint else {"status": code}
+    if skipped:
+        data["invitation_skipped"] = skipped
     return _response(settings, language, data, error=True)

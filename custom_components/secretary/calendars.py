@@ -451,7 +451,8 @@ async def _discover(hass, name) -> list[CalendarInfo]:
 async def async_calendar(hass, user_id: str, ref: CalendarRef) -> CalendarInfo:
     reader = _Reader(hass, ref.account, ref.calendar, "calendar_list", user_id)
     names = {}
-    values = await reader.run(calendar_api.calendars, ref.calendar, reader.observe, names)
+    primary = []
+    values = await reader.run(calendar_api.calendars, ref.calendar, reader.observe, names, primary)
     await accounts.active_user(hass, user_id)
     reader.check()
     reader.runtime.calendar_names = {
@@ -459,6 +460,7 @@ async def async_calendar(hass, user_id: str, ref: CalendarRef) -> CalendarInfo:
         if cid in names and reader.settings.can_read(ref.account, user_id, "calendars", calendar=cid)
     }
     reader.runtime.calendar_names_at = time.monotonic()
+    reader.runtime.calendar_primary = primary[0] if primary else None
     if len(values) != 1:
         raise Problem("no_access")
     return values[0]

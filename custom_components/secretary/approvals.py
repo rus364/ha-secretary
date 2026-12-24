@@ -114,6 +114,8 @@ class Meeting:
     proofs: tuple[tuple[str, str, str, str] | tuple[str, str, str, str, str], ...] = ()
     unchecked: tuple[str, ...] = ()  # The provider hides these guests' availability.
     calendar_name: str = ""  # Only for the reader. The destination is the exact ID.
+    # Email, account, binding and source for calendar selection on reset.
+    contact_candidates: tuple[tuple[str, str, str, str], ...] = ()
 
     def contact_proof_accounts(self, default_account: str) -> dict[str, set[str]]:
         required: dict[str, set[str]] = {}
@@ -210,6 +212,7 @@ class Proposal(ProfileScope):
         if values.get("meeting") is not None:
             details = dict(values["meeting"])
             details["proofs"] = tuple(tuple(row) for row in details["proofs"])
+            details["contact_candidates"] = tuple(tuple(row) for row in details.get("contact_candidates", ()))
             for key in ("previous_zones", "unchecked"):
                 details[key] = tuple(details.get(key, ()))
             values["meeting"] = Meeting(**details)
@@ -272,6 +275,12 @@ class Proposal(ProfileScope):
             if self.meeting is None:
                 return True
             return self.action in MEETING_ACTIONS and all(
+                isinstance(row, tuple) and len(row) == 4
+                and all(isinstance(value, str) for value in row)
+                and row[0] in self.attendees and _identifier(row[1]) and _identifier(row[2])
+                and row[3] in ("contacts", "directory")
+                for row in self.meeting.contact_candidates
+            ) and all(
                 isinstance(proof, tuple) and len(proof) in (4, 5)
                 and all(isinstance(value, str) for value in proof)
                 and proof[1] in ("email", "contacts", "directory")

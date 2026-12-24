@@ -106,6 +106,8 @@ class Connection:
         self.calendar_roles = {}
         self.calendar_names = {}
         self.calendar_names_at = 0.0
+        self.calendar_primary = None
+        self.account_email = None
         self.calendar_settings = None
         self.retry_at = 0.0
         self.on_calendar_reset = None
@@ -164,6 +166,7 @@ class Connection:
         self.calendar_roles = {}
         self.calendar_names = {}
         self.calendar_names_at = 0.0
+        self.calendar_primary = None
         self.calendar_settings = None
         self.invalidate_events()
 
@@ -238,7 +241,7 @@ class Connection:
     ) -> tuple[list[str], str | None]:
         """Probe even an unexpired token. Never propagate provider response text."""
         async with self.lock:
-            organizer = login = None
+            organizer = login = verified_email = None
             try:
                 email = await self._verify(hass, entry)
                 service = self._current(hass, entry)
@@ -291,6 +294,7 @@ class Connection:
                     except Problem:
                         # Only new invitations require a usable default address.
                         pass
+                verified_email = email
                 return allowed, email
             except asyncio.CancelledError:
                 self.granted = ()
@@ -313,6 +317,7 @@ class Connection:
             finally:
                 self.calendar_organizer = organizer
                 self.calendar_login = login
+                self.account_email = verified_email
 
 
 def calendar_credentials(entry) -> ReadAccess:

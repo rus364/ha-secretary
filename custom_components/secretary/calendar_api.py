@@ -129,7 +129,7 @@ async def _pages(request, google, url, params, body=None, *, observe_page=None):
     raise Problem("partial")
 
 
-async def calendars(request, google, selected=None, observe=None, names=None):
+async def calendars(request, google, selected=None, observe=None, names=None, primary=None):
     """Only the administrator's settings flow can omit the selection."""
     url = GOOGLE + "/users/me/calendarList" if google else YANDEX + "/user-calendars"
     result = []
@@ -173,6 +173,8 @@ async def calendars(request, google, selected=None, observe=None, names=None):
                 edit = user_calendar and caps.get("can_edit_events") is True
             result.append(CalendarInfo(cid, name or cid, role, create, edit))
     if len(primaries) == 1:
+        if primary is not None and primaries[0] is not None:
+            primary.append(primaries[0])
         return [replace(info, primary=info.id == primaries[0]) for info in result]
     return result
 

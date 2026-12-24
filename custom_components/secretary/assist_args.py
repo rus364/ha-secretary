@@ -38,7 +38,7 @@ _TASK_FIELDS = {"title": "title", "notes": "content", "scheduled": "scheduled", 
 REVISION_FIELDS = {
     "create": {
         **_MEETING_FIELDS, "title": "title", "location": "content",
-        "people": "attendees", "calendar": None,
+        "people": "attendees", "calendar": None, "account": None,
     },
     "reschedule": _MEETING_FIELDS,
     "send": {"to": None, "cc": None, "bcc": None, "subject": "title", "body": "content"},

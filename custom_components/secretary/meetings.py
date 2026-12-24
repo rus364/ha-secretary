@@ -45,6 +45,7 @@ class Preparation:
     request_id: str | None = None
     alternatives: tuple[tuple[str, str], ...] = ()
     unchecked: tuple[str, ...] = ()
+    calendar_name: str = ""
 
 
 def _adapter(hass, user, via):
@@ -143,7 +144,7 @@ def _calendar_name(info):
 
 def _proposal(
     adapter, via, action, before, *, notification, start, minutes, time_zone, title,
-    location, proofs,
+    location, proofs, contact_candidates=(),
 ):
     google = adapter.google
     if (
@@ -210,7 +211,7 @@ def _proposal(
             scope="instance" if original else "single", original=original,
             notification=notification, organizer=organizer, responding_as=responding_as,
             previous_start=previous_start, previous_end=previous_end,
-            previous_zones=previous_zones, proofs=proofs,
+            previous_zones=previous_zones, proofs=proofs, contact_candidates=contact_candidates,
         ),
     )
 
@@ -244,6 +245,7 @@ async def async_prepare(
         adapter, via, action, target.event, notification=notification, start=start,
         minutes=minutes, time_zone=time_zone, title=title, location=location,
         proofs=tuple(sorted(proofs, key=lambda proof: address(proof[0]))),
+        contact_candidates=tuple(row for person in attendees for row in person.candidate_rows()),
     )
     reviews = get_reviews(hass, account=via.account)
     if not reviews or not p.permitted(adapter.settings, user_id, adapter.owner):
@@ -259,7 +261,9 @@ async def async_prepare(
     if reviews is not get_reviews(hass, account=via.account):
         raise Problem("unavailable")
     key = await reviews.propose(user_id, p, expected=registration)
-    return Preparation("pending", key, unchecked=reviews.unchecked_guests(key))
+    return Preparation(
+        "pending", key, unchecked=reviews.unchecked_guests(key), calendar_name=p.meeting.calendar_name,
+    )
 
 
 async def async_status(hass, user_id: str, via: CalendarRef, request_id: str) -> str:
@@ -420,19 +424,26 @@ class MeetingAdapter:
 
     async def revision_draft(
         self, user, p, via, *, start, minutes, time_zone, notification, title, location, proofs,
+        contact_candidates=(),
     ):
         """Keep the selected event and its provider revision bound to a reschedule."""
         self.current()
-        if not self.google and p.action == "create" and p.attendees and self.runtime.calendar_organizer is None:
+        same_account = p.account == via.account
+        if (
+            same_account and not self.google and p.action == "create" and p.attendees
+            and self.runtime.calendar_organizer is None
+        ):
             await accounts.async_check_proposal(
                 self.hass, self.name, "calendar_write", user, calendar=p.destination,
             )
             self.current()
-        self._check_organizer(p)
+        if same_account:
+            self._check_organizer(p)
         if p.action == "create":
             return _proposal(
                 self, via, p.action, None, notification=notification, start=start, minutes=minutes,
                 time_zone=time_zone, title=title, location=location, proofs=proofs,
+                contact_candidates=contact_candidates,
             )
         start, end = _interval(start, minutes, time_zone)
         api.times(self.google, start, end, time_zone)
@@ -504,6 +515,7 @@ class MeetingAdapter:
 
         start = provider_datetime(p.start)
         minutes = _duration(start, provider_datetime(p.end))
+        kept_emails = {proof[0] for proof in proofs}
         try:
             if field == "time":
                 start, minutes = _edited_interval(p, text)
@@ -511,6 +523,7 @@ class MeetingAdapter:
                 self, CalendarRef(p.account, p.destination), p.action, None,
                 notification=p.meeting.notification, start=start, minutes=minutes,
                 time_zone=p.time_zone, title=title, location=location, proofs=proofs,
+                contact_candidates=tuple(row for row in p.meeting.contact_candidates if row[0] in kept_emails),
             ))
         except (OverflowError, ValueError) as err:
             if field == "time":
@@ -575,6 +588,7 @@ class MeetingAdapter:
             start=start if moving else None, minutes=_duration(start, end) if moving else None,
             time_zone=p.time_zone if moving else None, title=p.title if not before else None,
             location=p.content if not before else None, proofs=p.meeting.proofs,
+            contact_candidates=p.meeting.contact_candidates,
         )
         current = replace(
             current, meeting=replace(
