@@ -1468,6 +1468,41 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.blue.calls[-1], ("GET", second))
             self.assertEqual(self.blue.calls.count(("GET", inventory)), 2)
 
+            # Visiting a second account populates its names; renaming refreshes on the visible picker after TTL.
+            role = "reader"
+            green_name = "Projects"
+            green_respond = self.green.respond
+
+            def green_renamed(method, url, headers, params, body):
+                status, result = green_respond(method, url, headers, params, body)
+                if url == YANDEX + "/user-calendars" and status == 200:
+                    result["items"][0]["name"] = green_name
+                return status, result
+
+            with patch.object(self.green, "respond", green_renamed):
+                await self.tap("green · Calendar 1")
+                self.assertIn("Projects", self.buttons())
+                green_name = "Team"
+                now[0] += meetings._NAME_CACHE_SECONDS + 1
+                await self.open_menu()
+                await self.tap("Agenda")
+                self.assertIn("Team", self.buttons())
+
+            # Unsubscribing from the first calendar still refreshes sibling names on that account.
+            work_name = "Renamed Sibling"
+
+            def first_unsubscribed(method, url, headers, params, body):
+                status, result = calendars_and_events(method, url, headers, params, body)
+                if url == inventory and status == 200:
+                    result["items"] = [i for i in result["items"] if i["id"] != self.blue.ref.calendar]
+                return status, result
+
+            with patch.object(self.blue, "respond", first_unsubscribed):
+                now[0] += meetings._NAME_CACHE_SECONDS + 1
+                await self.open_menu()
+                await self.tap("Agenda")
+                self.assertIn("Renamed Sibling", self.buttons())
+
     async def test_menu_reads_events_after_the_calendar_name(self):
         self.blue.existing()
         adapter = self.providers["blue"].runtime_data.meetings

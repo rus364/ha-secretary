@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import partial
+import inspect
 import secrets
 
 from .approvals import SECTIONS, Registration
@@ -89,6 +90,11 @@ class Pages:
         ):
             return
         menu = self._channel.menu
+        page = index // _PAGE_SIZE if picker is None else picker
+        visible_accounts = {
+            name for name, cid in targets[page * _PAGE_SIZE:(page + 1) * _PAGE_SIZE]
+            if cid is not None
+        }
         names = {}
         labels = []
         for name, cid in targets:
@@ -98,8 +104,19 @@ class Pages:
                 if name not in names:
                     other = self._channel.registration(name, feature)
                     known = other.handler.calendar_names if other else None
-                    names[name] = known() if known else {}
+                    if known and name in visible_accounts:
+                        value = known()
+                        if inspect.isawaitable(value):
+                            value = await value
+                        names[name] = value
+                    else:
+                        names[name] = {}
                 labels.append(names[name].get(cid) or menu.calendar_label(name, cid))
+        if (
+            not await self._channel.users(self._owner)
+            or self._channel.registration(account, feature) is not registration
+        ):
+            return
         buttons = {}
         numbered = []
         interactive = registration is not None and registration.builtin

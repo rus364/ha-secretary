@@ -454,13 +454,13 @@ async def async_calendar(hass, user_id: str, ref: CalendarRef) -> CalendarInfo:
     values = await reader.run(calendar_api.calendars, ref.calendar, reader.observe, names)
     await accounts.active_user(hass, user_id)
     reader.check()
-    if len(values) != 1:
-        raise Problem("no_access")
     reader.runtime.calendar_names = {
         cid: names[cid] for cid in reader.settings.accounts[ref.account].calendars
         if cid in names and reader.settings.can_read(ref.account, user_id, "calendars", calendar=cid)
     }
     reader.runtime.calendar_names_at = time.monotonic()
+    if len(values) != 1:
+        raise Problem("no_access")
     return values[0]
 
 

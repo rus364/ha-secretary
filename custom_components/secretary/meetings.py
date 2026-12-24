@@ -814,7 +814,19 @@ class MeetingAdapter:
         label = button_label(name)
         return label if _redact_emails(label) == label else ""
 
-    def menu_names(self):
+    async def menu_names(self):
+        if (
+            self.runtime.calendar_names_at
+            and time.monotonic() - self.runtime.calendar_names_at >= _NAME_CACHE_SECONDS
+        ):
+            for cid in self.profile.calendars:
+                if self.settings.can_read(self.name, self.owner, "calendars", calendar=cid):
+                    with suppress(Problem, TimeoutError):
+                        async with asyncio.timeout(_NAME_SECONDS):
+                            await calendars.async_calendar(
+                                self.hass, self.owner, CalendarRef(self.name, cid)
+                            )
+                    break
         return {
             cid: label for cid, name in self.runtime.calendar_names.items()
             if (label := self.menu_name(cid, name))
