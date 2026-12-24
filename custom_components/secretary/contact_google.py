@@ -4,13 +4,17 @@ import json
 import re
 
 from .bounded import read_json, single_attempt
-from .contact_fields import MAX_ENTRIES, ContactValue, note_text, text
-from .planner import Problem
+from .contact_fields import (
+    MAX_ENTRIES, ContactValue, derived_name_order, entry_fingerprint, note_text, text,
+)
+from .planner import Problem, folded
 from .providers import digest
 
 _BASE = "https://people.googleapis.com/v1/"
 _FIELDS = {
-    "names": {"given_name": "givenName", "family_name": "familyName"},
+    "names": {
+        "given_name": "givenName", "family_name": "familyName", "display_name": "unstructuredName",
+    },
     "nicknames": {"nickname": "value"},
     "organizations": {"organization": "name", "job_title": "title"},
     "biographies": {"note": "value"},
@@ -18,6 +22,7 @@ _FIELDS = {
     "phoneNumbers": {"phones": "value"},
 }
 _MASK = "names,nicknames,emailAddresses,phoneNumbers,organizations,biographies,metadata"
+_NAME_PARTS = ("familyName", "givenName", "middleName", "honorificPrefix", "honorificSuffix")
 _OUTPUT = {
     "names": {"displayName", "displayNameLastFirst"},
     "emailAddresses": {"formattedType"},
@@ -117,7 +122,13 @@ def _projection(field, row):
 
 
 def _fingerprint(field, rows):
-    attributes = {*_FIELDS[field].values(), "type"}
+    if field in ("emailAddresses", "phoneNumbers"):
+        values = entry_fingerprint(
+            (text(row.get("value")), (row["type"],) if isinstance(row.get("type"), str) else ())
+            for row in rows
+        )
+        return digest(json.dumps(values))
+    attributes = {*_FIELDS[field].values(), "type"} - {"unstructuredName"}
     values = []
     for row in rows:
         managed = {
@@ -132,8 +143,29 @@ def _fingerprint(field, rows):
     return digest(json.dumps(values, sort_keys=True, ensure_ascii=True))
 
 
-def fingerprints(fields):
-    return tuple((key, _fingerprint(key, rows)) for key, rows in fields.items())
+def fingerprints(fields, *, display_name=False):
+    expected = []
+    for field, rows in fields.items():
+        unstructured = rows[0].get("unstructuredName") if field == "names" and rows else None
+        if display_name and unstructured:
+            # Google may parse the structured components again after an explicit display name edit.
+            expected.append(("names.displayName", digest(unstructured)))
+        else:
+            expected.append((field, _fingerprint(field, rows)))
+            if unstructured:
+                expected.append(("names.unstructuredName", digest(text(unstructured))))
+    return tuple(expected)
+
+
+def _generated_name(row):
+    value = row.get("unstructuredName")
+    if not isinstance(value, str) or not folded(value):
+        return False
+    display = row.get("displayName")
+    if isinstance(display, str) and folded(value) == folded(display):
+        return True
+    parts = tuple(row.get(attribute, "") for attribute in _NAME_PARTS)
+    return all(isinstance(part, str) for part in parts) and derived_name_order(value, parts) is not None
 
 
 class GoogleContact:
@@ -196,7 +228,7 @@ class GoogleContact:
                     row = rows[self._primary(field, rows)] if rows else {}
                     read_text = note_text if field == "biographies" else text
                     result.update({
-                        key: read_text(row.get(attribute, ""))
+                        key: read_text(row.get("displayName" if key == "display_name" else attribute, ""))
                         for key, attribute in keys.items()
                     })
             except (KeyError, Problem):
@@ -228,7 +260,8 @@ class GoogleContact:
                 continue
             rows = self._values(field)
             index = self._primary(field, rows)
-            previous = _projection(field, rows[index]) if rows else {}
+            original = rows[index] if rows else {}
+            previous = _projection(field, original)
             if field == "biographies" and "value" in previous:
                 previous["value"] = note_text(previous["value"])
             row = previous.copy()
@@ -239,7 +272,7 @@ class GoogleContact:
                     row.pop(attribute, None)
             if row == previous:
                 continue
-            if field == "names":
+            if field == "names" and "unstructuredName" not in selected and _generated_name(original):
                 row.pop("unstructuredName", None)
             values = [_projection(field, value) for value in rows]
             if rows:
@@ -253,7 +286,15 @@ class GoogleContact:
             updated[field] = values
         return updated
 
+    def _read_fingerprint(self, key):
+        field, _, attribute = key.partition(".")
+        rows = self._values(field)
+        if not attribute:
+            return _fingerprint(field, rows)
+        row = rows[self._primary(field, rows)] if rows else {}
+        return digest(text(row.get(attribute, "")))
+
     def matches(self, expected):
         return self.source is not None and all(
-            _fingerprint(field, self._values(field)) == value for field, value in expected
+            self._read_fingerprint(field) == value for field, value in expected
         )

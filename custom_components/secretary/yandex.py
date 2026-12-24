@@ -49,18 +49,25 @@ async def _dav(session, user, password, method, url, body, depth="0", *, missing
             if response.status != 207:
                 raise Problem("contact_server")
             root = fromstring(await read_bytes(response, LIMIT), forbid_dtd=True)
-            if root.tag != "{DAV:}multistatus" or root.find(".//{DAV:}error") is not None:
+            if root.tag != "{DAV:}multistatus":
                 raise Problem("contact_server")
             allowed = ("200", "404") if missing else ("200",)
-            optional_status = {
-                status for propstat in root.iter("{DAV:}propstat")
-                if (props := propstat.find("{DAV:}prop")) is not None and len(props)
-                and all(prop.tag in optional for prop in props)
-                for status in propstat.findall("{DAV:}status")
-                if (status.text or "").split()[1:2] == ["404"]
-            }
+            ignored = set()
+            if optional:
+                for propstat in root.iter("{DAV:}propstat"):
+                    props = propstat.find("{DAV:}prop")
+                    statuses = propstat.findall("{DAV:}status")
+                    if (
+                        props is not None and len(props) and all(prop.tag in optional for prop in props)
+                        and len(statuses) == 1
+                        and "".join((statuses[0].text or "").split()[1:2]) in ("401", "403", "404")
+                    ):
+                        ignored.update(statuses)
+                        ignored.update(propstat.findall("{DAV:}error"))
+            if any(error not in ignored for error in root.iter("{DAV:}error")):
+                raise Problem("contact_server")
             for status in root.iter("{DAV:}status"):
-                if status in optional_status:
+                if status in ignored:
                     continue
                 if "".join((status.text or "").split()[1:2]) not in allowed:
                     raise Problem("contact_server")
@@ -218,7 +225,7 @@ class Book:
     def editable(self, action="update"):
         if self.privileges is None:
             return "unknown"
-        required = "bind" if action == "create" else "write-content"
+        required = {"create": "bind", "update": "write-content", "delete": "unbind"}[action]
         return "yes" if self.privileges & {"all", "write", required} else "no"
 
 

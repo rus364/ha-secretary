@@ -96,7 +96,7 @@ A Yandex 360 account also has the company address book, so colleagues can be fou
 
 Select **Read contacts** and **Edit contacts** during setup or under **Reconfigure**. Edit contacts is optional. Existing read-only connections keep working. Google asks for the wider `contacts` scope in place of `contacts.readonly`. Yandex uses the same Contacts app password.
 
-You can create and delete contacts or change given and family names, nicknames, email addresses, phone numbers, organization, job title and notes. Other fields stay as stored by the provider. Google directory profiles and other contacts outside your saved contacts are read-only. Yandex can deny changes to shared or company address books. If Yandex does not report privileges, Secretary checks access when it sends the change. Secretary refuses to change fields it cannot interpret safely.
+You can create and delete contacts or change display names, given and family names, nicknames, email addresses, phone numbers, organization, job title and notes. Other fields stay as stored by the provider. Google directory profiles and other contacts outside your saved contacts are read-only. Yandex can grant separate privileges for creating, editing and deleting contacts in a shared or company address book. If Yandex does not report privileges, Secretary checks access when it sends the change. Secretary refuses to change fields it cannot interpret safely.
 
 ## Check, renew and remove
 

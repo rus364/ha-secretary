@@ -4,12 +4,15 @@ from dataclasses import dataclass
 import json
 import re
 
-from .contact_fields import MAX_ENTRIES, ContactValue, note_text, text
-from .planner import Problem
+from .contact_fields import (
+    MAX_ENTRIES, ContactValue, derived_name_order, entry_fingerprint, format_name, note_text, text,
+)
+from .planner import Problem, folded
 from .providers import digest
 
 _SINGLE = {
-    "NICKNAME": "nickname", "ORG": "organization", "TITLE": "job_title", "NOTE": "note",
+    "FN": "display_name", "NICKNAME": "nickname", "ORG": "organization",
+    "TITLE": "job_title", "NOTE": "note",
 }
 _MULTIPLE = {"EMAIL": "emails", "TEL": "phones"}
 _SPLIT_HEADER = re.compile(r'((?:[^":]|"[^"]*")*):')
@@ -51,6 +54,10 @@ def _single_value(value):
     if len(_parts(value, ",")) != 1:
         raise _unsafe()
     return value
+
+
+def _name_parts(parts):
+    return tuple(" ".join(map(_decode, _parts(part, ","))) for part in parts)
 
 
 def _fold(line, newline):
@@ -97,8 +104,9 @@ class _Line:
 
 
 class VCard:
-    def __init__(self, source):
+    def __init__(self, source, *, creating=False):
         self.source = source
+        self._creating = creating
         self.lines = []
         self.newline = "\r\n" if source.partition("\n")[0].endswith("\r") else "\n"
         physical = re.findall(r"[^\n]*\n|[^\n]+$", source)
@@ -126,14 +134,16 @@ class VCard:
 
     @classmethod
     def new(cls, uid):
-        return cls(f"BEGIN:VCARD\r\nVERSION:3.0\r\nUID:{uid}\r\nN:;;;;\r\nFN:\r\nEND:VCARD\r\n")
+        return cls(
+            f"BEGIN:VCARD\r\nVERSION:3.0\r\nUID:{uid}\r\nN:;;;;\r\nFN:\r\nEND:VCARD\r\n", creating=True,
+        )
 
     def fingerprint(self):
         """Hash managed fields for readback verification."""
         fields = self.fields()
         for key in _MULTIPLE.values():
             if key in fields:
-                fields[key] = sorted({entry.value for entry in fields[key]})
+                fields[key] = entry_fingerprint((entry.value, entry.types) for entry in fields[key])
         fields["unreadable"] = sorted(fields["unreadable"])
         return digest(json.dumps(fields, sort_keys=True))
 
@@ -224,19 +234,20 @@ class VCard:
             else:
                 replacements[index] = _fold(f"{head}:{value}", self.newline)
 
+        display_name = singles.pop("display_name", None)
+        order, parts = None, None
         names = {key: value for key, value in singles.items() if key in ("family_name", "given_name")}
         if any(value != fields[key] for key, value in names.items()):
             index, head, parts = self._names()
-            fn_index, fn_head, fn = self._one("FN")
-            if index is None and fn and len(names) != 2:
-                raise _unsafe()
-            _decode(fn)
+            if display_name is None and fields.get("display_name"):
+                try:
+                    order = derived_name_order(fields["display_name"], _name_parts(parts))
+                except Problem:
+                    pass  # The existing display name cannot be safely derived.
             for part, key in enumerate(("family_name", "given_name")):
                 if key in names and names[key] != fields[key]:
                     parts[part] = _encode(names[key])
             put(index, head, ";".join(parts))
-            display = [" ".join(map(_decode, _parts(parts[i], ","))) for i in (3, 1, 2, 0, 4)]
-            put(fn_index, fn_head, _encode(" ".join(filter(None, display))))
 
         for field, key in _SINGLE.items():
             if key not in singles or singles[key] == fields[key]:
@@ -251,6 +262,7 @@ class VCard:
                 continue
             entries = fields[key]
             updated = change.entries(key, entries)
+            fields[key] = updated
             keep = {entry.slot for entry in updated}
             for entry in entries:
                 if entry.slot not in keep:
@@ -262,6 +274,21 @@ class VCard:
                 if entry.types:
                     head += ";TYPE=" + entry.types[0]
                 put(None, head, _encode(entry.value))
+
+        if display_name is not None or order is not None or self._creating:
+            display = display_name
+            if not display:
+                decoded = _name_parts(parts if parts is not None else self._names()[2])
+                display = format_name(decoded, order) if order is not None else format_name(decoded)
+            if not display and self._creating and display_name is None:
+                fallback = [singles.get(key, "") for key in ("organization", "nickname")]
+                fallback.extend(fields[key][0].value for key in _MULTIPLE.values() if fields[key])
+                display = next((value for value in fallback if folded(value)), "")
+            if not folded(display):
+                raise Problem("invalid_contact")
+            if display != fields.get("display_name"):
+                index, head, _ = self._one("FN")
+                put(index, head, _encode(text(display)))
 
         removed_groups = {
             group for index, replacement in replacements.items()

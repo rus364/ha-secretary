@@ -167,7 +167,7 @@ class _ContactAccess:
             saved = contact_google.GoogleContact(payload)
             editable = "yes" if saved.source is not None else "no"
             card = ContactCard(
-                key, saved.revision, self._google_book(), editable, **saved.fields(),
+                key, saved.revision, self._google_book(), editable, deletable=editable, **saved.fields(),
             )
             return _Snapshot(card, saved)
 
@@ -181,10 +181,12 @@ class _ContactAccess:
             return None
         source, etag = payload
         saved = VCard(source)
-        revision = etag if strong_etag(etag) else digest(source)
+        conditional = strong_etag(etag)
+        revision = etag if conditional else digest(source)
         card = ContactCard(
             key, revision, self._yandex_book(book),
-            book.editable() if strong_etag(etag) else "no",
+            book.editable() if conditional else "no",
+            deletable=book.editable("delete") if conditional else "no",
             **saved.fields(),
         )
         return _Snapshot(card, saved)
@@ -298,7 +300,7 @@ async def async_create_contact(
                 raise Problem("invalid_contact")
             receipt = ContactReceipt(
                 access.key(_GOOGLE_BOOK), access.provider, "create",
-                fingerprint=contact_google.fingerprints(body),
+                fingerprint=contact_google.fingerprints(body, display_name=bool(change.display_name)),
             )
         else:
             if destination.editable("create") == "no":
@@ -336,7 +338,8 @@ async def _change_contact(hass, user_id, account, key, revision, change, authori
         before = await access.read(key, book)
         if before is None or before.card.revision != revision:
             raise Problem("stale_contact")
-        if before.card.editable == "no":
+        capability = before.card.deletable if change is None else before.card.editable
+        if capability == "no":
             raise Problem("contact_read_only")
         body, source, fingerprint, source_id = None, None, "", ""
         if change is None:
@@ -349,7 +352,7 @@ async def _change_contact(hass, user_id, account, key, revision, change, authori
                     return ContactResult("unchanged", before.card)
                 source = before.data.source
                 source_id = source["id"]
-                fingerprint = contact_google.fingerprints(body)
+                fingerprint = contact_google.fingerprints(body, display_name=bool(change.display_name))
             else:
                 edited = before.data.edit(change)
                 if before.data.source == edited:

@@ -1,15 +1,49 @@
 """Bounded private contact cards and changes shared by both providers."""
 
 from dataclasses import dataclass, fields
+from itertools import product
 import re
 from typing import Literal
 
-from .planner import Problem, literal_address
+from .planner import Problem, folded, literal_address
 
 Editable = Literal["yes", "no", "unknown"]
-SINGLE = ("given_name", "family_name", "nickname", "organization", "job_title", "note")
+SINGLE = (
+    "given_name", "family_name", "display_name", "nickname", "organization", "job_title", "note",
+)
 MULTIPLE = ("emails", "phones")
 MAX_ENTRIES = 100
+
+# Positions in vCard N: family, given, additional, prefix, suffix.
+GIVEN_FIRST = (3, 1, 2, 0, 4)
+_NAME_ORDERS = (GIVEN_FIRST, (3, 0, 1, 2, 4), (3, 0, 2, 1, 4))
+_ENTRY_TYPES = {"home": "home", "work": "work", "cell": "mobile", "mobile": "mobile", "fax": "fax"}
+
+
+def format_name(parts, order=GIVEN_FIRST):
+    return " ".join(part for index in order if (part := parts[index].strip()))
+
+
+def derived_name_order(value, parts):
+    """Find the order and optional components used by a generated display name."""
+    wanted = folded(value)
+    if not wanted:
+        return None
+    for order in _NAME_ORDERS:
+        for include in product((True, False), repeat=3):
+            omitted = {index for index, keep in zip((2, 3, 4), include, strict=True) if not keep}
+            candidate = tuple(index for index in order if index not in omitted)
+            if folded(format_name(parts, candidate)) == wanted:
+                return candidate
+    return None
+
+
+def entry_fingerprint(entries):
+    """Compare value and recognized types, retaining duplicate entries."""
+    return sorted(
+        (value, sorted({_ENTRY_TYPES[kind] for kind in map(str.lower, types) if kind in _ENTRY_TYPES}))
+        for value, types in entries
+    )
 
 
 def text(value, limit=512, *, multiline=False):
@@ -71,11 +105,13 @@ class ContactCard:
     emails: tuple[ContactValue, ...] = ()
     phones: tuple[ContactValue, ...] = ()
     unreadable: frozenset[str] = frozenset()
+    display_name: str = ""
+    deletable: Editable = "no"
 
 
 @dataclass(frozen=True, repr=False)
 class ContactChange:
-    """None keeps a single field, and an empty string clears it."""
+    """None keeps a single field. Empty text clears it or regenerates a display name."""
 
     given_name: str | None = None
     family_name: str | None = None
@@ -87,6 +123,7 @@ class ContactChange:
     remove_emails: tuple[ContactValue, ...] = ()
     add_phones: tuple[ContactValue, ...] = ()
     remove_phones: tuple[ContactValue, ...] = ()
+    display_name: str | None = None
 
     def __post_init__(self):
         if all(getattr(self, item.name) is None or getattr(self, item.name) == ()

@@ -107,6 +107,32 @@ class CardDAVTest(unittest.IsolatedAsyncioTestCase):
             multistatus(rows),
         ]
 
+    async def test_optional_book_property_denials_leave_privileges_unknown(self):
+        for status in ("401 Unauthorized", "403 Forbidden", "404 Not Found"):
+            with self.subTest(status=status):
+                self.responses.extend([*self.discovery()[:2], multistatus(
+                    "<href>/home/book/</href><propstat><prop>"
+                    "<resourcetype><c:addressbook/></resourcetype></prop>"
+                    "<status>HTTP/1.1 200 OK</status></propstat>"
+                    "<propstat><prop><current-user-privilege-set/><displayname/></prop>"
+                    f"<status>HTTP/1.1 {status}</status><error/></propstat>"
+                )])
+                (book,) = await yandex.address_books(
+                    self, self.user, self.password, AsyncMock(), details=True,
+                )
+                self.assertIsNone(book.privileges)
+                self.assertEqual(book.name, "")
+
+    async def test_does_not_ignore_denials_for_required_properties_or_responses(self):
+        for denial in (
+            "<propstat><prop><current-user-privilege-set/><resourcetype/></prop>"
+            "<status>HTTP/1.1 403 Forbidden</status></propstat>",
+            "<status>HTTP/1.1 401 Unauthorized</status>",
+        ):
+            self.responses.extend([*self.discovery()[:2], multistatus("<href>/home/book/</href>" + denial)])
+            with self.assertRaisesRegex(Problem, "contact_server"):
+                await yandex.address_books(self, self.user, self.password, AsyncMock(), details=True)
+
     async def lookup(self, query, **kwargs):
         return await yandex.contacts(self, self.user, self.password, query, **kwargs)
 
