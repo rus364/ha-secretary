@@ -711,7 +711,8 @@ class SecretaryOptionsFlow(OptionsFlow):
         errors = {}
         if user_input is not None:
             try:
-                self._draft = apply_watch_settings(self._draft, owner, user_input, users, entities)
+                saved = Settings.from_options(self._initial_options).watch_for(owner)
+                self._draft = apply_watch_settings(self._draft, owner, user_input, users, entities, saved=saved)
             except Problem as err:
                 errors["base"] = str(err)
             else:

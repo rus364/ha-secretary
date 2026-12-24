@@ -13,7 +13,7 @@ from . import accounts, schedule, watch_reads
 from .planner import Problem
 from .providers import digest
 from .telegram_bot_api import MessageRejected
-from .watch import BUILTIN_TASK, REPORT_LIMIT
+from .watch import BUILTIN_TASK, DATA_WATCH_SETTLEMENTS, REPORT_LIMIT
 
 _PENDING_REPORT_LIMIT = 20
 _FAILURE_LIMIT = 3
@@ -91,7 +91,9 @@ class WatchRunner:
         self.chat = WatchChat(self)
         self.running = set()
         self.jobs = set()
-        self._settlements = {}
+        self._settlements = self.hass.data.setdefault(DATA_WATCH_SETTLEMENTS, {}).setdefault(
+            runtime.entry.entry_id, {},
+        )
         self.unsubscribe = None
 
     @property
@@ -167,9 +169,10 @@ class WatchRunner:
             try:
                 # Use the saved pairing while the old runtime is closed for delivery.
                 book = self.runtime.notebook(owner, settle_claim=True)
+            except Problem:
+                self._settlements.pop(owner, None)
+            else:
                 await self._flush_settlements(book)
-            except (Problem, OSError):
-                continue
 
     def launch(self, action, *args, **kwargs):
         """Return to polling while long Watch operations run independently."""
@@ -209,7 +212,10 @@ class WatchRunner:
             self.running.discard(owner)
 
     async def _run_owner(self, owner, clock, *, manual):
-        if not self.runtime.watch_enabled(owner):
+        config = self.runtime.watch_config(owner)
+        if config is None or not config.enabled:
+            if self._settlements.get(owner) and self.runtime.paired(owner, settle_claim=True):
+                await self._flush_settlements(self.runtime.notebook(owner, settle_claim=True))
             await self.runtime.async_clear_pending_reports(owner)
             await self.chat.flush_notices(owner)
             return
@@ -471,6 +477,7 @@ class WatchRunner:
                         reminder["report_id"] = report["id"]
                     reminders.append(reminder)
             if report:
+                config = self.config(owner)
                 today = counts(state, clock(), self.zone)
                 signature = " ".join(report["message"].casefold().split())
                 reports = [
@@ -481,7 +488,7 @@ class WatchRunner:
                     row["audience"] == report["audience"]
                     and " ".join(row["message"].casefold().split()) == signature for row in reports
                 )
-                if run.general and (repeat or today["messages"] >= self.config(owner).messages):
+                if run.general and (repeat or today["messages"] >= config.messages):
                     return runs
                 if run.general:
                     today["messages"] += 1
@@ -489,7 +496,7 @@ class WatchRunner:
                 delivery = {
                     "report": report, "respect_hours": run.respect_hours,
                     "day": today["day"] if run.general else None,
-                    "authorization": evidence.snapshot(),
+                    "authorization": evidence.snapshot(), "watch_nonce": config.nonce,
                 }
                 self._queue_report(state, delivery)
             return runs
@@ -504,9 +511,12 @@ class WatchRunner:
             # A changed setting, revoked grant or removed chat invalidates the result.
             return
 
-    def _report_alive(self, owner, report, evidence):
+    def _report_alive(self, owner, delivery, evidence):
         self.alive(owner, evidence)
-        if report["audience"] != self.audience(owner):
+        if (
+            delivery["report"]["audience"] != self.audience(owner)
+            or delivery.get("watch_nonce", "") != self.runtime.settings.watch_for(owner).nonce
+        ):
             raise Problem("no_access")
 
     @staticmethod
@@ -519,16 +529,35 @@ class WatchRunner:
         del pending[:-_PENDING_REPORT_LIMIT]
 
     @staticmethod
+    def _stage_report(state, report):
+        # Save the button data before the send can reach Telegram.
+        reports = state.setdefault("reports", [])
+        reports.append({**report, "staged": True})
+        evicted = reports[:-REPORT_LIMIT]
+        del reports[:-REPORT_LIMIT]
+        return evicted
+
+    @staticmethod
+    def _retract_report(state, report, evicted):
+        reports = state["reports"]
+        reports.remove(report)
+        if evicted or reports:
+            state["reports"] = [*evicted, *reports][-REPORT_LIMIT:]
+        else:
+            state.pop("reports")
+
+    @staticmethod
     def _finalize_report(state, report):
         if report.pop("staged", False):
             for reminder in state.get("reminders", ()):
                 if reminder.get("report_id") == report["id"]:
                     reminder["reason"] = report["reason"]
 
-    @staticmethod
-    async def _save_settlement(book, update):
+    async def _save_settlement(self, book, audience, update):
+        if audience != self.audience(book.owner):
+            return True
         try:
-            await book.async_update_checks(update, settle_claim=True)
+            await book.async_update_checks(lambda state, tasks: update(self, state, tasks), settle_claim=True)
         except OSError:
             return False
         except Problem as err:
@@ -539,8 +568,8 @@ class WatchRunner:
     async def _flush_settlements(self, book):
         settlements = self._settlements.get(book.owner)
         if settlements is not None:
-            for key, update in tuple(settlements.items()):
-                if not await self._save_settlement(book, update):
+            for key, settlement in tuple(settlements.items()):
+                if not await self._save_settlement(book, *settlement):
                     return False
                 del settlements[key]
             self._settlements.pop(book.owner, None)
@@ -549,31 +578,37 @@ class WatchRunner:
     async def _settle_report_claim(self, book, delivery, action, evicted, *, index=None):
         owner, key = book.owner, delivery["report"]["id"]
 
-        def update(state, _tasks):
-            report = self.report_for(owner, state, key)
+        def update(runner, state, _tasks):
+            nonlocal action
+            report = runner.report_for(owner, state, key)
             if report is None or not report.get("staged"):
                 return {}
             if action == "finalize":
-                self._finalize_report(state, report)
+                runner._finalize_report(state, report)
             else:
-                reports = state["reports"]
-                reports.remove(report)
-                if evicted or reports:
-                    state["reports"] = [*evicted, *reports][-REPORT_LIMIT:]
-                else:
-                    state.pop("reports")
-                if (
-                    action == "requeue" and self.runtime.watch_enabled(owner)
-                    and not self.runtime.needs_report_cleanup(owner)
-                ):
-                    self._queue_report(state, delivery, index=index)
+                runner._retract_report(state, report, evicted)
+                if action == "requeue":
+                    config = runner.runtime.watch_config(owner)
+                    if (
+                        config and config.enabled and config.nonce == delivery.get("watch_nonce", "")
+                        and not runner.runtime.needs_report_cleanup(owner)
+                    ):
+                        runner._queue_report(state, delivery, index=index)
+                    else:
+                        action = "discard"
             return {}
 
+        await self._settle_report(book, delivery["report"], update)
+
+    async def _settle_report(self, book, report, update):
+        owner, key = book.owner, report["id"]
+        settlement = (report["audience"], update)
+
         async def settle():
-            if not await self._save_settlement(book, update):
+            if not await self._save_settlement(book, *settlement):
                 settlements = self._settlements.setdefault(owner, {})
                 settlements.pop(key, None)
-                settlements[key] = update
+                settlements[key] = settlement
                 if len(settlements) > REPORT_LIMIT:
                     del settlements[next(iter(settlements))]
 
@@ -593,7 +628,7 @@ class WatchRunner:
 
         def send_guard():
             nonlocal attempted
-            self._report_alive(owner, report, evidence)
+            self._report_alive(owner, delivery, evidence)
             if delivery["respect_hours"] and not self._active_hours(owner, clock()):
                 raise OutsideActiveHours
             attempted = True
@@ -636,7 +671,7 @@ class WatchRunner:
 
         def authorized():
             try:
-                self._report_alive(owner, report, evidence)
+                self._report_alive(owner, delivery, evidence)
             except Problem:
                 return False
             return True
@@ -671,11 +706,7 @@ class WatchRunner:
             if allowed:
                 claimed_index = index
                 delivery["day"] = day
-                # Save the button data before the send can reach Telegram.
-                reports = state.setdefault("reports", [])
-                reports.append({**report, "staged": True})
-                evicted = reports[:-REPORT_LIMIT]
-                del reports[:-REPORT_LIMIT]
+                evicted = self._stage_report(state, report)
             return {}
 
         await self.authorize(owner)
@@ -761,33 +792,79 @@ class WatchRunner:
 
     async def _repeat(self, book, run):
         report = run.reminder["report"]
-        owner = book.owner
-        sent = None
+        owner, key = book.owner, report["id"]
+        if self._settlements.get(owner):
+            return
+        evicted = None
+        attempted = False
 
         def remove(state, tasks):
-            if not run.current(state, tasks):
-                return {}
-            if sent is not None:
-                stored = self.report_for(owner, state, report["id"])
-                if stored is None:
-                    reports = state.setdefault("reports", [])
-                    stored = report.copy()
-                    reports.append(stored)
-                    del reports[:-REPORT_LIMIT]
-                self._finalize_report(state, stored)
-            return run.advance(state, None)
+            return run.advance(state, None) if run.current(state, tasks) else {}
 
         def guard():
             self.alive(owner)
 
+        def stage(state, tasks):
+            nonlocal evicted
+            if run.current(state, tasks) and self.report_for(owner, state, key) is None:
+                evicted = self._stage_report(state, report)
+            return {}
+
+        def retract(runner, state, _tasks):
+            stored = runner.report_for(owner, state, key)
+            if stored is not None and stored.get("staged"):
+                runner._retract_report(state, stored, evicted)
+            return {}
+
+        async def rollback():
+            if evicted is not None:
+                await self._settle_report(book, report, retract)
+
+        def confirm(runner, state, tasks):
+            stored = runner.report_for(owner, state, key) or report.copy()
+            runner._finalize_report(state, stored)
+            reports = [item for item in state.get("reports", ()) if item["id"] != key]
+            reports.append(stored)
+            state["reports"] = reports[-REPORT_LIMIT:]
+            return remove(state, tasks)
+
+        def send_guard():
+            nonlocal attempted
+            guard()
+            attempted = True
+
         data = await book.async_read(caller=owner)
         if not run.current(data["state"], data["tasks"]):
             return
-        if report["audience"] == self.audience(owner):
+        if report["audience"] != self.audience(owner):
+            await book.async_update_checks(remove, guard=guard)
+            return
+        if self.report_for(owner, data["state"], key) is None:
             try:
-                sent = await self.chat.send_report(owner, report, guard=guard)
-            except Exception:
+                await book.async_update_checks(stage, guard=guard)
+            except asyncio.CancelledError:
+                await rollback()
+                raise
+            except (Problem, OSError):
+                await rollback()
                 return
-            if sent is None:
+            if evicted is None:
                 return
-        await book.async_update_checks(remove, guard=guard)
+
+        sent = None
+        try:
+            sent = await self.chat.send_report(owner, report, guard=send_guard, raise_rejected=True)
+        except asyncio.CancelledError:
+            if not attempted:
+                await rollback()
+            raise
+        except MessageRejected:
+            await rollback()
+            return
+        except Exception:
+            # Keep the reminder due after a lost response.
+            pass
+        if sent is not None:
+            await self._settle_report(book, report, confirm)
+        elif not attempted:
+            await rollback()

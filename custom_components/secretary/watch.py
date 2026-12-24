@@ -18,6 +18,7 @@ from .providers import digest
 from .settings import Settings
 
 DATA_WATCH = f"{DOMAIN}.watch"
+DATA_WATCH_SETTLEMENTS = f"{DATA_WATCH}.settlements"
 _CLEANUP_KEY = f"{DATA_WATCH}.pending_report_cleanup"
 BUILTIN_TASK = "0" * 32
 REPORT_LIMIT = 50
@@ -531,11 +532,10 @@ class WatchRuntime:
             return owner
         return None
 
-    def watch_enabled(self, owner: str) -> bool:
+    def watch_config(self, owner: str):
         """Use saved options even while the previous runtime drains a report claim."""
         settings = self.settings if self.entry.options is self.options else Settings.from_options(self.entry.options)
-        config = settings.watch_for(owner)
-        return bool(config and config.enabled)
+        return settings.watch_for(owner)
 
     def notebook(self, owner: str, *, settle_claim=False) -> Notebook:
         if not self.paired(owner, settle_claim=settle_claim):
@@ -639,6 +639,7 @@ async def async_stop(hass) -> None:
 
 
 async def async_remove(hass, entry_id: str) -> None:
+    hass.data.get(DATA_WATCH_SETTLEMENTS, {}).pop(entry_id, None)
     if cleanup := hass.data.get(_CLEANUP_KEY):
         cleanup.difference_update(key for key in tuple(cleanup) if key[0] == entry_id)
     await _remove_matching(hass, lambda entry, owner: entry == entry_id)

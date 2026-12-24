@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from typing import Any
+from uuid import uuid4
 
 from .approvals import BUILTIN_ACTIONS
 from .assist_args import account_alias, valid_account
@@ -203,12 +204,12 @@ def remove_telegram_owner(draft: Mapping[str, Any], owner_id: str) -> dict[str, 
     return updated
 
 
-def apply_watch_settings(draft, owner, form, users, entities):
+def apply_watch_settings(draft, owner, form, users, entities, *, saved):
     """Apply one settings draft while refusing grants into two notebooks."""
     settings = Settings.from_options(draft)
     if owner not in users or settings.telegram_for(owner) is None:
         raise Problem("watch_no_chat")
-    row = {key: form[key] for key in vars(WatchConfig()) if key in form}
+    row = {key: form[key] for key in vars(WatchConfig()) if key in form and key != "nonce"}
     row.setdefault("managers", [])
     if row.get("entity_id") == "preferred":
         row["entity_id"] = ""
@@ -227,6 +228,8 @@ def apply_watch_settings(draft, owner, form, users, entities):
             reserved.update(_identifiers(prior.get("managers")))
     if reserved.intersection(config.managers):
         raise Problem("watch_manager_conflict")
+    if config.enabled:
+        row["nonce"] = saved.nonce if saved and saved.enabled else uuid4().hex
     return {**draft, "watch": {**rows, owner: row}}
 
 

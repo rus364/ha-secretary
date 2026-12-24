@@ -228,6 +228,7 @@ class WatchConfig:
     messages: int = 4
     calls: int = 60
     managers: tuple[str, ...] = ()
+    nonce: str = ""
 
     @classmethod
     def from_options(cls, data: object) -> WatchConfig | None:
@@ -241,6 +242,7 @@ class WatchConfig:
         messages = data.get("messages", defaults.messages)
         calls = data.get("calls", defaults.calls)
         managers = data.get("managers", [])
+        nonce = data.get("nonce", defaults.nonce)
         if (
             type(enabled) is not bool or not isinstance(entity, str)
             or entity and not re.fullmatch(r"ai_task\.[a-z0-9_]+", entity)
@@ -248,9 +250,10 @@ class WatchConfig:
             or not _positive(messages) or messages > WATCH_MAX_MESSAGES
             or not _positive(calls) or calls > WATCH_MAX_CALLS
             or not isinstance(managers, list) or not all(_identifier(uid) for uid in managers)
+            or not isinstance(nonce, str)
         ):
             return None
-        return cls(enabled, entity, first, last, messages, calls, _identifiers(managers))
+        return cls(enabled, entity, first, last, messages, calls, _identifiers(managers), nonce)
 
 
 def _watch_configs(value: object, channels: Mapping[str, TelegramBinding]) -> dict[str, WatchConfig]:
