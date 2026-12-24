@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import date, datetime
+import json
 import re
 from urllib.parse import quote
 
 from .bounded import read_json
 from .planner import DOMAIN, Problem
+from .providers import digest
 
 _ROOT = "https://tasks.googleapis.com/tasks/v1"
+# A page can hold 100 tasks with 8,192-character notes, including JSON-escaped emoji.
+_RESPONSE_LIMIT = 12 * 1024 * 1024
 
 
 def identifier(value: str) -> str:
@@ -35,9 +39,10 @@ def day(value: str) -> date | None:
     raise Problem("invalid_task")
 
 
-def validate_fields(title, notes, scheduled, deadline):
+def validate_fields(title, notes, scheduled, deadline, *, allow_blank_title=False):
     if (
-        not isinstance(title, str) or not title.strip() or len(title) > 1024
+        not isinstance(title, str) or (not allow_blank_title and not title.strip())
+        or len(title) > 1024
         or not isinstance(notes, str) or len(notes) > 8192
     ):
         raise Problem("invalid_task")
@@ -147,23 +152,25 @@ async def request(hass, token, path, *, params=None, body=None, revision=None, d
         if revision:
             method = "PATCH"
             headers["If-Match"] = revision
+    failure = "unavailable"
     try:
         async with _session(hass).request(
             method, _ROOT + path, headers=headers, params=params,
             json=body, allow_redirects=False, timeout=12,
         ) as response:
-            if delete:
-                if response.status == 204:
-                    return None
-                raise Problem("unavailable")
-            if response.status != 200 and not (method == "POST" and response.status == 201):
-                raise Problem("unavailable")
-            result = await read_json(response)
-            if isinstance(result, dict) and "error" not in result:
-                return result
+            status = response.status
+            if status == 412 and "If-Match" in headers:
+                failure = "precondition_failed"
+            elif delete and status == 204:
+                return None
+            elif not delete and (status == 200 or (method == "POST" and status == 201)):
+                result = await read_json(response, limit=_RESPONSE_LIMIT)
+                if isinstance(result, dict) and "error" not in result:
+                    return result
+                failure = "invalid_response"
     except Exception:
-        raise Problem("unavailable") from None
-    raise Problem("invalid_response")
+        raise Problem(failure) from None
+    raise Problem(failure)
 
 
 def path(list_id: str, task_id: str = "") -> str:
@@ -173,14 +180,12 @@ def path(list_id: str, task_id: str = "") -> str:
     return result
 
 
-async def pages(get, list_id: str = "", *, show_deleted: bool = False) -> list[dict]:
+async def pages(get, list_id: str = "") -> list[dict]:
     """Fail closed on ambiguous IDs, paging loops and incomplete inventories."""
     endpoint = path(list_id) if list_id else "/users/@me/lists"
     params = {"maxResults": "100"}
     if list_id:
         params.update(showCompleted="true", showHidden="true", showAssigned="true")
-        if show_deleted:
-            params["showDeleted"] = "true"
     tokens = set()
     seen = set()
     rows = []
@@ -214,6 +219,11 @@ def has_receipt(data: dict, key: str, proposal) -> bool:
     )
 
 
+def rejection_signature(proposal) -> str:
+    """Bind a confirmed precondition failure to the reviewed snapshot."""
+    return digest(json.dumps(asdict(proposal), sort_keys=True))
+
+
 def store(hass, entry):
     from homeassistant.helpers.storage import Store
 
@@ -229,6 +239,7 @@ def _validate(entry, data) -> None:
         or data.get("binding") != entry.data["binding"]
         or not isinstance(data.get("items"), dict)
         or not isinstance(data.get("receipts"), dict)
+        or not isinstance(data.get("rejections", {}), dict)
     ):
         raise Problem("unavailable")
 

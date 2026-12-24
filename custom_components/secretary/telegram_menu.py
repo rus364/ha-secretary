@@ -111,9 +111,8 @@ class Pages:
             if picker is None else menu.back(menu.label("choose_calendar" if calendar else "choose_account"))
         )
         choices = []
-        for position, (label, (name, _)) in enumerate(zip(choice_labels(labels), targets, strict=True)):
-            if position == index:
-                label = "✓ " + label
+        visible_labels = choice_labels(labels, selected=index)
+        for position, (label, (name, _)) in enumerate(zip(visible_labels, targets, strict=True)):
             choices.append((label, PageButton(
                 name, self._channel.registration(name, feature), partial(self.browse, section, position),
             )))

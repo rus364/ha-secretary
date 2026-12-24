@@ -56,10 +56,12 @@ class Response:
     async def __aexit__(self, *args):
         pass
 
-    async def chunks(self, _size):
+    async def chunks(self, size):
         if self.status == 204:
             raise AssertionError("Unexpected read from a DELETE response")
-        yield json.dumps(self.body).encode()
+        body = json.dumps(self.body).encode()
+        for offset in range(0, len(body), size):
+            yield body[offset:offset + size]
 
 
 class Google:
@@ -69,7 +71,6 @@ class Google:
         self.failure = None
         self.on_write = None
         self.deleted = {}
-        self.show_tombstones = True
         self.row = {
             "id": "i#d", "etag": '"v1"', "title": "Open", "notes": "Window",
             "status": "needsAction", "due": "2026-02-02T00:00:00+14:00",
@@ -94,7 +95,7 @@ class Google:
                 assert params["showCompleted"] == params["showHidden"] == "true"
                 if "pageToken" in params:
                     return Response({"items": [] if self.row["id"] in self.deleted else [self.row]})
-                if params.get("showDeleted") == "true" and self.show_tombstones:
+                if params.get("showDeleted") == "true":
                     return Response({"items": list(self.deleted.values())})
                 return Response({"nextPageToken": "two", "items": [{
                     "id": "closed", "title": "Closed", "status": "completed",
@@ -440,45 +441,130 @@ class TaskTest(ProviderChat, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.book.data["pending"][0]["uncertain"])
         await self.restart()
         await self.open_request(key)
-        self.google.show_tombstones = False
-        await self.tap("Check result")
-        self.assertTrue(self.book.data["pending"][0]["uncertain"])
-        self.google.show_tombstones = True
+        self.assertTrue(self.google.deleted[task.task_id]["deleted"])
+        calls = self.google.calls.copy()
         await self.tap("Check result")
         await self.click(*approve)
-        self.assertEqual(self.book.data["history"][0]["status"], "applied")
+        self.assertTrue(self.book.data["pending"][0]["uncertain"])
+        self.assertFalse(self.book.data["history"])
+        self.assertEqual(self.google.calls, calls)
         self.assertEqual(self.google.writes, [("DELETE", ITEM, None)])
-        self.assertTrue(any(params and params.get("showDeleted") == "true"
-                            for _, _, params in self.google.calls))
 
-    async def test_postpone_shortcuts_move_the_deadline_when_it_is_the_only_date(self):
+    async def test_acknowledged_delete_can_be_confirmed_from_receipt_after_restart(self):
+        target = (await self.lists())[-1]
+        task, = await self.search(target)
+        provider = self.providers["one"]
+        self.google.on_write = lambda: setattr(provider.runtime_data, "status", "unavailable")
+        key = await self.propose(target, action="delete", task_id=task.task_id, revision=task.revision)
+        await self.tap("Approve")
+        self.assertTrue(self.book.data["pending"][0]["uncertain"])
+        await self.restart()
+        await self.open_request(key)
+        calls = self.google.calls.copy()
+        await self.tap("Check result")
+        self.assertFalse(self.book.data["pending"])
+        self.assertEqual(self.book.data["history"][0]["status"], "applied")
+        self.assertEqual(self.google.calls, calls)
+        self.assertEqual(self.google.writes, [("DELETE", ITEM, None)])
+
+    async def test_postpone_shortcuts_use_the_tap_day_and_move_a_deadline_only_task(self):
         profile = self.service.options["accounts"]["home"]
         profile["feature_propose"]["tasks"].append(self.owner.id)
+        self.hass.config.time_zone = "Europe/Istanbul"
         await self.restart()
         target, = await self.lists("home", "local")
-        await self.propose(target, action="create", title="Check window", deadline="2026-02-04")
+        await self.propose(target, action="create", title="Check window", deadline="2026-02-05")
         await self.tap("Approve")
-        today = datetime.now(UTC).date()
-        for label, days in (("tomorrow", 1), ("Next week", 7)):
+        before_midnight = datetime(2026, 2, 2, 20, 59, tzinfo=UTC)
+        after_midnight = before_midnight + timedelta(minutes=2)
+        for label, expected in (("tomorrow", "2026-02-04"), ("Next week", "2026-02-10")):
             await self.menu_tasks("home")
-            await self.tap("1")
-            await self.tap(label)
+            with patch.object(tasks, "datetime", wraps=datetime) as clock:
+                clock.now.side_effect = lambda zone: before_midnight.astimezone(zone)
+                await self.tap("1")
+                clock.now.side_effect = lambda zone: after_midnight.astimezone(zone)
+                await self.tap(label)
             draft = self.book.data["pending"][0]["proposal"]
-            self.assertEqual(draft["deadline"], (today + timedelta(days=days)).isoformat())
+            self.assertEqual(draft["deadline"], expected)
             self.assertFalse(draft["scheduled"])
             await self.tap("Approve")
 
-    async def test_delete_provider_precondition_refuses_a_concurrent_change(self):
+        await self.menu_tasks("home")
+        await self.tap("1")
+        with patch.object(tasks, "datetime", wraps=datetime) as clock:
+            clock.now.side_effect = lambda zone: after_midnight.astimezone(zone)
+            await self.tap("Next week")
+        self.assertFalse(self.book.data["pending"])
+        self.assertIn("Check the task fields", self.sent[-1]["message"])
+
+    async def test_delete_rejection_stays_distinct_from_later_provider_deletion(self):
         target = (await self.lists())[-1]
         task, = await self.search(target)
-        await self.propose(target, action="delete", task_id=task.task_id, revision=task.revision)
+        key = await self.propose(target, action="delete", task_id=task.task_id, revision=task.revision)
         self.google.failure = "race"
         await self.tap("Approve")
         self.assertFalse(self.google.deleted)
-        await self.tap("Check result")
         self.assertTrue(self.book.data["pending"][0]["uncertain"])
+        proposal = Proposal.load(self.book.data["pending"][0]["proposal"])
+        self.google.row["etag"] = '"newer"'
+        self.google.deleted[task.task_id] = {"id": task.task_id, "deleted": True}
+        await self.restart()
+        adapter = self.providers["one"].runtime_data.tasks
+        self.assertIs(await adapter.reconcile(key, replace(proposal, revision='"newer"')), Outcome.UNKNOWN)
+        await self.open_request(key)
+        calls = self.google.calls.copy()
+        await self.tap("Check result")
+        self.assertFalse(self.book.data["pending"][0]["uncertain"])
+        self.assertIn("A new approval is required", self.sent[-1]["message"])
+        self.assertFalse(self.book.data["history"])
+        self.assertEqual(self.google.calls, calls)
         self.assertEqual(self.google.writes, [("DELETE", ITEM, None)])
-        self.assertEqual(await self.search(target), [task])
+
+    async def test_menu_can_delete_a_task_with_an_omitted_title(self):
+        self.service.options["accounts"]["one"]["feature_propose"]["tasks"].append(self.owner.id)
+        del self.google.row["title"]
+        await self.restart()
+        target = (await self.lists())[-1]
+        task, = await self.search(target)
+        with self.assertRaisesRegex(Problem, "invalid_task"):
+            await self.propose(target, action="create", title=" ")
+        with self.assertRaisesRegex(Problem, "invalid_task"):
+            await self.propose(
+                target, action="edit", task_id=task.task_id, revision=task.revision, title="",
+            )
+        await self.menu_tasks("one")
+        self.assertIn("Untitled task", self.sent[-1]["message"])
+        await self.tap("1")
+        self.assertIn("Untitled task", self.sent[-1]["message"])
+        await self.tap("Delete")
+        self.assertEqual(self.book.data["pending"][0]["proposal"]["title"], "")
+        for value in ("Permanently delete task", "Untitled task", "Inbox", "Window", "Scheduled day", "Deadline"):
+            self.assertIn(value, self.sent[-1]["message"])
+        self.assertNotIn("Edit content", self.buttons())
+        self.assertFalse(self.google.writes)
+        await self.tap("Approve")
+        self.assertEqual(self.google.writes, [("DELETE", ITEM, None)])
+        self.assertEqual(self.book.data["history"][0]["status"], "applied")
+
+    async def test_google_page_accepts_one_hundred_maximum_length_multibyte_notes(self):
+        target = (await self.lists())[-1]
+        notes = "🗓" * 8192
+        rows = [
+            {**self.google.row, "id": f"item-{i:02}", "title": f"Task {i:02}", "notes": notes}
+            for i in range(100)
+        ]
+        request = self.google.request
+
+        def full_page(method, url, **kwargs):
+            if method == "GET" and url == ITEMS:
+                self.assertEqual(kwargs["params"]["maxResults"], "100")
+                return Response({"items": rows})
+            return request(method, url, **kwargs)
+
+        with patch.object(self.google, "request", side_effect=full_page):
+            last, = await self.search(target, offset=99)
+        self.assertEqual(last.task_id, "item-99")
+        self.assertEqual(last.notes_preview, notes[:159] + "…")
 
     async def test_lists_that_look_the_same_get_a_tag(self):
         adapter = self.providers["one"].runtime_data.tasks
@@ -591,12 +677,20 @@ class TaskTest(ProviderChat, unittest.IsolatedAsyncioTestCase):
         await self.tap("Approve")
         self.assertFalse(self.google.writes)
         self.google.failure = "race"
-        await self.propose(target, action="edit", task_id=hit.task_id,
-                           revision='"v2"', title="Other")
+        key = await self.propose(target, action="edit", task_id=hit.task_id,
+                                 revision='"v2"', title="Other")
         await self.tap("Approve")
         await self.tap("Check result")
-        self.assertTrue(self.book.data["pending"][-1]["uncertain"])
+        self.assertFalse(self.book.data["pending"][-1]["uncertain"])
         self.assertEqual(len(self.google.writes), 1)
+
+        self.google.failure = "lost"
+        await self.open_request(key)
+        await self.tap("Approve")
+        self.assertEqual(self.google.row["title"], "Other")
+        await self.tap("Check result")
+        self.assertTrue(self.book.data["pending"][-1]["uncertain"])
+        self.assertEqual(len(self.google.writes), 2)
 
     async def test_google_insert_after_restart_and_edited_review(self):
         _, target = await self.lists()

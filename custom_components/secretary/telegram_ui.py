@@ -161,18 +161,20 @@ def button_label(value: str) -> str:
     return " ".join("".join(char if shown else " " for char, shown in _marked(value)).split())
 
 
-def choice_labels(names: Iterable[str]) -> list[str]:
+def choice_labels(names: Iterable[str], *, selected: int | None = None) -> list[str]:
     """Fit button labels while distinguishing names with the same visible prefix."""
+    mark = "✓ "
     labels = [button_label(name)[:60] or "…" for name in names]
     keys = [normalize("NFKC", label).casefold() for label in labels]
     counts = Counter(keys)
     used = set()
     numbers = {}
     result = []
-    for label, key in zip(labels, keys, strict=True):
+    for index, (label, key) in enumerate(zip(labels, keys, strict=True)):
         number = numbers.get(key, 1)
         candidate = label
-        if counts[key] > 1:
+        # A name with a literal check mark needs a number to distinguish it from the selection.
+        if counts[key] > 1 or (selected is not None and index != selected and key.startswith(mark)):
             while True:
                 candidate = f"{number}. {label}"
                 candidate_key = f"{number}. {key}"
@@ -181,7 +183,7 @@ def choice_labels(names: Iterable[str]) -> list[str]:
                     break
             numbers[key] = number
             used.add(candidate_key)
-        result.append(candidate)
+        result.append(mark + candidate if index == selected else candidate)
     return result
 
 
@@ -345,7 +347,8 @@ class Menu:
         return text + notes
 
     def item(self, row: Row, place: str) -> Screen:
-        lines = [exact(row.title) if row.title else self.label("untitled"), exact(place)]
+        fallback = "task_untitled" if row.group else "untitled"
+        lines = [exact(row.title) if row.title else self.label(fallback), exact(place)]
         for key, value in (("scheduled" if row.group else "start", row.start),
                            ("end", row.end), ("deadline", row.deadline)):
             if isinstance(value, datetime):
@@ -358,9 +361,8 @@ class Menu:
         return self.back("\n".join(lines))
 
     def entry(self, section: str, row: Row) -> tuple[str, str]:
-        title = plain(row.title, 160) or self.label(
-            "no_subject" if section in ("mail", "drafts") else "untitled"
-        )
+        fallback = {"mail": "no_subject", "drafts": "no_subject", "tasks": "task_untitled"}
+        title = plain(row.title, 160) or self.label(fallback.get(section, "untitled"))
         start = row.start
         day = start.astimezone(self.tz).date() if isinstance(start, datetime) else start
         if section == "tasks":
@@ -569,9 +571,9 @@ class Menu:
             for label, group in groups:
                 if group != "-":
                     add(label, exact(group))
+        fallback = {"mail": "no_subject", "tasks": "task_untitled"}
         add("subject" if p.feature == "mail" else "name",
-            exact(p.title) if p.title
-            else self.label("no_subject" if p.feature == "mail" else "untitled"))
+            exact(p.title) if p.title else self.label(fallback.get(p.feature, "untitled")))
         if p.previous_title is not None:
             add("previous_title", exact(p.previous_title) if p.previous_title else "—")
         if p.meeting:

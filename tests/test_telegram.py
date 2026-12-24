@@ -4790,6 +4790,27 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.browse.await_count, 6)
         self.execute.assert_not_awaited()
 
+    async def test_calendar_name_with_check_mark_cannot_duplicate_the_current_choice(self):
+        names = {"work": "Work", "marked": "✓ Work", "numbered": "1. ✓ Work"}
+        self.unregister["calendars"]()
+        self.register(self.profile, replace(self.handler, calendar_names=lambda: names))
+        await self.reload(accounts={"blue": {**self.profile, "calendars": list(names)}})
+
+        def target_labels():
+            return [
+                button["text"] for row in self.sent[self.mid]["reply_markup"]["inline_keyboard"]
+                for button in row if button["callback_data"].startswith(PAGE)
+            ]
+
+        await self.emit(self.message(COMMAND))
+        await self.tap("Agenda")
+        self.assertEqual(target_labels(), ["✓ Work", "2. ✓ Work", "1. ✓ Work"])
+        await self.tap("2. ✓ Work")
+        self.browse.assert_awaited_with("agenda", "marked")
+        self.assertEqual(target_labels(), ["Work", "✓ ✓ Work", "1. ✓ Work"])
+        await self.tap("1. ✓ Work")
+        self.browse.assert_awaited_with("agenda", "numbered")
+
     async def test_browse_rejects_stale_forged_or_unauthorized_navigation(self):
         profile = {**self.profile, "calendars": ["team", "other"]}
         await self.reload(accounts={"blue": profile})

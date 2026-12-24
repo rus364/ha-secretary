@@ -170,7 +170,7 @@ async def async_propose(
     notes = current.notes if notes is None else notes
     scheduled = current.scheduled if scheduled is None else scheduled
     deadline = current.deadline if deadline is None else deadline
-    task_data.validate_fields(title, notes, scheduled, deadline)
+    task_data.validate_fields(title, notes, scheduled, deadline, allow_blank_title=action == "delete")
     p = Proposal(
         account=adapter.name, provider=adapter.profile.provider,
         binding=adapter.profile.binding, identity=adapter.profile.identity,
@@ -358,7 +358,9 @@ class TaskAdapter:
             or p.source not in self.sources or p.conflicts or not p.fields_match_feature()
         ):
             raise Problem("invalid_task")
-        task_data.validate_fields(p.title, p.content, p.scheduled, p.deadline)
+        task_data.validate_fields(
+            p.title, p.content, p.scheduled, p.deadline, allow_blank_title=p.action == "delete",
+        )
         target = await self.resolve(self.owner, p.source, identifier(p.destination))
         before = None
         if p.action == "create":
@@ -454,6 +456,12 @@ class TaskAdapter:
             current, before, after = await self._snapshot(p, data=data)
             if current != p:
                 return Outcome.UNKNOWN
+            rejections = data.get("rejections", {})
+            if key in rejections:
+                # A fresh approval can reuse the ID. Clear the previous attempt's
+                # evidence before a new response can be lost.
+                del rejections[key]
+                await task_data.save(self.hass, self.entry, data)
             token, check = await self._authorize_write(p, reviews, proposer, guard)
             if p.source == "local" and p.action == "delete":
                 del data["items"][p.resource]
@@ -463,25 +471,30 @@ class TaskAdapter:
                 if after.done:
                     row["completed"] = datetime.now(UTC).isoformat()
                 data["items"][item_id] = row
-            elif p.action == "delete":
-                await task_data.request(
-                    self.hass, token, task_data.path(p.destination, p.resource),
-                    revision=before.revision, delete=True,
-                )
             else:
-                fields = after.fields()
-                previous = before.fields() if before else {}
-                body = {k: v for k, v in fields.items() if v != previous.get(k)}
-                result = await task_data.request(
-                    self.hass, token, task_data.path(p.destination, p.resource),
-                    body=body, revision=before.revision if before else None,
-                )
-                saved = Task.parse(result)
-                if (
-                    (before and (saved.id != before.id or saved.revision == before.revision))
-                    or saved.fields() != fields
-                ):
+                body = None
+                if after is not None:
+                    fields = after.fields()
+                    previous = before.fields() if before else {}
+                    body = {k: v for k, v in fields.items() if v != previous.get(k)}
+                try:
+                    result = await task_data.request(
+                        self.hass, token, task_data.path(p.destination, p.resource),
+                        body=body, revision=before.revision if before else None, delete=after is None,
+                    )
+                except Problem as err:
+                    if str(err) != "precondition_failed":
+                        raise
+                    data.setdefault("rejections", {})[key] = task_data.rejection_signature(p)
+                    await task_data.save(self.hass, self.entry, data)
                     return Outcome.UNKNOWN
+                if after is not None:
+                    saved = Task.parse(result)
+                    if (
+                        (before and (saved.id != before.id or saved.revision == before.revision))
+                        or saved.fields() != fields
+                    ):
+                        return Outcome.UNKNOWN
             # Record a verified Google write under the original entry and lock
             # even if access changed in flight. Recheck before reporting success.
             # Local items and their receipts still commit in one guarded save.
@@ -504,15 +517,9 @@ class TaskAdapter:
                 return Outcome.UNKNOWN
             if task_data.has_receipt(data, key, p):
                 return Outcome.APPLIED
-            if p.action == "delete" and p.source == "google":
-                rows = await task_data.pages(
-                    lambda path, params: self._get(self.owner, path, params),
-                    p.destination, show_deleted=True,
-                )
-                if self.reviews() is reviews and any(
-                    row["id"] == p.resource and row.get("deleted") is True for row in rows
-                ):
-                    return Outcome.APPLIED
+            rejection = data.get("rejections", {}).get(key)
+            if rejection is not None and rejection == task_data.rejection_signature(p):
+                return Outcome.NOT_APPLIED
             return Outcome.UNKNOWN
 
     async def menu_actions(self, target, task):
@@ -545,20 +552,19 @@ class TaskAdapter:
                 chosen = None
             if not chosen:
                 raise Problem("menu_bad_day")
+            if value == (task.scheduled or task.deadline):
+                raise Problem("invalid_task")
             key = "deadline" if task.deadline and not task.scheduled else "scheduled"
             await propose(action="edit", **{key: value})
 
-        today = datetime.now(ZoneInfo(self.hass.config.time_zone)).date()
-        shortcuts = []
-        for label, days in (("tomorrow", 1), ("menu_next_week", 7)):
-            value = (today + timedelta(days=days)).isoformat()
-            if value != (task.scheduled or task.deadline):
-                async def shortcut(_, value=value):
-                    await postpone(value)
+        async def shortcut(_, *, days):
+            today = datetime.now(ZoneInfo(self.hass.config.time_zone)).date()
+            await postpone((today + timedelta(days=days)).isoformat())
 
-                shortcuts.append(MenuAction(label, shortcut))
         return (
-            MenuAction("menu_finish", complete), *shortcuts,
+            MenuAction("menu_finish", complete),
+            MenuAction("tomorrow", partial(shortcut, days=1)),
+            MenuAction("menu_next_week", partial(shortcut, days=7)),
             MenuAction("menu_choose_day", postpone, "menu_day_prompt"),
             MenuAction("menu_rename", rename, "menu_title_prompt"),
             MenuAction("menu_delete", remove),
