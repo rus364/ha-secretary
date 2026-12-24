@@ -174,6 +174,19 @@ class CardDAVTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.lookup("Кристинка", cache=cache, everyone=everyone), [])
         self.assertEqual(_similar("Кристинка", everyone), ("Кристина Орлова", "Кристина Соколова"))
 
+    async def test_display_name_distinguishes_namesakes_in_any_field_order(self):
+        listing, cards = self.book(**{
+            key: (key, f"N:Kim;Lee;;;\nNICKNAME:Lee from the chat\nFN:Lee Kim ({team})\n"
+                       f"EMAIL:{key}@example.invalid")
+            for key, team in (("one", "Finance"), ("two", "Engineering"))
+        })
+        self.responses.extend([*self.discovery(), listing, cards("one", "two")])
+        with self.assertRaises(ClarifyPerson) as caught:
+            _match("Lee Kim", await self.lookup("Lee Kim"))
+        expected = {"Lee Kim (Finance)", "Lee Kim (Engineering)"}
+        self.assertEqual(set(caught.exception.names), expected)
+        self.assertEqual({name for _, _, name in caught.exception.choices}, expected)
+
     async def test_cache_follows_changed_and_deleted_cards(self):
         cache = {}
         listing, cards = self.book(
