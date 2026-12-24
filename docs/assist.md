@@ -99,6 +99,8 @@ Profiles list connected accounts with at least one readable feature. Each item g
 
 Calendars appear in configured order. `read_only: true` marks one that accepts no new events. **List calendars** allows labels. Listing alone returns no selection handle. With **Read calendar events** and no listing, only positions are available. If a label is missing or ambiguous, ask the user to confirm the configured position before using its handle.
 
+`can_propose: true` marks a calendar that accepts solo event proposals. `can_invite: true` also requires **Check availability**. Preparation checks whether the owner can read the selected guests' contact sources and whether any literal address handles belong to the inviting account.
+
 For Yandex without a Calendar app password, enable Calendars and Contacts locally, enter an allowed calendar ID manually and authorize **Read contacts** with a Contacts app password. The profile can show only `contacts`. Still call `kind: "calendars"` and confirm the position. A `contact_only: true` handle supports contact search only. Agenda and availability require event reads on every selected calendar.
 
 ```json
@@ -140,11 +142,11 @@ Agenda refreshes the selected calendars. Each item names its `accounts`. `query`
 
 Search with the name the user gave, including a first name, nickname or diminutive (up to 254 characters). Without `source`, Secretary searches every readable address book, including personal contacts (`contacts`) and a separately authorized Google Workspace lookup (`directory`). With `directory`, Yandex uses its contacts book, which includes the company directory. A `calendar` limits the lookup to its account. The person handle belongs to the returned `account` and `source`. The same address in several books, ignoring case, is one person with all copies in `matches`.
 
-`clarify_person` can include up to five redacted full names in `suggestions`, with exact matches first. It can also include selectable `matches` or `choices` from other books. If cards offer different sets of addresses, `clarify_person` includes their address choices. Use the name on each choice to ask which person the user meant before choosing an address. Copies of a card with the same addresses, ignoring case, can still return `clarify_address`.
+`clarify_person` can include up to five redacted display names in `suggestions`, with exact matches first. Suggestions can include contacts without an email address. In one book, several exact matches can return selectable `choices` when their cards have at most five addresses in total. When books disagree, the result can include both `matches` for single-address cards and `choices` for ambiguous cards or cards with several addresses. Each item in either list has an `account`, `source`, `email`, `person` handle and redacted display name as `untrusted_name`. Use those details to explain the options and pass the handle the user chooses. Copies of a card with the same addresses, ignoring case, can still return `clarify_address`.
 
 `unknown_person` can suggest names that share words or stems with the query. Search again with the full name the user confirms. If the only exact matches have no email address, `unknown_person` includes `no_email: true`. Offer a solo event without invitations when an address is unavailable.
 
-For an exact contact with two to five distinct addresses, `clarify_address` includes `choices`. Each choice gives its `account`, `source`, `email`, `person` handle and redacted display name as `untrusted_name`. Confirm which address the user wants and use that choice's handle. Secretary rechecks the selected address against the exact contact card before checking availability or preparing an invitation.
+For an exact contact with two to five distinct addresses, `clarify_address` includes `choices` in the same format. Confirm which address the user wants and use that choice's handle. Secretary rechecks the selected address against the exact contact card before checking availability, preparing an invitation or approving it.
 
 ```json
 {"kind":"contact","account":"demo","calendar":"aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa",
@@ -152,7 +154,8 @@ For an exact contact with two to five distinct addresses, `clarify_address` incl
 ```
 
 ```json
-{"status":"ok","person":"bbbbbbbbbbbb4bbb8bbbbbbbbbbbbbbb","email":"desk@example.invalid"}
+{"status":"ok","person":"bbbbbbbbbbbb4bbb8bbbbbbbbbbbbbbb","email":"desk@example.invalid",
+  "untrusted_name":"Review Desk"}
 ```
 
 If none of the contact choices fits, ask for a literal address and separate confirmation. With `source: "email"`, supply both. Preserve case before `@`. Only the domain is lowercased. A match confirms the selection without proving mailbox ownership.
@@ -284,7 +287,7 @@ If supplied, `notification` must suit the provider, `all` for Google or `provide
 
 For an invitation, supply 1–5 distinct person handles from any readable contact account. Address-book handles leave the calendar choice open. The inviting calendar account needs **Check availability**, and both requester and owner need read access to the contact sources. A separately confirmed literal address uses a handle from the inviting account. Confirm the time and guests.
 
-When more than one account can accept the proposal, `choose_account` lists all writable calendars for each account with more than one. A writable default is marked `"default": true` in that list. The user can choose the account and calendar together, or name just the account to use its writable default. Before asking for missing details, search for contacts and calendars, and check availability when enough details are known. Use `search(kind="calendars")` and offer the calendars marked `can_propose: true`. Ask one question covering the choices and missing details, including the duration whenever the user omitted it.
+When more than one account can accept the proposal, `choose_account` lists all writable calendars for each account with more than one. A writable default is marked `"default": true` in that list. The user can choose the account and calendar together, or name just the account to use its writable default. Before asking for missing details, search for contacts and calendars, and check availability when enough details are known. Use `search(kind="calendars")`. Offer calendars marked `can_invite: true` when the meeting has guests and `can_propose: true` for solo events. Ask one question covering the choices and missing details, including the duration whenever the user omitted it.
 
 ```json
 {"action":"create","account":"demo","calendar":"aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa",

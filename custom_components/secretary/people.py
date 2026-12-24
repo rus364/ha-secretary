@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from itertools import takewhile
 import json
 from unicodedata import normalize
@@ -22,7 +22,7 @@ SUGGESTIONS = 5
 
 @dataclass(frozen=True, repr=False)
 class Person:
-    """Private proof for one authenticated caller. Only expose the chosen address."""
+    """Private contact selection for one authenticated caller."""
 
     user_id: str
     via: CalendarRef
@@ -31,6 +31,7 @@ class Person:
     source: str
     query: str
     fingerprint: str
+    name: str = field(default="", compare=False)
 
     def proof(self):
         return self.email, self.source, self.query, self.fingerprint
@@ -58,9 +59,10 @@ class UnknownPerson(Problem):
 
 
 class ClarifyPerson(Problem):
-    def __init__(self, names: tuple[str, ...]):
+    def __init__(self, names: tuple[str, ...], choices: tuple[tuple[str, str, str], ...] = ()):
         super().__init__("clarify_person")
         self.names = names
+        self.choices = choices
 
 
 class ClarifyAddress(Problem):
@@ -103,7 +105,7 @@ def _similar(query, people):
     return tuple(found) if len(found) <= SUGGESTIONS else ()
 
 
-def _match(query, rows, *, selected_email=None):
+def _match(query, rows, *, selected_email=None, selected_fingerprint=None):
     matches, without_email = [], []
     for key, names, emails in rows:
         if not isinstance(key, str) or not key.strip():
@@ -118,18 +120,29 @@ def _match(query, rows, *, selected_email=None):
             matches.append((name, values, digest(json.dumps([key, labels, values]))))
         else:
             without_email.append(name)
+    if selected_fingerprint is not None:
+        for name, values, fingerprint in matches:
+            if fingerprint == selected_fingerprint and selected_email in values:
+                return selected_email, fingerprint, name
+        raise Problem("clarify_person")
     if not matches:
         raise UnknownPerson(
             tuple(dict.fromkeys(without_email))[:SUGGESTIONS], no_email=bool(without_email),
         )
     if len(matches) + len(without_email) > 1:
         names = [name for name, _, _ in matches] + without_email
-        raise ClarifyPerson(tuple(dict.fromkeys(names))[:SUGGESTIONS])
+        choices = ()
+        if sum(len(values) for _, values, _ in matches) <= SUGGESTIONS:
+            choices = tuple(
+                (email, fingerprint, name)
+                for name, values, fingerprint in matches for email in values
+            )
+        raise ClarifyPerson(tuple(dict.fromkeys(names))[:SUGGESTIONS], choices)
     name, values, fingerprint = matches[0]
     if len(values) == 1:
-        return values[0], fingerprint
+        return values[0], fingerprint, name
     if selected_email in values:
-        return selected_email, fingerprint
+        return selected_email, fingerprint, name
     raise ClarifyAddress(
         tuple((email, fingerprint) for email in values) if len(values) <= SUGGESTIONS else (),
         name=name,
@@ -221,6 +234,7 @@ def _profile(hass, user_id, via, *, feature="calendars"):
 async def async_resolve(
     hass, user_id: str, via: CalendarRef, query: str, *,
     source: str = "contacts", confirmed_email: str | None = None, selected_email: str | None = None,
+    selected_fingerprint: str | None = None,
 ) -> Person:
     """Resolve one exact name or alias, or a separately confirmed literal address."""
     feature = "contacts" if source in ("contacts", "directory") else "calendars"
@@ -304,8 +318,10 @@ async def async_resolve(
             await current()
             if not rows or not any(folded(query) in map(folded, names) for _, names, _ in rows):
                 raise UnknownPerson(_similar(query, everyone))
-            email, fingerprint = _match(query, rows, selected_email=selected_email)
-            return Person(user_id, via, binding, email, source, query, fingerprint)
+            email, fingerprint, name = _match(
+                query, rows, selected_email=selected_email, selected_fingerprint=selected_fingerprint,
+            )
+            return Person(user_id, via, binding, email, source, query, fingerprint, name=name)
     except Problem:
         raise
     except Exception:
@@ -314,7 +330,7 @@ async def async_resolve(
 
 async def verify(hass, user_id, via, binding, proof, *, contact_via=None):
     """Repeat the authorized lookup before checking availability on the target calendar."""
-    email, source, query, _ = proof
+    email, source, query, fingerprint = proof
     # Address book lookups check Contacts. Scheduling also needs calendar access
     # before the lookup and when releasing the verified selection.
     if source != "email":
@@ -324,6 +340,7 @@ async def verify(hass, user_id, via, binding, proof, *, contact_via=None):
             hass, user_id, contact_via or via, query, source=source,
             confirmed_email=email if source == "email" else None,
             selected_email=email if source != "email" else None,
+            selected_fingerprint=fingerprint if source != "email" else None,
         )
     except (UnknownPerson, ClarifyAddress, ClarifyPerson):
         raise Problem("clarify_person") from None

@@ -563,6 +563,8 @@ class _Call:
                 and accounts.operation_available(entry, "calendar_write")
             ):
                 item["can_propose"] = True
+                if accounts.operation_available(entry, "free_busy", recovery=True):
+                    item["can_invite"] = True
         return _page(items, offset, len(allowed) > offset + limit)
 
     async def contact(self):
@@ -581,16 +583,28 @@ class _Call:
                     confirmed_email=args.get("confirmed_email"),
                 ),
             )
-        except people.ClarifyAddress as err:
+        except (people.ClarifyAddress, people.ClarifyPerson) as err:
             if not err.choices:
                 raise
-            name = _preview(err.name)
-            return {"status": "clarify_address", "choices": [
-                {"email": email, "untrusted_name": name, "person": self.remember("person", people.Person(
-                    self.user, via, binding, email, source, args["query"], fingerprint,
-                ))} for email, fingerprint in err.choices
+            if isinstance(err, people.ClarifyAddress):
+                choices = ((email, fingerprint, err.name) for email, fingerprint in err.choices)
+                suggestions = {}
+            else:
+                choices = err.choices
+                suggestions = {"suggestions": list(map(_preview, err.names))}
+            return {"status": str(err), **suggestions, "choices": [
+                {
+                    "email": email, "untrusted_name": _preview(name),
+                    "person": self.remember("person", people.Person(
+                        self.user, via, binding, email, source, args["query"], fingerprint, name=name,
+                    )),
+                }
+                for email, fingerprint, name in choices
             ]}
-        return {"person": self.remember("person", person), "email": person.email}
+        return {
+            "person": self.remember("person", person), "email": person.email,
+            **({"untrusted_name": _preview(person.name)} if source != "email" else {}),
+        }
 
     def hidden(self, row):
         """Keep private titles silent, except for the user's own ordinary Yandex events."""

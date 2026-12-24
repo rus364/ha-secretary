@@ -1771,12 +1771,12 @@ class Contracts(unittest.TestCase):
         for tool, fragments in (
             ("search", (
                 "first name or diminutive", "clarify_person", "clarify_address", "unknown_person",
-                "no_email", "can_propose=true",
+                "no_email", "can_propose=true", "can_invite=true",
             )),
             ("availability", ("duration when omitted", "multiple accounts")),
             ("prepare", (
                 "check availability", "one concise question", "Never invent a duration", "same question",
-                "can_propose=true",
+                "can_propose=true", "can_invite=true",
             )),
         ):
             description = platform._DESCRIPTIONS[tool]

@@ -551,13 +551,15 @@ class _Scope:
         unclear, missed, no_email = None, False, False
         for (alias, source), result in zip(jobs, found, strict=True):
             if not isinstance(result, Problem):
-                if result.get("status") == "clarify_address":
-                    offered = result["choices"]
-                    address_sets.add(frozenset(choice["email"].casefold() for choice in offered))
+                if offered := result.get("choices"):
+                    if result["status"] == "clarify_person":
+                        exact_names.update(dict.fromkeys(result["suggestions"]))
+                    else:
+                        address_sets.add(frozenset(choice["email"].casefold() for choice in offered))
                     choices.extend({"account": alias, "source": source, **choice} for choice in offered)
                 elif not any(m["email"] == result["email"] and m["account"] == alias for m in matches):
                     matches.append(
-                        {"account": alias, "source": source, **_pick(result, "person email")}
+                        {"account": alias, "source": source, **_pick(result, "person email untrusted_name")}
                     )
             elif str(result) == "unknown_person":
                 missed = True
@@ -572,7 +574,7 @@ class _Scope:
         suggestions = {"suggestions": list(names)[:people.SUGGESTIONS]} if names else {}
         # Books of one person often differ in capitals. The owner reviews the exact address.
         addresses = {match["email"].lower() for match in matches}
-        if unclear or len(addresses) > 1 or len(address_sets) > 1 or matches and choices:
+        if unclear or exact_names or len(addresses) > 1 or len(address_sets) > 1 or matches and choices:
             if not (matches or choices or suggestions):
                 raise unclear
             return {

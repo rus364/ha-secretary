@@ -489,13 +489,36 @@ class Scheduling(base.Calls):
         found = await self.call("search", kind="contact", query="Lee", account="blue")
         self.assertEqual(found["status"], "clarify_person")
         self.assertEqual(found["suggestions"], ["Leslie Reed", "Leon Franks ([redacted])"])
-        self.assertNotIn("@", json.dumps(found))
+        self.assertNotIn("name@example.invalid", json.dumps(found))
         self.assertNotIn("person", found)
+        self.assertEqual(
+            [choice["untrusted_name"] for choice in found["choices"]], found["suggestions"],
+        )
         lookup.return_value = [("other", ["Lee"], ["other@example.invalid"])]
         combined = await self.call("search", kind="contact", query="Lee")
         self.assertEqual(combined["status"], "clarify_person")
         self.assertEqual(combined["suggestions"], found["suggestions"])
         self.assertEqual([match["account"] for match in combined["matches"]], ["green"])
+        self.assertEqual([choice["account"] for choice in combined["choices"]], ["blue", "blue"])
+
+    async def test_first_name_matches_show_redacted_card_names_across_books(self):
+        self.f.blue.contacts = [dict(schedule.CONTACT, names=[{
+            "displayName": "Alex Kim (work@example.invalid)", "givenName": "Alex",
+        }])]
+        await self.carddav_rows((
+            "other", ["Alex Park (home@example.invalid)", "Alex"], ["other@example.invalid"],
+        ))
+        found = await self.call("search", kind="contact", query="Alex")
+        self.assertEqual(found["status"], "clarify_person")
+        self.assertEqual([
+            (match["account"], match["untrusted_name"], match["email"]) for match in found["matches"]
+        ], [
+            ("blue", "Alex Kim ([redacted])", schedule.GUEST),
+            ("green", "Alex Park ([redacted])", "other@example.invalid"),
+        ])
+        self.assertTrue(all(len(match["person"]) == 32 for match in found["matches"]))
+        self.assertNotIn("work@example.invalid", json.dumps(found))
+        self.assertNotIn("home@example.invalid", json.dumps(found))
 
     async def test_phone_only_card_still_counts_toward_ambiguity_in_its_book(self):
         self.f.blue.contacts.append(dict(
@@ -505,7 +528,52 @@ class Scheduling(base.Calls):
         found = await self.call("search", kind="contact", query="Lee", account="blue")
         self.assertEqual(found["status"], "clarify_person")
         self.assertEqual(found["suggestions"], ["Leslie Reed", "Leon Franks"])
-        self.assertEqual(set(found), {"status", "message", "suggestions"})
+        self.assertNotIn("person", found)
+        self.assertEqual([choice["email"] for choice in found["choices"]], [schedule.GUEST])
+
+    async def test_same_full_name_choice_needs_the_selected_card_at_approval(self):
+        selected_address = "other@example.invalid"
+        first = schedule.CONTACT
+        second = dict(first, resourceName="people/2", emailAddresses=[{"value": selected_address}])
+        self.f.blue.contacts = [first, second]
+        found = await self.call("search", kind="contact", query="Leslie Reed", account="blue")
+        self.assertEqual(found["status"], "clarify_person")
+        self.assertEqual(found["suggestions"], ["Leslie Reed"])
+        self.assertEqual(
+            [choice["email"] for choice in found["choices"]], [schedule.GUEST, selected_address],
+        )
+        self.f.blue.expected_guests.add(selected_address)
+        person = found["choices"][1]["person"]
+        pending = await self.call(
+            "prepare", action="create", title="Review", start=START, minutes=30, account="blue",
+            people=[person],
+        )
+        self.assertEqual(pending["status"], "pending")
+        self.assertIn(selected_address, self.f.sent[-1]["message"])
+        self.assertNotIn(schedule.GUEST, self.f.sent[-1]["message"])
+        self.assertFalse(self.f.blue.writes)
+
+        for change, rows in (
+            ("changed", [first, dict(second, nicknames=[{"value": "Les"}])]),
+            ("vanished", [dict(first, emailAddresses=second["emailAddresses"])]),
+            ("lost address", [first, dict(second, emailAddresses=[])]),
+        ):
+            with self.subTest(change=change):
+                self.f.blue.contacts = rows
+                refused = await self.call(
+                    "availability", **SPAN, account="blue", minutes=30, people=[person], error=True,
+                )
+                self.assertEqual(refused["status"], "clarify_person")
+                await self.f.tap("Approve")
+                self.assertFalse(self.f.blue.writes)
+                self.assertFalse(self.f.blue.notifications)
+                self.f.blue.contacts = [first, second]
+                await self.f.open_request(self.f.book.data["pending"][0]["id"])
+
+        await self.f.tap("Approve")
+        (_, _, _, body, _), = self.f.blue.writes
+        self.assertEqual(body["attendees"], [{"email": selected_address}])
+        self.assertEqual(self.f.book.data["history"][0]["status"], "applied")
 
     async def test_exact_ambiguity_names_come_before_earlier_fuzzy_suggestions(self):
         fuzzy = [f"Leena {surname}" for surname in ("Adams", "Baker", "Cole", "Drew", "Finch")]
@@ -725,9 +793,12 @@ class Scheduling(base.Calls):
         listed = await self.call("search", kind="calendars")
         blue, archive, green = listed["items"]
         self.assertIs(blue["can_propose"], True)
+        self.assertIs(blue["can_invite"], True)
         self.assertIs(green["can_propose"], True)
+        self.assertIs(green["can_invite"], True)
         self.assertTrue(archive["read_only"])
         self.assertNotIn("can_propose", archive)
+        self.assertNotIn("can_invite", archive)
 
         entry = self.f.providers["blue"]
         entry.data = {**entry.data, "operations": [
@@ -739,6 +810,26 @@ class Scheduling(base.Calls):
         self.assertEqual(len(listed["items"]), 3)
         self.assertTrue(all("calendar" in item for item in listed["items"]))
         self.assertTrue(all("can_propose" not in item for item in listed["items"]))
+        self.assertTrue(all("can_invite" not in item for item in listed["items"]))
+
+    async def test_writable_calendar_without_free_busy_is_only_offered_for_solo_events(self):
+        entry = self.f.providers["blue"]
+        entry.data = {**entry.data, "operations": [
+            op for op in entry.data["operations"] if op != "free_busy"
+        ]}
+        await self.f.restart()
+        listed = await self.call("search", kind="calendars")
+        blue, green = listed["items"]
+        self.assertIs(blue["can_propose"], True)
+        self.assertNotIn("can_invite", blue)
+        self.assertIs(green["can_invite"], True)
+        fields = dict(action="create", title="Review", start=START, minutes=30)
+        solo = await self.call("prepare", **fields)
+        self.assertEqual([choice["account"] for choice in solo["choices"]], ["blue", "green"])
+        person = (await self.call("search", kind="contact", query="Lee"))["person"]
+        invited = await self.call("prepare", **fields, people=[person])
+        self.assertEqual(invited["status"], "pending")
+        self.assertEqual(self.f.book.data["pending"][0]["proposal"]["account"], "green")
 
     async def test_a_read_only_default_never_moves_an_event_elsewhere(self):
         self.add_calendar("team@example.invalid", writable=False)

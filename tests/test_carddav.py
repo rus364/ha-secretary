@@ -8,7 +8,9 @@ import unittest
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
-from custom_components.secretary.people import ClarifyAddress, ClarifyPerson, UnknownPerson, _match, _similar
+from custom_components.secretary.people import (
+    SUGGESTIONS, ClarifyAddress, ClarifyPerson, UnknownPerson, _match, _similar,
+)
 from custom_components.secretary.planner import Problem
 from custom_components.secretary.providers import digest
 
@@ -290,4 +292,13 @@ class CardDAVTest(unittest.IsolatedAsyncioTestCase):
             ["people/1", ["ковалёв пётр", "пётр"], ["one@example.invalid"]]
         ))
         for query in ("Пётр", "Петр", "ковалев  пётр"):
-            self.assertEqual(_match(query, rows), ("one@example.invalid", proof))
+            self.assertEqual(_match(query, rows), ("one@example.invalid", proof, "Ковалёв Пётр"))
+
+    def test_same_name_choices_are_bounded_by_total_addresses(self):
+        rows = [("one", ["Alex Kim"], ["one@example.invalid"])]
+        other = [f"other{i}@example.invalid" for i in range(SUGGESTIONS - 1)]
+        for addresses, expected in ((other, SUGGESTIONS), (other + ["extra@example.invalid"], 0)):
+            with self.assertRaises(ClarifyPerson) as caught:
+                _match("Alex Kim", rows + [("two", ["Alex Kim"], addresses)])
+            self.assertEqual(caught.exception.names, ("Alex Kim",))
+            self.assertEqual(len(caught.exception.choices), expected)
