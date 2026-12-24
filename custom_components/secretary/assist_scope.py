@@ -703,7 +703,7 @@ class _Scope:
             "notification", "all" if provider == "google" else "provider"
         )
         if "start" in args and "time_zone" not in args:
-            zone = self.hass.config.time_zone
+            zone = str(self.tz.key)
             extra["time_zone"] = zone
             extra["start"] = instant(values["start"]).astimezone(meeting_api.zone(zone))
         return {"account": alias, "calendar": calendar, **extra}

@@ -388,6 +388,23 @@ class Scheduling(base.Calls):
         )
         self.assertEqual(pending["status"], "pending")
 
+    async def test_a_time_zone_from_yaml_settings_works(self):
+        class NodeStr(str):
+            """Home Assistant loads strings from YAML into its own type."""
+
+        with patch.object(self.hass.config, "time_zone", NodeStr("Asia/Tokyo")):
+            # Zones are cached by name. The first use decides the type of the key.
+            ZoneInfo.clear_cache()
+            self.addCleanup(ZoneInfo.clear_cache)
+            day = START[:10]
+            for fields in ({}, {"first_hour": 9, "last_hour": 18}):
+                found = await self.call("availability", start=day, end=day, minutes=30, **fields)
+                self.assertEqual(found["status"], "ok")
+            pending = await self.call(
+                "prepare", action="create", title="Dentist", start=START, minutes=30, account="blue",
+            )
+            self.assertEqual(pending["status"], "pending")
+
     async def test_an_account_that_the_caller_cannot_read_is_no_target(self):
         self.f.service.options["accounts"]["green"]["feature_read"]["calendars"].remove(self.user.id)
         await self.f.restart()

@@ -160,7 +160,8 @@ def normalize_arguments(tool, args, tz, today):
         fields["end"] = _localized(end.isoformat(), zone or None, tz, "end")
     if tool == "availability" and local == 2 and "time_zone" not in fields:
         # Working hours follow the local clock even if it changes within the range.
-        fields["time_zone"] = str(tz)
+        # A zone from YAML settings has its own string type.
+        fields["time_zone"] = str(tz.key)
     if variant == "tasks" and fields.get("view") in ("due", "overdue"):
         fields.setdefault("on", today.isoformat())
     return fields
