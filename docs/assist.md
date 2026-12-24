@@ -101,6 +101,8 @@ Calendars appear in configured order. `read_only: true` marks one that accepts n
 
 `can_propose: true` marks a calendar that accepts solo event proposals. `can_invite: true` also requires **Check availability**. Preparation checks whether the owner can read the selected guests' address books.
 
+Skip calendars whose `cannot_invite_from` lists a guest's address-book account.
+
 For Yandex without a Calendar app password, enable Calendars and Contacts locally, enter an allowed calendar ID manually and authorize **Read contacts** with a Contacts app password. The profile can show only `contacts`. Still call `kind: "calendars"` and confirm the position. A `contact_only: true` handle supports contact search only. Agenda and availability require event reads on every selected calendar.
 
 ```json

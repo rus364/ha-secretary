@@ -530,9 +530,11 @@ class WatchChat:
             data = await book.async_read(caller=owner)
             if data["state"].get("pending_notices"):
                 await self.flush_notices(owner)
+            zone = self.runner.zone
             payload = {
                 "owner_wishes": data["wishes"],
-                "home_time": utcnow().astimezone(self.runner.zone).isoformat(),
+                "home_time": utcnow().astimezone(zone).isoformat(),
+                "home_time_zone": zone.key,
                 "untrusted_earlier_turns": [
                     {key: value for key, value in turn.items() if key != "tainted"} for turn in history
                 ],

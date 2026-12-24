@@ -2102,7 +2102,8 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
                 await t.emit(t.reply(prompt, invalid))
                 self.assertFalse(self.google.calls)
                 self.assertEqual(t.store.data, original)
-                self.assertNotIn("Approve", t.buttons())
+                self.assertIn("Approve", t.buttons())
+                self.assertIn("Edit", t.buttons())
                 await t.emit(t.reply(prompt, "retry"))
                 self.assertEqual(t.store.data, original)
 

@@ -515,6 +515,12 @@ class _Call:
             operation == "calendar_list" and profile.provider == "yandex"
             and self.user in profile.readers("contacts")
         )
+        owner = self.settings.owner_for(self.account)
+        cannot_invite_from = [
+            alias for alias, account in _account_aliases(self.settings).items()
+            if self.settings.can_read(account, self.user, "contacts")
+            and not self.settings.can_read(account, owner, "contacts")
+        ]
         for index, calendar in enumerate(allowed[offset:offset + limit], offset + 1):
             self.require_position(self.primary, calendar, OPERATIONS[operation].feature)
             via = calendars.CalendarRef(self.account, calendar)
@@ -563,6 +569,8 @@ class _Call:
                 item["can_propose"] = True
                 if accounts.operation_available(entry, "free_busy", recovery=True):
                     item["can_invite"] = True
+                    if cannot_invite_from:
+                        item["cannot_invite_from"] = cannot_invite_from
         return _page(items, offset, len(allowed) > offset + limit)
 
     async def contact(self):

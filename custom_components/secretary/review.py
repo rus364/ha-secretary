@@ -684,16 +684,19 @@ class Reviews:
             self._inflight = frozenset()
 
     async def _show(
-        self, request: Request, notice: str = "", *, refreshed: Refreshed | None = None
-    ) -> None:
+        self, request: Request, notice: str = "", *, refreshed: Refreshed | None = None,
+        edit_error: bool = False,
+    ) -> bool:
         self._retire_card(request.id)
         if not self._visible(request, await self._channel.users(self._owner)):
-            return
+            return False
         p = request.proposal
         # Even a reject-only card expires when the registration changes.
         registration = self._channel.registration(p.account, p.feature)
-        if refreshed and refreshed.registration is not registration:
-            return
+        if (refreshed and refreshed.registration is not registration) or (
+            edit_error and self._registration(p) is None
+        ):
+            return False
         menu = self._channel.menu
         verified = True
         if not request.uncertain and p.meeting:
@@ -704,17 +707,21 @@ class Reviews:
                     not self._visible(request, await self._channel.users(self._owner))
                     or self._registration(p) is not registration
                 ):
-                    return
+                    return False
             if request.expires <= _now():
                 await self._expire()
-                return
+                return False
             if (
                 refreshed and refreshed.proposal != p and refreshed.verifies(p, registration)
                 and self._book.pending.get(request.id) is request
             ):
-                await self._revise(request, refreshed)
-                return
+                if not edit_error:
+                    await self._revise(request, refreshed)
+                    return True
+                request = replace(request, proposal=refreshed.proposal)
             verified = refreshed is not None and refreshed.verifies(p, registration)
+        if edit_error and not verified:
+            return False
         screen = menu.detail(request, notice) if verified else menu.back(menu.label("unavailable"))
         verbs = ("reject", "defer")
         if request.uncertain:
@@ -725,6 +732,8 @@ class Reviews:
         elif verified:
             if not screen.fits() or not menu.can_display(request):
                 # Apply the same size limits to reopened drafts as to new proposals.
+                if edit_error:
+                    return False
                 screen = menu.back(menu.label("too_long"))
             elif (p.meeting and p.action != "create") or (
                 p.builtin and p.feature == "tasks" and p.action == "delete"
@@ -734,6 +743,7 @@ class Reviews:
                 edit = "edit_fields" if _edit_fields(p) else "edit"
                 verbs = ("approve", "reject", edit, "defer")
         await self._send_card(request, registration, screen, verbs)
+        return True
 
     async def _send_card(self, request, registration, screen, verbs):
         buttons = {DECIDE + secrets.token_urlsafe(18): verb for verb in verbs}
@@ -750,6 +760,14 @@ class Reviews:
                 r for r in self._book.pending.values() if self._visible(r, users)
             ]
             await self._send(self._channel.menu.pending(visible, notice))
+
+    async def _edit_error(self, request: Request, notice: str) -> None:
+        if (
+            self._book.pending.get(request.id) is request and not request.uncertain
+            and request.expires > _now() and await self._show(request, notice, edit_error=True)
+        ):
+            return
+        await self._pending(notice)
 
     async def _menu_action(self, section, account, registration, action) -> Submission | None:
         feature = SECTIONS[section]
@@ -1044,10 +1062,10 @@ class Reviews:
         if prompt is not None and prompt.message_id == incoming.reply_to:
             self._text_prompt = None
             if self._channel.registration(prompt.account, prompt.feature) is prompt.registration:
-                if not prompt.field and not incoming.value.strip():
-                    await self._menu_error(Problem("menu_empty_reply"))
-                    return None
                 if prompt.action:
+                    if not incoming.value.strip():
+                        await self._menu_error(Problem("menu_empty_reply"))
+                        return None
                     return partial(
                         self._submit_menu, prompt.account, prompt.feature, prompt.registration,
                         prompt.action, incoming.value,
@@ -1093,11 +1111,14 @@ class Reviews:
     async def _edit(self, request: Request, content: str) -> None:
         registration = self._registration(request.proposal)
         if registration:
+            if not content.strip():
+                await self._edit_error(request, "menu_empty_reply")
+                return
             if request.proposal.feature == "mail" and request.proposal.builtin:
                 try:
                     content = body(content)
                 except Problem:
-                    await self._pending("mail_content")
+                    await self._edit_error(request, "mail_content")
                     return
             draft = replace(request.proposal, content=content)
             await self._apply_edit(request, registration, draft, "content")
@@ -1137,21 +1158,21 @@ class Reviews:
                 "menu_empty_reply", "yandex_organizer",
             ):
                 key = "unavailable"
-            await self._pending(key)
+            await self._edit_error(request, key)
             return
         attr = "title" if field in ("edit_title", "edit_subject") else "content"
-        await self._apply_edit(request, registration, draft, attr, editing=True)
+        await self._apply_edit(request, registration, draft, attr)
 
-    async def _apply_edit(self, request, registration, draft, attr, *, editing=False):
+    async def _apply_edit(self, request, registration, draft, attr):
         if draft.feature == "mail" and self._duplicate(request, draft):
-            await self._pending("unavailable")
+            await self._edit_error(request, "unavailable")
             return
         edited = replace(request, proposal=draft)
         try:
-            refreshed = await self._refresh(registration, edited, editing=editing)
+            refreshed = await self._refresh(registration, edited, editing=True)
         except Problem:
             if await self._can_proceed(edited, registration) and request.expires > _now():
-                await self._pending("meeting_conflict")
+                await self._edit_error(request, "meeting_conflict")
                 return
             refreshed = None
         if (
@@ -1160,9 +1181,9 @@ class Reviews:
             and await self._can_proceed(edited, registration, refreshed)
             and request.expires > _now()
         ):
-            await self._revise(request, refreshed)
+            await self._revise(request, refreshed, from_edit=True)
             return
-        await self._pending("unavailable")
+        await self._edit_error(request, "unavailable")
 
     def _duplicate(self, request: Request, current: Proposal) -> bool:
         return (
@@ -1175,18 +1196,22 @@ class Reviews:
             )
         )
 
-    async def _revise(self, request: Request, refreshed: Refreshed) -> None:
+    async def _revise(self, request: Request, refreshed: Refreshed, *, from_edit=False) -> None:
         current = refreshed.proposal
-        if self._duplicate(request, current):
-            await self._pending("unavailable")
-            return
         revised = replace(request, proposal=current)
-        if not self._channel.menu.can_display(revised):
-            await self._pending("too_long")
+        if self._duplicate(request, current):
+            notice = "unavailable"
+        elif not self._channel.menu.can_display(revised):
+            notice = "too_long"
+        else:
+            self._book.pending[request.id] = revised
+            await self._channel.save(self._book)
+            await self._show(revised, "changed", refreshed=refreshed)
             return
-        self._book.pending[request.id] = revised
-        await self._channel.save(self._book)
-        await self._show(revised, "changed", refreshed=refreshed)
+        if from_edit:
+            await self._edit_error(request, notice)
+        else:
+            await self._pending(notice)
 
     async def _approve(self, request: Request) -> None:
         registration = self._registration(request.proposal)

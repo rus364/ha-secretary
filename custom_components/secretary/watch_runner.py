@@ -383,7 +383,8 @@ class WatchRunner:
         owner = book.owner
         config = self.config(owner)
         state = data["state"]
-        today = counts(state, now, self.zone)
+        zone = self.zone
+        today = counts(state, now, zone)
         if today["calls"] >= config.calls or (
             run.general and self._general_limit_reached(owner, config, state, today)
         ):
@@ -396,12 +397,13 @@ class WatchRunner:
             payload = {
                 "owner_wishes": data["wishes"],
                 "untrusted_previous_reports": self.recent(owner, state, 20),
-                "home_time": now.astimezone(self.zone).isoformat(),
+                "home_time": now.astimezone(zone).isoformat(),
+                "home_time_zone": zone.key,
             }
             if run.reminder:
                 payload["untrusted_follow_up_reason"] = run.reminder.get("reason", "")
             if run.general:
-                rows = await watch_reads.collect(self.hass, owner, now, self.zone, evidence)
+                rows = await watch_reads.collect(self.hass, owner, now, zone, evidence)
                 known = sorted(rows)
                 previous = set(state.get("known", ()))
                 changed = [value for key, value in rows.items() if key not in previous]

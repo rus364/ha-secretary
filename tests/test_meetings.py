@@ -830,10 +830,9 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         ), "applied")
 
     async def test_invalid_meeting_times_and_conflicts_preserve_the_draft(self):
-        prepared = await self.prepare_solo(
-            self.blue, start=END, time_zone="America/New_York",
-        )
+        await self.prepare_solo(self.blue, start=END, time_zone="America/New_York")
         original, = self.book.data["pending"]
+        approve = self.decision("Approve")
         local_start = START.astimezone(ZoneInfo("America/New_York"))
         self.blue.existing()
         for field, value, error in (
@@ -851,15 +850,21 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
             ("Time and duration", f"{local_start:%H:%M} 30", "Time is busy."),
         ):
             with self.subTest(value=value):
-                await self.open_request(prepared.request_id)
                 await self.tap("Edit")
                 await self.tap(field)
                 await self.reply(value)
-                self.assertIn(error, self.sent[-1]["message"])
+                text = self.sent[-1]["message"]
+                self.assertTrue(text.startswith(error), text)
+                self.assertIn(original["proposal"]["title"], text)
+                self.assertIn("Approve", self.buttons())
                 self.assertEqual(self.book.data["pending"], [original])
                 self.assertFalse(self.blue.writes)
-        await self.open_request(prepared.request_id)
-        self.assertIn("Approve", self.buttons())
+        await self.assert_stale_alert(*approve)
+        self.blue.row.update(meeting_api.times(True, END, END + timedelta(minutes=30), "UTC"))
+        await self.tap("Approve")
+        self.assertNotIn("Approve", self.buttons())
+        self.assertEqual(self.book.data["pending"], [original])
+        self.assertFalse(self.blue.writes)
 
     async def test_guest_edits_check_availability_and_bind_yandex_organizer(self):
         for backend in (self.blue, self.green):

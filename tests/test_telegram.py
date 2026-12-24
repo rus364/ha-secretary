@@ -1510,6 +1510,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         duplicate = replace(draft, title="Other subject")
         await self.propose(duplicate)
         key = await self.propose(draft)
+        approve = self.callback(self.buttons()["Approve"])
         self.refresh.reset_mock()
         for field, value, error in (
             ("Subject", "Line\nbreak", "Use a short plain-text subject"),
@@ -1519,12 +1520,14 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             ("Subject", duplicate.title, "Unavailable"),
         ):
             with self.subTest(field=field, error=error):
-                await self.open_request(key)
                 await self.tap("Edit")
                 await self.tap(field)
                 await self.emit(self.reply(self.mid, value))
-                self.assertIn(error, self.text)
+                self.assertTrue(self.text.startswith(error), self.text)
+                self.assertIn(draft.title, self.text)
+                self.assertIn("Approve", self.buttons())
                 self.assertEqual(self.reviews._book.pending[key].proposal, draft)
+        await self.assert_stale_alert(approve)
         self.refresh.assert_not_awaited()
         self.execute.assert_not_awaited()
 
@@ -1539,6 +1542,12 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         )
         key = await self.propose(draft)
         self.assertNotIn("Edit", self.buttons())
+        for value, error in ((" ", "The reply was empty"), ("x" * 3201, "Use a short plain-text subject")):
+            with self.subTest(error=error):
+                await self.tap("Edit content")
+                await self.emit(self.reply(self.mid, value))
+                self.assertTrue(self.text.startswith(error), self.text)
+                self.assertEqual(self.reviews._book.pending[key].proposal, draft)
         await self.tap("Edit content")
         self.assertEqual(self.sent[self.mid]["reply_markup"], {"force_reply": True})
         await self.emit(self.reply(self.mid, "Revised reply"))

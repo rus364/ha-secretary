@@ -322,11 +322,17 @@ class Scheduling(base.Calls):
         self.f.users[other.id] = other
         self.profile("green")["owner_id"] = other.id
         self.profile("green")["feature_read"]["calendars"].append(other.id)
+        self.profile("green")["feature_read"]["contacts"].remove(self.user.id)
         options = self.f.service.options
         options["telegram_channels"].update(
             schedule.harness.telegram_options(other.id, schedule.harness.private_chat())["telegram_channels"]
         )
         await self.f.restart()
+        listed = await self.call("search", kind="calendars")
+        blue, green = listed["items"]
+        self.assertNotIn("cannot_invite_from", blue)
+        self.assertIs(green["can_invite"], True)
+        self.assertEqual(green["cannot_invite_from"], ["blue"])
         person = (await self.call("search", kind="contact", query="Lee"))["person"]
         fields = dict(action="create", title="Review", start=START, minutes=30)
         solo = await self.call("prepare", **fields)
@@ -349,10 +355,15 @@ class Scheduling(base.Calls):
         self.f.users[other.id] = other
         self.profile("blue")["owner_id"] = other.id
         self.profile("blue")["feature_read"]["calendars"].append(other.id)
+        self.profile("green")["feature_read"]["contacts"].append(other.id)
         self.f.service.options["telegram_channels"].update(
             schedule.harness.telegram_options(other.id, schedule.harness.private_chat())["telegram_channels"]
         )
         await self.f.restart()
+        listed = await self.call("search", kind="calendars", account="blue")
+        calendar, = listed["items"]
+        self.assertIs(calendar["can_invite"], True)
+        self.assertEqual(calendar["cannot_invite_from"], ["blue"])
         person = (await self.call("search", kind="contact", query="Lee", account="blue"))["person"]
         fields = dict(action="create", title="Review", start=START, minutes=30)
         solo = await self.call("prepare", **fields)
@@ -819,6 +830,7 @@ class Scheduling(base.Calls):
         self.assertTrue(archive["read_only"])
         self.assertNotIn("can_propose", archive)
         self.assertNotIn("can_invite", archive)
+        self.assertTrue(all("cannot_invite_from" not in item for item in listed["items"]))
 
         entry = self.f.providers["blue"]
         entry.data = {**entry.data, "operations": [

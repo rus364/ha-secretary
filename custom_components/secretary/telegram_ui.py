@@ -514,12 +514,12 @@ class Menu:
                 f"{self.label(label)}\n{quoted(p.account[:24])} · {quoted(self.action(p))}"
             )
         lines = [self.label(notice)] if notice else []
-        lines.append(self.label("uncertain" if request.uncertain else "review"))
         if p.builtin and not (request.uncertain and p.meeting):
-            screen = self.back("\n".join(self.card(request, lines)))
+            screen = self.back("\n".join(self.card(request, notice)))
             if p.previous_content and not screen.fits():
-                screen = self.back("\n".join(self.card(request, lines, shorten=True)))
+                screen = self.back("\n".join(self.card(request, notice, shorten=True)))
             return screen
+        lines.append(self.label("uncertain" if request.uncertain else "review"))
         if request.uncertain and p.meeting:
             # Even the subject or location can repeat a contact's address.
             lines += [self.action(p), self.label("meeting_check")]
@@ -565,11 +565,16 @@ class Menu:
             return self.label("task_no_date")
         return self.day(date.fromisoformat(value), weekday=True, relative=False)
 
-    def card(self, request: Request, lines: list[str], *, shorten: bool = False) -> list[str]:
+    def card(self, request: Request, notice: str, *, shorten: bool = False) -> list[str]:
         """Lead with the change itself. Leave out identifiers and revisions."""
         p = request.proposal
         icon = ICONS["agenda" if p.feature == "calendars" else p.feature]
-        lines = [f"{icon} <b>{self.action(p)}</b>", *lines, ""]
+        lines = [self.label(notice)] if notice else []
+        lines.extend((
+            f"{icon} <b>{self.action(p)}</b>",
+            self.label("uncertain" if request.uncertain else "review"),
+            "",
+        ))
 
         def add(key: str, value: str) -> None:
             lines.append(f"{self.label(key)}: {value}")
@@ -659,8 +664,8 @@ class Menu:
             add("attendees", ", ".join(map(exact, p.attendees)))
         for proof in m.proofs:
             email, source, query = proof[:3]
-            text = exact(email) if source == "email" else f"{exact(query)} → {exact(email)}"
-            add("meeting_" + source, text)
+            if source != "email":
+                add("meeting_" + source, f"{exact(query)} → {exact(email)}")
         if m.unchecked:
             lines.append(
                 f"⚠️ {self.label('meeting_unchecked')}: {', '.join(map(exact, m.unchecked))}"
@@ -678,4 +683,5 @@ class Menu:
             add("meeting_as", exact(m.responding_as))
         if p.action != "create" or p.attendees:
             add("meeting_notification", self.label("meeting_" + m.notification))
+        if p.action != "create" or (p.attendees and p.source != p.destination):
             add("meeting_source", exact(p.source))

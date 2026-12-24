@@ -7,7 +7,7 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from custom_components.secretary import telegram_ui
-from custom_components.secretary.approvals import Decision, Proposal, Request
+from custom_components.secretary.approvals import Decision, Meeting, Proposal, Request
 from custom_components.secretary.messages import ENGLISH, RUSSIAN
 from custom_components.secretary.settings import Settings
 from custom_components.secretary.telegram_ui import (
@@ -254,6 +254,44 @@ class TelegramScreenTest(unittest.TestCase):
             conflicts=(), builtin=True, list_title="Shop",
         )
         return Request("proposer", replace(proposal, **changes), int(at(1, 9).timestamp()))
+
+    def test_meeting_card_shows_labeled_contacts_and_skips_duplicate_addresses(self):
+        host, literal, contact, directory = (
+            f"{name}@example.invalid" for name in ("host", "literal", "contact", "directory")
+        )
+        proofs = (
+            (literal, "email", literal, ""),
+            (contact, "contacts", "Pat", "proof"),
+            (directory, "directory", "Lee", "proof"),
+        )
+        meeting = Meeting(
+            scope="single", original="", notification="all", organizer=host,
+            proofs=proofs, unchecked=(contact,),
+        )
+        request = self.request(
+            feature="calendars", source=host, destination=host, title="Planning", meeting=meeting,
+            attendees=(literal, contact, directory), start=at(0, 10).isoformat(),
+            end=at(0, 11).isoformat(), time_zone=HOME.key,
+        )
+        for language, clear in (
+            ("en", "No conflicts in the calendars Secretary can see"),
+            ("ru", "В доступных календарях конфликтов нет"),
+        ):
+            with self.subTest(language=language):
+                menu = self.menu(language)
+                organizer = menu.label("meeting_source")
+                text = menu.detail(request).text
+                self.assertIn(clear, text)
+                self.assertEqual(text.count(literal), 1)
+                self.assertEqual(text.count(host), 1)
+                self.assertNotIn(organizer, text)
+                self.assertIn(f"{menu.label('meeting_contacts')}: {exact('Pat')} → {exact(contact)}", text)
+                self.assertIn(f"{menu.label('meeting_directory')}: {exact('Lee')} → {exact(directory)}", text)
+                other = "other@example.invalid"
+                different = replace(request, proposal=replace(request.proposal, source=other))
+                self.assertIn(f"{organizer}: {exact(other)}", menu.detail(different).text)
+                existing = replace(request, proposal=replace(request.proposal, action="cancel"))
+                self.assertIn(f"{organizer}: {exact(host)}", menu.detail(existing).text)
 
     def test_pending_requests_show_their_time_and_hide_unknown_ones(self):
         text = shown(self.menu().pending([self.request()]))
