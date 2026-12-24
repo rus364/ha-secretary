@@ -330,7 +330,7 @@ class WatchChat:
                 await self.show(owner)
             elif verb in (*_REPORT_BUTTONS, *_REMINDERS) and key != "0":
                 data = await book.async_read(caller=owner)
-                report = self._report(owner, data["state"], key)
+                report = self.runner.report_for(owner, data["state"], key)
                 if report is None:
                     raise Problem("stale")
                 await channel.answer(incoming.callback_id)
@@ -351,12 +351,6 @@ class WatchChat:
                         else {"unavailable": "watch_unavailable"}.get(key, "watch_outdated")
                     ),
                 )
-
-    def _report(self, owner, state, key):
-        return next((
-            report for report in state.get("reports", ())
-            if report["id"] == key and report["audience"] == self.runner.audience(owner)
-        ), None)
 
     async def _report_action(self, book, verb, report, data):
         owner = book.owner
@@ -380,7 +374,7 @@ class WatchChat:
         due = _at(utcnow(), self.runner.zone, when)
 
         def save(state, _tasks):
-            if self._report(book.owner, state, report["id"]) is None:
+            if self.runner.report_for(book.owner, state, report["id"]) is None:
                 raise Problem("stale")
             reminders = state.setdefault("reminders", [])
             reminders[:] = [
@@ -421,7 +415,7 @@ class WatchChat:
             key = uuid4().hex
 
             def save(state, _tasks):
-                if self._report(owner, state, report["id"]) is None:
+                if self.runner.report_for(owner, state, report["id"]) is None:
                     raise Problem("stale")
                 drafts = state.setdefault("feedback_drafts", [])
                 drafts.append({"id": key, "rule": rule, "report_id": report["id"]})

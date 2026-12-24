@@ -131,6 +131,13 @@ class WatchRunner:
         binding = self.runtime.settings.telegram_for(owner)
         return digest(f"{self.runtime.settings.telegram_bot.bot_id}:{binding.chat_id}:{binding.nonce}")
 
+    def report_for(self, owner, state, key):
+        audience = self.audience(owner)
+        return next((
+            report for reports in (state.get("reports", ()), state.get("staged_reports", ()))
+            for report in reports if report["id"] == key and report["audience"] == audience
+        ), None)
+
     def recent(self, owner, state, limit):
         audience = self.audience(owner)
         return [
@@ -416,13 +423,12 @@ class WatchRunner:
     ):
         owner = book.owner
         delivery = None
-        evicted = []
 
         def guard():
             self.alive(owner, evidence)
 
         def commit(state, tasks):
-            nonlocal delivery, evicted
+            nonlocal delivery
             if not run.current(state, tasks):
                 return {}
             if success:
@@ -448,7 +454,10 @@ class WatchRunner:
             if report:
                 today = counts(state, clock(), self.zone)
                 signature = " ".join(report["message"].casefold().split())
-                reports = [*state.get("reports", ()), *(item["report"] for item in state.get("pending_reports", ()))]
+                reports = [
+                    *state.get("reports", ()), *state.get("staged_reports", ()),
+                    *(item["report"] for item in state.get("pending_reports", ())),
+                ]
                 repeat = any(
                     row["audience"] == report["audience"]
                     and " ".join(row["message"].casefold().split()) == signature for row in reports
@@ -463,7 +472,7 @@ class WatchRunner:
                     "day": today["day"] if run.general else None,
                     "authorization": evidence.snapshot(),
                 }
-                evicted = self._record_report(state, report)
+                self._queue_report(state, delivery)
             return runs
 
         try:
@@ -471,7 +480,7 @@ class WatchRunner:
             next_run = await self._next_run(run, clock())
             await book.async_update_checks(commit, guard=guard)
             if delivery is not None:
-                await self._deliver_report(book, delivery, clock, evidence=evidence, evicted=evicted)
+                await self._send_pending_report(book, delivery, clock, evidence)
         except Problem:
             # A changed setting, revoked grant or removed chat invalidates the result.
             return
@@ -482,18 +491,32 @@ class WatchRunner:
             raise Problem("no_access")
 
     @staticmethod
-    def _record_report(state, report):
-        # A delivered message can have working buttons even if its response is lost.
-        reports = state.setdefault("reports", [])
-        reports.append(report)
-        evicted = reports[:-REPORT_LIMIT]
-        del reports[:-REPORT_LIMIT]
-        for reminder in state.get("reminders", ()):
-            if reminder.get("report_id") == report["id"]:
-                reminder["reason"] = report["reason"]
-        return evicted
+    def _queue_report(state, delivery, *, index=None):
+        pending = state.setdefault("pending_reports", [])
+        if index is None:
+            pending.append(delivery)
+        else:
+            pending.insert(index, delivery)
+        del pending[:-_PENDING_REPORT_LIMIT]
 
-    async def _deliver_report(self, book, delivery, clock, *, evidence, evicted):
+    @staticmethod
+    async def _settle_report_claim(book, update):
+        async def settle():
+            try:
+                await book.async_update_checks(update, guard=None, settle_claim=True)
+            except (OSError, Problem):
+                # A detached notebook or failed write leaves the claim staged.
+                return
+
+        task = asyncio.create_task(settle())
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # Finish recording a known outcome before the next runtime loads.
+            await task
+            raise
+
+    async def _deliver_report(self, book, delivery, clock, *, evidence, unstage, unclaim):
         owner = book.owner
         report = delivery["report"]
         attempted = False
@@ -508,90 +531,120 @@ class WatchRunner:
 
         try:
             await self.chat.send_report(owner, report, guard=send_guard, raise_rejected=True)
+        except asyncio.CancelledError:
+            # A staged report can recover its buttons if Telegram received it.
+            if not attempted:
+                await self._settle_report_claim(book, unclaim)
+            raise
         except (MessageRejected, OutsideActiveHours):
             retry = True
-        except OSError:
+        except (Problem, OSError):
             # A lost response can follow a successful delivery.
             pass
-        if attempted and not retry:
-            return
 
-        def retract(state, _tasks):
-            state["reports"] = [*evicted, *(row for row in state["reports"] if row["id"] != report["id"])]
-            for reminder in state.get("reminders", ()):
-                if reminder.get("report_id") == report["id"]:
-                    reminder.pop("reason", None)
+        def finish(state, _tasks):
+            if not unstage(state):
+                return {}
             if retry:
-                pending = state.setdefault("pending_reports", [])
-                pending.append(delivery)
-                del pending[:-_PENDING_REPORT_LIMIT]
+                self._queue_report(state, delivery)
+            elif attempted:
+                reports = state.setdefault("reports", [])
+                reports.append(report)
+                del reports[:-REPORT_LIMIT]
+                for reminder in state.get("reminders", ()):
+                    if reminder.get("report_id") == report["id"]:
+                        reminder["reason"] = report["reason"]
             return {}
 
-        await book.async_update_checks(retract, guard=lambda: self._report_alive(owner, report, None))
+        await self._settle_report_claim(book, finish)
 
     async def _retry_reports(self, book, pending, clock):
-        owner = book.owner
+        try:
+            for delivery in pending:
+                evidence = watch_reads.Evidence.restore(
+                    self.hass, book.owner, delivery.get("authorization"), sources=delivery["report"]["sources"],
+                )
+                await self._send_pending_report(book, delivery, clock, evidence)
+        except Problem:
+            return
+
+    async def _send_pending_report(self, book, delivery, clock, evidence):
+        owner, report = book.owner, delivery["report"]
+        claimed_index = None
+        evicted = []
 
         def alive():
             self.alive(owner)
 
-        for delivery in pending:
-            evidence = watch_reads.Evidence.restore(
-                self.hass, owner, delivery.get("authorization"), sources=delivery["report"]["sources"],
-            )
-            claimed = False
-            evicted = []
-
-            def authorized():
-                try:
-                    self._report_alive(owner, delivery["report"], evidence)
-                except Problem:
-                    return False
-                return True
-
-            allowed_before_load = authorized()
-            if allowed_before_load and delivery["respect_hours"] and not self._active_hours(owner, clock()):
-                continue
-
-            def claim(state, _tasks):
-                nonlocal claimed, evicted
-                queued = state.get("pending_reports", [])
-                if delivery not in queued:
-                    return {}
-                now = clock()
-                allowed = allowed_before_load and authorized()
-                day = delivery["day"]
-                if allowed:
-                    if delivery["respect_hours"] and not self._active_hours(owner, now):
-                        return {}
-                    if day is not None:
-                        today = counts(state, now, self.zone)
-                        if day != today["day"]:
-                            if today["messages"] >= self.config(owner).messages:
-                                return {}
-                            today["messages"] += 1
-                            state["counts"] = today
-                        day = today["day"]
-                # Move the report to history in the same write that claims the retry.
-                queued.remove(delivery)
-                if not queued:
-                    state.pop("pending_reports", None)
-                claimed = allowed
-                if claimed:
-                    delivery["day"] = day
-                    evicted = self._record_report(state, delivery["report"])
-                return {}
-
+        def authorized():
             try:
-                await self.authorize(owner)
-                await book.async_update_checks(claim, guard=alive)
+                self._report_alive(owner, report, evidence)
             except Problem:
-                return
-            if claimed:
-                try:
-                    await self._deliver_report(book, delivery, clock, evidence=evidence, evicted=evicted)
-                except Problem:
-                    continue
+                return False
+            return True
+
+        allowed_before_load = authorized()
+        if allowed_before_load and delivery["respect_hours"] and not self._active_hours(owner, clock()):
+            return
+
+        def claim(state, _tasks):
+            nonlocal claimed_index, evicted
+            queued = state.get("pending_reports", [])
+            if delivery not in queued:
+                return {}
+            now = clock()
+            allowed = allowed_before_load and authorized()
+            day = delivery["day"]
+            if allowed:
+                if delivery["respect_hours"] and not self._active_hours(owner, now):
+                    return {}
+                if day is not None:
+                    today = counts(state, now, self.zone)
+                    if day != today["day"]:
+                        if today["messages"] >= self.config(owner).messages:
+                            return {}
+                        today["messages"] += 1
+                        state["counts"] = today
+                    day = today["day"]
+            index = queued.index(delivery)
+            queued.pop(index)
+            if not queued:
+                state.pop("pending_reports", None)
+            if allowed:
+                claimed_index = index
+                delivery["day"] = day
+                # Save the button data before the send can reach Telegram.
+                staged = state.setdefault("staged_reports", [])
+                staged.append(report)
+                evicted = staged[:-REPORT_LIMIT]
+                del staged[:-REPORT_LIMIT]
+            return {}
+
+        def unstage(state):
+            staged = state.get("staged_reports", ())
+            retained = [row for row in staged if row["id"] != report["id"]]
+            if len(retained) == len(staged):
+                return False
+            if evicted or retained:
+                state["staged_reports"] = [*evicted, *retained][-REPORT_LIMIT:]
+            else:
+                state.pop("staged_reports")
+            return True
+
+        def unclaim(state, _tasks):
+            if unstage(state):
+                self._queue_report(state, delivery, index=claimed_index)
+            return {}
+
+        await self.authorize(owner)
+        try:
+            await book.async_update_checks(claim, guard=alive)
+        except asyncio.CancelledError:
+            if claimed_index is not None:
+                await self._settle_report_claim(book, unclaim)
+            raise
+        if claimed_index is not None:
+            await self._deliver_report(book, delivery, clock, evidence=evidence, unstage=unstage, unclaim=unclaim)
 
     async def _failure(self, book, run, clock, evidence):
         owner = book.owner

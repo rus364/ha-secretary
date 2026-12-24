@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 from . import accounts, schedule
 from .planner import DOMAIN, Problem
 from .providers import digest
+from .settings import Settings
 
 DATA_WATCH = f"{DOMAIN}.watch"
 BUILTIN_TASK = "0" * 32
@@ -127,8 +128,8 @@ class Notebook:
         self.lock = asyncio.Lock()
         self.key = f"{DATA_WATCH}.{runtime.entry.entry_id}.{digest(owner)}"
 
-    def _check(self, caller: str | None, enabled_only: bool) -> None:
-        if not self.runtime.paired(self.owner) or (
+    def _check(self, caller: str | None, enabled_only: bool, *, settle_claim=False) -> None:
+        if not self.runtime.paired(self.owner, settle_claim=settle_claim) or (
             caller is not None and self.runtime.owner_for(caller, enabled_only=enabled_only) != self.owner
         ):
             raise Problem("no_access")
@@ -172,10 +173,10 @@ class Notebook:
                 and schedule.moment(task["schedule"], self.runtime.runner.zone) is not None
             )
 
-    async def _save(self, data, caller=None, enabled_only=True, guard=None):
+    async def _save(self, data, caller=None, enabled_only=True, guard=None, *, settle_claim=False):
         async def persist():
             hass = self.runtime.hass
-            self._check(caller, enabled_only)
+            self._check(caller, enabled_only, settle_claim=settle_claim)
             if guard:
                 guard()
             await _store(hass, self.key).async_save(data)
@@ -366,11 +367,7 @@ class Notebook:
     def _take_feedback(self, state, key):
         drafts = state.get("feedback_drafts", [])
         draft = next((item for item in drafts if item["id"] == key), None)
-        audience = self.runtime.runner.audience(self.owner)
-        if draft is None or not any(
-            report["id"] == draft["report_id"] and report["audience"] == audience
-            for report in state.get("reports", ())
-        ):
+        if draft is None or self.runtime.runner.report_for(self.owner, state, draft["report_id"]) is None:
             raise Problem("stale")
         drafts.remove(draft)
         if not drafts:
@@ -431,18 +428,23 @@ class Notebook:
             tasks.append(task)
         return {"task": task}
 
-    async def async_update_checks(self, update, *, guard=None, enabled_only=True):
+    async def async_update_checks(self, update, *, guard=None, enabled_only=True, settle_claim=False):
         """Update check state and next runs together without recording a notebook edit.
 
         The synchronous callback receives the state and current task snapshots. It
         returns a mapping of task IDs to their new UTC datetimes or None. It may
         leave a task's schedule progress untouched by omitting its ID.
         Clearing a one-time task's next run records its completion.
+        Internal report claim bookkeeping may use the saved pairing while
+        the old runtime is draining.
         """
+        caller = None if settle_claim else self.owner
         async with self.lock:
-            self._check(self.owner, enabled_only)
-            data, _ = await self._load()
-            self._check(self.owner, enabled_only)
+            self._check(caller, enabled_only, settle_claim=settle_claim)
+            data, _ = await self._load(create=not settle_claim)
+            self._check(caller, enabled_only, settle_claim=settle_claim)
+            if data is None:
+                return
             if guard:
                 guard()
             runs = update(data["state"], deepcopy(data["tasks"]))
@@ -454,7 +456,7 @@ class Notebook:
                     task["next_run"] = run.isoformat() if run is not None else None
                     if run is None and schedule.moment(task["schedule"], self.runtime.runner.zone) is not None:
                         task["completed"] = True
-            await self._save(data, self.owner, enabled_only, guard=guard)
+            await self._save(data, caller, enabled_only, guard=guard, settle_claim=settle_claim)
 
 
 class WatchRuntime:
@@ -475,13 +477,25 @@ class WatchRuntime:
         account = self.users.get(user)
         return bool(account and account.is_active and not account.system_generated)
 
-    def paired(self, owner: str) -> bool:
+    def paired(self, owner: str, *, settle_claim=False) -> bool:
+        binding = self.settings.telegram_for(owner)
+        if (
+            binding is None or not self._active(owner) or self.entry.runtime_data is not self.settings
+            or accounts.service_entry(self.hass) is not self.entry
+        ):
+            return False
+        if not settle_claim:
+            return (
+                not self.closed and not getattr(self.hass, "is_stopping", False)
+                and self.entry.options is self.options
+            )
+        if self.entry.options is self.options:
+            return True
+        current = Settings.from_options(self.entry.options)
+        fresh = current.telegram_for(owner)
         return (
-            not self.closed and not getattr(self.hass, "is_stopping", False)
-            and self.entry.options is self.options and self.entry.runtime_data is self.settings
-            and accounts.service_entry(self.hass) is self.entry
-            and self._active(owner)
-            and self.settings.telegram_for(owner) is not None
+            fresh is not None and current.telegram_bot.bot_id == self.settings.telegram_bot.bot_id
+            and (fresh.chat_id, fresh.nonce) == (binding.chat_id, binding.nonce)
         )
 
     def owner_for(self, user: str | None, *, enabled_only: bool = True) -> str | None:
