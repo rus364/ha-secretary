@@ -56,7 +56,9 @@ class _Scope:
     """Resolve names and handles for one caller, then combine plain calls."""
 
     def __init__(self, hass, context, tz, seconds):
-        self.hass, self.context, self.tz, self.seconds = hass, context, tz, seconds
+        self.hass, self.context, self.tz = hass, context, tz
+        # All steps of a request share the time that a voice client waits.
+        self.deadline = asyncio.get_running_loop().time() + seconds
         self.user = getattr(context, "user_id", None)
         self.service = current_service(hass)
         self.calls = []
@@ -110,7 +112,12 @@ class _Scope:
     async def one(self, tool, args, **options):
         return (await self.plain(tool, args, **options))[0]
 
-    async def each(self, jobs, *, strict=False, partial=False):
+    def limit(self, share=1):
+        """Bound one step. A first step leaves a share of the time to the next ones."""
+        now = asyncio.get_running_loop().time()
+        return asyncio.timeout_at(now + max(0, self.deadline - now) * share)
+
+    async def each(self, jobs, *, strict=False, partial=False, share=1):
         """Read independent sources together and name those that failed.
 
         An error is raised for any failure if strict, for none if partial and
@@ -118,7 +125,7 @@ class _Scope:
         """
         async def read(job):
             tool, args, options = job if type(job) is tuple else ("search", job, {})
-            async with asyncio.timeout(self.seconds):
+            async with self.limit(share):
                 return await self.perform(tool, args, **options)
 
         found = await asyncio.gather(*map(read, jobs.values()), return_exceptions=True)
@@ -464,7 +471,7 @@ class _Scope:
         """Combine address books. One address in several books is still one person."""
         async def look(args):
             try:
-                async with asyncio.timeout(self.seconds):
+                async with self.limit():
                     return await self.one("search", args)
             except TimeoutError:
                 return Problem("unavailable")
@@ -539,11 +546,11 @@ class _Scope:
             raise Problem("no_access")
         return found
 
-    async def list_page(self, sources, paging, *, partial=False):
+    async def list_page(self, sources, paging, *, partial=False, share=1):
         done, failed = await self.each({
             key: {"kind": "lists", "account": key[0], "source": key[1], **paging}
             for key in sources
-        }, partial=partial)
+        }, partial=partial, share=share)
         items = [
             {"account": alias, "source": source, **item}
             for (alias, source), page in done.items() for item in page["items"]
@@ -564,7 +571,7 @@ class _Scope:
         while sources:
             # A failure on a later page must not discard the accounts already read.
             items, done, failed = await self.list_page(
-                sources, {"offset": offset, "limit": 10}, partial=offset > 0,
+                sources, {"offset": offset, "limit": 10}, partial=offset > 0, share=0.6,
             )
             lists.update((item["task_list"], item) for item in items)
             missing.update(failed)

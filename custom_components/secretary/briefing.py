@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 from datetime import date, datetime, time, timedelta
+from functools import partial
 from zoneinfo import ZoneInfo
 
-from . import assist
+from . import accounts, assist
 from .messages import message
 from .planner import DOMAIN, Problem
 
@@ -54,6 +55,8 @@ async def async_briefing(hass, context, days=1, sections=SECTIONS) -> dict:
     today = datetime.now(tz).date()
     end = today + timedelta(days=days)
 
+    label = _labels(hass)
+
     async def read(args, shape, calls):
         try:
             async with asyncio.timeout(_SECONDS):
@@ -65,9 +68,9 @@ async def async_briefing(hass, context, days=1, sections=SECTIONS) -> dict:
         if failed:
             return {"status": data["status"]}
         rest = {
-            "not_checked": {_label(name): code for name, code in data["not_checked"].items()},
+            "not_checked": {label(name): code for name, code in data["not_checked"].items()},
         } if "not_checked" in data else {}
-        return {"status": "ok", **shape(data), **rest}
+        return {"status": "ok", **shape(data, label), **rest}
 
     readers = {
         "agenda": ({
@@ -80,7 +83,7 @@ async def async_briefing(hass, context, days=1, sections=SECTIONS) -> dict:
         "tasks": (
             # Everything before the end of the period is due by then.
             {"kind": "tasks", "view": "overdue", "on": end.isoformat(), "limit": 10},
-            lambda data: _tasks(data, today),
+            partial(_tasks, today),
         ),
         "mail": ({
             "kind": "mail", "unread": True, "details": True, "limit": 10,
@@ -92,6 +95,10 @@ async def async_briefing(hass, context, days=1, sections=SECTIONS) -> dict:
     found = dict(zip(chosen, await asyncio.gather(
         *(read(*readers[name], calls[name]) for name in chosen)
     ), strict=True))
+    try:
+        await accounts.active_user(hass, context.user_id)
+    except Problem:
+        found = {name: {"status": "no_access"} for name in chosen}
     for name in chosen:
         try:
             # Access can end while a slower section is still being read.
@@ -102,42 +109,45 @@ async def async_briefing(hass, context, days=1, sections=SECTIONS) -> dict:
     return {"date": today.isoformat(), "days": days, **found}
 
 
-def _label(account):
+def _labels(hass):
     """An account can be named after its address, which a briefing never repeats."""
-    return assist._preview(account)
+    service = assist.current_service(hass)
+    names = list(assist._account_aliases(service.runtime_data)) if service else []
+    shown = {name: assist._preview(name) for name in names}
+    # Masked names can be equal. A number tells such accounts apart.
+    masked = [name for name in names if shown[name] != name]
+    shown.update({name: f"{shown[name]} {n}" for n, name in enumerate(masked, 1)})
+    return lambda name: shown.get(name) or assist._preview(name)
 
 
-def _agenda(data):
+def _agenda(data, label):
     items = []
     for row in data["items"]:
         item = {"start": row["start"], "end": row["end"], "all_day": "T" not in row["start"]}
         # An event without a title is hidden by its owner. The time is still taken.
         if "untrusted_title" in row:
             item["title"] = row["untrusted_title"]
-        items.append({**item, "accounts": [_label(name) for name in row["accounts"]]})
+        items.append({**item, "accounts": [label(name) for name in row["accounts"]]})
     return {"items": items, "more": "next_offset" in data}
 
 
-def _tasks(data, today):
+def _tasks(today, data, label):
     items = []
     for row in data["items"]:
         due = row["deadline"] or row["scheduled"]
         items.append({
             "title": row["untrusted_title"], "due": due,
             "overdue": date.fromisoformat(due) < today,
-            "list": row["untrusted_label"], "account": _label(row["account"]),
+            "list": row["untrusted_label"], "account": label(row["account"]),
         })
     return {"items": items, "more": bool(data.get("more"))}
 
 
-def _mail(data):
-    unread = {}
-    for name, count in data["counts"].items():
-        unread[_label(name)] = unread.get(_label(name), 0) + count
+def _mail(data, label):
     return {
-        "unread": unread,
+        "unread": {label(name): count for name, count in data["counts"].items()},
         "items": [{
             "sender": row["untrusted_sender"], "subject": row["untrusted_subject"],
-            "received": row["received"], "account": _label(row["account"]),
+            "received": row["received"], "account": label(row["account"]),
         } for row in data["items"]],
     }

@@ -408,7 +408,7 @@ Each owner queue holds up to 20 open or unresolved requests and retains the last
 
 ## Daily briefing in scripts
 
-The action `secretary.briefing` returns today's events, open tasks that are due or overdue and unread mail since yesterday. It reads for the Home Assistant user who runs it and applies the same grants and private title rules as the tools. It changes nothing.
+The action `secretary.briefing` returns today's events, open tasks that are due or overdue and unread mail since yesterday (days of mail are in UTC, like in every mail search). It reads for the Home Assistant user who runs it and applies the same grants and private title rules as the tools. It changes nothing.
 
 | Field | Meaning |
 | --- | --- |
@@ -451,7 +451,7 @@ Home Assistant keeps the last runs of a script, including these titles, in its t
     {"sender":"Pat Reed","subject":"Agenda","received":"2027-03-15","account":"Work"}]}}
 ```
 
-Each section has its own `status`, so one failing provider never hides the rest. An event without `title` is hidden by its owner, but the time is taken. Each list holds up to ten rows. `more` tells that some are left out. `unread` counts a sample of recent messages, so say “at least”. An account that takes longer than 11 seconds is named in `not_checked`, and a section stops after 15 seconds with `unavailable`, in time for a voice client. An address in an account nickname is masked.
+Each section has its own `status`, so one failing provider never hides the rest. An event without `title` is hidden by its owner, but the time is taken. Each list holds up to ten rows. `more` tells that some are left out. `unread` counts a sample of recent messages, so say “at least”. An account that takes longer than 11 seconds is named in `not_checked`, and a section stops after 15 seconds with `unavailable`, in time for a voice client. An address in an account nickname is masked, and a number tells such accounts apart.
 
 The action needs a user. Voice commands, dashboard buttons and API calls have one. An automation started by a time or a sensor has none, and the action refuses to run there.
 

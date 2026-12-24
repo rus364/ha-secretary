@@ -127,18 +127,29 @@ class Agenda(Briefing):
             found = await self.read()
         self.assertEqual(found["agenda"], {"status": "no_access"})
 
-    async def test_an_address_as_a_nickname_is_masked(self):
-        async def named(hass, context, tool, args, **options):
-            return {
-                "status": "ok", "not_checked": {"pat@example.com": "unavailable"},
-                "items": [{
-                    "start": "2027-03-15", "end": "2027-03-16", "accounts": ["lee@example.com"],
-                }],
-            }, False
+    async def test_a_disabled_user_gets_nothing_that_was_read_before(self):
+        self.f.blue.existing()
+        original = assist.async_call
 
-        with patch.object(assist, "async_call", named):
-            section = (await self.read(sections=["agenda"]))["agenda"]
-        self.assertEqual((len(section["items"]), len(section["not_checked"])), (1, 1))
+        async def disable(hass, context, tool, args, **options):
+            result = await original(hass, context, tool, args, **options)
+            if args["kind"] == "mail":
+                await asyncio.sleep(0.2)
+                self.user.is_active = False
+            return result
+
+        with patch.object(assist, "async_call", disable):
+            found = await self.read()
+        self.assertEqual({found[name]["status"] for name in briefing.SECTIONS}, {"no_access"})
+
+    async def test_addresses_as_nicknames_are_masked_but_differ(self):
+        names = {"lee@example.com": "blue", "pat@example.com": "green", "Home": "red"}
+        with patch.object(assist, "_account_aliases", return_value=names):
+            label = briefing._labels(self.hass)
+        shown = [label(name) for name in names]
+        self.assertEqual(len(set(shown)), 3)
+        self.assertEqual(shown[2], "Home")
+        self.assertNotIn("@", "".join(shown))
 
     async def test_only_the_callers_grants_count(self):
         self.f.blue.existing()
@@ -183,6 +194,31 @@ class Tasks(Briefing):
         )
         self.assertFalse(one["more"])
         self.assertEqual([row["title"] for row in two["items"]], ["Late", "Now", "Next"])
+
+    async def test_a_stalled_list_leaves_the_tasks_of_the_others(self):
+        lists = tasks.TaskAdapter.lists
+
+        async def slow(adapter, user, source):
+            await asyncio.sleep(0.15)
+            return await lists(adapter, user, source)
+
+        async def items(adapter, user, target):
+            if target.source == "google":
+                await asyncio.sleep(60)
+            return [NS(
+                title="Bread", done=False, scheduled="2026-03-01", deadline="", due="2026-03-01",
+                notes="", assigned=False, id="t", revision="r",
+            )]
+
+        with (
+            patch.object(tasks.TaskAdapter, "lists", slow),
+            patch.object(tasks.TaskAdapter, "items", items),
+            patch.object(briefing, "_SOURCE_SECONDS", 0.8), patch.object(briefing, "_SECONDS", 1.2),
+        ):
+            section = (await self.read(sections=["tasks"]))["tasks"]
+        self.assertEqual(section["status"], "ok")
+        self.assertTrue(section["items"])
+        self.assertEqual(section["not_checked"], {"one": "unavailable", "two": "unavailable"})
 
     async def test_lists_that_were_not_searched_are_reported(self):
         with patch.object(assist, "async_call", return_value=({"items": [], "more": True}, False)):
