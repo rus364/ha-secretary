@@ -33,6 +33,14 @@ Replies you write to approval prompts still go to the approval flow. A proposed 
 
 Reports, wishes and check progress are stored privately in Home Assistant. A restart clears conversational context and keeps reports, counters, schedules and reminders. Keep the HA Store, backups, Telegram history and any provider traces private.
 
+### Voice messages
+
+Send a voice message in the paired chat while Watch is enabled. Secretary replies with what it recognized, then handles the request in order with your typed messages. A forwarded voice message uses read-only tools, just like forwarded text. A voice reply to an approval card or edit prompt goes to the assistant with the original message as context. Use the approval button to apply a change.
+
+In **Secretary → Configure → Scheduled checks → Check settings**, set **Speech-to-text for Telegram voice messages** to **Automatic**, **Off** or a specific speech-to-text entity. Automatic uses the preferred Assist pipeline if its speech engine is usable, then tries the Home Assistant default engine. Secretary uses its language override or follows the Home Assistant language. If the engine requires PCM, enable Home Assistant's FFmpeg integration to convert Telegram's OGG with Opus audio.
+
+The speech engine receives the audio and may be a cloud service. The chat model receives the recognized text, and Telegram shows the transcript reply. Secretary keeps audio in memory and excludes audio and transcripts from its logs and diagnostics. Messages can be up to 10 minutes and 20 MB, with up to 16,000 recognized characters. The Telegram preview may show an ellipsis. Secretary sends the full text within that limit to the model.
+
 ## Verify in isolation
 
 Run the offline suite from the repository root with `python3 -m unittest discover -s tests`. To run the Watch AI Task cases, repeat with Core 2026.12.3, the Secretary manifest requirements and the requirements from Core's Conversation manifest installed. The Watch cases use a synthetic AI Task entity and mocked Telegram and provider connections.

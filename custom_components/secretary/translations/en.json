@@ -551,6 +551,7 @@
         "data": {
           "enabled": "Enable scheduled checks",
           "entity_id": "AI Task entity",
+          "voice": "Speech-to-text for Telegram voice messages",
           "first_hour": "Active from (hour)",
           "last_hour": "Active until (hour)",
           "messages": "Messages per day",
@@ -559,6 +560,7 @@
           "back": "← Back"
         },
         "data_description": {
+          "voice": "Automatic uses the preferred Assist pipeline or the Home Assistant default. The engine receives your audio and may be a cloud service.",
           "first_hour": "Use the Home Assistant time zone.",
           "last_hour": "Enter 24 for the end of the day.",
           "managers": "A shared voice device can use one of these identities."

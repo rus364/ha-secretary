@@ -184,6 +184,8 @@ Your organization decides whether external access is allowed, so ask the adminis
 
 Reading works now. Before Secretary can change anything, connect a [Telegram bot for approvals](telegram-approvals.md#set-up-and-review).
 
+To chat by voice in Telegram, enable Watch and choose a speech engine under **Scheduled checks → Check settings**. The engine receives your audio and may be a cloud service. [Telegram voice settings](watch.md#voice-messages)
+
 ## Change things later
 
 - **Another account:** choose **Add service** again. The wizard offers the app you already registered, so you only sign in. [More about several accounts](#several-accounts-and-one-app)

@@ -219,7 +219,7 @@ def _channels(value: object) -> dict[str, TelegramBinding]:
 
 @dataclass(frozen=True)
 class WatchConfig:
-    """One paired owner's settings for proactive checks."""
+    """One paired owner's settings for checks and Telegram chat."""
 
     enabled: bool = False
     entity_id: str = ""
@@ -229,6 +229,7 @@ class WatchConfig:
     calls: int = 60
     managers: tuple[str, ...] = ()
     nonce: str = ""
+    voice: str = "automatic"
 
     @classmethod
     def from_options(cls, data: object) -> WatchConfig | None:
@@ -243,6 +244,7 @@ class WatchConfig:
         calls = data.get("calls", defaults.calls)
         managers = data.get("managers", [])
         nonce = data.get("nonce", defaults.nonce)
+        voice = data.get("voice", defaults.voice)
         if (
             type(enabled) is not bool or not isinstance(entity, str)
             or entity and not re.fullmatch(r"ai_task\.[a-z0-9_]+", entity)
@@ -251,9 +253,11 @@ class WatchConfig:
             or not _positive(calls) or calls > WATCH_MAX_CALLS
             or not isinstance(managers, list) or not all(_identifier(uid) for uid in managers)
             or not isinstance(nonce, str)
+            or not isinstance(voice, str)
+            or voice not in ("automatic", "off") and not re.fullmatch(r"stt\.[a-z0-9_]+", voice)
         ):
             return None
-        return cls(enabled, entity, first, last, messages, calls, _identifiers(managers), nonce)
+        return cls(enabled, entity, first, last, messages, calls, _identifiers(managers), nonce, voice)
 
 
 def _watch_configs(value: object, channels: Mapping[str, TelegramBinding]) -> dict[str, WatchConfig]:

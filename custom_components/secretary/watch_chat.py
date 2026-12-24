@@ -2,12 +2,13 @@
 
 import asyncio
 from collections import deque
+from dataclasses import replace
 from datetime import UTC, datetime, time, timedelta
 from html import escape
 import re
 from uuid import uuid4
 
-from . import accounts, schedule, watch_reads
+from . import accounts, schedule, voice, watch_reads
 from .planner import Problem
 from .telegram_bot_api import MessageRejected
 from .telegram_ui import MESSAGE_LIMIT, WATCH_CALLBACK, Screen, block, exact
@@ -88,7 +89,9 @@ class WatchChat:
     def button(self, key, verb, target="0"):
         return f"{self.label(key)}:{WATCH_CALLBACK}{verb}:{target}"
 
-    async def _send(self, owner, text, rows=None, *, enabled_only=True, guard=None, raise_rejected=False):
+    async def _send(
+        self, owner, text, rows=None, *, enabled_only=True, guard=None, raise_rejected=False, reply_to=None,
+    ):
         try:
             await self.runner.authorize(owner, enabled_only=enabled_only)
             channel = self.runner.channel(owner)
@@ -96,7 +99,8 @@ class WatchChat:
                 return
             if guard:
                 guard()
-            return await channel.send(Screen(text, rows or []), raise_rejected=raise_rejected)
+            options = {"reply_to": reply_to} if reply_to is not None else {}
+            return await channel.send(Screen(text, rows or []), raise_rejected=raise_rejected, **options)
         except MessageRejected:
             raise
         except Problem:
@@ -485,7 +489,9 @@ class WatchChat:
             self.feedback.remove(owner)
 
     def enqueue(self, owner, incoming):
-        if not incoming.value.strip() or not incoming.forwarded and incoming.value.lstrip().startswith("/"):
+        if incoming.voice is None and (
+            not incoming.value.strip() or not incoming.forwarded and incoming.value.lstrip().startswith("/")
+        ):
             return
         if owner in self.queues:
             if len(self.queues[owner]) < 8:
@@ -514,18 +520,57 @@ class WatchChat:
             await channel.typing()
             await asyncio.sleep(max(0, due - loop.time()))
 
+    async def _voice_request(self, owner, incoming):
+        channel = self.runner.channel(owner)
+        if channel is None:
+            return None
+        config = self.runner.config(owner)
+        language = self.runner.runtime.settings.language
+        if language == "follow":
+            language = self.runner.hass.config.language
+
+        async def authorize():
+            await self.runner.authorize(owner)
+            if self.runner.channel(owner) is not channel:
+                raise Problem("no_access")
+
+        try:
+            text = await voice.async_transcribe(
+                self.runner.hass, channel.bot.token, incoming.voice,
+                setting=config.voice, language=language, authorize=authorize,
+            )
+        except voice.VoiceError as err:
+            await authorize()
+            await self.send_notice(owner, str(err), reply_to=incoming.message_id)
+            return None
+        await authorize()
+        preview = _preview(text, MESSAGE_LIMIT - 128, collapse=False)
+        if await self._send(
+            owner, f"{self.label('watch_voice_recognized')}\n{preview}", reply_to=incoming.message_id,
+        ) is None:
+            return None
+        await authorize()
+        return text
+
     async def _turn(self, owner, incoming):
         from .watch_model import SecretaryWatchAPI, generate
 
         evidence = watch_reads.Evidence()
         history = self.turns.setdefault(owner, deque(maxlen=4))
-        request = incoming.value[:4096]
         kind = "untrusted_forwarded_text" if incoming.forwarded else "owner_request"
         mode = "forwarded" if incoming.forwarded else "chat"
         api = None
+        typing = None
         answer = ""
         try:
             await self.runner.authorize(owner)
+            if incoming.voice is not None:
+                typing = asyncio.create_task(self._typing(owner), name="Secretary Watch typing")
+                request = await self._voice_request(owner, incoming)
+                if request is None:
+                    return
+                incoming = replace(incoming, value=request)
+            request = incoming.value if incoming.voice is not None else incoming.value[:4096]
             book = self.runner.runtime.notebook(owner)
             data = await book.async_read(caller=owner)
             if data["state"].get("pending_notices"):
@@ -542,12 +587,9 @@ class WatchChat:
                 kind: request,
             }
             api = SecretaryWatchAPI(self.runner, owner, mode, evidence, payload, history=history)
-            typing = asyncio.create_task(self._typing(owner), name="Secretary Watch typing")
-            try:
-                result = await generate(self.runner, owner, mode, payload, evidence, api=api)
-            finally:
-                typing.cancel()
-                await asyncio.gather(typing, return_exceptions=True)
+            if typing is None:
+                typing = asyncio.create_task(self._typing(owner), name="Secretary Watch typing")
+            result = await generate(self.runner, owner, mode, payload, evidence, api=api)
             reply = output_text(result, 1500)
             if reply and (not api.edits.pending_sent or reply != self.label("watch_edit_pending")):
                 self.runner.alive(owner, evidence)
@@ -559,6 +601,9 @@ class WatchChat:
         except Exception:
             await self.send_notice(owner, "watch_unavailable")
         finally:
+            if typing is not None:
+                typing.cancel()
+                await asyncio.gather(typing, return_exceptions=True)
             if api is not None:
                 tainted = api.edits.direct_taint or (api.edits.inherited_taint and bool(answer))
                 history.append({kind: request, "secretary": answer, "tainted": tainted})

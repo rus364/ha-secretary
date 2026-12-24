@@ -719,6 +719,12 @@ class SecretaryOptionsFlow(OptionsFlow):
                 return await self.async_step_watch_menu()
         ai_choices = {"preferred": self._watch_label("watch_preferred"), **{eid: eid for eid in entities}}
         entity = current.entity_id if current.entity_id in entities else "preferred"
+        voice_choices = {
+            "automatic": self._watch_label("watch_voice_automatic"),
+            "off": self._watch_label("watch_voice_disabled"),
+            **{eid: eid for eid in self.hass.states.async_entity_ids("stt")},
+        }
+        voice_choices.setdefault(current.voice, current.voice)
         bounds = {
             "first_hour": (0, 23), "last_hour": (1, 24),
             "messages": (1, WATCH_MAX_MESSAGES), "calls": (1, WATCH_MAX_CALLS),
@@ -726,6 +732,7 @@ class SecretaryOptionsFlow(OptionsFlow):
         fields = probatio.Schema({
             probatio.Required("enabled", default=current.enabled): selector.BooleanSelector(),
             probatio.Required("entity_id", default=entity): choices(ai_choices),
+            probatio.Required("voice", default=current.voice): choices(voice_choices),
             **{
                 probatio.Required(key, default=getattr(current, key)):
                     probatio.All(int, probatio.Range(min=low, max=high))

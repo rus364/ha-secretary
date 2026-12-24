@@ -95,18 +95,21 @@ class OptionsFlowTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("No suitable AI Task", form["description_placeholders"]["notice"])
         opts = {"enabled": True, "entity_id": "preferred", "managers": [manager.id]}
         self.assertEqual((await flow.async_step_watch_settings_edit(opts))["errors"], {"base": "watch_no_ai"})
-        self.hass.states.async_entity_ids = lambda domain: ["ai_task.demo"]
+        self.hass.states.async_entity_ids = lambda domain: {
+            "ai_task": ["ai_task.demo"], "stt": ["stt.demo"],
+        }[domain]
         form = await flow.async_step_watch_settings_edit()
         serialized = probatio.to_field_list(form["data_schema"], custom_serializer=config_validation.custom_serializer)
-        self.assertIn("entity_id", {field["name"] for field in serialized})
+        self.assertLessEqual({"entity_id", "voice"}, {field["name"] for field in serialized})
         self.assertEqual((await flow.async_step_watch_settings_edit(
             form["data_schema"](opts),
         ))["errors"], {"base": "watch_manager_conflict"})
-        await flow.async_step_watch_settings_edit(form["data_schema"]({**opts, "managers": []}))
+        await flow.async_step_watch_settings_edit(form["data_schema"]({**opts, "managers": [], "voice": "stt.demo"}))
         self.assertNotIn(self.user.id, self.entry.options["watch"])
         self.save(await flow.async_step_save_and_close())
         saved = Settings.from_options(self.entry.options).watch_for(self.user.id)
         self.assertEqual((saved.enabled, saved.entity_id, saved.first_hour), (True, "", 8))
+        self.assertEqual(saved.voice, "stt.demo")
 
     async def test_watch_pages_use_saved_access_and_apply_immediately(self):
         self.entry.options = {**self.entry.options, **paired_options(self.user.id), "watch": {self.user.id: {}}}

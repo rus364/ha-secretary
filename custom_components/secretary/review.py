@@ -853,8 +853,10 @@ class Reviews:
             runner.launch(runner.chat.callback, self._owner, incoming)
             return True
         if (
-            incoming.callback_id is None and incoming.reply_to is None
-            and (incoming.forwarded or incoming.value != COMMAND)
+            incoming.voice is not None or (
+                incoming.callback_id is None and incoming.reply_to is None
+                and (incoming.forwarded or incoming.value != COMMAND)
+            )
         ):
             if not self._channel.selected(self._owner):
                 return self._channel.closed
