@@ -365,7 +365,41 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         post.assert_awaited_once()
         self.assertTrue(result.error)
         self.assertEqual(result.data["status"], "unavailable")
-        self.assertNotIn(self.owner, self.runner.chat.turns)
+        self.assertFalse(self.runner.chat.turns[self.owner])
+
+    async def test_rejected_handoff_keeps_concurrent_turn(self):
+        send = tg.api.async_send_message
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def reject_slowly(*args, **kwargs):
+            if not started.is_set():
+                started.set()
+                await release.wait()
+                raise MessageRejected("unavailable")
+            return await send(*args, **kwargs)
+
+        async def respond(task, chat_log):
+            # Reject the handoff while this turn already holds the conversation.
+            release.set()
+            result = await asyncio.wait_for(pending_handoff, 3)
+            self.assertEqual(result.data["status"], "unavailable")
+            return "Sample reply."
+
+        self.entity.respond.side_effect = respond
+        with patch.object(tg.api, "async_send_message", side_effect=reject_slowly):
+            pending_handoff = asyncio.create_task(
+                self.assist_turn(self.owner)("watch", operation="handoff", text="Enter an email.")
+            )
+            try:
+                await asyncio.wait_for(started.wait(), 3)
+                await self.f.emit(self.f.message("Sample request."))
+                await self.drain()
+            finally:
+                release.set()
+                await asyncio.gather(pending_handoff, return_exceptions=True)
+        turn, = self.runner.chat.turns[self.owner]
+        self.assertEqual(turn["owner_request"], "Sample request.")
+        self.assertEqual(turn["secretary"], "Sample reply.")
 
     async def test_handoff_rechecks_manager_access_before_sending(self):
         manager = self.f.proposer.id
@@ -424,11 +458,13 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
             pending_handoff = asyncio.create_task(
                 self.assist_turn(self.owner)("watch", operation="handoff", text=text)
             )
-            await delivered.wait()
-            await self.f.emit(self.f.message("sample@example.invalid"))
-            await self.drain()
-            release.set()
-            result = await pending_handoff
+            try:
+                await asyncio.wait_for(delivered.wait(), 3)
+                await self.f.emit(self.f.message("sample@example.invalid"))
+                await self.drain()
+            finally:
+                release.set()
+                result = await asyncio.wait_for(pending_handoff, 3)
         self.assertTrue(result.error)
         self.assertEqual(result.data["status"], "unavailable")
         self.assertEqual(self.f.sent[1]["text"], "Continue in Telegram:\n" + text)

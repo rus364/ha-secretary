@@ -145,8 +145,7 @@ class WatchChat:
                         del history[index]
                         if evicted is not None and len(history) < history.maxlen:
                             history.appendleft(evicted)
-                        if not history:
-                            self.turns.pop(owner, None)
+                        # Keep an emptied deque. A concurrent turn may already hold it.
                         break
             raise Problem("unavailable") from None
         if sent is None:
