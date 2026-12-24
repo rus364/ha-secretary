@@ -7,7 +7,7 @@ from html import escape
 import re
 from uuid import uuid4
 
-from . import schedule, watch_reads
+from . import accounts, schedule, watch_reads
 from .planner import Problem
 from .telegram_bot_api import MessageRejected
 from .telegram_ui import MESSAGE_LIMIT, WATCH_CALLBACK, Screen, block, exact
@@ -104,6 +104,52 @@ class WatchChat:
 
     async def send_notice(self, owner, key, **options):
         await self._send(owner, self.label(key), **options)
+
+    async def handoff(self, owner, text, *, caller):
+        """Deliver an Assist draft and retain it as untrusted conversation context."""
+        from .telegram import get_reviews
+
+        await self.runner.authorize(owner)
+        if caller != owner:
+            if caller not in self.runner.config(owner).managers:
+                raise Problem("no_access")
+            await accounts.active_user(self.runner.hass, caller)
+        try:
+            await self.runner.runtime.notebook(owner).async_read(caller=owner)
+        except OSError:
+            raise Problem("unavailable") from None
+
+        seed = {"untrusted_handoff": text, "secretary": "", "tainted": True}
+        evicted = None
+
+        def guard():
+            nonlocal evicted
+            if caller != owner and caller not in self.runner.config(owner).managers:
+                raise Problem("no_access")
+            # The selected channel can route text replies only with an active review queue.
+            if get_reviews(self.runner.hass, owner_id=owner) is None:
+                raise Problem("unavailable")
+            history = self.turns.setdefault(owner, deque(maxlen=4))
+            evicted = history[0] if len(history) == history.maxlen else None
+            history.append(seed)
+
+        preview = _preview(text, MESSAGE_LIMIT - 128, collapse=False)
+        message = f"{self.label('watch_handoff_header')}\n{preview}"
+        try:
+            sent = await self._send(owner, message, guard=guard, raise_rejected=True)
+        except MessageRejected:
+            history = self.turns.get(owner)
+            if history is not None:
+                for index, item in enumerate(history):
+                    if item is seed:
+                        del history[index]
+                        if evicted is not None and len(history) < history.maxlen:
+                            history.appendleft(evicted)
+                        # Keep an emptied deque. A concurrent turn may already hold it.
+                        break
+            raise Problem("unavailable") from None
+        if sent is None:
+            raise Problem("unavailable")
 
     async def send_report(self, owner, report, *, guard=None, raise_rejected=False):
         return await self._send(
@@ -486,6 +532,7 @@ class WatchChat:
                 await self.flush_notices(owner)
             payload = {
                 "owner_wishes": data["wishes"],
+                "home_time": utcnow().astimezone(self.runner.zone).isoformat(),
                 "untrusted_earlier_turns": [
                     {key: value for key, value in turn.items() if key != "tainted"} for turn in history
                 ],

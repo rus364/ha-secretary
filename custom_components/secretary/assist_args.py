@@ -49,6 +49,7 @@ _PREPARE = {
 _WATCH = {
     "list": ("", ""),
     "recent": ("", ""),
+    "handoff": ("text", ""),
     "add": ("text schedule", "paused"),
     "change": ("task", "text schedule paused"),
     "remove": ("task", ""),

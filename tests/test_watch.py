@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 from zoneinfo import ZoneInfo
 
-from custom_components.secretary import assist, schedule, watch
+from custom_components.secretary import assist, schedule, telegram, watch
 from custom_components.secretary.planner import DOMAIN, Problem
 from custom_components.secretary.providers import digest
 from custom_components.secretary.settings import Settings
@@ -270,6 +270,45 @@ class NotebookTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(error)
         self.users["manager"].is_active = False
         self.assertEqual((await call("manager", operation="list"))[0]["status"], "no_access")
+
+    async def test_handoff_requires_assist_dispatch_and_a_reply_capable_channel(self):
+        chat = self.runtime.runner.chat
+        send = AsyncMock(return_value=None)
+        edit = AsyncMock()
+        text = "Draft <address> & details."
+        with patch.object(self.runtime.runner, "channel", return_value=NS(send=send)):
+            result, error = await assist.async_call(
+                self.hass, NS(user_id="owner"), "watch", {"operation": "handoff", "text": text},
+                watch_edit=edit,
+            )
+            self.assertTrue(error)
+            self.assertEqual(result["status"], "no_access")
+            edit.assert_not_awaited()
+            with self.assertRaisesRegex(Problem, "^no_access$"):
+                await chat.handoff("owner", text, caller="stranger")
+            self.users["manager"].is_active = False
+            with self.assertRaisesRegex(Problem, "^no_access$"):
+                await chat.handoff("owner", text, caller="manager")
+            with self.assertRaisesRegex(Problem, "^no_access$"):
+                await chat.handoff("friend", text, caller="friend")
+            with self.assertRaisesRegex(Problem, "^unavailable$"):
+                await chat.handoff("owner", text, caller="owner")
+            send.assert_not_awaited()
+        with self.assertRaisesRegex(Problem, "^unavailable$"):
+            await chat.handoff("owner", text, caller="owner")
+        self.assertFalse(chat.turns)
+
+    async def test_handoff_header_uses_integration_language(self):
+        self.entry.options = {**self.entry.options, "language": "ru"}
+        await self.restart()
+        send = AsyncMock(return_value=1)
+        chat = self.runtime.runner.chat
+        with (
+            patch.object(telegram, "get_reviews", return_value=NS()),
+            patch.object(self.runtime.runner, "channel", return_value=NS(send=send)),
+        ):
+            await chat.handoff("owner", "Draft <address> & details.", caller="manager")
+        self.assertEqual(send.await_args.args[0].text, "Продолжим в Telegram:\nDraft &lt;address&gt; &amp; details.")
 
     async def test_off_preserves_store_and_removed_pair_or_user_cleans_up(self):
         await self.book.async_edit("set_wishes", wishes="Check the garden\r\nWeekly")

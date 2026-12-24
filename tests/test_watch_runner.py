@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from html import escape, unescape
 from importlib.util import find_spec
@@ -12,7 +13,7 @@ import unittest
 from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
-from custom_components.secretary import assist, assist_scope, mail_google, watch
+from custom_components.secretary import assist, assist_scope, mail_google, telegram, watch
 from custom_components.secretary.planner import Problem
 from custom_components.secretary.telegram_bot_api import MessageRejected, _post as telegram_post
 from custom_components.secretary.telegram_ui import Screen
@@ -291,6 +292,263 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.data["status"], "no_access")
         self.assertFalse(self.f.sent)
         self.assertNotIn("edit_drafts", await self.state())
+
+    async def test_assist_owner_and_manager_can_continue_drafts_in_telegram(self):
+        manager = self.f.proposer.id
+        text = "Draft <planning> & notes.\nPlease enter the attendee's email address."
+        address = "sample@example.invalid"
+        seed = {"untrusted_handoff": text, "secretary": ""}
+
+        async def respond(task, chat_log):
+            payload = json.loads(task.instructions.splitlines()[-1])
+            self.assertEqual(payload["owner_request"], address)
+            self.assertEqual(payload["untrusted_earlier_turns"], [seed])
+            self.assertTrue(task.llm_api.edits.inherited_taint)
+            self.assertFalse(task.llm_api.edits.direct_taint)
+            edit = await chat_log.llm_api.async_call_tool(llm.ToolInput("secretary__watch", {
+                "operation": "set_wishes", "wishes": "Check the sample agenda.",
+            }))
+            self.assertFalse(edit.error)
+            self.assertEqual(edit.data["status"], "pending_confirmation")
+            return edit.data["message"]
+
+        self.entity.respond.side_effect = respond
+        for caller in (self.owner, manager):
+            with self.subTest(owner_is_caller=caller == self.owner):
+                await self.configure(managers=[manager])
+                call = self.assist_turn(caller)
+                results = await asyncio.gather(*(
+                    call("watch", operation="handoff", text=text) for _ in range(2)
+                ))
+                sent, = (result for result in results if not result.error)
+                limited, = (result for result in results if result.error)
+                self.assertEqual(sent.data, {
+                    "status": "watch_handoff_sent", "message": "Sent to the owner's private Telegram chat.",
+                })
+                self.assertEqual(limited.data, {
+                    "status": "watch_handoff_limit", "message": "You can send only one Telegram handoff per turn.",
+                })
+                card = self.f.sent[self.f.mid]
+                self.assertEqual(card["chat_id"], self.f.chat)
+                self.assertEqual(card["text"], "Continue in Telegram:\n" + escape(text, quote=False))
+                self.assertFalse(self.f.buttons())
+                self.assertEqual(list(self.runner.chat.turns[self.owner]), [{**seed, "tainted": True}])
+                self.assertNotIn("edit_drafts", await self.state())
+
+                await self.f.emit(self.f.message(address))
+                await self.drain()
+                confirmation = self.draft_card()
+                self.assertEqual(self.f.sent[confirmation]["chat_id"], self.f.chat)
+                self.assertEqual((await self.book.async_read())["wishes"], "")
+                await self.tap("Cancel", confirmation)
+                self.assertEqual((await self.book.async_read())["wishes"], "")
+                self.assertFalse(self.f.writes)
+
+    async def test_handoff_requires_readable_approval_book(self):
+        with (
+            patch.object(self.f.store, "async_load", side_effect=OSError),
+            self.assertLogs(telegram.__name__, level="WARNING"),
+        ):
+            await self.configure()
+        self.assertIsNone(telegram.get_reviews(self.f.hass, owner_id=self.owner))
+        self.assertIsNotNone(self.runner.channel(self.owner))
+
+        result = await self.assist_turn(self.owner)("watch", operation="handoff", text="Enter an email.")
+        self.assertTrue(result.error)
+        self.assertEqual(result.data["status"], "unavailable")
+        self.assertFalse(self.f.sent)
+        self.assertNotIn(self.owner, self.runner.chat.turns)
+
+    async def test_rejected_handoff_does_not_seed_conversation(self):
+        with patch.object(tg.api, "_post", side_effect=MessageRejected("unavailable")) as post:
+            result = await self.assist_turn(self.owner)("watch", operation="handoff", text="Enter an email.")
+        post.assert_awaited_once()
+        self.assertTrue(result.error)
+        self.assertEqual(result.data["status"], "unavailable")
+        self.assertFalse(self.runner.chat.turns[self.owner])
+
+    async def test_rejected_handoff_keeps_concurrent_turn(self):
+        send = tg.api.async_send_message
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def reject_slowly(*args, **kwargs):
+            if not started.is_set():
+                started.set()
+                await release.wait()
+                raise MessageRejected("unavailable")
+            return await send(*args, **kwargs)
+
+        async def respond(task, chat_log):
+            # Reject the handoff while this turn already holds the conversation.
+            release.set()
+            result = await asyncio.wait_for(pending_handoff, 3)
+            self.assertEqual(result.data["status"], "unavailable")
+            return "Sample reply."
+
+        self.entity.respond.side_effect = respond
+        with patch.object(tg.api, "async_send_message", side_effect=reject_slowly):
+            pending_handoff = asyncio.create_task(
+                self.assist_turn(self.owner)("watch", operation="handoff", text="Enter an email.")
+            )
+            try:
+                await asyncio.wait_for(started.wait(), 3)
+                await self.f.emit(self.f.message("Sample request."))
+                await self.drain()
+            finally:
+                release.set()
+                await asyncio.gather(pending_handoff, return_exceptions=True)
+        turn, = self.runner.chat.turns[self.owner]
+        self.assertEqual(turn["owner_request"], "Sample request.")
+        self.assertEqual(turn["secretary"], "Sample reply.")
+
+    async def test_handoff_rechecks_manager_access_before_sending(self):
+        manager = self.f.proposer.id
+        await self.configure(managers=[manager])
+        configs = self.runner.runtime.settings.watch
+        channel = self.runner.channel(self.owner)
+
+        def select_after_revocation(owner):
+            configs[owner] = replace(configs[owner], managers=())
+            return channel
+
+        with patch.object(self.runner, "channel", side_effect=select_after_revocation):
+            result = await self.assist_turn(manager)("watch", operation="handoff", text="Enter an email.")
+        self.assertTrue(result.error)
+        self.assertEqual(result.data["status"], "unavailable")
+        self.assertFalse(self.f.sent)
+        self.assertNotIn(self.owner, self.runner.chat.turns)
+
+    async def test_handoff_requires_readable_notebook(self):
+        book = self.runner.runtime.notebook(self.owner)
+        with patch.object(book, "async_read", side_effect=OSError("disk error")):
+            result = await self.assist_turn(self.owner)("watch", operation="handoff", text="Enter an email.")
+        self.assertTrue(result.error)
+        self.assertEqual(result.data["status"], "unavailable")
+        self.assertFalse(self.f.sent)
+        self.assertNotIn(self.owner, self.runner.chat.turns)
+
+    async def test_handoff_without_ack_seeds_conversation_before_send_returns(self):
+        text = "Enter an email."
+        send = tg.api.async_send_message
+        delivered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def deliver_slowly(*args, **kwargs):
+            sent = await send(*args, **kwargs)
+            if not delivered.is_set():
+                delivered.set()
+                await release.wait()
+                return None
+            return sent
+
+        async def respond(task, chat_log):
+            payload = json.loads(task.instructions.splitlines()[-1])
+            self.assertEqual(payload["untrusted_earlier_turns"], [{
+                "untrusted_handoff": text, "secretary": "",
+            }])
+            edit = await chat_log.llm_api.async_call_tool(llm.ToolInput("secretary__watch", {
+                "operation": "set_wishes", "wishes": "Quiet nights.",
+            }))
+            self.assertFalse(edit.error)
+            self.assertEqual(edit.data["status"], "pending_confirmation")
+            return ""
+
+        self.entity.respond.side_effect = respond
+        with patch.object(tg.api, "async_send_message", side_effect=deliver_slowly):
+            pending_handoff = asyncio.create_task(
+                self.assist_turn(self.owner)("watch", operation="handoff", text=text)
+            )
+            try:
+                await asyncio.wait_for(delivered.wait(), 3)
+                await self.f.emit(self.f.message("sample@example.invalid"))
+                await self.drain()
+            finally:
+                release.set()
+                result = await asyncio.wait_for(pending_handoff, 3)
+        self.assertTrue(result.error)
+        self.assertEqual(result.data["status"], "unavailable")
+        self.assertEqual(self.f.sent[1]["text"], "Continue in Telegram:\n" + text)
+        self.assertTrue(any("Save" in self.f.buttons(mid) for mid in self.f.sent))
+
+    async def test_handoff_continuation_keeps_account_approval(self):
+        provider = inbox.MailTest()
+        provider.t, provider.hass = self.f, self.f.hass
+        self.f.unregister["mail"]()
+        gmail = inbox.GmailSession()
+        self.enterContext(patch.object(mail_google, "_session", return_value=gmail))
+        await provider.connect("blue")
+        self.f.profile["feature_propose"]["mail"].append(self.owner)
+        await self.f.reload()
+        address = "sample@example.invalid"
+
+        async def respond(task, chat_log):
+            payload = json.loads(task.instructions.splitlines()[-1])
+            self.assertIn(address, payload["owner_request"])
+            result = await chat_log.llm_api.async_call_tool(llm.ToolInput("secretary__prepare", {
+                "action": "send", "to": [address], "subject": "Sample update", "body": "Sample body.",
+            }))
+            self.assertFalse(result.error)
+            self.assertEqual(result.data["status"], "pending")
+            return "The draft is ready to review."
+
+        self.entity.respond.side_effect = respond
+        result = await self.assist_turn(self.owner)("watch", operation="handoff", text="Draft a sample update.")
+        self.assertFalse(result.error)
+        await self.f.emit(self.f.message(f"Prepare the draft for {address}."))
+        await self.drain()
+        self.assertEqual(self.f.text, "The draft is ready to review.")
+        request, = (await self.f.store.async_load())["pending"]
+        self.assertEqual(request["proposal"]["feature"], "mail")
+        approval, = (mid for mid in self.f.sent if "Approve" in self.f.buttons(mid))
+        self.assertEqual(self.f.sent[approval]["chat_id"], self.f.chat)
+        self.assertIn(address, self.f.sent[approval]["text"])
+        self.assertFalse(gmail.posts)
+        await self.tap("Reject", approval)
+        self.assertFalse(gmail.posts)
+
+    async def test_telegram_chat_cannot_call_or_discover_handoff(self):
+        async def respond(task, chat_log):
+            tool = next(tool for tool in chat_log.llm_api.tools if tool.name == "secretary__watch")
+            schema = probatio.to_openapi(tool.parameters)
+            self.assertNotIn("handoff", schema["properties"]["operation"]["enum"])
+            self.assertNotIn("handoff", tool.description)
+            data, error = await task.llm_api.call(
+                self.f.hass, Context(user_id=self.owner), "watch",
+                {"operation": "handoff", "text": "Enter an email."},
+            )
+            self.assertTrue(error)
+            self.assertEqual(data["status"], "no_access")
+            return "Type the email address here."
+
+        self.entity.respond.side_effect = respond
+        await self.f.emit(self.f.message("Where can I enter the address?"))
+        await self.drain()
+        self.assertEqual(self.f.text, "Type the email address here.")
+        self.assertIn(
+            "offer both creating a solo event without invitations and typing the address here.",
+            self.entity.respond.await_args.args[0].instructions,
+        )
+        turn, = self.runner.chat.turns[self.owner]
+        self.assertNotIn("untrusted_handoff", turn)
+
+    async def test_chat_and_forwarded_payloads_use_home_time(self):
+        before_midnight = NOW.replace(hour=22, minute=15)
+        cases = (("chat", "owner_request", NOW), ("forwarded", "untrusted_forwarded_text", before_midnight))
+        self.entity.respond.return_value = "Sample dates."
+        for mode, key, now in cases:
+            with (
+                self.subTest(mode=mode),
+                patch("custom_components.secretary.watch_chat.utcnow", return_value=now),
+            ):
+                incoming = self.f.message("What is on tomorrow's calendar?")
+                if mode == "forwarded":
+                    incoming["message"]["forward_origin"] = {"type": "hidden_user", "sender_user_name": "Sample"}
+                await self.f.emit(incoming)
+                await self.drain()
+                payload = self.payload()
+                self.assertEqual(self.generate.await_args.kwargs["task_name"], f"Secretary {mode}")
+                self.assertEqual(payload["home_time"], now.astimezone(self.runner.zone).isoformat())
+                self.assertEqual(payload[key], incoming["message"]["text"])
 
     async def test_empty_check_and_unchanged_after_restart_use_no_model(self):
         await self.check()

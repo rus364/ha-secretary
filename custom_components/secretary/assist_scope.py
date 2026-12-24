@@ -36,7 +36,10 @@ _OUTAGES = (
 _NOT_FOUND = ("unknown_person", "clarify_person", "clarify_address")
 
 
-async def run(hass, context, tool, args, *, seconds=None, calls=None, watch_read=False, watch_edit=None):
+async def run(
+    hass, context, tool, args, *, seconds=None, calls=None, watch_read=False, watch_edit=None,
+    watch_handoff=None,
+):
     """Run one validated request. Return its data and feature like a plain call.
 
     A caller that holds the answer back can shorten the time for each source and
@@ -46,7 +49,7 @@ async def run(hass, context, tool, args, *, seconds=None, calls=None, watch_read
     """
     tz = ZoneInfo(hass.config.time_zone)
     if tool == "watch":
-        return await _watch(hass, context, args, tz, watch_edit), "watch"
+        return await _watch(hass, context, args, tz, watch_edit, watch_handoff), "watch"
     args = normalize_arguments(tool, args, tz, datetime.now(tz).date())
     values = _arguments(tool, args)
     scope = _Scope(hass, context, tz, seconds or _SOURCE_SECONDS, watch_read=watch_read)
@@ -56,7 +59,7 @@ async def run(hass, context, tool, args, *, seconds=None, calls=None, watch_read
     return result
 
 
-async def _watch(hass, context, args, tz, watch_edit):
+async def _watch(hass, context, args, tz, watch_edit, watch_handoff):
     user = getattr(context, "user_id", None)
     service = current_service(hass)
     runtime = watch.get_runtime(hass)
@@ -67,6 +70,10 @@ async def _watch(hass, context, args, tz, watch_edit):
         raise Problem("no_access")
     values = _arguments("watch", normalize_arguments("watch", args, tz, datetime.now(tz).date()))
     operation = values.pop("operation")
+    if operation == "handoff":
+        if watch_handoff is None:
+            raise Problem("no_access")
+        return await watch_handoff(book, **values)
     if operation == "list":
         data = await book.async_read(caller=user)
         return {"wishes": data["wishes"], "tasks": data["tasks"]}

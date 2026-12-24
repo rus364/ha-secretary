@@ -1786,6 +1786,18 @@ class Contracts(unittest.TestCase):
         self.assertNotIn("nominative", platform._DESCRIPTIONS["search"])
         self.assertNotIn("use 30", platform._DESCRIPTIONS["availability"])
 
+    def test_handoff_requires_bounded_printable_text(self):
+        args = {"operation": "handoff", "text": "Draft <test>\r\nType the address here."}
+        self.assertEqual(assist_args.validate("watch", args)["text"], args["text"].replace("\r\n", "\n"))
+        args["text"] = "x" * watch.MAX_TEXT
+        self.assertEqual(assist_args.validate("watch", args), args)
+        for invalid in ("", " \n", "x\x00", "x" * (watch.MAX_TEXT + 1), ["draft"]):
+            with self.subTest(text=invalid), self.assertRaisesRegex(Problem, "^invalid_watch_text$"):
+                assist_args.validate("watch", {**args, "text": invalid})
+        for invalid in ({"operation": "handoff"}, {**args, "schedule": "every 30m"}):
+            with self.subTest(args=invalid), self.assertRaisesRegex(Problem, "^invalid_arguments$"):
+                assist_args.validate("watch", invalid)
+
     def test_calendar_arrays_take_one_to_five_distinct_handles_and_no_account(self):
         keys = [uuid4().hex for _ in range(5)]
         for tool, extra in (("search", {"kind": "agenda"}), ("availability", {"minutes": 30})):
@@ -1891,16 +1903,25 @@ class HomeAssistantTools(Calls):
         tool = next(tool for tool in tools if tool.name == "secretary__watch")
         self.assertFalse(tool.annotations.read_only)
         self.assertTrue(tool.annotations.destructive)
-        self.assertEqual(probatio.to_openapi(tool.parameters)["required"], ["operation"])
+        schema = probatio.to_openapi(tool.parameters)
+        self.assertEqual(schema["required"], ["operation"])
+        self.assertIn("handoff", schema["properties"]["operation"]["enum"])
+        self.assertIn("continue in the owner's private Telegram chat if an email address", tool.description)
+        self.assertIn("operation=handoff", tool.description)
         outsider = NS(context=Context(user_id=uuid4().hex))
         self.assertEqual(len(platform.async_get_tools(self.hass, outsider, llm.LLM_API_ASSIST).tools), 4)
-        result = await tool.async_call(self.hass, llm.ToolInput(
-            tool_name=tool.name, tool_args={"operation": "list"},
-        ), outsider)
+        request = llm.ToolInput(tool_name=tool.name, tool_args={"operation": "handoff", "text": "Enter an email."})
+        result = await tool.async_call(self.hass, request, outsider)
+        self.assertTrue(result.error)
         self.assertEqual(result.data["status"], "no_access")
-        service.options = {**service.options, "watch": {}}
+        service.options = {**service.options, "watch": {self.f.owner.id: {"enabled": False}}}
         service.runtime_data = Settings.from_options(service.options)
+        await watch.async_stop(self.hass)
+        await watch.async_start(self.hass, service)
         self.tools()
+        result = await tool.async_call(self.hass, request, self.context)
+        self.assertTrue(result.error)
+        self.assertEqual(result.data["status"], "no_access")
 
     async def test_core_tools_across_calls_and_restart(self):
         async def invoke(operation, **args):
