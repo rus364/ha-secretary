@@ -218,7 +218,7 @@ class _ContactAccess:
             if applied and receipt.source_id:
                 applied = saved.data.source["id"] == receipt.source_id
         else:
-            applied = digest(saved.data.canonical()) == receipt.fingerprint
+            applied = saved.data.fingerprint() == receipt.fingerprint
         return applied, saved
 
     async def send(self, receipt, book, body, source, authorize):
@@ -312,7 +312,7 @@ async def async_create_contact(
             key = access.key(destination.url.rstrip("/") + "/" + uid + ".vcf")
             _card_path(destination.url, key.resource)
             receipt = ContactReceipt(
-                key, access.provider, "create", fingerprint=digest(VCard(edited).canonical()),
+                key, access.provider, "create", fingerprint=VCard(edited).fingerprint(),
             )
         return await access.send(receipt, destination, body, None, authorize)
 
@@ -355,7 +355,7 @@ async def _change_contact(hass, user_id, account, key, revision, change, authori
                 if before.data.source == edited:
                     return ContactResult("unchanged", before.card)
                 body = _vcard_payload(edited)
-                fingerprint = digest(VCard(edited).canonical())
+                fingerprint = VCard(edited).fingerprint()
         receipt = ContactReceipt(key, access.provider, action, revision, fingerprint, source_id)
         return await access.send(receipt, book, body, source, authorize)
 

@@ -1,10 +1,12 @@
 """Edit vCard 3.0 and 4.0 without reserializing untouched content lines."""
 
 from dataclasses import dataclass
+import json
 import re
 
-from .contact_fields import MAX_ENTRIES, ContactValue, text
+from .contact_fields import MAX_ENTRIES, ContactValue, note_text, text
 from .planner import Problem
+from .providers import digest
 
 _SINGLE = {
     "NICKNAME": "nickname", "ORG": "organization", "TITLE": "job_title", "NOTE": "note",
@@ -30,18 +32,19 @@ def _parts(value, delimiter):
     return result
 
 
-def _decode(value, limit=512):
+def _decode(value, limit=512, *, note=False):
     def unescape(match):
         char = match[1]
         if char not in ("\\", ",", ";", "n", "N"):
             raise _unsafe()
         return "\n" if char in ("n", "N") else char
 
-    return text(re.sub(r"\\(.|$)", unescape, value), limit)
+    value = re.sub(r"\\(.|$)", unescape, value)
+    return note_text(value) if note else text(value, limit)
 
 
 def _encode(value):
-    return value.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,")
+    return value.replace("\\", "\\\\").replace(";", "\\;").replace(",", "\\,").replace("\n", r"\n")
 
 
 def _single_value(value):
@@ -125,8 +128,14 @@ class VCard:
     def new(cls, uid):
         return cls(f"BEGIN:VCARD\r\nVERSION:3.0\r\nUID:{uid}\r\nN:;;;;\r\nFN:\r\nEND:VCARD\r\n")
 
-    def canonical(self):
-        return "\n".join(line.unfolded for line in self.lines)
+    def fingerprint(self):
+        """Hash managed fields for readback verification."""
+        fields = self.fields()
+        for key in _MULTIPLE.values():
+            if key in fields:
+                fields[key] = sorted({entry.value for entry in fields[key]})
+        fields["unreadable"] = sorted(fields["unreadable"])
+        return digest(json.dumps(fields, sort_keys=True))
 
     def _one(self, field):
         indices = self.properties.get(field, [])
@@ -188,7 +197,7 @@ class VCard:
                     value = _parts(value, ";")[0]
                 if field in ("NICKNAME", "TITLE", "NOTE"):
                     value = _single_value(value)
-                result[key] = _decode(value, 4096 if key == "note" else 512)
+                result[key] = _decode(value, note=key == "note")
             except Problem:
                 unreadable.add(key)
         for field, key in _MULTIPLE.items():

@@ -4,7 +4,7 @@ import json
 import re
 
 from .bounded import read_json, single_attempt
-from .contact_fields import MAX_ENTRIES, ContactValue, text
+from .contact_fields import MAX_ENTRIES, ContactValue, note_text, text
 from .planner import Problem
 from .providers import digest
 
@@ -117,13 +117,18 @@ def _projection(field, row):
 
 
 def _fingerprint(field, rows):
-    values = [_projection(field, row) for row in rows]
-    for row in values:
-        row.pop("metadata", None)
-        if field == "biographies" and row.get("contentType") == "TEXT_PLAIN":
-            row.pop("contentType")
-        if field == "nicknames" and row.get("type") == "DEFAULT":
-            row.pop("type")
+    attributes = {*_FIELDS[field].values(), "type"}
+    values = []
+    for row in rows:
+        managed = {
+            key: value for key, value in row.items() if key in attributes and value not in (None, "")
+        }
+        if field == "biographies" and "value" in managed:
+            managed["value"] = note_text(managed["value"])
+        if field == "nicknames" and managed.get("type") == "DEFAULT":
+            managed.pop("type")
+        if managed:
+            values.append(managed)
     return digest(json.dumps(values, sort_keys=True, ensure_ascii=True))
 
 
@@ -189,8 +194,9 @@ class GoogleContact:
                     result[next(iter(keys))] = self._entries(rows)
                 else:
                     row = rows[self._primary(field, rows)] if rows else {}
+                    read_text = note_text if field == "biographies" else text
                     result.update({
-                        key: text(row.get(attribute, ""), 4096 if key == "note" else 512)
+                        key: read_text(row.get(attribute, ""))
                         for key, attribute in keys.items()
                     })
             except (KeyError, Problem):
@@ -222,15 +228,19 @@ class GoogleContact:
                 continue
             rows = self._values(field)
             index = self._primary(field, rows)
-            previous = rows[index] if rows else {}
-            row = _projection(field, previous)
+            previous = _projection(field, rows[index]) if rows else {}
+            if field == "biographies" and "value" in previous:
+                previous["value"] = note_text(previous["value"])
+            row = previous.copy()
             for attribute, value in selected.items():
                 if value:
                     row[attribute] = value
                 else:
                     row.pop(attribute, None)
-            if row == _projection(field, previous):
+            if row == previous:
                 continue
+            if field == "names":
+                row.pop("unstructuredName", None)
             values = [_projection(field, value) for value in rows]
             if rows:
                 values.pop(index)

@@ -12,10 +12,19 @@ MULTIPLE = ("emails", "phones")
 MAX_ENTRIES = 100
 
 
-def text(value, limit=512):
-    if not isinstance(value, str) or len(value) > limit or (value and not value.isprintable()):
+def text(value, limit=512, *, multiline=False):
+    if not isinstance(value, str):
+        raise Problem("invalid_contact")
+    if multiline:
+        value = value.replace("\r\n", "\n")
+    printable = value.replace("\n", "") if multiline else value
+    if len(value) > limit or (printable and not printable.isprintable()):
         raise Problem("invalid_contact")
     return value
+
+
+def note_text(value):
+    return text(value, 4096, multiline=True)
 
 
 @dataclass(frozen=True, repr=False)
@@ -85,7 +94,10 @@ class ContactChange:
             raise Problem("invalid_contact")
         for field in SINGLE:
             if (value := getattr(self, field)) is not None:
-                text(value, 4096 if field == "note" else 512)
+                if field == "note":
+                    object.__setattr__(self, field, note_text(value))
+                else:
+                    text(value)
         for field in MULTIPLE:
             for action in ("add", "remove"):
                 entries = getattr(self, f"{action}_{field}")
