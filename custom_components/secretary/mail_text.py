@@ -19,6 +19,43 @@ _VOID = {
     "area", "base", "br", "col", "embed", "hr", "img", "input",
     "link", "meta", "param", "source", "track", "wbr",
 }
+_P_CLOSERS = set((
+    "address article aside blockquote details dialog dd div dl dt fieldset figcaption "
+    "figure footer form h1 h2 h3 h4 h5 h6 header hgroup hr li main nav ol p pre "
+    "search section table ul"
+).split())
+_IMPLIED_CLOSE = {
+    "p": _P_CLOSERS,
+    "li": {"li"},
+    "dt": {"dt", "dd"},
+    "dd": {"dt", "dd"},
+    "option": {"option", "optgroup"},
+    "optgroup": {"optgroup"},
+    "tr": {"tr"},
+    "td": {"td", "th", "tr"},
+    "th": {"td", "th", "tr"},
+    "thead": {"tbody", "tfoot"},
+    "tbody": {"tbody", "tfoot"},
+    "tfoot": {"tbody", "tfoot"},
+    "rt": {"rt", "rp"},
+    "rp": {"rt", "rp"},
+}
+_IMPLIED_SCOPE = {
+    "p": {"table", "td", "th", "caption", "template", "blockquote", "div", "section", "article"},
+    "li": {"ul", "ol", "menu", "template"},
+    "dt": {"dl", "template"},
+    "dd": {"dl", "template"},
+    "option": {"select", "template"},
+    "optgroup": {"select", "template"},
+    "tr": {"table", "template"},
+    "td": {"table", "template"},
+    "th": {"table", "template"},
+    "thead": {"table", "template"},
+    "tbody": {"table", "template"},
+    "tfoot": {"table", "template"},
+    "rt": {"ruby", "template"},
+    "rp": {"ruby", "template"},
+}
 _MAX_DEPTH = 32
 _BLOCKS = set((
     "address article aside blockquote br dd div dl dt footer h1 h2 h3 h4 h5 h6 "
@@ -30,22 +67,47 @@ class _VisibleText(HTMLParser):
     def __init__(self):
         super().__init__()
         self.pieces = []
-        self.hidden = []
+        self.stack = []
+        self.hidden = 0
+
+    def _pop_to(self, index):
+        while len(self.stack) > index:
+            if self.stack.pop()[1]:
+                self.hidden -= 1
+
+    def _close_tag(self, target):
+        for index in range(len(self.stack) - 1, -1, -1):
+            if self.stack[index][0] == target:
+                self._pop_to(index)
+                return
+
+    def _close_implied(self, tag):
+        for index in range(len(self.stack) - 1, -1, -1):
+            open_tag = self.stack[index][0]
+            if tag in _IMPLIED_CLOSE.get(open_tag, ()):
+                if not any(
+                    self.stack[j][0] in _IMPLIED_SCOPE.get(open_tag, ())
+                    for j in range(index + 1, len(self.stack))
+                ):
+                    self._pop_to(index)
+                    return
 
     def handle_starttag(self, tag, attrs):
-        if tag == "body" and "head" in self.hidden:
-            del self.hidden[len(self.hidden) - 1 - self.hidden[::-1].index("head"):]
+        if tag == "body":
+            self._close_tag("head")
+        self._close_implied(tag)
         hide = tag in _HIDDEN or any(name == "hidden" for name, _ in attrs)
-        if tag not in _VOID and (hide or (self.hidden and tag == self.hidden[-1])):
-            self.hidden.append(tag)
+        if tag not in _VOID:
+            self.stack.append((tag, hide))
+            if hide:
+                self.hidden += 1
         if not self.hidden and tag in _BLOCKS:
             self.pieces.append("\n")
 
     def handle_endtag(self, tag):
-        if self.hidden:
-            if self.hidden[-1] == tag:
-                self.hidden.pop()
-        elif tag in _BLOCKS:
+        was_hidden = self.hidden > 0
+        self._close_tag(tag)
+        if not was_hidden and not self.hidden and tag in _BLOCKS:
             self.pieces.append("\n")
 
     def handle_data(self, data):
@@ -76,20 +138,44 @@ def _attachment(part):
     )
 
 
+def _cid(value):
+    if not isinstance(value, str):
+        return ""
+    value = value.strip()
+    if len(value) >= 2 and value[0] == "<" and value[-1] == ">":
+        return value[1:-1].strip()
+    return value
+
+
+def _related_root(children, start, cid_of):
+    if not children:
+        return None
+    if start:
+        for child in children:
+            if cid_of(child) == start:
+                return child
+    return children[0]
+
+
+def _gmail_headers(payload):
+    headers = Message()
+    for header in payload.get("headers", []):
+        if isinstance(header, dict) and isinstance(name := header.get("name"), str):
+            value = header.get("value")
+            if (
+                name.lower() in ("content-type", "content-disposition", "content-id")
+                and isinstance(value, str)
+            ):
+                headers[name] = value
+    return headers
+
+
 def gmail_parts(payload, _depth=0):
     """Gmail supplies decoded MIME bytes inside base64url data."""
     if _depth > _MAX_DEPTH or not isinstance(payload, dict) or payload.get("filename"):
         return None
     try:
-        headers = Message()
-        for header in payload.get("headers", []):
-            if isinstance(header, dict) and isinstance(name := header.get("name"), str):
-                value = header.get("value")
-                if (
-                    name.lower() in ("content-type", "content-disposition")
-                    and isinstance(value, str)
-                ):
-                    headers[name] = value
+        headers = _gmail_headers(payload)
         if _attachment(headers):
             return None
         kind = payload.get("mimeType")
@@ -100,6 +186,14 @@ def gmail_parts(payload, _depth=0):
             children = payload.get("parts")
             if not isinstance(children, list):
                 return None
+            if kind == "multipart/related":
+                start = _cid(headers.get_param("start"))
+                root = _related_root(
+                    children, start,
+                    lambda child: _cid(_gmail_headers(child).get("Content-ID"))
+                    if isinstance(child, dict) else "",
+                )
+                return gmail_parts(root, _depth + 1)
             nodes = [
                 node for child in children
                 if (node := gmail_parts(child, _depth + 1)) is not None
@@ -128,8 +222,16 @@ def _imap_node(part, truncated, depth=0):
             return None
         kind = part.get_content_type().lower()
         if kind.startswith("multipart/") and part.is_multipart():
+            children = part.get_payload()
+            if kind == "multipart/related":
+                start = _cid(part.get_param("start"))
+                root = _related_root(
+                    children, start,
+                    lambda child: _cid(child.get("Content-ID")),
+                )
+                return _imap_node(root, truncated, depth + 1) if root is not None else None
             nodes = [
-                node for child in part.get_payload()
+                node for child in children
                 if (node := _imap_node(child, truncated, depth + 1)) is not None
             ]
             return (kind, nodes) if nodes else None

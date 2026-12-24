@@ -690,6 +690,10 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
                 b"Internal note</div><p>Meeting moved</p>",
                 kind="text/html",
             ), "Meeting moved"),
+            (gmail_text(
+                b"<ul><li hidden>Internal note<li>Meeting moved</ul>",
+                kind="text/html",
+            ), "Meeting moved"),
         ):
             payload["parts"] = [part]
             self.assertEqual((await self.text(hit))["untrusted_text"], expected)
@@ -702,6 +706,23 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         mixed = await self.text(hit)
         self.assertEqual(mixed["untrusted_text"], "Opening note\n\nClosing note")
         self.assertNotIn("truncated", mixed)
+
+        linked = gmail_text(b"<p>Linked resource</p>", kind="text/html")
+        linked["headers"].append({"name": "Content-ID", "value": "<extra>"})
+        root = gmail_text(b"<p>Main body</p>", kind="text/html")
+        root["headers"].append({"name": "Content-ID", "value": "<main>"})
+        payload["parts"] = [{
+            "mimeType": "multipart/related",
+            "headers": [{"name": "Content-Type", "value": 'multipart/related; start="<main>"'}],
+            "parts": [linked, root],
+        }]
+        self.assertEqual((await self.text(hit))["untrusted_text"], "Main body")
+        payload["parts"] = [{
+            "mimeType": "multipart/related",
+            "headers": [{"name": "Content-Type", "value": "multipart/related"}],
+            "parts": [root, linked],
+        }]
+        self.assertEqual((await self.text(hit))["untrusted_text"], "Main body")
 
         payload["headers"].append({"name": "Subject", "value": "Changed"})
         with self.assertRaisesRegex(Problem, "^mail_stale$"):
@@ -803,6 +824,14 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         mixed_imap = await self.text(hit, "red")
         self.assertEqual(mixed_imap["untrusted_text"], "Before attachment\n\nAfter attachment")
         self.assertNotIn("truncated", mixed_imap)
+        box.mime = (
+            b'Content-Type: multipart/related; boundary=rel; start="<main>"\r\n\r\n'
+            b"--rel\r\nContent-Type: text/html\r\nContent-ID: <extra>\r\n\r\n"
+            b"<p>Linked doc</p>\r\n"
+            b"--rel\r\nContent-Type: text/html\r\nContent-ID: <main>\r\n\r\n"
+            b"<p>Root doc</p>\r\n--rel--\r\n"
+        )
+        self.assertEqual((await self.text(hit, "red"))["untrusted_text"], "Root doc")
         box.mime = (
             b"Content-Type: multipart/mixed; boundary=outer\r\n\r\n"
             b"--outer\r\nContent-Type: text/plain\r\n\r\n" + b"x" * 262144
