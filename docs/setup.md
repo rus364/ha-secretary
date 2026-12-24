@@ -12,6 +12,7 @@ This guide shows where to click in Google and Yandex when you add an account to 
 - [Several accounts and one app](#several-accounts-and-one-app)
 - [Work accounts](#work-accounts)
 - [Finish in Home Assistant](#finish-in-home-assistant)
+- [Add a permission to a connected account](#add-a-permission-to-a-connected-account)
 - [Change things later](#change-things-later)
 - [If something goes wrong](#if-something-goes-wrong)
 
@@ -184,11 +185,35 @@ Your organization decides whether external access is allowed, so ask the adminis
 
 Reading works now. Before Secretary can change anything, connect a [Telegram bot for approvals](telegram-approvals.md#set-up-and-review).
 
+## Add a permission to a connected account
+
+Do this when you want an account to do more than before, for example edit contacts. You don't need to delete the account. Its calendars, access settings and saved app passwords stay.
+
+1. Open the menu of the account (1) and choose **Reconfigure** (2).
+
+   ![Reconfigure in the account menu](images/setup/ha-reconfigure.png)
+
+2. Tick the new operation, here **Edit contacts** (1), and leave the others as they are. Submit (2).
+
+   ![Edit contacts in the list of operations](images/setup/ha-edit-contacts.png)
+
+3. Connect the same account again.
+
+   **Google.** Keep the saved application and submit. In the Google window choose the same account, then **Go to … (unsafe)** and **Continue**. Google shows only what is new (1). For contacts it always mentions deleting, because it has no narrower permission for changes. Choose **Continue** (2), then **Link account**. If the wizard lists an API you haven't used before, [enable it](#1-create-a-project-and-turn-on-the-apis) first. Contacts use the People API for both reading and changes.
+
+   ![Google asks for access to contacts](images/setup/google-contacts.png)
+
+   **Yandex.** Editing contacts uses the same **Contacts** app password as reading them, so leave the password fields blank to keep the saved ones. If the account uses your own Yandex app, the wizard first asks you to confirm a code, as in the [first sign-in](#4-confirm-the-code).
+
+4. Check the list of granted permissions and submit. The wizard ends with **Account reconnected**.
+
+Your organization can refuse a new permission for a work account. The account then keeps working with the permissions it has.
+
 ## Change things later
 
 - **Another account:** choose **Add service** again. The wizard offers the app you already registered, so you only sign in. [More about several accounts](#several-accounts-and-one-app)
 - **Another way to sign in to Yandex:** an account keeps the way it was added with. To switch between an app and app passwords, delete the account and its profile, then add it again. Copy its local tasks first.
-- **Other operations, a new app password or an expired sign-in:** open the account's menu and choose **Reconfigure**. Sign in to the same account. Calendars, access and saved app passwords stay. If Yandex mail uses your own app, add the missing permissions to the app first.
+- **Other operations, a new app password or an expired sign-in:** open the account's menu and choose **Reconfigure**. Sign in to the same account. Calendars, access and saved app passwords stay. If Yandex mail uses your own app, add the missing permissions to the app first. [Steps with screenshots](#add-a-permission-to-a-connected-account)
 - **Calendars, access and owner:** open **Configure** on the Secretary service, then **Manage accounts**.
 - **Another app or a new secret:** in the wizard, choose **Register another application**. Home Assistant keeps one secret per client ID and can't delete an app while an account uses it. To change a secret, register a new app with the provider, move each account to it with **Reconfigure**, then delete the old one in [Application Credentials](https://my.home-assistant.io/redirect/application_credentials/).
 - **Remove an account:** choose **Delete** in its menu. [What gets deleted](accounts.md#check-renew-and-remove)
