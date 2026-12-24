@@ -340,6 +340,9 @@ class Scheduling(base.Calls):
                 self.assertEqual([choice["account"] for choice in solo["choices"]], ["blue", "green"])
                 person = (await self.call("search", kind="contact", account="blue", query="Lee"))["person"]
                 fields["people"] = [person]
+                named = await self.call("prepare", **fields, account="green", error=True)
+                self.assertEqual(named["status"], "yandex_organizer")
+                self.assertIn("another account", named["hint"])
                 pending = await self.call("prepare", **fields)
                 self.assertEqual(pending["status"], "pending")
                 self.assertEqual(self.f.book.data["pending"][0]["proposal"]["account"], "blue")
@@ -416,6 +419,8 @@ class Scheduling(base.Calls):
         self.assertEqual(self.f.book.data["pending"][0]["proposal"]["account"], "blue")
         denied = await self.call("prepare", **fields, account="green", people=[person], error=True)
         self.assertEqual(denied["status"], "no_access")
+        self.assertIn("guest's address book", denied["hint"])
+        self.assertIn("another account", denied["hint"])
         await self.f.tap("Reject")
         literal = await self.call(
             "search", kind="contact", source="email", query=schedule.GUEST,
@@ -425,6 +430,7 @@ class Scheduling(base.Calls):
         self.assertEqual(pending["status"], "pending")
 
     async def test_invitation_excludes_owner_without_access_to_their_own_contacts(self):
+        self.add_calendar("team@example.invalid")
         other = schedule.harness.user()
         self.f.users[other.id] = other
         self.profile("blue")["owner_id"] = other.id
@@ -435,13 +441,18 @@ class Scheduling(base.Calls):
         )
         await self.f.restart()
         listed = await self.call("search", kind="calendars", account="blue")
-        calendar, = listed["items"]
-        self.assertIs(calendar["can_invite"], True)
-        self.assertEqual(calendar["cannot_invite_from"], ["blue"])
+        self.assertEqual(len(listed["items"]), 2)
+        for calendar in listed["items"]:
+            self.assertIs(calendar["can_invite"], True)
+            self.assertEqual(calendar["cannot_invite_from"], ["blue"])
         person = (await self.call("search", kind="contact", query="Lee", account="blue"))["person"]
         fields = dict(action="create", title="Review", start=START, minutes=30)
         solo = await self.call("prepare", **fields)
         self.assertEqual([choice["account"] for choice in solo["choices"]], ["blue", "green"])
+        denied = await self.call("prepare", **fields, account="blue", people=[person], error=True)
+        self.assertEqual(denied["status"], "no_access")
+        self.assertIn("guest's address book", denied["hint"])
+        self.assertIn("another account", denied["hint"])
         pending = await self.call("prepare", **fields, people=[person])
         self.assertEqual(pending["status"], "pending")
         self.assertEqual(self.f.book.data["pending"][0]["proposal"]["account"], "green")
@@ -825,6 +836,10 @@ class Scheduling(base.Calls):
         self.assertEqual(choice["status"], "choose_calendar")
         self.assertEqual([c["position"] for c in choice["choices"]], [1, 2])
         self.assertNotIn("@", json.dumps(choice))
+        person = (await self.call("search", kind="contact", query="Lee"))["person"]
+        invited = await self.call("prepare", **fields, people=[person])
+        self.assertEqual(invited["status"], "choose_calendar")
+        self.assertEqual([c["position"] for c in invited["choices"]], [1, 2])
         self.profile("blue")["default_calendar"] = schedule.HOST
         await self.f.restart()
         self.assertEqual((await self.call("prepare", **fields))["status"], "pending")
@@ -919,20 +934,31 @@ class Scheduling(base.Calls):
         self.assertTrue(all("can_invite" not in item for item in listed["items"]))
 
     async def test_writable_calendar_without_free_busy_is_only_offered_for_solo_events(self):
+        self.add_calendar("team@example.invalid")
         entry = self.f.providers["blue"]
         entry.data = {**entry.data, "operations": [
             op for op in entry.data["operations"] if op != "free_busy"
         ]}
         await self.f.restart()
         listed = await self.call("search", kind="calendars")
-        blue, green = listed["items"]
-        self.assertIs(blue["can_propose"], True)
-        self.assertNotIn("can_invite", blue)
+        blue, team, green = listed["items"]
+        for item in (blue, team):
+            self.assertIs(item["can_propose"], True)
+            self.assertNotIn("can_invite", item)
         self.assertIs(green["can_invite"], True)
         fields = dict(action="create", title="Review", start=START, minutes=30)
         solo = await self.call("prepare", **fields)
         self.assertEqual([choice["account"] for choice in solo["choices"]], ["blue", "green"])
         person = (await self.call("search", kind="contact", query="Lee"))["person"]
+        named = await self.call("prepare", **fields, account="blue", people=[person], error=True)
+        self.assertEqual(named["status"], "no_access")
+        self.assertIn("Check availability", named["hint"])
+        self.assertIn("another account", named["hint"])
+        explicit = await self.call(
+            "prepare", **fields, calendar=blue["calendar"], people=[person], error=True,
+        )
+        self.assertEqual(explicit["status"], "denied")
+        self.assertNotIn("hint", explicit)
         invited = await self.call("prepare", **fields, people=[person])
         self.assertEqual(invited["status"], "pending")
         self.assertEqual(self.f.book.data["pending"][0]["proposal"]["account"], "green")
