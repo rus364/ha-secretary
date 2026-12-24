@@ -1219,8 +1219,11 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
     def message(self, text):
         return message(self.chat, text)
 
-    def reply(self, prompt, text):
-        return message(self.chat, text, reply_to=prompt)
+    def reply(self, prompt, text, *, quote=False):
+        update = message(self.chat, text, reply_to=prompt)
+        if quote:
+            update["message"]["reply_to_message"]["text"] = self.sent[prompt]["text"]
+        return update
 
     def callback(self, value, mid=None, **kwargs):
         return callback(self.chat, value, self.mid if mid is None else mid, **kwargs)
@@ -3977,17 +3980,31 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_reply_to_ordinary_bot_message_is_silent_with_watch_off(self):
         await self.assert_menu()
-        for label in (None, "Agenda"):
-            if label:
-                await self.tap(label)
-            before = list(self.calls)
-            await self.emit(self.reply(self.mid, "Sample follow-up text"))
-            self.assertEqual(self.calls, before)
-
+        replies = [self.reply(self.mid, "Sample reply to the menu", quote=True)]
+        await self.tap("Agenda")
+        replies.append(self.reply(self.mid, "Sample reply to Agenda", quote=True))
         await self.propose()
-        before = list(self.calls)
-        await self.emit(self.reply(self.mid, "Sample reply to an approval card"))
-        self.assertEqual(self.calls, before)
+        replies.append(self.reply(self.mid, "Sample reply to an approval card", quote=True))
+        for restarted in (False, True):
+            with self.subTest(restarted=restarted):
+                if restarted:
+                    await self.reload()
+                before = list(self.calls)
+                for reply in replies:
+                    await self.emit(reply)
+                self.assertEqual(self.calls, before)
+
+    async def test_reply_to_quoted_approval_prompt_expires_after_restart_with_watch_off(self):
+        await self.propose()
+        await self.tap("Edit content")
+        self.assertEqual(self.sent[self.mid]["reply_markup"], {"force_reply": True})
+        reply = self.reply(self.mid, "Late replacement", quote=True)
+        await self.reload()
+
+        await self.emit(reply)
+        self.assertIn("That prompt has expired", self.text)
+        self.assertEqual(self.store.data["pending"][0]["proposal"]["content"], self.proposal.content)
+        self.execute.assert_not_awaited()
 
     async def test_menu_command_sent_as_a_reply_expires_the_edit_prompt(self):
         await self.propose()

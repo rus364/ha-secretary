@@ -127,6 +127,7 @@ class _Source:
         self.key = key
         self.via: calendars.CalendarRef | None = None
         self.required = set()
+        self.positions = set()
 
 
 class _Call:
@@ -333,6 +334,7 @@ class _Call:
             self.require("contacts", source=source)
         else:
             self.require("calendars", calendar, source)
+        source.positions.add((calendar, feature))
 
     def calendar(self, source=None):
         source = source or self.primary

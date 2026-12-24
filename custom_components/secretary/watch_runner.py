@@ -18,6 +18,7 @@ from .watch import BUILTIN_TASK
 REPORT_LIMIT = 50
 _PENDING_REPORT_LIMIT = 20
 _FAILURE_LIMIT = 3
+_CRON_LATENESS = timedelta(hours=3)
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -240,18 +241,46 @@ class WatchRunner:
             if due > now:
                 continue
             run = Run(task=task)
+            text = task["schedule"]
+            cron = not schedule.interval(text) and not schedule.moment(text, self.zone)
+            if run.general and cron:
+                next_due = await self._eligible_cron(owner, run, due, now)
+                if next_due != due:
+                    def advance(state, tasks):
+                        return run.advance(state, next_due) if run.current(state, tasks) else {}
+
+                    try:
+                        await book.async_update_checks(advance, guard=lambda: self.alive(owner))
+                        data = await book.async_read(caller=owner)
+                    except Problem:
+                        return
+                    if next_due is None or next_due > now:
+                        continue
+                    task = {**task, "next_run": next_due.isoformat()}
+                    if task not in data["tasks"]:
+                        continue
+                    run, due = Run(task=task), next_due
+                now = clock()
             if run.respect_hours and not self._active_hours(owner, now):
                 continue
-            text = task["schedule"]
-            skip = (
-                now - due > timedelta(hours=3) and not schedule.interval(text)
-                and not schedule.moment(text, self.zone)
-            )
-            if skip:
+            if cron and now - due > _CRON_LATENESS:
                 await self._finish(book, run, clock, watch_reads.Evidence())
             else:
                 await self._check(book, run, data, clock)
             data = await book.async_read(caller=owner)
+        # A successful check on this tick clears its pending warning.
+        failures = data["state"].get("failures")
+        if isinstance(failures, dict) and failures.get(BUILTIN_TASK, {}).get("pending_warning"):
+            await self._flush_warning(book, clock)
+
+    async def _eligible_cron(self, owner, run, due, now):
+        earliest = now - _CRON_LATENESS
+        if due < earliest:
+            # Skip long downtime in one jump, including an occurrence at the cutoff.
+            due = await self._next_run(run, max(due, earliest - timedelta(microseconds=1)))
+        while due is not None and due <= now and not self._active_hours(owner, due):
+            due = await self._next_run(run, due)
+        return due
 
     def _active_hours(self, owner, now):
         config = self.config(owner)
@@ -429,6 +458,7 @@ class WatchRunner:
                 delivery = {
                     "report": report, "respect_hours": run.respect_hours,
                     "day": today["day"] if run.general else None,
+                    "authorization": evidence.snapshot(),
                 }
             return runs
 
@@ -442,14 +472,17 @@ class WatchRunner:
             # A changed setting, revoked grant or removed chat invalidates the result.
             return
 
-    async def _deliver_report(self, book, delivery, clock, *, evidence=None):
+    def _report_alive(self, owner, report, evidence):
+        self.alive(owner, evidence)
+        if report["audience"] != self.audience(owner):
+            raise Problem("no_access")
+
+    async def _deliver_report(self, book, delivery, clock, *, evidence):
         owner = book.owner
         report = delivery["report"]
 
         def alive():
-            self.alive(owner, evidence)
-            if report["audience"] != self.audience(owner):
-                raise Problem("no_access")
+            self._report_alive(owner, report, evidence)
 
         def send_guard():
             alive()
@@ -463,8 +496,10 @@ class WatchRunner:
             return {}
 
         try:
+            alive()
             await self.chat.send_report(owner, report, guard=send_guard, raise_rejected=True)
         except (MessageRejected, OutsideActiveHours):
+            await self.authorize(owner)
             await book.async_update_checks(defer, guard=alive)
         except OSError:
             # A lost response can follow a successful delivery.
@@ -477,38 +512,58 @@ class WatchRunner:
             self.alive(owner)
 
         for delivery in pending:
-            if delivery["respect_hours"] and not self._active_hours(owner, clock()):
-                continue
-            current_audience = delivery["report"]["audience"] == self.audience(owner)
+            evidence = watch_reads.Evidence.restore(self.hass, owner, delivery.get("authorization"))
             claimed = False
+
+            def authorized():
+                try:
+                    self._report_alive(owner, delivery["report"], evidence)
+                except Problem:
+                    return False
+                return True
+
+            allowed_before_load = authorized()
+            if allowed_before_load and delivery["respect_hours"] and not self._active_hours(owner, clock()):
+                continue
 
             def claim(state, _tasks):
                 nonlocal claimed
                 queued = state.get("pending_reports", [])
                 if delivery not in queued:
                     return {}
-                if current_audience and delivery["day"] is not None:
-                    today = counts(state, clock(), self.zone)
-                    if delivery["day"] != today["day"]:
-                        if today["messages"] >= self.config(owner).messages:
-                            return {}
-                        today["messages"] += 1
-                        state["counts"] = today
+                now = clock()
+                allowed = allowed_before_load and authorized()
+                day = delivery["day"]
+                if allowed:
+                    if delivery["respect_hours"] and not self._active_hours(owner, now):
+                        return {}
+                    if day is not None:
+                        today = counts(state, now, self.zone)
+                        if day != today["day"]:
+                            if today["messages"] >= self.config(owner).messages:
+                                return {}
+                            today["messages"] += 1
+                            state["counts"] = today
+                        day = today["day"]
                 # Claim durably before sending so a lost response cannot cause a repeat.
                 queued.remove(delivery)
                 if not queued:
                     state.pop("pending_reports", None)
-                if current_audience and delivery["day"] is not None:
-                    delivery["day"] = today["day"]
-                claimed = current_audience
+                claimed = allowed
+                if claimed:
+                    delivery["day"] = day
                 return {}
 
             try:
+                await self.authorize(owner)
                 await book.async_update_checks(claim, guard=alive)
-                if claimed:
-                    await self._deliver_report(book, delivery, clock)
             except Problem:
                 return
+            if claimed:
+                try:
+                    await self._deliver_report(book, delivery, clock, evidence=evidence)
+                except Problem:
+                    continue
 
     async def _failure(self, book, run, clock, evidence):
         owner = book.owner
@@ -524,9 +579,11 @@ class WatchRunner:
                 failures = state["failures"] = {}
             streak = failures.setdefault(run.task_id, {"count": 0, "warned": False})
             streak["count"] = min(_FAILURE_LIMIT, streak["count"] + 1)
-            warn = streak["count"] == _FAILURE_LIMIT and not streak["warned"]
-            if warn:
-                streak["warned"] = True
+            if streak["count"] >= _FAILURE_LIMIT and not streak["warned"]:
+                if run.general and run.task is not None:
+                    streak["pending_warning"] = True
+                elif not streak.get("pending_warning"):
+                    warn = streak["warned"] = True
             # Keep a failed one-time run or follow-up due for the next tick.
             return run.advance(state, next_run) if next_run is not None else {}
 
@@ -537,6 +594,44 @@ class WatchRunner:
             if warn:
                 await self.chat.send_notice(owner, "watch_lasting_failure")
         except Problem:
+            return
+
+    async def _flush_warning(self, book, clock):
+        owner = book.owner
+        claimed = False
+
+        def active():
+            self.alive(owner)
+            if not self._active_hours(owner, clock()):
+                raise OutsideActiveHours
+
+        def claim(state, _tasks):
+            nonlocal claimed
+            if streak := state.get("failures", {}).get(BUILTIN_TASK):
+                claimed = streak.pop("pending_warning", False)
+                if claimed:
+                    streak["warned"] = True
+            return {}
+
+        def restore(state, _tasks):
+            if streak := state.get("failures", {}).get(BUILTIN_TASK):
+                streak.update(warned=False, pending_warning=True)
+            return {}
+
+        try:
+            active()
+            await book.async_update_checks(claim, guard=active)
+            if claimed:
+                try:
+                    await self.chat.send_notice(
+                        owner, "watch_lasting_failure", guard=active, raise_rejected=True,
+                    )
+                except (MessageRejected, OutsideActiveHours):
+                    await book.async_update_checks(restore, guard=lambda: self.alive(owner))
+                except OSError:
+                    # Delivery may have succeeded without an acknowledgment.
+                    return
+        except (Problem, OutsideActiveHours):
             return
 
     async def _repeat(self, book, run):

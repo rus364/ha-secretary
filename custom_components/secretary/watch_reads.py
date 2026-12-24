@@ -7,7 +7,7 @@ import json
 
 from . import accounts, assist, assist_scope
 from .planner import Problem
-from .providers import digest
+from .providers import OPERATIONS, digest
 
 _READ_FAILURES = {
     "partial", "unavailable", "rate_limited", "no_access", "denied",
@@ -27,6 +27,7 @@ class Evidence:
         self.grants = {}
         self.sources = set()
         self.failed = False
+        self._retry = None
 
     def pin(self, calls):
         for call in calls:
@@ -39,6 +40,32 @@ class Evidence:
             call.check(recovery=True)
         if any(not accounts.same_grant(data, entry.data) for entry, data in self.grants.values()):
             raise Problem("no_access")
+        if self._retry is not None:
+            _check_snapshot(*self._retry)
+
+    def snapshot(self):
+        """Persist only the bindings and local read requirements for a retry."""
+        return [
+            {
+                "account": source.account,
+                "entry_id": source.entry.entry_id,
+                "binding": source.profile.binding,
+                "identity": source.profile.identity,
+                "feature": call.feature,
+                "operations": sorted(source.required),
+                "positions": [list(position) for position in sorted(source.positions)],
+                "mail_text": call.args.get("kind") == "message",
+                "local_tasks": call.feature == "tasks" and call.args.get("source") == "local",
+                "retry_carddav": call.args.get("kind") == "contact",
+            }
+            for call in self.calls for source in call.sources
+        ]
+
+    @classmethod
+    def restore(cls, hass, owner, snapshot):
+        evidence = cls()
+        evidence._retry = hass, owner, snapshot
+        return evidence
 
     def tool_result(self, operation, args, data):
         if (
@@ -50,6 +77,57 @@ class Evidence:
             source = operation if operation == "availability" else (args or {}).get("kind")
             if source in _SOURCES:
                 self.sources.add(source)
+
+
+def _check_snapshot(hass, owner, snapshot):
+    # Empty evidence is valid for reports that needed no account reads.
+    if not isinstance(snapshot, list) or (service := assist.current_service(hass)) is None:
+        raise Problem("no_access")
+    settings = service.runtime_data
+    for proof in snapshot:
+        if not isinstance(proof, dict) or any(
+            not isinstance(proof.get(key), str) or not proof[key]
+            for key in ("account", "entry_id", "binding", "identity", "feature")
+        ) or any(type(proof.get(key)) is not bool for key in ("mail_text", "local_tasks", "retry_carddav")):
+            raise Problem("no_access")
+        name, feature = proof["account"], proof["feature"]
+        _, entry = accounts.connection(hass, name)
+        profile = settings.accounts[name]
+        runtime = entry.runtime_data
+        if (
+            entry.entry_id != proof["entry_id"] or profile.binding != proof["binding"]
+            or profile.identity != proof["identity"]
+            or runtime._invalid or runtime.status in accounts.RENEW
+            or feature not in profile.features or owner not in profile.readers(feature)
+            or proof["mail_text"] and not settings.can_read_text(name, owner)
+            or proof["local_tasks"] and not profile.local_tasks
+        ):
+            raise Problem("no_access")
+        operations, positions = proof.get("operations"), proof.get("positions")
+        if not isinstance(operations, list) or not isinstance(positions, list):
+            raise Problem("no_access")
+        for op in operations:
+            if (
+                not isinstance(op, str) or op not in OPERATIONS or OPERATIONS[op].write
+                or not accounts.operation_available(
+                    entry, op, recovery=True, retry_carddav=proof["retry_carddav"] and op == "contacts_read",
+                )
+            ):
+                raise Problem("no_access")
+        for position in positions:
+            if (
+                not isinstance(position, list) or len(position) != 2
+                or not isinstance(position[0], str) or position[1] not in ("calendars", "contacts")
+            ):
+                raise Problem("no_access")
+            calendar, access = position
+            if calendar not in profile.calendars or not settings.can_read(
+                name, owner, access, calendar=calendar if access == "calendars" else None,
+            ):
+                raise Problem("no_access")
+            if "calendar_read" in operations and (role := runtime.calendar_roles.get(calendar)):
+                if role.denied or profile.provider == "google" and not role.readable:
+                    raise Problem("no_access")
 
 
 def fingerprint(value):

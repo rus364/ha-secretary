@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from custom_components.secretary import assist, assist_scope, mail_google, watch
 from custom_components.secretary.planner import Problem
-from custom_components.secretary.telegram_bot_api import _post as telegram_post
+from custom_components.secretary.telegram_bot_api import MessageRejected, _post as telegram_post
 from custom_components.secretary.watch_runner import counts
 
 if __package__:
@@ -408,6 +408,42 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.generate.assert_awaited_once()
         self.assertEqual(self.f.text, REPORT["message"])
 
+    async def test_builtin_cron_skips_overnight_occurrence_and_runs_at_opening(self):
+        await self.configure(first_hour=8, last_hour=22)
+        await self.book.async_edit("change", task=watch.BUILTIN_TASK, schedule="0 3,8 * * *", notify=False)
+        overnight, opening = NOW.replace(hour=0), NOW.replace(hour=5)
+        await self.due(when=overnight)
+        self.fill()
+
+        await self.runner.run_owner(self.owner, now=overnight)
+        self.generate.assert_not_awaited()
+        self.assertFalse(self.f.sent)
+        self.assertEqual((await self.book.async_read())["tasks"][0]["next_run"], opening.isoformat())
+
+        await self.runner.run_owner(self.owner, now=opening)
+        self.assertEqual(self.f.text, REPORT["message"])
+        self.generate.assert_awaited_once()
+
+    async def test_builtin_cron_recovers_in_hours_occurrence_after_downtime(self):
+        await self.configure(first_hour=8, last_hour=22)
+        await self.book.async_edit("change", task=watch.BUILTIN_TASK, schedule="0 3,8 * * *", notify=False)
+        overnight, recovery = NOW.replace(hour=0), NOW.replace(hour=5, minute=5)
+        await self.due(when=overnight)
+        await self.runner.run_owner(self.owner, now=overnight - timedelta(hours=1))
+        self.fill()
+
+        for weeks in (0, 4):
+            with self.subTest(weeks=weeks):
+                await self.f.reload()
+                self.rows["tasks"][0]["untrusted_title"] = f"Sample task after {weeks} weeks"
+                message = f"Recovered the sample task after {weeks} weeks."
+                self.entity.respond.return_value = {**REPORT, "message": message}
+                now = recovery + timedelta(weeks=weeks)
+                await self.runner.run_owner(self.owner, now=now)
+                self.assertEqual(self.f.text, message)
+                self.assertEqual(self.payload()["home_time"], now.astimezone(self.runner.zone).isoformat())
+        self.assertEqual(self.generate.await_count, 2)
+
     async def test_builtin_report_ready_after_active_hours_waits_and_survives_restart(self):
         await self.configure(first_hour=8, last_hour=22, messages=1)
         await self.book.async_edit("change", task=watch.BUILTIN_TASK, schedule="59 21 * * *", notify=False)
@@ -603,6 +639,75 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         await self.check()
         self.assertEqual(len((await self.state())["known"]), 4)
         self.assertNotIn("failures", await self.state())
+
+    async def test_scheduled_failure_warning_waits_until_active_hours_after_restart(self):
+        await self.configure(first_hour=8, last_hour=22)
+        await self.book.async_edit("change", task=watch.BUILTIN_TASK, schedule="59 21 * * *", notify=False)
+        self.fill()
+        before = NOW.replace(hour=18, minute=59)
+        current = before
+        opening = (before + timedelta(days=1)).replace(hour=5, minute=0)
+        self.entity.respond.side_effect = Problem("unavailable")
+        first = before - timedelta(days=2)
+        await self.due(when=first)
+        await self.runner.run_owner(self.owner, now=first)
+        await self.runner.run_owner(self.owner, now=first + timedelta(days=1))
+
+        async def timeout(task, chat_log):
+            nonlocal current
+            current += timedelta(minutes=2)
+            raise TimeoutError
+
+        self.entity.respond.side_effect = timeout
+        with patch.object(self.runner, "_now", side_effect=lambda: current):
+            await self.runner.run_owner(self.owner)
+        self.assertFalse(self.f.sent)
+        self.assertEqual(
+            (await self.state())["failures"][watch.BUILTIN_TASK],
+            {"count": 3, "warned": False, "pending_warning": True},
+        )
+
+        await self.f.reload()
+        await self.runner.run_owner(self.owner, now=current)
+        self.assertFalse(self.f.sent)
+        await self.runner.run_owner(self.owner, now=opening)
+        self.assertIn("Several checks failed", self.f.text)
+        self.assertEqual((await self.state())["failures"][watch.BUILTIN_TASK], {"count": 3, "warned": True})
+        await self.runner.run_owner(self.owner, now=opening + timedelta(minutes=1))
+        self.assertEqual(len(self.f.sent), 1)
+        self.assertEqual(self.generate.await_count, 3)
+
+    async def test_pending_failure_warning_stays_pending_after_definite_rejection(self):
+        def pending_warning(state, tasks):
+            state["failures"] = {watch.BUILTIN_TASK: {"count": 3, "warned": False, "pending_warning": True}}
+            return {watch.BUILTIN_TASK: NOW + timedelta(days=2)}
+
+        await self.book.async_update_checks(pending_warning)
+        with patch.object(tg.api, "async_send_message", side_effect=MessageRejected("unavailable")) as send:
+            await self.runner.run_owner(self.owner, now=NOW)
+            send.assert_awaited_once()
+        self.assertEqual(
+            (await self.state())["failures"][watch.BUILTIN_TASK],
+            {"count": 3, "warned": False, "pending_warning": True},
+        )
+
+        await self.f.reload()
+        await self.runner.run_owner(self.owner, now=NOW.replace(hour=19))
+        self.assertFalse(self.f.sent)
+        await self.runner.run_owner(self.owner, now=NOW.replace(hour=5) + timedelta(days=1))
+        self.assertIn("Several checks failed", self.f.text)
+        self.assertEqual((await self.state())["failures"][watch.BUILTIN_TASK], {"count": 3, "warned": True})
+
+    async def test_successful_scheduled_check_clears_pending_warning(self):
+        def pending_warning(state, tasks):
+            state["failures"] = {watch.BUILTIN_TASK: {"count": 3, "warned": False, "pending_warning": True}}
+            return {watch.BUILTIN_TASK: NOW}
+
+        await self.book.async_update_checks(pending_warning)
+        await self.runner.run_owner(self.owner, now=NOW)
+        self.assertFalse(self.f.sent)
+        self.assertNotIn("failures", await self.state())
+        self.generate.assert_not_awaited()
 
     async def test_source_failure_stays_silent_without_a_model_call(self):
         async def fail(hass, context, tool, args, **options):
@@ -1204,6 +1309,99 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("pending_reports", await self.state())
         await self.runner.run_owner(self.owner, now=early + timedelta(minutes=2))
         self.assertEqual(len(self.f.sent), 1)
+        self.generate.assert_awaited_once()
+
+    async def queue_mail_text_report(self):
+        provider = inbox.MailTest()
+        provider.t, provider.hass = self.f, self.f.hass
+        self.f.unregister["mail"]()
+        self.f.profile["mail_text"] = [self.owner]
+        await self.f.reload()
+        gmail = inbox.GmailSession()
+        preview = "Untrusted synthetic body."
+        gmail.inbox["payload"].update(
+            mimeType="multipart/mixed", parts=[inbox.gmail_text(preview.encode())],
+        )
+        self.enterContext(patch.object(mail_google, "_session", return_value=gmail))
+        provider.primary = await provider.connect("blue")
+        self.reads.side_effect = self.real_scope
+        await self.due()
+        attempts = []
+
+        async def respond(task, chat_log):
+            self.assertIn(preview, task.instructions)
+            return {**REPORT, "message": preview}
+
+        @asynccontextmanager
+        async def limited(_url, *, json, **kwargs):
+            attempts.append(json)
+            yield NS(status=429)
+
+        self.entity.respond.side_effect = respond
+        with (
+            patch.object(tg.api, "_post", telegram_post),
+            patch.object(tg.api, "_session", return_value=NS(post=limited)),
+        ):
+            await self.runner.run_owner(self.owner, now=NOW)
+        self.assertEqual(len(attempts), 1)
+        self.assertFalse(self.f.sent)
+        pending, = (await self.state())["pending_reports"]
+        proof = next(proof for proof in pending["authorization"] if proof["mail_text"])
+        self.assertEqual(proof["operations"], ["mail_read"])
+        self.assertEqual(proof["account"], "blue")
+        self.assertEqual(proof["binding"], self.f.profile["binding"])
+        self.assertEqual(proof["identity"], self.f.profile["identity"])
+        serialized = json.dumps(pending["authorization"])
+        self.assertNotIn(preview, serialized)
+        self.assertNotIn(provider.primary.data["token"]["access_token"], serialized)
+        await self.book.async_edit("change", task=watch.BUILTIN_TASK, paused=True, notify=False)
+        return provider, attempts[0]
+
+    async def test_retry_drops_mail_preview_after_grant_revocation_and_restart(self):
+        provider, _ = await self.queue_mail_text_report()
+        self.f.profile["mail_text"] = []
+        await provider.restart()
+        # Invalid deliveries are removed even on ticks that cannot send.
+        await self.runner.run_owner(self.owner, now=NOW.replace(hour=19))
+        self.assertNotIn("pending_reports", await self.state())
+        await self.runner.run_owner(self.owner, now=NOW.replace(hour=5) + timedelta(days=1))
+        self.assertFalse(self.f.sent)
+        self.generate.assert_awaited_once()
+
+    async def test_retry_delivers_mail_preview_when_grants_survive_restart(self):
+        provider, payload = await self.queue_mail_text_report()
+        await provider.restart()
+        await self.runner.run_owner(self.owner, now=NOW + timedelta(minutes=1))
+        self.assertEqual(list(self.f.sent.values()), [payload])
+        self.assertNotIn("pending_reports", await self.state())
+        self.generate.assert_awaited_once()
+
+    async def test_retry_rechecks_mail_operation_after_durable_claim(self):
+        provider, _ = await self.queue_mail_text_report()
+        update_checks = self.book.async_update_checks
+
+        async def revoke_after_claim(*args, **kwargs):
+            await update_checks(*args, **kwargs)
+            provider.primary.data = {**provider.primary.data, "operations": []}
+
+        with patch.object(self.book, "async_update_checks", side_effect=revoke_after_claim):
+            await self.runner.run_owner(self.owner, now=NOW + timedelta(minutes=1))
+        self.assertNotIn("pending_reports", await self.state())
+        self.assertFalse(self.f.sent)
+        self.generate.assert_awaited_once()
+
+    async def test_retry_discards_legacy_report_without_authorization(self):
+        await self.queue_mail_text_report()
+
+        def strip_authorization(state, tasks):
+            state["pending_reports"][0].pop("authorization")
+            return {}
+
+        await self.book.async_update_checks(strip_authorization)
+        await self.f.reload()
+        await self.runner.run_owner(self.owner, now=NOW + timedelta(minutes=1))
+        self.assertNotIn("pending_reports", await self.state())
+        self.assertFalse(self.f.sent)
         self.generate.assert_awaited_once()
 
     async def test_proactive_report_with_lost_acknowledgment_is_never_retried(self):

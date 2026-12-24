@@ -837,7 +837,7 @@ class Reviews:
                 if incoming.reply_to is not None:
                     watch_enabled = runner and runner.chat.enabled(self._owner)
                     prompt_reply = incoming.reply_to in self._prompt_messages or (
-                        watch_enabled and incoming.reply_text in _PROMPT_TEXTS
+                        incoming.reply_text in _PROMPT_TEXTS
                     )
                     if watch_enabled and (incoming.forwarded or not prompt_reply):
                         converse = True
