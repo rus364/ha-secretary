@@ -909,6 +909,31 @@ class Scheduling(Calls):
         self.assertEqual(request["proposal"]["account"], name)
         self.assertIn(r"Home\u00a0Office", self.f.sent[-1]["message"])
 
+    async def test_fuzzy_account_matches_only_a_unique_usable_alias(self):
+        personal, other = "Личный Google", "Личная Google"
+        await self.load_profiles(personal, other)
+        fuzzy = "  личного   GOOGLE  "
+        exact = await self.call("availability", start=START, end=END, minutes=60, account=personal)
+        self.assertEqual(exact["accounts"], [personal])
+        ambiguous = await self.call("search", kind="calendars", account=fuzzy, error=True)
+        self.assertEqual(ambiguous["status"], "no_access")
+        self.assertEqual(ambiguous["hint"], f"Available accounts: {personal}, {other}")
+
+        profile = self.f.service.options["accounts"][other]
+        profile["feature_read"] = {"calendars": [self.f.owner.id], "contacts": [self.f.owner.id]}
+        await self.f.restart()
+        found = await self.call("search", kind="calendars", account=fuzzy)
+        calendar, = found["items"]
+        free = await self.call(
+            "availability", start=START, end=END, minutes=60, account=fuzzy, calendar=calendar["calendar"],
+        )
+        self.assertEqual(free["accounts"], [personal])
+
+        unknown = await self.call("search", kind="calendars", account="Google", error=True)
+        self.assertEqual(unknown["hint"], f"Available accounts: {personal}")
+        denied = await self.call("search", kind="calendars", account=other, error=True)
+        self.assertEqual(denied["status"], "no_access")
+
     async def test_colliding_account_aliases_are_unavailable(self):
         await self.load_profiles("\uff28ome\u00a0 Office", "Home Office")
         profiles = await self.call("search", kind="profiles")
@@ -1805,9 +1830,11 @@ class MailCalls(Calls):
             (await self.call("search", **message, account="blue"))["received"],
             inbox.DAY.isoformat(),
         )
-        for options in ({"account": "other"}, {"user": self.t.owner.id}):
-            failed = await self.call("search", **message, **options, error=True)
-            self.assertEqual(failed["status"], "select_again")
+        wrong_account = await self.call("search", **message, account="other", error=True)
+        self.assertEqual(wrong_account["status"], "select_again")
+        self.assertEqual(wrong_account["hint"], "Available accounts: blue")
+        wrong_caller = await self.call("search", **message, user=self.t.owner.id, error=True)
+        self.assertEqual(wrong_caller["status"], "select_again")
         for options in ({}, {"message": "raw-id"}):
             failed = await self.call("search", kind="message", **options, error=True)
             self.assertEqual(failed["status"], "invalid_arguments")
@@ -1852,7 +1879,7 @@ class MailCalls(Calls):
         await self.t.reload()
         await self.call("search", kind="mail", account="blue", error=True)
         result = await self.call(
-            "prepare", account="blue", action="send", to=[inbox.BILLING],
+            "prepare", account=" BLUE ", action="send", to=[inbox.BILLING],
             subject="Explicit proposal", body="Hello",
         )
         key = result["request"]
@@ -1972,11 +1999,13 @@ class Contracts(unittest.TestCase):
                 "cannot_invite_from lists a guest's address-book account",
             )),
             ("availability", ("duration when omitted", "multiple accounts",
-                              "Leave out time_zone unless the user names another zone")),
+                              "Leave out time_zone unless the user names another zone",
+                              "an empty slots list for the exact interval means busy")),
             ("prepare", (
                 "check availability", "one concise question", "Never invent a duration", "same question",
                 "can_propose=true", "can_invite=true",
                 "Leave out time_zone unless the user names another zone",
+                "Mention only conflicts it reports.",
             )),
         ):
             description = platform._DESCRIPTIONS[tool]
@@ -2065,6 +2094,15 @@ class HomeAssistantTools(Calls):
         self.assertIsInstance(result, LLMTools)
         self.assertEqual(len(result.tools), 4)
         return {tool.name: tool for tool in result.tools}
+
+    async def test_assist_prompt_names_the_configured_approval_button(self):
+        self.hass.config.language = "en"
+        for language, label in (("en", "Approve"), ("ru", "Подтвердить")):
+            with self.subTest(language=language):
+                self.f.service.options["language"] = language
+                await self.f.restart()
+                result = platform.async_get_tools(self.hass, self.context, llm.LLM_API_ASSIST)
+                self.assertIn(f"Telegram button labeled '{label}'", result.prompt)
 
     async def test_callback_and_transport_independent_of_accounts(self):
         self.assertTrue(is_callback(platform.async_get_tools))

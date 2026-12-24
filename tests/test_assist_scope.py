@@ -271,12 +271,13 @@ class Scheduling(base.Calls):
         self.assertEqual(free["not_checked"], {"blue": "denied"})
 
     async def test_availability_covers_every_account(self):
-        free = await self.call("availability", **SPAN, minutes=30)
+        minutes = (schedule.END - schedule.START) // timedelta(minutes=1)
+        free = await self.call("availability", **SPAN, minutes=minutes)
         self.assertEqual((free["slots"], free["accounts"]), ([[START, END]], ["blue", "green"]))
         self.f.green.existing()
-        busy = await self.call("availability", **SPAN, minutes=30)
+        busy = await self.call("availability", **SPAN, minutes=minutes)
         self.assertEqual(busy["slots"], [])
-        blue = await self.call("availability", **SPAN, minutes=30, account="blue")
+        blue = await self.call("availability", **SPAN, minutes=minutes, account="blue")
         self.assertEqual((blue["slots"], blue["accounts"]), ([[START, END]], ["blue"]))
 
     async def test_colleague_needs_only_a_name(self):

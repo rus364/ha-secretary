@@ -17,16 +17,17 @@ from zoneinfo import ZoneInfo
 from . import _providers, accounts, meeting_api, people, task_data, watch
 from .assist import (
     _ERRORS, _Call, _account_aliases, _arguments, _calendar_operations, _pick, _preview,
-    current_service,
+    _profile_features, current_service,
 )
 from .approvals import status_key
 from .assist_args import (
-    REVIEW_ACTIONS, REVISION_FIELDS, InvalidArguments, _localized, _timestamp, normalize_arguments,
+    HANDLES, REVIEW_ACTIONS, REVISION_FIELDS, InvalidArguments, _hinted, _localized, _timestamp,
+    normalize_arguments,
 )
 from .calendar_api import CalendarRef
 from .mail_model import Recipients, body, draft_targets, draft_values, subject
 from .meetings import _duration
-from .planner import Problem, address, instant, merge, provider_datetime
+from .planner import Problem, address, folded, instant, merge, provider_datetime
 from .review import request_action
 from .tasks import TaskList
 from .telegram import all_reviews, get_reviews
@@ -137,6 +138,12 @@ class _Scope:
         if current_service(self.hass) is not self.service:
             raise Problem("no_access")
         self.settings = self.service.runtime_data
+        if "account" in args:
+            account = self.resolve_account(
+                args["account"], send=tool == "prepare" and args["action"] == "send",
+                has_selection=bool(args.keys() & HANDLES),
+            )
+            args, values = {**args, "account": account}, {**values, "account": account}
         method = {
             ("search", "calendars"): self.calendars, ("search", "agenda"): self.agenda,
             ("search", "contact"): self.contact, ("search", "mail"): self.mail,
@@ -240,6 +247,42 @@ class _Scope:
         return {"not_checked": missing} if missing else {}
 
     # Accounts and handles
+
+    def resolve_account(self, requested, *, send, has_selection):
+        """Keep exact aliases and resolve other spellings only among usable accounts."""
+        aliases = _account_aliases(self.settings)
+        if requested in aliases:
+            return requested
+
+        if send:
+            usable = self.aliases("mail", "mail_read", "mail_send", propose=True)
+        else:
+            usable = []
+            for alias, name in aliases.items():
+                try:
+                    _, entry = accounts.connection(self.hass, name)
+                except Problem:
+                    continue
+                if _profile_features(self.settings, name, entry, self.user):
+                    usable.append(alias)
+
+        words = folded(requested).split()
+
+        def matches(alias):
+            parts = folded(alias).split()
+            if len(words) != len(parts):
+                return False
+            for word, part in zip(words, parts, strict=True):
+                length = max(3, max(len(word), len(part)) - 3)
+                if word[:length] != part[:length]:
+                    return False
+            return True
+
+        found = [alias for alias in usable if matches(alias)]
+        if len(found) == 1:
+            return found[0]
+        code = "select_again" if has_selection else "no_access"
+        raise _hinted(code, "Available accounts: " + (", ".join(usable) or "none"))
 
     def aliases(self, feature, *operations, propose=False):
         """List connected accounts where this caller may use the feature now.
