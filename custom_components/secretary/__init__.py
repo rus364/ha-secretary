@@ -22,10 +22,12 @@ if TYPE_CHECKING:
 
 
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
-    """Expose a static public QR containing only the Yandex device landing page."""
+    """Expose a public QR with only the Yandex device landing page, and the briefing action."""
+    from . import briefing
     from .qr import DevicePage
 
     hass.http.register_view(DevicePage(hass))
+    briefing.async_register(hass)
     return True
 
 

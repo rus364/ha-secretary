@@ -31,6 +31,10 @@ ENGLISH = {
     "invalid_arguments": "Check the selected operation and its required fields.",
     "select_again": "Select the exact item again from a fresh search.",
     "invitation_conflict": "The invitation conflicts with your schedule.",
+    "briefing_user": (
+        "Secretary needs to know whose data to read. Start the script by voice or from a "
+        "signed-in Home Assistant user, not from an automation trigger."
+    ),
     "assist_prompt": (
         "Answer Secretary requests in English. Read across all accessible accounts "
         "without asking first. Before a change with several possible accounts, ask which one "
@@ -228,6 +232,10 @@ RUSSIAN = {
     "invalid_arguments": "Проверьте выбранное действие и обязательные поля.",
     "select_again": "Повторите поиск и выберите нужный вариант заново.",
     "invitation_conflict": "Приглашение совпадает по времени с другим событием.",
+    "briefing_user": (
+        "Секретарю нужно знать, чьи данные читать. Запустите сценарий голосом или от имени "
+        "пользователя Home Assistant, а не триггером автоматизации."
+    ),
     "assist_prompt": (
         "Отвечайте на запросы к Secretary по-русски. Читайте данные сразу из всех доступных "
         "аккаунтов и не переспрашивайте. Если изменение можно внести в нескольких аккаунтах, "

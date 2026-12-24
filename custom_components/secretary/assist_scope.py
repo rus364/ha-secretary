@@ -36,20 +36,29 @@ _OUTAGES = (
 _NOT_FOUND = ("unknown_person", "clarify_person", "clarify_address")
 
 
-async def run(hass, context, tool, args):
-    """Run one validated request. Return its data and feature like a plain call."""
+async def run(hass, context, tool, args, *, seconds=None, calls=None):
+    """Run one validated request. Return its data and feature like a plain call.
+
+    A caller that holds the answer back can shorten the time for each source and
+    collect the finished calls to check them again.
+    """
     tz = ZoneInfo(hass.config.time_zone)
     args = normalize_arguments(tool, args, tz, datetime.now(tz).date())
     values = _arguments(tool, args)
-    scope = _Scope(hass, context, tz)
-    return await scope.run(tool, args, values)
+    scope = _Scope(hass, context, tz, seconds or _SOURCE_SECONDS)
+    result = await scope.run(tool, args, values)
+    if calls is not None:
+        calls.extend(scope.calls)
+    return result
 
 
 class _Scope:
     """Resolve names and handles for one caller, then combine plain calls."""
 
-    def __init__(self, hass, context, tz):
+    def __init__(self, hass, context, tz, seconds):
         self.hass, self.context, self.tz = hass, context, tz
+        # All steps of a request share the time that a voice client waits.
+        self.deadline = asyncio.get_running_loop().time() + seconds
         self.user = getattr(context, "user_id", None)
         self.service = current_service(hass)
         self.calls = []
@@ -111,7 +120,7 @@ class _Scope:
         """
         async def read(job):
             tool, args, options = job if type(job) is tuple else ("search", job, {})
-            async with asyncio.timeout(_SOURCE_SECONDS):
+            async with asyncio.timeout_at(self.deadline):
                 return await self.perform(tool, args, **options)
 
         found = await asyncio.gather(*map(read, jobs.values()), return_exceptions=True)
@@ -457,7 +466,7 @@ class _Scope:
         """Combine address books. One address in several books is still one person."""
         async def look(args):
             try:
-                async with asyncio.timeout(_SOURCE_SECONDS):
+                async with asyncio.timeout_at(self.deadline):
                     return await self.one("search", args)
             except TimeoutError:
                 return Problem("unavailable")
@@ -577,12 +586,33 @@ class _Scope:
             return await self.one("search", {**values, **target})
         if args.get("offset"):
             raise InvalidArguments("Give a task_list to continue its pages")
-        lists, missing, more = await self.all_lists(self.task_sources(args))
-        done, failed = await self.each({
-            key: ("search", {
-                **_pick(values, "kind query view on"), "limit": 10, **self.task_target(key),
-            }, {"raw": True}) for key in lists
-        }) if lists else ({}, {})
+
+        async def read(source):
+            # A source reads its tasks as soon as its lists are known.
+            lists, missing, more = await self.all_lists([source])
+            done, failed = await self.each({
+                key: ("search", {
+                    **_pick(values, "kind query view on"), "limit": 10, **self.task_target(key),
+                }, {"raw": True}) for key in lists
+            }) if lists else ({}, {})
+            missing.update((lists[key]["account"], err) for key, err in failed.items())
+            return lists, missing, more, done
+
+        sources = self.task_sources(args)
+        found = await asyncio.gather(*map(read, sources), return_exceptions=True)
+        lists, missing, more, done = {}, {}, False, {}
+        for (alias, _), result in zip(sources, found, strict=True):
+            if isinstance(result, Problem):
+                missing[alias] = result
+            elif isinstance(result, BaseException):
+                raise result
+            else:
+                lists.update(result[0])
+                missing.update(result[1])
+                more = more or result[2]
+                done.update(result[3])
+        if all(isinstance(result, Problem) for result in found):
+            raise found[0]
         rows = [
             (key, {**_pick(lists[key], "account untrusted_label"), **item})
             for key, page in done.items() for item in page["items"]
@@ -598,7 +628,6 @@ class _Scope:
         rows.sort(key=lambda row: row["deadline"] or row["scheduled"] or "9")
         limit = args.get("limit", 5)
         more = more or len(rows) > limit or any("next_offset" in page for page in done.values())
-        missing.update((lists[key]["account"], err) for key, err in failed.items())
         rows = rows[:limit]
         for row in rows:
             # Many lists would push the handles of the first ones out of the store.
@@ -674,7 +703,7 @@ class _Scope:
             "notification", "all" if provider == "google" else "provider"
         )
         if "start" in args and "time_zone" not in args:
-            zone = self.hass.config.time_zone
+            zone = str(self.tz.key)
             extra["time_zone"] = zone
             extra["start"] = instant(values["start"]).astimezone(meeting_api.zone(zone))
         return {"account": alias, "calendar": calendar, **extra}
