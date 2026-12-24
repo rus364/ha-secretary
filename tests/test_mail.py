@@ -1601,7 +1601,8 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
             other = await self.prepare(body="A different message")
             for content in (custom.content, "Line 1\r\nLine 2"):
                 await t.open_request(other)
-                await t.tap("Edit content")
+                await t.tap("Edit")
+                await t.tap("Body")
                 prompt = t.mid
                 self.google.calls.clear()
                 await t.emit(t.reply(prompt, content))
@@ -1636,7 +1637,8 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(Problem, "uncertain"):
             await self.prepare(body=custom.content)
         other = await self.prepare(body="Line 1\nLine 2 ")
-        await t.tap("Edit content")
+        await t.tap("Edit")
+        await t.tap("Body")
         prompt = t.mid
         await t.emit(t.reply(prompt, "Line 1\nLine 2"))
         self.assertIn("Unavailable", t.text)
@@ -2053,7 +2055,8 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         self.google.timeout = True
         await t.tap("Approve")
         other = await self.prepare(to=[BILLING.lower()], body="Separate message")
-        await t.tap("Edit content")
+        await t.tap("Edit")
+        await t.tap("Body")
         prompt = t.mid
         await t.emit(t.reply(prompt, "Line 1\nLine 2"))
         self.assertIn("Unavailable", t.text)
@@ -2092,7 +2095,8 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         ):
             with self.subTest(length=len(invalid)):
                 await t.open_request(key)
-                await t.tap("Edit content")
+                await t.tap("Edit")
+                await t.tap("Body")
                 prompt = t.mid
                 self.google.calls.clear()
                 await t.emit(t.reply(prompt, invalid))
@@ -2104,7 +2108,8 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
 
         await t.open_request(key)
         stale = t.callback(t.buttons()["Approve"])
-        await t.tap("Edit content")
+        await t.tap("Edit")
+        await t.tap("Body")
         prompt = t.mid
         await t.emit(t.reply(prompt, "First\r\nSecond "))
         self.assertIn("<pre>First\nSecond </pre>", t.text)
@@ -2151,7 +2156,8 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         handler = t.reviews._channel.handler("blue", "mail")
         with self.assertRaises(Problem):
             await handler.execute(key, stored)
-        await t.tap("Edit content")
+        await t.tap("Edit")
+        await t.tap("Body")
         prompt = t.mid
         content = "Revised <b>body</b>\n\nSecond line\n"
         await t.emit(t.reply(prompt, content))
