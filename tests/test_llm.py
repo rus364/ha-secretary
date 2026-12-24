@@ -301,6 +301,43 @@ class Scheduling(Calls):
         await self.call("prepare", action="revise", request=key, people=[])
         current, = (await self.call("status"))["items"]
         self.assertEqual(current["untrusted_values"]["people"], [])
+
+    async def test_revise_yandex_invitation_checks_the_organizer_after_restart(self):
+        calendar = await self.calendar("green")
+        contact = await self.call(
+            "search", **calendar, kind="contact", source="email",
+            query=schedule.GUEST, confirmed_email=schedule.GUEST_DOMAIN,
+        )
+        key = (await self.call("prepare", **self.solo_fields(calendar), people=[contact["person"]]))["request"]
+        original, = self.f.book.data["pending"]
+        sent = len(self.f.sent)
+        for language, messages in (("en", ENGLISH), ("ru", RUSSIAN)):
+            with self.subTest(language=language):
+                await self.f.restart()
+                self.hass.config.language = language
+                runtime = self.f.providers["green"].runtime_data
+                self.assertIsNone(runtime.calendar_organizer)
+                runtime._verify.side_effect = Problem("unavailable")
+                result = await self.call(
+                    "prepare", action="revise", request=key, title="Updated", error=True,
+                )
+                self.assertEqual(result["status"], "unavailable")
+                self.assertEqual(result["message"], messages["telegram_unavailable"])
+                runtime._verify.assert_awaited_once()
+                self.assertEqual(self.f.book.data["pending"], [original])
+                self.assertEqual(len(self.f.sent), sent)
+
+        await self.f.restart()
+        runtime = self.f.providers["green"].runtime_data
+        self.assertIsNone(runtime.calendar_organizer)
+        result = await self.call("prepare", action="revise", request=key, title="Updated")
+        self.assertEqual((result["request"], result["revised"]), (key, True))
+        updated, = self.f.book.data["pending"]
+        self.assertEqual((updated["id"], updated["expires"]), (original["id"], original["expires"]))
+        self.assertEqual(updated["proposal"]["title"], "Updated")
+        self.assertEqual(updated["proposal"]["revision"], original["proposal"]["revision"])
+        self.assertEqual(len(self.f.sent), sent + 1)
+        self.assertFalse(self.f.green.writes)
         self.assertFalse(self.f.blue.writes)
 
     async def test_reschedule_revision_rechecks_the_exact_event_and_revoked_access(self):
@@ -384,6 +421,42 @@ class Scheduling(Calls):
             self.assertEqual(updated["proposal"]["destination"], secondary)
             self.assertIn("Second", self.f.sent[-1]["message"])
             self.assertFalse(backend.writes)
+
+    async def test_reset_calendar_uses_writable_choices_for_the_revised_guests(self):
+        key = (await self.call("prepare", **await self.invitation()))["request"]
+        archive = "archive@example.invalid"
+        self.f.service.options["accounts"]["blue"]["calendars"].extend([schedule.GUEST, archive])
+        await self.f.restart()
+        backend = self.f.blue
+        respond = backend.respond
+
+        def calendars(method, url, headers, params, body):
+            code, data = respond(method, url, headers, params, body)
+            if url.endswith("/users/me/calendarList"):
+                data["items"].extend([
+                    {"id": schedule.GUEST, "accessRole": "writer", "summary": "Guest calendar"},
+                    {"id": archive, "accessRole": "reader", "summary": "Archive"},
+                ])
+            return code, data
+
+        revision = {"action": "revise", "request": key, "calendar": "", "user": self.f.owner.id}
+        with patch.object(backend, "respond", side_effect=calendars):
+            result = await self.call("prepare", **revision)
+            self.assertEqual((result["request"], result["revised"]), (key, True))
+            updated, = self.f.book.data["pending"]
+            self.assertEqual(updated["proposal"]["destination"], schedule.HOST)
+            self.assertEqual(updated["proposal"]["attendees"], [schedule.GUEST])
+
+            sent = len(self.f.sent)
+            choice = await self.call("prepare", **revision, people=[])
+            self.assertEqual(choice["status"], "choose_calendar")
+            self.assertEqual([(item["account"], item["position"]) for item in choice["choices"]], [
+                ("blue", 1), ("blue", 2),
+            ])
+            self.assertTrue(all(item["calendar"] for item in choice["choices"]))
+            self.assertEqual(self.f.book.data["pending"], [updated])
+            self.assertEqual(len(self.f.sent), sent)
+        self.assertFalse(backend.writes)
 
     async def test_solo_event_conflict_review_and_status_without_contact_or_guest_access(self):
         for backend in (self.f.blue, self.f.green):
@@ -1929,6 +2002,29 @@ class MailCalls(Calls):
         self.assertEqual(listed["untrusted_values"], {"body": "Requester correction"})
         after, = self.t.store.data["pending"]
         self.assertEqual((after["id"], after["expires"]), (original["id"], original["expires"]))
+        self.assertFalse(self.f.google.posts)
+
+    async def test_requester_gets_fields_they_explicitly_supply_even_when_the_value_matches(self):
+        key = (await self.call(
+            "prepare", action="send", to=[inbox.AUTHOR], subject="Original", body="Draft",
+        ))["request"]
+        owner = self.t.owner.id
+        await self.call(
+            "prepare", action="revise", request=key, subject="Updated", body="Owner correction", user=owner,
+        )
+        listed, = (await self.call("status"))["items"]
+        self.assertEqual(listed["untrusted_values"], {"to": [inbox.AUTHOR], "cc": [], "bcc": []})
+
+        await self.call("prepare", action="revise", request=key, body="Owner correction")
+        await self.f.restart()
+        listed, = (await self.call("status"))["items"]
+        self.assertEqual(listed["untrusted_values"], {
+            "to": [inbox.AUTHOR], "cc": [], "bcc": [], "body": "Owner correction",
+        })
+        await self.status(key, "no_access", user=owner)
+        withdrawn = await self.call("prepare", action="withdraw", request=key, user=owner)
+        self.assertEqual(withdrawn["status"], "rejected")
+        await self.status(key, "rejected")
         self.assertFalse(self.f.google.posts)
 
     async def test_pending_reply_subject_uses_the_same_visibility_as_mail_search(self):

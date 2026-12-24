@@ -413,7 +413,7 @@ class Reviews:
             if request.expires <= _now():
                 raise Problem("revision_stale")
             return await self._revise(
-                request, refreshed, report_error=True, editor=caller, task_fields=changes, on_saved=on_saved,
+                request, refreshed, report_error=True, editor=caller, supplied_fields=changes, on_saved=on_saved,
             )
 
     async def withdraw(self, caller, request, registration):
@@ -831,7 +831,7 @@ class Reviews:
                     await self._show(prior, refreshed=refreshed)
                 else:
                     await self._revise(
-                        prior, refreshed, editor=proposer if task_fields else None, task_fields=task_fields,
+                        prior, refreshed, editor=proposer if task_fields else None, supplied_fields=task_fields,
                     )
                 return prior.id
             if len(self._book.pending) + len(self._book.unresolved) >= MAX_PENDING:
@@ -1450,7 +1450,7 @@ class Reviews:
         ):
             await self._revise(
                 request, refreshed, from_edit=True, editor=self._owner,
-                task_fields=(field.removeprefix("edit_"),) if draft.contact else (),
+                supplied_fields=(field.removeprefix("edit_"),) if draft.contact else (),
             )
             return
         await self._edit_error(request, "unavailable")
@@ -1468,7 +1468,7 @@ class Reviews:
 
     async def _revise(
         self, request: Request, refreshed: Refreshed, *, from_edit=False, report_error=False, editor=None,
-        task_fields=(), on_saved=None,
+        supplied_fields=(), on_saved=None,
     ) -> bool:
         current = refreshed.proposal
         revised = replace(request, proposal=current)
@@ -1483,14 +1483,18 @@ class Reviews:
                 author = self._owner if from_edit else editor
                 revised.requester_mail_fields = tuple(
                     name for name, value in draft_values(current).items()
-                    if (name in known if previous[name] == value else author == request.proposer)
+                    if (name in known and previous[name] == value)
+                    or (
+                        author == request.proposer
+                        and (name in supplied_fields or (from_edit and previous[name] != value))
+                    )
                 )
             elif current.builtin and current.feature == "tasks":
                 known = request.requester_task_fields or ()
                 revised.requester_task_fields = tuple(
                     name for name, attr in TASK_REQUESTER_FIELDS.items()
                     if (name in known and getattr(request.proposal, attr) == getattr(current, attr))
-                    or (editor == request.proposer and name in task_fields)
+                    or (editor == request.proposer and name in supplied_fields)
                 ) or None
             elif current.contact:
                 before = request.proposal.contact.change
@@ -1498,7 +1502,7 @@ class Reviews:
                 known = set(request.requester_contact_fields)
                 keys = author_keys(after)
                 if editor == request.proposer:
-                    known.update(author_keys(after, task_fields) - author_keys(before, task_fields))
+                    known.update(author_keys(after, supplied_fields) - author_keys(before, supplied_fields))
                 revised.requester_contact_fields = tuple(sorted(keys & known))
             self._book.pending[request.id] = revised
             try:

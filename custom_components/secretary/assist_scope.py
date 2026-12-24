@@ -87,7 +87,10 @@ async def replied_review(hass, context, message_id=None, *, handle=None):
     if request is None or current_service(hass) is not scope.service:
         return {"replied_request": {"status": "revision_stale"}}, None
     scope.settings = scope.service.runtime_data
-    payload = {"replied_request": scope.describe_review(request, status)}
+    linked = scope.describe_review(request, status)
+    # The status already tells whether the request is current. A date invites the model to judge it again.
+    linked.pop("expires")
+    payload = {"replied_request": linked}
     if field is not None:
         payload["prompt_field"] = field
     return payload, request
@@ -439,9 +442,10 @@ class _Scope:
         name = self.name(alias)
         _, entry = accounts.connection(self.hass, name)
         can_read = self.can_read_guest_books(self.settings.owner_for(name), guests)
+        guest_emails = tuple(guest.email for guest in guests)
         for item in items:
             if item.get("can_invite") and (
-                not can_read or self.guest_is_organizer(entry, item, guests)
+                not can_read or self.guest_is_organizer(entry, item, guest_emails)
             ):
                 del item["can_invite"]
 
@@ -968,7 +972,7 @@ class _Scope:
         return _revision_result(key, delivered), p.feature
 
     async def change_meeting_review(self, reviews, request, registration, changes, key, on_saved):
-        draft, adapter = self.meeting_draft(request.proposal, changes)
+        draft, adapter = await self.meeting_draft(request.proposer, request.proposal, changes)
         draft, *snapshot = await adapter.prepare_snapshot(request.proposer, draft)
         conflict = await adapter.prepare_availability(request.proposer, draft, *snapshot)
         if conflict is None:
@@ -994,20 +998,13 @@ class _Scope:
             **({"unchecked_guests": len(conflict.unchecked)} if conflict.unchecked else {}),
         }
 
-    def meeting_draft(self, p, changes):
-        call = _Call(self.hass, self.context, "status", {"account": self.alias(p.account)})
-        source = call.primary
-        adapter = source.runtime.meetings
+    async def meeting_draft(self, proposer, p, changes):
+        alias = self.alias(p.account)
+        call = _Call(self.hass, self.context, "status", {"account": alias})
+        adapter = call.primary.runtime.meetings
         via = CalendarRef(p.account, p.destination)
-        if "calendar" in changes:
-            if handle := changes["calendar"]:
-                via = call.selected("calendar", handle)
-            else:
-                calendars = source.profile.calendars
-                default = source.profile.default_calendar or (calendars[0] if len(calendars) == 1 else None)
-                if not default:
-                    raise Problem("choose_calendar")
-                via = CalendarRef(p.account, default)
+        if handle := changes.get("calendar"):
+            via = call.selected("calendar", handle)
         name = changes.get("time_zone", p.time_zone) or str(self.tz.key)
         zone = meeting_api.zone(name)
         start = provider_datetime(p.start)
@@ -1029,8 +1026,11 @@ class _Scope:
                 [*kept, *(guest.proof_for(p.account) for guest in guests)],
                 key=lambda proof: address(proof[0]),
             ))
-        draft = adapter.revision_draft(
-            p, via, start=start, minutes=minutes, time_zone=name,
+        if changes.get("calendar") == "":
+            _, handle = await self.calendar_for([alias], guest_emails=tuple(proof[0] for proof in proofs))
+            via = call.selected("calendar", handle)
+        draft = await adapter.revision_draft(
+            proposer, p, via, start=start, minutes=minutes, time_zone=name,
             notification=changes.get("notification", p.meeting.notification)
             or ("all" if adapter.google else "provider"),
             title=changes.get("title", p.title), location=changes.get("location", p.content), proofs=proofs,
@@ -1088,18 +1088,19 @@ class _Scope:
             for guest in guests if guest.source != "email"
         )
 
-    def guest_is_organizer(self, entry, item, guests):
+    def guest_is_organizer(self, entry, item, guest_emails):
         if entry.data["provider"] == "google":
             target = self.owner("calendar", item["calendar"])[1].calendar
-            return any(target.lower() == guest.email.lower() for guest in guests)
+            return any(target.lower() == email.lower() for email in guest_emails)
         return any(
-            entry.runtime_data.calendar_organizer == organizer_key(entry.data["binding"], guest.email)
-            for guest in guests
+            entry.runtime_data.calendar_organizer == organizer_key(entry.data["binding"], email)
+            for email in guest_emails
         )
 
     async def meeting_calendar(self, named, guests):
         if named and not guests:
             return await self.calendar_for([named])
+        guest_emails = tuple(guest.email for guest in guests)
         # The review uses the calendar name, so a proposal needs the listing as well.
         operations = ["calendar_list", "calendar_read", "calendar_write"]
         if guests:
@@ -1112,7 +1113,7 @@ class _Scope:
         if not named:
             if not eligible:
                 raise Problem("no_access")
-            return await self.calendar_for(eligible, guests=guests)
+            return await self.calendar_for(eligible, guest_emails=guest_emails)
         try:
             if named not in eligible:
                 error = Problem("no_access")
@@ -1122,7 +1123,7 @@ class _Scope:
                     "The selected account needs calendar proposal access and Check availability."
                 )
                 raise error
-            return await self.calendar_for([named], guests=guests)
+            return await self.calendar_for([named], guest_emails=guest_emails)
         except Problem as err:
             if str(err) in ("no_access", "yandex_organizer") and any(
                 name != named and accounts.can_organize_invitation(
@@ -1135,9 +1136,9 @@ class _Scope:
                 ).strip()
             raise
 
-    async def calendar_for(self, names, *, guests=()):
+    async def calendar_for(self, names, *, guest_emails=()):
         """Use the only writable or default calendar. Never guess between several."""
-        invite, entries = bool(guests), {}
+        invite, entries = bool(guest_emails), {}
 
         if invite:
             for alias in names:
@@ -1159,7 +1160,7 @@ class _Scope:
                     "offset": profile.calendars.index(profile.default_calendar),
                 }))["items"]
                 if _writable(default) and (
-                    not invite or not self.guest_is_organizer(entries[names[0]], default, guests)
+                    not invite or not self.guest_is_organizer(entries[names[0]], default, guest_emails)
                 ):
                     if invite and not accounts.can_organize_invitation(entries[names[0]], allow_unverified=True):
                         raise Problem("yandex_organizer")
@@ -1177,7 +1178,7 @@ class _Scope:
             writable = [item for item in page["items"] if _writable(item)]
             items = [
                 item for item in writable
-                if not invite or not self.guest_is_organizer(entries[alias], item, guests)
+                if not invite or not self.guest_is_organizer(entries[alias], item, guest_emails)
             ]
             own_calendar = own_calendar or len(items) < len(writable)
             if items and invite and not accounts.can_organize_invitation(
