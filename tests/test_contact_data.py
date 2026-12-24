@@ -87,6 +87,13 @@ class VCardTest(unittest.TestCase):
             with self.assertRaisesRegex(Problem, error):
                 ContactChange(**kwargs)
 
+    def test_unescaped_commas_in_a_note_are_text(self):
+        card = VCard(_SAMPLE.replace("NOTE:Old note", "NOTE:Tea, no sugar"))
+        self.assertEqual(card.fields()["note"], "Tea, no sugar")
+        edited = card.edit(ContactChange(note="Tea, milk"))
+        self.assertIn("NOTE:Tea\\, milk", edited)
+        self.assertEqual(VCard(edited).fields()["note"], "Tea, milk")
+
     def test_line_breaks_are_allowed_only_in_notes(self):
         for kwargs in (
             {"given_name": "one\ntwo"}, {"organization": "one\r\ntwo"},

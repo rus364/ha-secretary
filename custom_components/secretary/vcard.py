@@ -195,7 +195,7 @@ class VCard:
                 value = self._one(field)[2]
                 if field == "ORG":
                     value = _parts(value, ";")[0]
-                if field in ("NICKNAME", "TITLE", "NOTE"):
+                if field == "NICKNAME":  # Many cards leave commas in other text unescaped.
                     value = _single_value(value)
                 result[key] = _decode(value, note=key == "note")
             except Problem:
