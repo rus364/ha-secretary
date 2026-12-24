@@ -15,7 +15,7 @@ from . import accounts, calendar_api, calendars, meeting_api as api, people
 from .approvals import PREVIOUS, Handler, Meeting, Outcome, Proposal
 from .calendar_api import CalendarRef, Occurrence
 from .planner import (
-    DOMAIN, MAX_WINDOW, Problem, address, instant, literal_address, provider_datetime,
+    DOMAIN, MAX_WINDOW, Problem, address, instant, literal_address, local, provider_datetime,
 )
 from .providers import EMAIL, digest, organizer_key, permissions, uses_caldav
 from .settings import Account
@@ -103,6 +103,28 @@ def _duration(start, end):
     if seconds % 60 or not 60 <= seconds <= 86400:
         raise Problem("bad_interval")
     return int(seconds // 60)
+
+
+def _edited_interval(p, text):
+    """Interpret a duration or wall times in the draft's time zone."""
+    match = re.fullmatch(
+        r"(?:(?:([0-9]{4}-[0-9]{2}-[0-9]{2})\s+)?([0-9]{2}:[0-9]{2})"
+        r"(?:\s*[-–]\s*([0-9]{2}:[0-9]{2})|\s+([0-9]{1,4}))|([0-9]{1,4}))",
+        text.strip(),
+    )
+    if not match:
+        raise Problem("edit_bad_time")
+    day, clock, end_clock, minutes, duration = match.groups()
+    tz = api.zone(p.time_zone)
+    start = provider_datetime(p.start).astimezone(tz)
+    if not clock:
+        return start, int(duration)
+    day = day or start.date().isoformat()
+    start = local(datetime.fromisoformat(f"{day}T{clock}"), tz)
+    if end_clock:
+        end = local(datetime.fromisoformat(f"{day}T{end_clock}"), tz)
+        return start, _duration(start, end)
+    return start, int(minutes)
 
 
 def _calendar_name(info):
@@ -383,6 +405,60 @@ class MeetingAdapter:
         if self.bind_organizer(p) != p:
             raise Problem("stale")
 
+    def edit_draft(self, p: Proposal, field: str, text: str) -> Proposal:
+        """Rebuild a new-event draft using the ordinary proposal rules."""
+        self.current()
+        self._check_organizer(p)
+        title, location, proofs = p.title, p.content, p.meeting.proofs
+        if field == "title":
+            title = text.strip()
+            if not title or len(title) > 1024 or not title.isprintable():
+                raise Problem("edit_bad_title")
+        elif field == "location":
+            if not text.strip():
+                raise Problem("menu_empty_reply")
+            location = text
+        elif field == "clear_location":
+            location = ""
+        elif field == "add_guest":
+            email = literal_address(text.strip())
+            if address(email) in map(address, p.attendees):
+                raise Problem("edit_guest_duplicate")
+            if len(p.attendees) >= 25:
+                raise Problem("edit_guest_limit")
+            proofs = tuple(sorted(
+                (*proofs, (email, "email", email, "")), key=lambda proof: address(proof[0]),
+            ))
+        elif field == "clear_guests":
+            proofs = ()
+        elif field != "time":
+            raise Problem("unavailable")
+
+        start = provider_datetime(p.start)
+        minutes = _duration(start, provider_datetime(p.end))
+        try:
+            if field == "time":
+                start, minutes = _edited_interval(p, text)
+            draft = self.bind_organizer(_proposal(
+                self, CalendarRef(p.account, p.destination), p.action, None,
+                notification=p.meeting.notification, start=start, minutes=minutes,
+                time_zone=p.time_zone, title=title, location=location, proofs=proofs,
+            ))
+        except (OverflowError, ValueError) as err:
+            if field == "time":
+                raise Problem("edit_bad_time") from err
+            raise
+        except Problem as err:
+            if field == "time" and str(err) in ("bad_interval", "partial"):
+                raise Problem("edit_bad_time") from err
+            if field == "add_guest" and str(err) == "clarify_person":
+                raise Problem("edit_guest_self") from err
+            raise
+        return replace(draft, meeting=replace(
+            draft.meeting, calendar_name=p.meeting.calendar_name,
+            unchecked=p.meeting.unchecked if proofs == p.meeting.proofs and field != "time" else (),
+        ))
+
     async def verify_selection(self, user, p):
         """Verify this caller's source and contact proofs even for a matching retry."""
         self.current()
@@ -493,9 +569,9 @@ class MeetingAdapter:
         projection = self.runtime.calendar_roles.get(p.destination)
         before = await self.snapshot(self.owner, p, info)
         result = await self.availability(self.owner, p, before, verified)
+        self._check_access(p, info, data, projection)
         if result is not None and not result.slots:
             raise Problem("meeting_conflict")
-        self._check_access(p, info, data, projection)
         unchecked = set(result.unchecked) if result else set()
         return before, unchecked - set(p.meeting.unchecked), _calendar_name(info)
 
@@ -506,7 +582,12 @@ class MeetingAdapter:
                 if not reviews:
                     raise Problem("no_access")
                 _, guard = reviews.handler_guard(self.handler, p, None)
-                _, unchecked, name = await self._check(p)
+                try:
+                    _, unchecked, name = await self._check(p)
+                except Problem as err:
+                    if str(err) == "meeting_conflict":
+                        guard()
+                    raise
                 guard()
                 if not unchecked and name == p.meeting.calendar_name:
                     return p
@@ -516,7 +597,11 @@ class MeetingAdapter:
                 return replace(p, meeting=replace(
                     p.meeting, unchecked=unchecked or p.meeting.unchecked, calendar_name=name,
                 ))
-        except (Problem, TimeoutError):
+        except Problem as err:
+            if str(err) == "meeting_conflict":
+                raise
+            return None
+        except TimeoutError:
             return None
 
     @asynccontextmanager

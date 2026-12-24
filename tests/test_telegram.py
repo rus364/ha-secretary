@@ -37,6 +37,7 @@ from custom_components.secretary.approvals import (
     status_key,
 )
 from custom_components.secretary.flow_helpers import apply_telegram_bot
+from custom_components.secretary.mail_model import MAIL_REPLY
 from custom_components.secretary.planner import DOMAIN, Problem
 from custom_components.secretary.providers import digest, scopes
 from custom_components.secretary.settings import (
@@ -1472,6 +1473,95 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             destination="To: recipient@example.invalid | Cc: - | Bcc: -",
             action=MAIL_SEND, title="Synthetic", content="Private", revision="1", conflicts=(),
         )
+
+    async def test_send_card_edits_subject_and_body_with_a_fresh_review(self):
+        _, draft = await self.mail_draft()
+        await self.reload()
+        source = self.enterContext(
+            patch.object(mail_google.Gmail, "source", return_value=draft.source)
+        )
+        submit = self.enterContext(patch.object(mail_google.Gmail, "submit"))
+        key = await self.propose(draft)
+        approve = self.callback(self.buttons()["Approve"])
+        await self.tap("Edit")
+        self.assertEqual(set(self.buttons()), {"Subject", "Body", "Back"})
+        await self.tap("Subject")
+        self.assertEqual(self.sent[self.mid]["reply_markup"], {"force_reply": True})
+        await self.emit(self.reply(self.mid, "Edited <subject>"))
+        self.assertIn("Edited &lt;subject&gt;", self.text)
+        self.assertEqual(self.reviews._book.pending[key].proposal.content, draft.content)
+        await self.tap("Edit")
+        await self.tap("Body")
+        await self.emit(self.reply(self.mid, "  First line\r\nSecond line  "))
+        self.assertIn("Details changed. Review again.", self.text)
+        expected = replace(draft, title="Edited <subject>", content="  First line\nSecond line  ")
+        self.assertEqual(self.reviews._book.pending[key].proposal, expected)
+        self.assertEqual(source.await_count, 3)
+        await self.assert_stale_alert(approve)
+        submit.assert_not_awaited()
+        self.assertIn("Approve", self.buttons())
+
+    async def test_send_card_rejects_invalid_and_duplicate_field_edits(self):
+        telegram.register_builtin(
+            self.hass, "blue", "mail", self.handler,
+            profile=self.entry.runtime_data.accounts["blue"],
+        )
+        draft = self.mail_proposal()
+        duplicate = replace(draft, title="Other subject")
+        await self.propose(duplicate)
+        key = await self.propose(draft)
+        self.refresh.reset_mock()
+        for field, value, error in (
+            ("Subject", "Line\nbreak", "Use a short plain-text subject"),
+            ("Subject", "x" * 201, "Use a short plain-text subject"),
+            ("Body", " ", "Use a short plain-text subject"),
+            ("Body", "x" * 3201, "Use a short plain-text subject"),
+            ("Subject", duplicate.title, "Unavailable"),
+        ):
+            with self.subTest(field=field, error=error):
+                await self.open_request(key)
+                await self.tap("Edit")
+                await self.tap(field)
+                await self.emit(self.reply(self.mid, value))
+                self.assertIn(error, self.text)
+                self.assertEqual(self.reviews._book.pending[key].proposal, draft)
+        self.refresh.assert_not_awaited()
+        self.execute.assert_not_awaited()
+
+    async def test_builtin_mail_reply_keeps_direct_body_editing(self):
+        telegram.register_builtin(
+            self.hass, "blue", "mail", self.handler,
+            profile=self.entry.runtime_data.accounts["blue"],
+        )
+        draft = replace(
+            self.mail_proposal(), action=MAIL_REPLY,
+            resource="<original@example.invalid>", revision="message-id:thread-id",
+        )
+        key = await self.propose(draft)
+        self.assertNotIn("Edit", self.buttons())
+        await self.tap("Edit content")
+        self.assertEqual(self.sent[self.mid]["reply_markup"], {"force_reply": True})
+        await self.emit(self.reply(self.mid, "Revised reply"))
+        self.execute.assert_not_awaited()
+        await self.tap("Approve")
+        self.execute.assert_awaited_once_with(key, replace(draft, content="Revised reply"))
+
+    async def test_reply_to_a_localized_field_prompt_expires_after_restart_with_watch_off(self):
+        telegram.register_builtin(
+            self.hass, "blue", "mail", self.handler,
+            profile=self.entry.runtime_data.accounts["blue"],
+        )
+        await self.reload(language="ru")
+        draft = self.mail_proposal()
+        key = await self.propose(draft)
+        await self.tap("Изменить")
+        await self.tap("Тема")
+        reply = self.reply(self.mid, "Late replacement", quote=True)
+        await self.reload()
+        await self.emit(reply)
+        self.assertEqual(self.text, self.entry.runtime_data.message("menu_stale_reply", "en"))
+        self.assertEqual(self.reviews._book.pending[key].proposal, draft)
+        self.execute.assert_not_awaited()
 
     async def test_language_reload_drains_mail_verification_and_releases_reservation(self):
         _, draft = await self.mail_draft()
