@@ -14,7 +14,7 @@ from uuid import uuid4
 
 from . import _providers, accounts, calendar_api, calendars, mail, meetings, people, tasks
 from .approvals import status_key
-from .assist_args import _string, _timestamp, account_alias, named_zone, validate
+from .assist_args import InvalidArguments, _timestamp, account_alias, named_zone, validate
 from .planner import Problem, folded, instant
 from .providers import OPERATIONS, available, digest
 from .settings import Settings
@@ -265,10 +265,9 @@ def _arguments(tool, args):
     fields = args.copy()
     try:
         for key in ("start", "end"):
-            _string(key, args.get(key))
             fields[key] = _timestamp(args[key], None, key).astimezone(tz).isoformat()
     except (ValueError, OverflowError):
-        raise Problem("invalid_arguments") from None
+        raise InvalidArguments(f"Invalid value: {key}") from None
     return validate(tool, fields)
 
 
