@@ -219,7 +219,7 @@ class _Adapter:
             hits = await _hits(gate, Query(limit=5), section)
             return Listing(tuple(
                 Row(
-                    hit.subject, hit.received, marked=hit.unread,
+                    hit.subject, hit.moment or hit.received, marked=hit.unread,
                     # Every draft has the same sender, the owner.
                     sender=hit.sender_name or hit.sender if section == "mail" else "",
                 ) for hit in hits

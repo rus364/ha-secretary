@@ -11,7 +11,7 @@ from uuid import uuid4
 from . import accounts, task_data
 from .approvals import BUILTIN_ACTIONS, Handler, Outcome, Proposal
 from .planner import Problem
-from .providers import permissions
+from .providers import digest, permissions
 from .settings import Account, Settings
 from .task_data import Task, day, identifier
 from .telegram import get_reviews, register_builtin
@@ -298,14 +298,16 @@ class TaskAdapter:
             )
         else:
             raise Problem("unsupported_tasks")
-        result = []
-        for row in rows:
-            if not isinstance(row.get("title"), str):
-                raise Problem("invalid_response")
-            result.append(TaskList(
-                self.name, self.profile.binding, source, row["id"], row["title"]
-            ))
-        return result
+        if any(not isinstance(row.get("title"), str) for row in rows):
+            raise Problem("invalid_response")
+        names = [" ".join(row["title"].split()).casefold() for row in rows]
+        return [
+            TaskList(
+                self.name, self.profile.binding, source, row["id"],
+                # A review has to tell lists of the same name apart.
+                row["title"] + (f" #{digest(row['id'])[:4]}" if names.count(name) > 1 else ""),
+            ) for row, name in zip(rows, names, strict=True)
+        ]
 
     async def resolve(self, user, source, list_id):
         for target in await self.lists(user, source):
@@ -502,9 +504,9 @@ class TaskAdapter:
                     for target in dict.fromkeys(target for target, _ in shown):
                         entries.extend(
                             Row(
-                                task.title, day(task.due),
+                                task.title, day(task.scheduled),
                                 group=f"{target.label} · {store}",
-                                marked=task.done, deadline=bool(task.deadline),
+                                marked=task.done, deadline=day(task.deadline),
                             ) for place, task in shown if place == target
                         )
                     if len(rows) > _MENU_TASKS or len(targets) > 10:

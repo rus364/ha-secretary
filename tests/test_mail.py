@@ -1802,7 +1802,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         await t.tap("Edit content")
         code = re.search(r"<code>(sec-[^<]+)</code>", t.text)[1]
         await t.emit(t.message(code + " First\r\nSecond "))
-        self.assertIn(r'"First\nSecond "', t.text)
+        self.assertIn("<pre>First\nSecond </pre>", t.text)
         self.assertIn("Approve", t.buttons())
         expected = original["pending"][1]["proposal"]
         expected["content"] = "First\nSecond "

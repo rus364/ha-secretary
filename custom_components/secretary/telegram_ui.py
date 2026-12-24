@@ -27,19 +27,32 @@ ICONS = {
 }
 
 
+# Python counts these as printable, but nothing is drawn for them. The two selectors
+# that follow an emoji are left out.
+_BLANK = re.compile(
+    "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180d\u180f\u3164\uffa0\ufe00-\ufe0d"
+    "\U000e0100-\U000e01ef]"
+)
+
+
+def _visible(char: str) -> bool:
+    return char.isprintable() and not _BLANK.match(char)
+
+
+def _revealed(text: str) -> str:
+    """Write every invisible character as its code."""
+    return "".join(c if _visible(c) else json.dumps(c, ensure_ascii=True)[1:-1] for c in text)
+
+
 def quoted(value: object) -> str:
     """Keep boundaries, whitespace and invisible formatting controls explicit."""
-    text = json.dumps(value, ensure_ascii=False)
-    visible = "".join(
-        c if c.isprintable() else json.dumps(c, ensure_ascii=True)[1:-1]
-        for c in text
-    )
-    return f"<code>{escape(visible, quote=False)}</code>"
+    text = _revealed(json.dumps(value, ensure_ascii=False))
+    return f"<code>{escape(text, quote=False)}</code>"
 
 
 def plain(value: str, limit: int = 0) -> str:
     """Show provider text in a list. It cannot format, link or address anything."""
-    text = " ".join("".join(c if c.isprintable() else " " for c in value).split())
+    text = " ".join("".join(c if _visible(c) else " " for c in value).split())
     if limit and len(text) > limit:
         text = text[:limit - 1] + "…"
     # A word joiner keeps Telegram from turning addresses, links and commands into buttons.
@@ -48,7 +61,7 @@ def plain(value: str, limit: int = 0) -> str:
 
 def exact(value: str) -> str:
     """Show a value under review literally. Quote it if anything in it is invisible."""
-    if value.isprintable() and value == " ".join(value.split()) and value:
+    if value and all(map(_visible, value)) and value == " ".join(value.split()):
         return f"<code>{escape(value, quote=False)}</code>"
     return quoted(value)
 
@@ -56,14 +69,20 @@ def exact(value: str) -> str:
 def block(value: str) -> str:
     """Keep the line breaks of a text under review."""
     text = value.replace("\r\n", "\n")
-    if all(line.isprintable() for line in text.split("\n")) and text == text.strip():
-        return f"<pre>{escape(text, quote=False)}</pre>"
-    return quoted(value)
+    if not text.strip():
+        return quoted(value)
+    if not all(_visible(c) for c in text if c != "\n"):
+        # A code in the text itself must not look like a hidden character.
+        text = "\n".join(_revealed(line.replace("\\", "\\\\")) for line in text.split("\n"))
+    return f"<pre>{escape(text, quote=False)}</pre>"
 
 
 @dataclass(frozen=True)
 class Row:
-    """One entry of a list. Rows with the same day or group share a heading."""
+    """One entry of a list. Rows with the same day or group share a heading.
+
+    A task can have a planned day, its start, and a deadline.
+    """
 
     title: str
     start: date | datetime | None = None
@@ -71,7 +90,7 @@ class Row:
     sender: str = ""
     group: str = ""
     marked: bool = False
-    deadline: bool = False
+    deadline: date | None = None
 
 
 @dataclass(frozen=True)
@@ -126,12 +145,17 @@ class Menu:
         if stamp.utcoffset() is None:
             return text
         home = stamp.astimezone(self.tz)
-        if home.replace(tzinfo=None) != stamp.replace(tzinfo=None) or (
-            # The same wall time comes twice when clocks go back.
-            home.replace(fold=0).utcoffset() != home.replace(fold=1).utcoffset()
-        ):
+        if home.replace(tzinfo=None) != stamp.replace(tzinfo=None) or self.repeated(home):
             text += f" ({f'{escape(zone)}, ' if zone else ''}UTC{stamp:%:z})"
         return text
+
+    @staticmethod
+    def repeated(stamp: datetime) -> bool:
+        """The same wall time comes twice when clocks go back."""
+        return stamp.replace(fold=0).utcoffset() != stamp.replace(fold=1).utcoffset()
+
+    def hour(self, stamp: datetime) -> str:
+        return f"{stamp:%H:%M}" + (f" (UTC{stamp:%:z})" if self.repeated(stamp) else "")
 
     @staticmethod
     def clock(stamp: datetime) -> str:
@@ -229,16 +253,18 @@ class Menu:
         title = plain(row.title, 160) or self.label(
             "no_subject" if section in ("mail", "drafts") else "untitled"
         )
-        day = row.start.date() if isinstance(row.start, datetime) else row.start
+        start = row.start
+        day = start.astimezone(self.tz).date() if isinstance(start, datetime) else start
         if section == "tasks":
             text = f"{'✅' if row.marked else '▫️'} {title}"
-            if day:
-                due = self.day(day)
-                if row.deadline:
-                    due = f"{self.label('due_by')} {due}"
-                if day < datetime.now(self.tz).date() and not row.marked:
-                    due = f"⚠️ {self.label('overdue')}, {self.day(day)}"
-                text += f" — {due}"
+            dates = [self.day(day)] if day else []
+            if row.deadline:
+                dates.append(f"{self.label('due_by')} {self.day(row.deadline)}")
+            due = row.deadline or day
+            if due and due < datetime.now(self.tz).date() and not row.marked:
+                dates.insert(0, f"⚠️ {self.label('overdue')}")
+            if dates:
+                text += f" — {' · '.join(dates)}"
             return plain(row.group, 80), text
         if day and section in ("agenda", "invitations"):
             # An event that began earlier is still part of today.
@@ -254,9 +280,9 @@ class Menu:
             if isinstance(row.end, date) and (last := row.end - timedelta(days=1)) > day:
                 when += f" {self.label('until')} {self.day(last)}"
         else:
-            when = f"{row.start:%H:%M}"
+            when = self.hour(row.start)
             if isinstance(row.end, datetime):
-                until = f"{row.end:%H:%M}"
+                until = self.hour(row.end)
                 if row.end.date() != day:
                     until = f"{self.day(row.end.date())}, {until}"
                 if row.start.date() < day:
@@ -289,7 +315,7 @@ class Menu:
         lines.append(f"<b>{self.titled('pending')}</b>")
         if not requests:
             lines.append(self.label("empty"))
-        rows = []
+        rows, left = [], 0
         for i, request in enumerate(requests, 1):
             p = request.proposal
             name = self.label(p.feature)
@@ -300,24 +326,29 @@ class Menu:
             if p.meeting:
                 # Details wait for a fresh check of the event and the owner's access.
                 line = f"{i}. {name if request.uncertain else action}"
-            elif action != p.action:
+            elif action != p.action and p.builtin is not None:
                 line = f"{i}. {name if request.uncertain else action}"
                 line += f" · {plain(p.account, 24)}\n{plain(p.title, 80)}"
             else:
                 line += f" · {quoted(p.account[:24])} · {quoted(action[:32])}"
-            lines.append(line)
+            line += f"\n{self.label('expires')}: {self.timestamp(request.expires)}"
+            # The buttons stay complete even if some descriptions don't fit.
+            note = f"{self.label('more_rows')} · {len(requests) - i + 1}"
+            if not left and Screen("\n".join((*lines, line, note))).fits():
+                lines.append(line)
+            else:
+                left += 1
             rows.append(f"{i}. {name}:{VIEW}{request.id}")
+        if left:
+            lines.append(f"{self.label('more_rows')} · {left}")
         rows.append(self.button("secretary"))
-        screen = Screen("\n".join(lines), rows)
-        if not screen.fits():
-            screen.text = f"<b>{self.titled('pending')}</b>"
-        return screen
+        return Screen("\n".join(lines), rows)
 
     def recent(self, decisions: list[Decision]) -> Screen:
         lines = [f"<b>{self.titled('recent')}</b>"]
         if not decisions:
             lines.append(self.label("empty"))
-        for d in decisions:
+        for i, d in enumerate(decisions):
             action, when = self.action(d), self.timestamp(d.when)
             if action != d.action:
                 lines.append(
@@ -328,8 +359,9 @@ class Menu:
                     f"\n{when} · {self.label(d.status)} · "
                     f"{quoted(d.account[:24])} · {quoted(action[:32])}"
                 )
-            if not Screen("\n".join(lines)).fits():
-                lines.pop()
+            note = f"\n{self.label('more_rows')} · {len(decisions) - i}"
+            if not Screen("\n".join((*lines, note))).fits():
+                lines[-1] = note
                 break
         return self.back("\n".join(lines))
 
@@ -440,6 +472,16 @@ class Menu:
         add("expires", self.timestamp(request.expires, relative=False))
         return lines
 
+    def original(self, value: str) -> str:
+        """The provider's key of an occurrence is in UTC. Show it in home time."""
+        try:
+            stamp = datetime.fromisoformat(value)
+        except ValueError:
+            return exact(value)
+        if stamp.utcoffset() is None:
+            return self.moment(value)
+        return self.moment(stamp.astimezone(self.tz).isoformat())
+
     def meeting(self, p: Proposal, lines: list[str], add: Callable[[str, str], None]) -> None:
         m = p.meeting
         zones = m.previous_zones if p.action != "reschedule" else ()
@@ -476,7 +518,7 @@ class Menu:
         if p.action != "create":
             add("meeting_scope", self.label("meeting_" + m.scope))
             if m.original:
-                add("meeting_original", self.moment(m.original, p.time_zone))
+                add("meeting_original", self.original(m.original))
         if m.responding_as:
             add("meeting_as", exact(m.responding_as))
         if p.action != "create" or p.attendees:

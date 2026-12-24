@@ -99,9 +99,9 @@ def _metadata(data, location, section):
         not isinstance(stamp, str) or not re.fullmatch(r"-?[0-9]+", stamp)
     ):
         raise Problem("mail_error")
-    received = datetime.fromtimestamp(int(stamp) // 1000, UTC).date()
+    received = datetime.fromtimestamp(int(stamp) // 1000, UTC)
     headers = _headers(data.get("payload"))
-    return Message(location, received, "UNREAD" in labels, headers)
+    return Message(location, received.date(), "UNREAD" in labels, headers, received)
 
 
 def _headers(payload):

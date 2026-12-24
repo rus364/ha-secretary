@@ -1,6 +1,7 @@
 from dataclasses import replace
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 import re
+from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import patch
 from zoneinfo import ZoneInfo
@@ -8,7 +9,9 @@ from zoneinfo import ZoneInfo
 from custom_components.secretary import telegram_ui
 from custom_components.secretary.approvals import Proposal, Request
 from custom_components.secretary.settings import Settings
-from custom_components.secretary.telegram_ui import Listing, Menu, Row, exact, plain
+from custom_components.secretary.telegram_ui import (
+    Listing, Menu, Row, block, exact, plain,
+)
 
 HOME = ZoneInfo("Europe/Paris")
 TODAY = date(2026, 12, 30)
@@ -60,6 +63,9 @@ class TelegramScreenTest(unittest.TestCase):
                       "<b>Понедельник, 3 февраля 2025</b>", "🔵 Не прочитано"):
             self.assertIn(value, text)
         self.assertNotIn("Unread", self.page("mail", rows[1]))
+        # The UTC day of this message is yesterday, but it came after local midnight.
+        early = Clock(2026, 12, 29, 23, 30, tzinfo=UTC)
+        self.assertIn("<b>Today, 30 December</b>", self.page("mail", Row("Hi", early, sender="Ann")))
         self.assertIn("\n• Report", self.page("drafts", Row("Report", TODAY)))
 
     def test_agenda_groups_events_by_day_in_home_time(self):
@@ -87,8 +93,8 @@ class TelegramScreenTest(unittest.TestCase):
         text = self.page(
             "tasks",
             Row("Bread", TODAY, group="Shop · Google Tasks"),
-            Row("Tax", date(2026, 12, 1), group="Shop · Google Tasks", deadline=True),
-            Row("Send", date(2027, 1, 9), group="Work · Google Tasks", deadline=True),
+            Row("Tax", group="Shop · Google Tasks", deadline=date(2026, 12, 1)),
+            Row("Send", date(2027, 1, 4), group="Work · Google Tasks", deadline=date(2027, 1, 9)),
             Row("Done", date(2026, 12, 1), group="Work · Google Tasks", marked=True),
             Row("Later", group="Work · Google Tasks"),
             notes=("More tasks",),
@@ -96,8 +102,8 @@ class TelegramScreenTest(unittest.TestCase):
         self.assertEqual(text, (
             "<b>☑️ Tasks</b>\nHome\n\n"
             "<b>Shop · Google Tasks</b>\n▫️ Bread — today, 30 December\n"
-            "▫️ Tax — ⚠️ overdue, 1 December\n\n"
-            "<b>Work · Google Tasks</b>\n▫️ Send — by 9 January 2027\n"
+            "▫️ Tax — ⚠️ overdue · by 1 December\n\n"
+            "<b>Work · Google Tasks</b>\n▫️ Send — 4 January 2027 · by 9 January 2027\n"
             "✅ Done — 1 December\n▫️ Later\n\nMore tasks"
         ))
 
@@ -152,7 +158,63 @@ class TelegramScreenTest(unittest.TestCase):
         single = replace(request, proposal=replace(proposal, destination="you@example.invalid"))
         self.assertIn(": <code>you@example.invalid</code>\n", self.menu().detail(single).text)
         hidden = replace(request, proposal=replace(proposal, content="Line\u200b 1\nLine 2"))
-        self.assertIn(r'<code>"Line\u200b 1\nLine 2"</code>', self.menu().detail(hidden).text)
+        self.assertIn("<pre>Line\\u200b 1\nLine 2</pre>", self.menu().detail(hidden).text)
+
+    def test_blocks_keep_paragraphs_and_show_hidden_characters(self):
+        for value, text in (
+            ("First\n\nSecond\n", "First\n\nSecond\n"),
+            ("One\r\nTwo", "One\nTwo"),
+            ("a\u034fb\nc", "a\\u034fb\nc"),
+            ("a\u200bb\n\\u200b", "a\\u200bb\n\\\\u200b"),
+            ("ok ❤️", "ok ❤️"),
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(block(value), f"<pre>{text}</pre>")
+        self.assertEqual(block(" \n"), '<code>" \\n"</code>')
+        self.assertEqual(exact("Bu\u034fy"), '<code>"Bu\\u034fy"</code>')
+        self.assertEqual(plain("Bu\u034fy"), "Bu y")
+
+    def request(self, **changes):
+        proposal = Proposal(
+            action="create", account="Home", provider="google", feature="tasks", source="google",
+            destination="list", resource="", revision="1", title="Bread", content="",
+            conflicts=(), builtin=True, list_title="Shop",
+        )
+        return Request("proposer", replace(proposal, **changes), int(at(1, 9).timestamp()))
+
+    def test_pending_requests_show_their_time_and_hide_unknown_ones(self):
+        text = shown(self.menu().pending([self.request()]))
+        self.assertIn("Bread\nExpires: tomorrow, 31 December, 09:00", text)
+        text = shown(self.menu().pending([self.request(builtin=None)]))
+        self.assertNotIn("Bread", text)
+        self.assertIn("Expires: tomorrow", text)
+
+    def test_long_queues_and_histories_say_what_is_missing(self):
+        requests = [self.request(title="<&" * 200, content=str(n)) for n in range(20)]
+        screen = self.menu().pending(requests)
+        self.assertTrue(screen.fits())
+        self.assertEqual(len(screen.rows), 21)
+        left = int(re.search(r"Not shown · (\d+)$", screen.text)[1])
+        self.assertIn(f"\n{20 - left}. ", screen.text)
+        self.assertNotIn(f"\n{21 - left}. ", screen.text)
+        self.assertGreater(20 - left, 3)
+        decisions = [
+            NS(feature="tasks", action="create", when=int(at(0, 9).timestamp()),
+               account="<&" * 12, status="applied") for _ in range(60)
+        ]
+        screen = self.menu().recent(decisions)
+        self.assertTrue(screen.fits())
+        self.assertRegex(screen.text, r"Not shown · \d+$")
+
+    def test_a_repeated_hour_is_told_apart(self):
+        night = Clock(2027, 10, 31, 2, 45, tzinfo=HOME)
+        text = self.page("agenda", Row("Shift", night, night.replace(minute=15, fold=1)))
+        self.assertIn("• 02:45 (UTC+02:00)–02:15 (UTC+01:00) — Shift", text)
+
+    def test_the_original_time_of_an_occurrence_is_local(self):
+        self.assertEqual(
+            self.menu().original("2026-12-31T11:00:00Z"), "Thursday, 31 December 2026, 12:00",
+        )
 
     def test_review_times_name_a_zone_that_differs_from_home(self):
         menu = self.menu()

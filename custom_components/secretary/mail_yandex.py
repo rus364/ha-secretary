@@ -132,12 +132,12 @@ def _message(data, location, uid):
     month = _MONTHS.index(stamp[2].decode().title()) + 1
     received = datetime.strptime(
         f"{int(stamp[1])}-{month}-{stamp[3].decode()}", "%d-%m-%Y %H:%M:%S %z"
-    ).astimezone(UTC).date()
+    ).astimezone(UTC)
     flags = flags[1].lower().split()
     # At the BODY.PEEK limit the last header may be incomplete.
     if len(headers) == MAX_HEADERS or b"\\deleted" in flags:
         return None
-    return Message(location, received, b"\\seen" not in flags, headers)
+    return Message(location, received.date(), b"\\seen" not in flags, headers, received)
 
 
 def _sasl(user, secret, password):

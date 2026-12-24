@@ -204,6 +204,7 @@ class MailHit:
     received: date
     unread: bool
     sender_name: str = ""
+    moment: datetime | None = None  # The day above is in UTC.
 
 
 def google_id(value) -> str:
@@ -341,6 +342,7 @@ class Message:
     received: date
     unread: bool
     headers: bytes
+    moment: datetime | None = None
 
     def hit(
         self, binding: str, query: Query | None = None, *, subject_preview=None,
@@ -362,6 +364,7 @@ class Message:
             self._ref(binding), sender, preview, self.received, self.unread,
             # A repeated address is no name. The domain still tells who wrote.
             name if name and "@" not in name else sender.rpartition("@")[2],
+            self.moment,
         )
 
     def _ref(self, binding):

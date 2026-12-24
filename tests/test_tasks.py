@@ -313,7 +313,9 @@ class TaskTest(ProviderChat, unittest.IsolatedAsyncioTestCase):
     async def test_discovery_paging_search_and_grants(self):
         first, a = await self.lists()
         _, b = await self.lists("two")
-        self.assertEqual(first.label, a.label)
+        # Lists of the same name have to differ in a review.
+        self.assertNotEqual(first.label, a.label)
+        self.assertRegex(a.label, "^Inbox #[0-9a-f]{4}$")
         self.assertEqual(a.label, b.label)
         self.assertEqual(a.list_id, "a/b?")
         self.assertNotEqual(a.binding, b.binding)

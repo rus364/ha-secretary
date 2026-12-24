@@ -1381,7 +1381,7 @@ class TaskCalls(Calls):
         args = {"account": "one", "source": "google"}
         lists = await self.call("search", **args, kind="lists")
         first, second = lists["items"]
-        self.assertEqual(first["untrusted_label"], second["untrusted_label"])
+        self.assertNotEqual(first["untrusted_label"], second["untrusted_label"])
         self.assertNotEqual(first["task_list"], second["task_list"])
         args["task_list"] = second["task_list"]
         rows = await self.call(

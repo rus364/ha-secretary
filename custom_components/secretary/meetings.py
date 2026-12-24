@@ -763,7 +763,10 @@ class MeetingAdapter:
             return Outcome.UNKNOWN
 
     async def place(self, via):
-        """Prefer the calendar's name. Its ID can be a random string."""
+        """Prefer the calendar's name. Its ID can be a random string.
+
+        Ask before the events are read. The answer can also end the access to them.
+        """
         try:
             return (await calendars.async_calendar(self.hass, self.owner, via)).name
         except Problem:
@@ -777,6 +780,8 @@ class MeetingAdapter:
         tz = api.zone(self.hass.config.time_zone)
         start = datetime.now(UTC).astimezone(tz)
         async with asyncio.timeout(40):
+            place = await self.place(via)
+            self.current()
             result = await calendars.async_agenda(
                 self.hass, self.owner, [via], start, start + timedelta(days=7), refresh=True
             )
@@ -797,4 +802,4 @@ class MeetingAdapter:
                         for value in (row["start"], row["end"])
                     ]
                     rows.append(Row(row["title"], *edges))
-            return Listing(tuple(rows), place=await self.place(via))
+            return Listing(tuple(rows), place=place)

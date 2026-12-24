@@ -1353,6 +1353,18 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.sent)
         self.assertFalse(self.blue.writes)
 
+    async def test_menu_reads_events_after_the_calendar_name(self):
+        self.blue.existing()
+        adapter = self.providers["blue"].runtime_data.meetings
+
+        async def downgrade(via):
+            # The listing can report that only free/busy access is left.
+            self.blue.role = "freeBusyReader"
+            return "Home"
+
+        with patch.object(adapter, "place", downgrade), self.assertRaises(Problem):
+            await adapter.browse("agenda", self.blue.ref.calendar)
+
     async def test_self_only_rsvp_and_browse(self):
         self.blue.use_primary_calendar()
         for backend in (self.blue, self.green):
