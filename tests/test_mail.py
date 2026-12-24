@@ -697,7 +697,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
             ), "Meeting moved"),
             (gmail_text(
                 b"<head><title>Report</title><div style='display:none'>Preheader</div>"
-                b"<p>Meeting moved</p><pre>Before\n\n  After</pre>",
+                b"<p>Meeting moved</p><pre>Before<br><br>  After</pre>",
                 kind="text/html",
             ), "Meeting moved\nBefore\n\n  After"),
             (gmail_text(
@@ -745,8 +745,18 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
                 gmail_text(b"Plain wins"),
             ],
         }]
-        with patch.object(mail_text, "_html", side_effect=AssertionError("HTML parsed")):
+        with patch.object(mail_text, "_html") as parse_html:
             self.assertEqual((await self.text(hit))["untrusted_text"], "Plain wins")
+            parse_html.assert_not_called()
+
+        payload["parts"] = [{
+            "mimeType": "multipart/alternative",
+            "parts": [
+                {"mimeType": "multipart/mixed", "parts": [gmail_text(b"Meeting moved")]},
+                gmail_text("\u200b".encode()),
+            ],
+        }]
+        self.assertEqual((await self.text(hit))["untrusted_text"], "Meeting moved")
 
         payload["headers"].append({"name": "Subject", "value": "Changed"})
         with self.assertRaisesRegex(Problem, "^mail_stale$"):
@@ -811,6 +821,20 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
             self.assertRaisesRegex(Problem, "^no_access$"),
         ):
             await self.text(hit)
+        self.t.entry.options = options
+
+        async def timeout_after_revoke(*args):
+            revoke()
+            await asyncio.sleep(1)
+
+        real_timeout = asyncio.timeout
+        with (
+            patch.object(mail.asyncio, "timeout", lambda _: real_timeout(0.01)),
+            patch.object(self.hass, "async_add_executor_job", timeout_after_revoke),
+            self.assertRaisesRegex(Problem, "^no_access$"),
+        ):
+            await self.text(hit)
+        self.t.entry.options = options
 
     async def test_imap_text_uses_one_read_only_partial_and_decodes_mime(self):
         self.t.profile["mail_text"] = [self.t.owner.id]

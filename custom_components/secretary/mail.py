@@ -88,17 +88,19 @@ async def async_search(
 
 async def async_text(hass, account: str, user_id: str, *, ref: str) -> dict:
     """Return untrusted text for one selected inbox message."""
-    async with _bounded():
-        gate = Gate(hass, account, reader=_caller(user_id), text=True)
-        gate.check_local()
-        if not isinstance(ref, str) or not 1 <= len(ref) <= 350:
-            raise Problem("mail_stale")
-        try:
-            return await gate.client.fetch_text(ref.partition("/")[0], ref)
-        except Exception:
-            # Prefer a revoked local grant if the provider also failed.
+    gate = None
+    try:
+        async with _bounded():
+            gate = Gate(hass, account, reader=_caller(user_id), text=True)
             gate.check_local()
-            raise
+            if not isinstance(ref, str) or not 1 <= len(ref) <= 350:
+                raise Problem("mail_stale")
+            return await gate.client.fetch_text(ref.partition("/")[0], ref)
+    except Exception:
+        # Prefer a revoked local grant even if the provider failed or timed out.
+        if gate is not None:
+            gate.check_local()
+        raise
 
 
 async def async_prepare(

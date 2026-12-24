@@ -140,13 +140,14 @@ class _VisibleText(HTMLParser):
             if tag == "pre":
                 self.pre += 1
         if not self.hidden and tag in _BLOCKS:
-            self.pieces.append(("\n", False))
+            self.pieces.append(("\n", bool(self.pre)))
 
     def handle_endtag(self, tag):
         was_hidden = self.hidden > 0
+        was_pre = self.pre > 0
         self._close_tag(tag)
         if not was_hidden and not self.hidden and tag in _BLOCKS:
-            self.pieces.append(("\n", False))
+            self.pieces.append(("\n", was_pre and self.pre > 0))
 
     def handle_data(self, data):
         if not self.hidden:
@@ -331,6 +332,11 @@ def imap_parts(raw, truncated):
     return _imap_node(root, truncated)
 
 
+def _clean(value):
+    value = normalize_newlines(value).replace("\r", "\n")
+    return "".join(ch for ch in value if ch == "\n" or category(ch)[0] != "C")
+
+
 def _extract(node):
     if node is None:
         return "", False, False
@@ -338,14 +344,16 @@ def _extract(node):
     if kind == "text/plain":
         if content is None:
             return "", True, True
-        return (content if content.strip() else ""), False, True
+        cleaned = _clean(content)
+        return (cleaned if cleaned.strip() else ""), False, True
     if kind == "text/html":
         if content is None:
             return "", True, False
         if not content.strip():
             return "", False, False
         try:
-            return _html(content), False, False
+            cleaned = _clean(_html(content))
+            return (cleaned if cleaned.strip() else ""), False, False
         except Exception:
             # HTMLParser can reject a malformed declaration.
             return "", False, False
@@ -389,8 +397,7 @@ def _extract(node):
 def answer(message, binding, ref, parts, *, truncated=False):
     hit = message.hit(binding, ref=ref, subject_preview=_preview)
     value, missing, _ = _extract(parts)
-    value = normalize_newlines(value).replace("\r", "\n")
-    value = _redact_emails("".join(ch for ch in value if ch == "\n" or category(ch)[0] != "C"))
+    value = _redact_emails(_clean(value))
     if not value and (truncated or missing):
         raise Problem("mail_text_too_large")
     length = min(len(value), 6000)
