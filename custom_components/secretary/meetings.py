@@ -14,6 +14,7 @@ import time
 from . import accounts, calendar_api, calendars, meeting_api as api, people
 from .approvals import PREVIOUS, Handler, Meeting, Outcome, Proposal
 from .calendar_api import CalendarRef, Occurrence
+from .mail_model import mailbox
 from .planner import (
     DOMAIN, MAX_WINDOW, Problem, address, instant, literal_address, local, provider_datetime,
 )
@@ -421,7 +422,7 @@ class MeetingAdapter:
         elif field == "clear_location":
             location = ""
         elif field == "add_guest":
-            email = literal_address(text.strip())
+            email = mailbox(text.strip())
             if address(email) in map(address, p.attendees):
                 raise Problem("edit_guest_duplicate")
             if len(p.attendees) >= 25:
