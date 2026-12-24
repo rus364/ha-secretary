@@ -630,30 +630,38 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
 
     async def test_chat_and_forwarded_payloads_use_home_time(self):
         self.f.hass.config.time_zone = "Europe/Minsk"
+        before = NOW.replace(hour=20, minute=59)
+        after = NOW.replace(hour=21, minute=1)
+        sent = int(before.timestamp())
         cases = (
-            ("chat", "owner_request", NOW),
-            ("forwarded", "untrusted_forwarded_text", NOW.replace(hour=20, minute=59)),
-            ("chat", "owner_request", NOW.replace(hour=21, minute=1)),
+            ("chat", "owner_request", NOW, None, NOW),
+            ("forwarded", "untrusted_forwarded_text", after, sent, before),
+            ("chat", "owner_request", after, sent, before),
+            ("chat", "owner_request", after, "invalid date", after),
+            ("chat", "owner_request", after, int(after.timestamp()) + 1, after),
+            ("chat", "owner_request", after, 10**30, after),
         )
         self.entity.respond.return_value = "Sample dates."
         history = []
-        for mode, key, now in cases:
+        for mode, key, now, stamp, expected in cases:
             with (
-                self.subTest(mode=mode),
+                self.subTest(mode=mode, stamp=stamp),
                 patch("custom_components.secretary.watch_chat.utcnow", return_value=now),
             ):
                 incoming = self.f.message("What is on tomorrow's calendar?")
+                if stamp is not None:
+                    incoming["message"]["date"] = stamp
                 if mode == "forwarded":
                     incoming["message"]["forward_origin"] = {"type": "hidden_user", "sender_user_name": "Sample"}
                 await self.f.emit(incoming)
                 await self.drain()
                 payload = self.payload()
-                at = now.astimezone(self.runner.zone).isoformat()
+                at = expected.astimezone(self.runner.zone).isoformat()
                 self.assertEqual(self.generate.await_args.kwargs["task_name"], f"Secretary {mode}")
                 self.assertEqual(payload["home_time"], at)
                 self.assertEqual(payload["home_time_zone"], "Europe/Minsk")
                 self.assertEqual(payload[key], incoming["message"]["text"])
-                self.assertEqual(payload["untrusted_earlier_turns"], history)
+                self.assertEqual(payload["untrusted_earlier_turns"], history[-4:])
                 history.append({key: payload[key], "secretary": "Sample dates.", "at": at})
                 if mode == "chat":
                     instructions = self.entity.respond.call_args.args[0].instructions

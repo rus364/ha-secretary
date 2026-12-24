@@ -195,6 +195,21 @@ class BotApiTest(unittest.IsolatedAsyncioTestCase):
         update["message"]["reply_to_message"]["forward_origin"] = {"type": "user"}
         self.assertFalse(api.parse_update(update).forwarded)
 
+    def test_message_date_is_a_positive_integer_from_the_incoming_message(self):
+        timestamp = 1800000000
+        reply = message(self.chat, "Sample reply", reply_to=7)
+        reply["message"].update(date=timestamp, forward_date=timestamp - 60)
+        reply["message"]["reply_to_message"]["date"] = timestamp - 120
+        self.assertEqual(api.parse_update(reply).date, timestamp)
+
+        update = message(self.chat, "Sample chat")
+        self.assertIsNone(api.parse_update(update, allow_text=True).date)
+        for value, expected in ((timestamp, timestamp), (True, None), (0, None),
+                                (-1, None), (str(timestamp), None), (float(timestamp), None)):
+            with self.subTest(value=value):
+                update["message"]["date"] = value
+                self.assertEqual(api.parse_update(update, allow_text=True).date, expected)
+
     async def test_transport_groups_number_buttons_and_sends_a_separate_forced_reply(self):
         self.result = {"chat": {"id": self.chat}, "message_id": 7}
         args = self.hass, self.bot.token, self.chat

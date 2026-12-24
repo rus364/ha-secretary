@@ -506,7 +506,7 @@ class Menu:
                 return False
         return True
 
-    def detail(self, request: Request, notice: str = "") -> Screen:
+    def detail(self, request: Request, notice: str = "", *, conflict: bool = False) -> Screen:
         p = request.proposal
         if p.builtin is None:
             label = "task_legacy_check" if request.uncertain else "task_legacy"
@@ -515,9 +515,13 @@ class Menu:
             )
         lines = [self.label(notice)] if notice else []
         if p.builtin and not (request.uncertain and p.meeting):
-            screen = self.back("\n".join(self.card(request, notice)))
+            if conflict and notice != "meeting_conflict":
+                lines.insert(0, self.label("meeting_conflict"))
+            screen = self.back("\n".join((*lines, *self.card(request, conflict=conflict))))
             if p.previous_content and not screen.fits():
-                screen = self.back("\n".join(self.card(request, notice, shorten=True)))
+                screen = self.back("\n".join((*lines, *self.card(request, shorten=True, conflict=conflict))))
+            if conflict and not screen.fits():
+                return self.back("\n".join(lines))
             return screen
         lines.append(self.label("uncertain" if request.uncertain else "review"))
         if request.uncertain and p.meeting:
@@ -565,16 +569,15 @@ class Menu:
             return self.label("task_no_date")
         return self.day(date.fromisoformat(value), weekday=True, relative=False)
 
-    def card(self, request: Request, notice: str, *, shorten: bool = False) -> list[str]:
+    def card(self, request: Request, *, shorten: bool = False, conflict: bool = False) -> list[str]:
         """Lead with the change itself. Leave out identifiers and revisions."""
         p = request.proposal
         icon = ICONS["agenda" if p.feature == "calendars" else p.feature]
-        lines = [self.label(notice)] if notice else []
-        lines.extend((
+        lines = [
             f"{icon} <b>{self.action(p)}</b>",
             self.label("uncertain" if request.uncertain else "review"),
             "",
-        ))
+        ]
 
         def add(key: str, value: str) -> None:
             lines.append(f"{self.label(key)}: {value}")
@@ -593,7 +596,7 @@ class Menu:
         if p.previous_title is not None:
             add("previous_title", exact(p.previous_title) if p.previous_title else "—")
         if p.meeting:
-            self.meeting(p, lines, add)
+            self.meeting(p, lines, add, conflict=conflict)
         elif p.feature == "tasks":
             store = self.label("task_" + p.source) if p.source in ("google", "local") else ""
             add("list_title", " · ".join(filter(None, (exact(p.list_title), store))))
@@ -641,7 +644,9 @@ class Menu:
             return self.moment(value)
         return self.moment(stamp.astimezone(self.tz).isoformat())
 
-    def meeting(self, p: Proposal, lines: list[str], add: Callable[[str, str], None]) -> None:
+    def meeting(
+        self, p: Proposal, lines: list[str], add: Callable[[str, str], None], *, conflict: bool = False,
+    ) -> None:
         m = p.meeting
         zones = m.previous_zones if p.action != "reschedule" else ()
         add("start", self.moment(p.start, zones[0] if zones else p.time_zone))
@@ -670,7 +675,7 @@ class Menu:
             lines.append(
                 f"⚠️ {self.label('meeting_unchecked')}: {', '.join(map(exact, m.unchecked))}"
             )
-        if not p.conflicts:
+        if not conflict and not p.conflicts:
             lines.append(self.label(
                 "meeting_release" if p.action in ("cancel", "decline")
                 else "meeting_clear_known" if m.unchecked else "meeting_clear"

@@ -733,9 +733,10 @@ class Reviews:
             conflict = verified and refreshed.conflict
         if edit_error and not verified:
             return False
-        screen = menu.detail(request, notice) if verified else menu.back(menu.label("unavailable"))
-        if conflict and notice != "meeting_conflict":
-            screen.text = f"{menu.label('meeting_conflict')}\n{screen.text}"
+        screen = (
+            menu.detail(request, notice, conflict=conflict) if verified
+            else menu.back(menu.label("unavailable"))
+        )
         verbs = ("reject", "defer")
         if request.uncertain:
             # A retained attempt needs a read-only way out even if labels grew.
@@ -743,8 +744,6 @@ class Reviews:
                 screen = menu.back(menu.label("uncertain"))
             verbs = ("check",)
         elif conflict:
-            if not screen.fits():
-                screen = menu.back(menu.label("meeting_conflict"))
             verbs = ("edit_fields", "reject", "defer")
         elif verified:
             if not screen.fits() or not menu.can_display(request):

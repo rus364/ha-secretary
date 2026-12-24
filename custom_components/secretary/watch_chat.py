@@ -488,7 +488,10 @@ class WatchChat:
     def enqueue(self, owner, incoming):
         if not incoming.value.strip() or not incoming.forwarded and incoming.value.lstrip().startswith("/"):
             return
-        turn = incoming, utcnow().astimezone(self.runner.zone).isoformat()
+        now = utcnow()
+        sent = incoming.date
+        at = datetime.fromtimestamp(sent, UTC) if sent is not None and sent <= now.timestamp() else now
+        turn = incoming, at.astimezone(self.runner.zone).isoformat()
         if owner in self.queues:
             if len(self.queues[owner]) < 8:
                 self.queues[owner].append(turn)
