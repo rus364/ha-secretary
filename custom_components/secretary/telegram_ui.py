@@ -135,6 +135,15 @@ class Screen:
         return len(self.text.encode("utf-16-le")) <= 4096 * 2
 
 
+def calendar_label(
+    settings: Settings, calendars: tuple[str, ...], calendar: str, language: str,
+) -> str:
+    """Name a calendar whose name is unknown. A random ID says nothing to its owner."""
+    if "@" in calendar and not calendar.endswith(".calendar.google.com"):
+        return calendar
+    return f"{settings.message('calendar_place', language)} {calendars.index(calendar) + 1}"
+
+
 class Menu:
     def __init__(self, settings: Settings, language: str, tz: tzinfo = UTC) -> None:
         self.settings = settings
@@ -194,7 +203,7 @@ class Menu:
 
     def timestamp(self, when: int, *, relative: bool = True) -> str:
         stamp = datetime.fromtimestamp(when, self.tz)
-        return f"{self.day(stamp.date(), relative=relative)}, {stamp:%H:%M}"
+        return f"{self.day(stamp.date(), relative=relative)}, {self.hour(stamp)}"
 
     def label(self, key: str) -> str:
         if key in ("agenda", "pending", "unavailable", "expired"):
@@ -235,6 +244,11 @@ class Menu:
             return self.back(self.listing(f"{heading}\n{plain(account, 128)}", section, result))
         lines = [heading, plain(account)]
         if calendar:
+            if not isinstance(result, str):
+                calendar = calendar_label(
+                    self.settings, self.settings.accounts[account].calendars, calendar,
+                    self.language,
+                )
             lines.append(plain(calendar))
         if isinstance(result, str):
             text = "\n".join(map(plain, result.splitlines()))
@@ -320,6 +334,10 @@ class Menu:
         return group, f"• {when} — {title}"
 
     def action(self, item: Proposal | Decision) -> str:
+        return self.known(item) or item.action
+
+    def known(self, item: Proposal | Decision) -> str:
+        """Describe an action of the built-in adapters. Others only have their own text."""
         if (
             item.feature == "mail" and item.action in BUILTIN_ACTIONS["mail"]
             and (isinstance(item, Decision) or item.builtin)
@@ -336,7 +354,7 @@ class Menu:
             return self.label("meeting_" + item.action)
         if item.feature == "tasks" and item.action in BUILTIN_ACTIONS["tasks"]:
             return self.label("task_" + item.action)
-        return item.action
+        return ""
 
     def pending(self, requests: list[Request], notice: str = "") -> Screen:
         lines = [self.label(notice)] if notice else []
@@ -355,7 +373,7 @@ class Menu:
             if p.meeting:
                 # Details wait for a fresh check of the event and the owner's access.
                 line = f"{i}. {title}"
-            elif action != p.action and p.builtin is not None:
+            elif self.known(p) and p.builtin is not None:
                 line = f"{i}. {title}"
                 line += f" · {plain(p.account, 24)}\n{plain(p.title, 80)}"
             else:
@@ -379,7 +397,7 @@ class Menu:
             lines.append(self.label("empty"))
         for i, d in enumerate(decisions):
             action, when = self.action(d), self.timestamp(d.when)
-            if action != d.action:
+            if self.known(d):
                 lines.append(
                     f"\n{action} — {self.label(d.status)}\n{when} · {plain(d.account, 24)}"
                 )

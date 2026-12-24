@@ -7,7 +7,7 @@ from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from custom_components.secretary import telegram_ui
-from custom_components.secretary.approvals import Proposal, Request
+from custom_components.secretary.approvals import Decision, Proposal, Request
 from custom_components.secretary.settings import Settings
 from custom_components.secretary.telegram_ui import (
     Listing, Menu, Row, block, exact, plain,
@@ -106,6 +106,37 @@ class TelegramScreenTest(unittest.TestCase):
             "<b>Work · Google Tasks</b>\n▫️ Send — 4 January 2027 · by 9 January 2027\n"
             "✅ Done — 1 December\n▫️ Later\n\nMore tasks"
         ))
+
+    def test_a_calendar_that_failed_has_a_number_instead_of_its_id(self):
+        menu = self.menu()
+        accounts = {"Home": NS(calendars=("c0ffee", "f00d@group.calendar.google.com"))}
+        with patch.object(menu, "settings", NS(accounts=accounts, message=menu.settings.message)):
+            text = menu.target("agenda", "Home", accounts["Home"].calendars[1], None, 1, 2).text
+        self.assertIn("Home\nCalendar 2\nUnavailable", text)
+
+    def test_mail_requests_read_the_same_in_every_language(self):
+        mail = {
+            "action": "Send email", "feature": "mail", "title": "Lunch", "list_title": "",
+            "destination": "To: you@example.invalid | Cc: - | Bcc: -",
+        }
+        done = Decision(
+            account="Home", provider="google", binding="b", feature="mail", calendar=None,
+            action="Send email", status="applied", when=int(at(0, 9).timestamp()),
+        )
+        for language in ("en", "ru"):
+            menu = self.menu(language)
+            with self.subTest(language=language):
+                self.assertRegex(shown(menu.pending([self.request(**mail)])), r"1\. .* · Home\nLunch\n")
+                self.assertNotIn("<code>", menu.recent([done]).text)
+        custom = shown(self.menu().pending([self.request(**mail, builtin=False)]))
+        self.assertIn('<code>"Send email"</code>', custom)
+        self.assertNotIn("Lunch", custom)
+
+    def test_a_repeated_hour_shows_its_offset(self):
+        menu = Menu(self.settings, "en", ZoneInfo("Europe/Paris"))
+        first = int(datetime(2026, 10, 25, 0, 30, tzinfo=UTC).timestamp())
+        self.assertIn("02:30 (UTC+02:00)", menu.timestamp(first))
+        self.assertIn("02:30 (UTC+01:00)", menu.timestamp(first + 3600))
 
     def test_long_names_of_lists_stay_different(self):
         names = [f"{'Quarterly office maintenance ' * 3}{side}{' with others' * 5}" for side in "NS"]

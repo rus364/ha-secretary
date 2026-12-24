@@ -18,7 +18,7 @@ from .planner import (
 from .providers import EMAIL, digest, organizer_key, permissions, uses_caldav
 from .settings import Account
 from .telegram import get_reviews, register_builtin
-from .telegram_ui import Listing, Row
+from .telegram_ui import Listing, Row, calendar_label
 
 _NAME_SECONDS = 10
 _EVENTS_SECONDS = 40
@@ -790,10 +790,9 @@ class MeetingAdapter:
                 info = await calendars.async_calendar(self.hass, self.owner, via)
             if name := _calendar_name(info):
                 return name
-        if "@" in via.calendar and not via.calendar.endswith(".calendar.google.com"):
-            return via.calendar
-        label = self.settings.message("calendar_place", self.hass.config.language)
-        return f"{label} {self.profile.calendars.index(via.calendar) + 1}"
+        return calendar_label(
+            self.settings, self.profile.calendars, via.calendar, self.hass.config.language
+        )
 
     async def browse(self, section, calendar):
         self.current()

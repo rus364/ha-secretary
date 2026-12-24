@@ -78,7 +78,7 @@ class Google:
             if url == LISTS:
                 if "pageToken" not in params:
                     return Response({
-                        "items": [{"id": "another", "title": "Inbox"}],
+                        "items": [{"id": "another", "title": "Inbox\u200b"}],
                         "nextPageToken": "next",
                     })
                 assert params["pageToken"] == "next"

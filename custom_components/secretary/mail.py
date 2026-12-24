@@ -23,7 +23,7 @@ from .mail_model import (
 from .planner import Problem
 from .settings import Account, Settings
 from .telegram import get_reviews, register_builtin
-from .telegram_ui import Listing, Row
+from .telegram_ui import Listing, Row, plain
 
 _MENU_MAIL = 7
 
@@ -65,7 +65,7 @@ def _shown_sender(hit):
     """The owner may see an address that has no name. Voice answers get its domain."""
     if hit.sender_name in ("", hit.sender.rpartition("@")[2]):
         return hit.sender
-    return hit.sender_name
+    return hit.sender_name if plain(hit.sender_name) else hit.sender
 
 
 async def _hits(gate, query, section, subject_preview=None):

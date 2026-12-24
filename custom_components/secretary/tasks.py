@@ -15,7 +15,7 @@ from .providers import digest, permissions
 from .settings import Account, Settings
 from .task_data import Task, day, identifier
 from .telegram import get_reviews, register_builtin
-from .telegram_ui import Listing, Row
+from .telegram_ui import Listing, Row, plain
 
 _LOCAL_TASK_LIMIT = 10_000
 
@@ -300,7 +300,8 @@ class TaskAdapter:
             raise Problem("unsupported_tasks")
         if any(not isinstance(row.get("title"), str) for row in rows):
             raise Problem("invalid_response")
-        names = [" ".join(row["title"].split()).casefold() for row in rows]
+        # Compare what the owner sees, without invisible characters.
+        names = [plain(row["title"]).casefold() for row in rows]
         return [
             TaskList(
                 self.name, self.profile.binding, source, row["id"],

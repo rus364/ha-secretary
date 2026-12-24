@@ -491,7 +491,7 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
     def test_menu_shows_the_address_of_a_sender_without_a_name(self):
         for name, shown in (
             ("example.invalid", "billing@example.invalid"), ("", "billing@example.invalid"),
-            ("Billing", "Billing"),
+            ("Billing", "Billing"), ("\u2800", "billing@example.invalid"),
         ):
             hit = NS(sender="billing@example.invalid", sender_name=name)
             self.assertEqual(mail._shown_sender(hit), shown)
