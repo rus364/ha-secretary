@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import partial
-import inspect
 import secrets
 
 from .approvals import SECTIONS, Registration
@@ -13,6 +13,7 @@ from .telegram_ui import PAGE, Listing, choice_labels
 
 Submission = Callable[[], Awaitable[None]]
 _PAGE_SIZE = 20
+_NAME_REFRESH_SECONDS = 5
 
 
 @dataclass(frozen=True)
@@ -91,10 +92,34 @@ class Pages:
             return
         menu = self._channel.menu
         page = index // _PAGE_SIZE if picker is None else picker
-        visible_accounts = {
+        visible_accounts = dict.fromkeys(
             name for name, cid in targets[page * _PAGE_SIZE:(page + 1) * _PAGE_SIZE]
             if cid is not None
-        }
+        )
+        refreshes = []
+        for name in visible_accounts:
+            other = self._channel.registration(name, feature)
+            refresh = other.handler.refresh_calendar_names if other else None
+            if refresh is not None:
+                refreshes.append(refresh)
+        if refreshes:
+            tasks = [asyncio.create_task(refresh()) for refresh in refreshes]
+            try:
+                async with asyncio.timeout(_NAME_REFRESH_SECONDS):
+                    await asyncio.gather(*tasks, return_exceptions=True)
+            except TimeoutError:
+                pass
+            finally:
+                pending = [task for task in tasks if not task.done()]
+                for task in pending:
+                    task.cancel()
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+            if (
+                not await self._channel.users(self._owner)
+                or self._channel.registration(account, feature) is not registration
+            ):
+                return
         names = {}
         labels = []
         for name, cid in targets:
@@ -104,19 +129,8 @@ class Pages:
                 if name not in names:
                     other = self._channel.registration(name, feature)
                     known = other.handler.calendar_names if other else None
-                    if known and name in visible_accounts:
-                        value = known()
-                        if inspect.isawaitable(value):
-                            value = await value
-                        names[name] = value
-                    else:
-                        names[name] = {}
+                    names[name] = known() if known else {}
                 labels.append(names[name].get(cid) or menu.calendar_label(name, cid))
-        if (
-            not await self._channel.users(self._owner)
-            or self._channel.registration(account, feature) is not registration
-        ):
-            return
         buttons = {}
         numbered = []
         interactive = registration is not None and registration.builtin

@@ -4809,6 +4809,97 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.browse.await_count, 6)
         self.execute.assert_not_awaited()
 
+    async def test_equal_calendar_names_keep_distinct_numbers_across_pages(self):
+        blue_cals = [f"blue-{n}" for n in range(20)]
+        green_profile = {**self.profile, "binding": "b2", "identity": "g2", "calendars": ["green-0"]}
+        accounts = {
+            "blue": {**self.profile, "calendars": blue_cals},
+            "green": green_profile,
+        }
+        await self.reload(accounts=accounts)
+        blue_refresh = AsyncMock()
+        green_refresh = AsyncMock()
+        self.unregister["calendars"]()
+        self.register(accounts["blue"], replace(
+            self.handler,
+            calendar_names=lambda: {"blue-0": "Work"},
+            refresh_calendar_names=blue_refresh,
+        ))
+        telegram.register_builtin(
+            self.hass, "green", "calendars",
+            replace(
+                self.handler,
+                calendar_names=lambda: {"green-0": "Work"},
+                refresh_calendar_names=green_refresh,
+            ),
+            profile=self.entry.runtime_data.accounts["green"],
+        )
+        await self.emit(self.message(COMMAND))
+        await self.tap("Agenda")
+        self.assertIn("1. Work", self.buttons())
+        blue_refresh.assert_awaited_once()
+        green_refresh.assert_not_awaited()
+        await self.tap("Next")
+        self.assertIn("2. Work", self.buttons())
+        green_refresh.assert_awaited_once()
+
+    async def test_slow_calendar_name_refreshes_share_page_budget_and_use_cached_labels(self):
+        from custom_components.secretary import telegram_menu
+
+        green_profile = {**self.profile, "binding": "b2", "identity": "g2", "calendars": ["g0"]}
+        fast_profile = {**self.profile, "binding": "b3", "identity": "g3", "calendars": ["f0"]}
+        accounts = {
+            "blue": {**self.profile, "calendars": ["b0"]},
+            "green": green_profile,
+            "fast": fast_profile,
+        }
+        await self.reload(accounts=accounts)
+        cancelled = []
+        fast_names = {"f0": "Old Fast"}
+
+        async def stalled(name):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.append(name)
+                raise
+
+        async def fast_refresh():
+            fast_names["f0"] = "New Fast"
+
+        self.unregister["calendars"]()
+        self.register(accounts["blue"], replace(
+            self.handler,
+            calendar_names=lambda: {"b0": "Blue Cached"},
+            refresh_calendar_names=lambda: stalled("blue"),
+        ))
+        telegram.register_builtin(
+            self.hass, "green", "calendars",
+            replace(
+                self.handler,
+                calendar_names=lambda: {"g0": "Green Cached"},
+                refresh_calendar_names=lambda: stalled("green"),
+            ),
+            profile=self.entry.runtime_data.accounts["green"],
+        )
+        telegram.register_builtin(
+            self.hass, "fast", "calendars",
+            replace(
+                self.handler,
+                calendar_names=lambda: dict(fast_names),
+                refresh_calendar_names=fast_refresh,
+            ),
+            profile=self.entry.runtime_data.accounts["fast"],
+        )
+        with patch.object(telegram_menu, "_NAME_REFRESH_SECONDS", 0.02):
+            await self.emit(self.message(COMMAND))
+            await self.tap("Agenda")
+        buttons = self.buttons()
+        self.assertIn("Blue Cached", buttons)
+        self.assertIn("Green Cached", buttons)
+        self.assertIn("New Fast", buttons)
+        self.assertEqual(set(cancelled), {"blue", "green"})
+
     async def test_calendar_name_with_check_mark_cannot_duplicate_the_current_choice(self):
         names = {"work": "Work", "marked": "✓ Work", "numbered": "1. ✓ Work"}
         self.unregister["calendars"]()

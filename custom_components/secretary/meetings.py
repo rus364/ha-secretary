@@ -280,7 +280,8 @@ class MeetingAdapter:
         self.google = self.profile.provider == "google"
         self.caldav = uses_caldav(entry.data)
         self.handler = Handler(
-            self.refresh, self.execute, self.reconcile, self.browse, self.menu_names,
+            self.refresh, self.execute, self.reconcile, self.browse,
+            self.menu_names, self.refresh_menu_names,
         )
         self.unregister = register_builtin(
             hass, self.name, "calendars", self.handler, profile=self.profile
@@ -814,7 +815,13 @@ class MeetingAdapter:
         label = button_label(name)
         return label if _redact_emails(label) == label else ""
 
-    async def menu_names(self):
+    def menu_names(self):
+        return {
+            cid: label for cid, name in self.runtime.calendar_names.items()
+            if (label := self.menu_name(cid, name))
+        }
+
+    async def refresh_menu_names(self):
         if (
             self.runtime.calendar_names_at
             and time.monotonic() - self.runtime.calendar_names_at >= _NAME_CACHE_SECONDS
@@ -827,10 +834,6 @@ class MeetingAdapter:
                                 self.hass, self.owner, CalendarRef(self.name, cid)
                             )
                     break
-        return {
-            cid: label for cid, name in self.runtime.calendar_names.items()
-            if (label := self.menu_name(cid, name))
-        }
 
     async def menu_actions(self, via, row):
         original = calendar_api.source_instance(row) or ""

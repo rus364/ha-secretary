@@ -462,7 +462,8 @@ class Handler:
     execute: Callable[[str, Proposal], Awaitable[Outcome]]
     reconcile: Callable[[str, Proposal], Awaitable[Outcome]]
     browse: Callable[[str, str | None], Awaitable[str | Listing]] | None = None
-    calendar_names: Callable[[], Mapping[str, str] | Awaitable[Mapping[str, str]]] | None = None
+    calendar_names: Callable[[], Mapping[str, str]] | None = None
+    refresh_calendar_names: Callable[[], Awaitable[None]] | None = None
 
 
 @dataclass(frozen=True, eq=False)
