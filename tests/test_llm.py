@@ -1773,13 +1773,13 @@ class Contracts(unittest.TestCase):
             ("search", (
                 "first name or diminutive", "clarify_person", "clarify_address", "unknown_person",
                 "no_email", "can_propose=true", "can_invite=true", "after a separate confirmation",
-                "cannot_invite_from lists a guest's address-book account",
+                "pass their handles in people",
             )),
             ("availability", ("duration when omitted", "multiple accounts",
                               "Leave out time_zone unless the user names another zone")),
             ("prepare", (
                 "check availability", "one concise question", "Never invent a duration", "same question",
-                "can_propose=true", "can_invite=true",
+                "can_propose=true", "can_invite=true", "guest handles in people",
                 "Leave out time_zone unless the user names another zone",
             )),
         ):

@@ -22,7 +22,7 @@ COMMON = {
 }
 _SEARCH = {
     "profiles": ("", "offset limit"),
-    "calendars": ("", "account offset limit"),
+    "calendars": ("", "account offset limit people"),
     "contact": ("query", "account calendar source confirmed_email"),
     "agenda": ("start end", "account calendar calendars query offset limit"),
     "lists": ("", "account source offset limit"),

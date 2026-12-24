@@ -331,8 +331,14 @@ class _Scope:
     # Reads
 
     async def calendars(self, args, values):
+        guests = [self.owner("person", key)[1] for key in args.get("people", ())]
+        if guests and not self.can_read_guest_books(self.user, guests):
+            raise Problem("no_access")
         if "account" in args:
-            return await self.one("search", values)
+            page = await self.one("search", values)
+            if guests:
+                self.filter_invites(args["account"], page["items"], guests)
+            return page
         names = dict.fromkeys((
             *self.aliases("calendars", "calendar_list", "calendar_read"),
             *self.aliases("contacts", "contacts_read", "directory_read"),
@@ -343,8 +349,22 @@ class _Scope:
         done, failed = await self.each({
             name: {"kind": "calendars", "account": name, **paging} for name in names
         })
-        items = [{"account": name, **item} for name, page in done.items() for item in page["items"]]
+        items = []
+        for name, page in done.items():
+            if guests:
+                self.filter_invites(name, page["items"], guests)
+            items.extend({"account": name, **item} for item in page["items"])
         return {"items": items, **_continuation(done), **self.failures(failed)}
+
+    def filter_invites(self, alias, items, guests):
+        name = self.name(alias)
+        _, entry = accounts.connection(self.hass, name)
+        can_read = self.can_read_guest_books(self.settings.owner_for(name), guests)
+        for item in items:
+            if item.get("can_invite") and (
+                not can_read or self.guest_is_organizer(entry, item, guests)
+            ):
+                del item["can_invite"]
 
     def selection(self, args):
         """Turn an account or nothing into calendar handles, grouped by account."""
@@ -803,6 +823,21 @@ class _Scope:
             extra["start"] = instant(values["start"]).astimezone(meeting_api.zone(zone))
         return {"account": alias, "calendar": calendar, **extra}
 
+    def can_read_guest_books(self, user, guests):
+        return all(
+            self.settings.can_read(guest.via.account, user, "contacts")
+            for guest in guests if guest.source != "email"
+        )
+
+    def guest_is_organizer(self, entry, item, guests):
+        if entry.data["provider"] == "google":
+            target = self.owner("calendar", item["calendar"])[1].calendar
+            return any(target.lower() == guest.email.lower() for guest in guests)
+        return any(
+            entry.runtime_data.calendar_organizer == organizer_key(entry.data["binding"], guest.email)
+            for guest in guests
+        )
+
     async def meeting_calendar(self, named, guests):
         if named and not guests:
             return await self.calendar_for([named])
@@ -811,13 +846,9 @@ class _Scope:
         if guests:
             operations.append("free_busy")
         names = self.aliases("calendars", *operations, propose=True)
-        sources = {guest.via.account for guest in guests if guest.source != "email"}
         eligible = [
             name for name in names
-            if all(
-                self.settings.can_read(source, self.settings.owner_for(self.name(name)), "contacts")
-                for source in sources
-            )
+            if self.can_read_guest_books(self.settings.owner_for(self.name(name)), guests)
         ]
         if not named:
             if not eligible:
@@ -849,17 +880,6 @@ class _Scope:
         """Use the only writable or default calendar. Never guess between several."""
         invite, entries = bool(guests), {}
 
-        def accepts(alias, item):
-            """Skip a calendar whose organizer is one of the guests."""
-            if not _writable(item) or not invite:
-                return _writable(item)
-            entry, target = entries[alias], self.owner("calendar", item["calendar"])[1].calendar
-            if entry.data["provider"] == "google":
-                return target.lower() not in {guest.email.lower() for guest in guests}
-            return entry.runtime_data.calendar_organizer not in {
-                organizer_key(entry.data["binding"], guest.email) for guest in guests
-            }
-
         if invite:
             for alias in names:
                 _, entry = accounts.connection(self.hass, self.name(alias))
@@ -879,10 +899,10 @@ class _Scope:
                     "kind": "calendars", "account": names[0], "limit": 1,
                     "offset": profile.calendars.index(profile.default_calendar),
                 }))["items"]
-                if accepts(names[0], default):
-                    if invite and not accounts.can_organize_invitation(
-                        entries[names[0]], allow_unverified=True
-                    ):
+                if _writable(default) and (
+                    not invite or not self.guest_is_organizer(entries[names[0]], default, guests)
+                ):
+                    if invite and not accounts.can_organize_invitation(entries[names[0]], allow_unverified=True):
                         raise Problem("yandex_organizer")
                     return names[0], default["calendar"]
         done, failed = await self.each({
@@ -896,7 +916,10 @@ class _Scope:
         for alias, page in done.items():
             profile = self.settings.accounts[self.name(alias)]
             writable = [item for item in page["items"] if _writable(item)]
-            items = [item for item in writable if accepts(alias, item)]
+            items = [
+                item for item in writable
+                if not invite or not self.guest_is_organizer(entries[alias], item, guests)
+            ]
             own_calendar = own_calendar or len(items) < len(writable)
             if items and invite and not accounts.can_organize_invitation(
                 entries[alias], allow_unverified=True

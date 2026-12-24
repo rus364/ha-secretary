@@ -85,7 +85,7 @@ Supply `kind` and the fields in its row. Narrow a read with `account` or a handl
 | `kind` | Required besides `kind` | Optional |
 | --- | --- | --- |
 | `profiles` | — | `offset`, `limit` |
-| `calendars` | — | `account`, `offset`, `limit` |
+| `calendars` | None | `account`, `offset`, `limit`, `people` (1–5 person handles for an invitation) |
 | `agenda` | `start`, `end` | `account`, `calendar`, `calendars`, `query`, `offset`, `limit` |
 | `contact` | `query` | `account`, `calendar`, `source`, `confirmed_email`. Source `email` requires `confirmed_email`. With `confirmed_email` and no `source`, the source is `email`. Other sources reject `confirmed_email`. |
 | `mail` | — | `account`, `sender`, `topic`, `since`, `before`, `unread`, `limit`, `details` |
@@ -99,9 +99,9 @@ Profiles list connected accounts with at least one readable feature. Each item g
 
 Calendars appear in configured order. `read_only: true` marks one that accepts no new events. **List calendars** allows labels. Listing alone returns no selection handle. With **Read calendar events** and no listing, only positions are available. If a label is missing or ambiguous, ask the user to confirm the configured position before using its handle.
 
-`can_propose: true` marks a calendar that accepts solo event proposals. `can_invite: true` also requires **Check availability**. Preparation checks whether the owner can read the selected guests' address books.
+`can_propose: true` marks calendars that accept solo event proposals. For an invitation, pass the guest handles from contact search in `people`. Offer only calendars marked `can_invite: true`.
 
-Skip calendars whose `cannot_invite_from` lists a guest's address-book account.
+`can_invite: true` requires **Check availability**. With `people`, it also requires the calendar owner to have read access to each guest's address book and the organizer to be distinct from every guest. A confirmed literal address has no address-book requirement. Without `people`, `can_invite` describes invitation capability before guest checks.
 
 For Yandex without a Calendar app password, enable Calendars and Contacts locally, enter an allowed calendar ID manually and authorize **Read contacts** with a Contacts app password. The profile can show only `contacts`. Still call `kind: "calendars"` and confirm the position. A `contact_only: true` handle supports contact search only. Agenda and availability require event reads on every selected calendar.
 
@@ -289,7 +289,7 @@ If supplied, `notification` must suit the provider, `all` for Google or `provide
 
 For an invitation, supply 1–5 distinct person handles. The inviting calendar account needs **Check availability**. Both requester and owner need read access to each guest's address book. A confirmed literal address can be invited from any eligible calendar. The approval card shows the exact guest addresses and meeting time.
 
-When more than one account can accept the proposal, `choose_account` lists all writable calendars for each account with more than one. A writable default is marked `"default": true` in that list. The user can choose the account and calendar together, or name just the account to use its writable default. Before asking for missing details, search for contacts and calendars, and check availability when enough details are known. Use `search(kind="calendars")`. Offer calendars marked `can_invite: true` when the meeting has guests and `can_propose: true` for solo events. Ask one question covering the choices and missing details, including the duration whenever the user omitted it.
+When more than one account can accept the proposal, `choose_account` lists eligible calendars for accounts that need a calendar choice. An eligible default is marked `"default": true` in that list. The user can choose the account and calendar together, or name just the account to use its eligible default. Before asking for missing details, search for contacts and calendars, and check availability when enough details are known. Use `search(kind="calendars")` with the guest handles in `people` and offer only calendars marked `can_invite: true`. For solo events, offer only calendars marked `can_propose: true`. Ask one question covering the choices and missing details, including the duration whenever the user omitted it.
 
 ```json
 {"action":"create","account":"demo","calendar":"aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa",

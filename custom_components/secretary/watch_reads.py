@@ -31,7 +31,7 @@ class Evidence:
 
     def pin(self, calls):
         for call in calls:
-            for source in call.sources:
+            for source, _ in call.read_sources():
                 self.grants.setdefault(source.entry.entry_id, (source.entry, source.entry.data))
         self.calls.extend(calls)
 
@@ -51,15 +51,15 @@ class Evidence:
                 "entry_id": source.entry.entry_id,
                 "binding": source.profile.binding,
                 "identity": source.profile.identity,
-                "feature": call.feature,
+                "feature": feature,
                 "operations": sorted(source.required),
                 "positions": [list(position) for position in sorted(source.positions)],
                 "mail_text": call.args.get("kind") == "message",
-                "local_tasks": call.feature == "tasks" and call.args.get("source") == "local",
+                "local_tasks": feature == "tasks" and call.args.get("source") == "local",
                 "retry_carddav": call.args.get("kind") == "contact",
-                **({"profile_features": sorted(source.profile_features)} if call.feature == "profiles" else {}),
+                **({"profile_features": sorted(source.profile_features)} if feature == "profiles" else {}),
             }
-            for call in self.calls for source in call.sources
+            for call in self.calls for source, feature in call.read_sources()
         ]}
 
     @classmethod
