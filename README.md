@@ -30,7 +30,7 @@ Choose a conversation agent that supports tools and give it the built-in Assist 
 | “Anything at work on Friday?” | Accounts whose name or hint matches “work” |
 | “When am I free for an hour on Tuesday afternoon?” | Openings that suit all your calendars |
 | “When can Pat Reed and I meet this week?” | The contact is found by full name and their schedule is checked where the provider shows it |
-| “Any unread mail today?” “Who wrote?” | A sampled count per account, then senders and subjects. Message texts are not available. |
+| “Any unread mail today?” “Who wrote?” “What does it say?” | A sampled count per account, then senders and subjects. Reading a selected message needs the account's **Read message text** grant. |
 | “What do I still have to do?” | Open tasks from all lists |
 | “Add a dentist visit tomorrow at three for an hour.” “Cancel tomorrow's planning.” | The change waits for the owner in Telegram |
 
@@ -56,7 +56,7 @@ To hear events, tasks and mail as part of a morning routine, call the action `se
 | Availability | Calendar and guest free/busy | Calendar and guest free/busy where permitted |
 | [Contacts](docs/meetings.md) | Personal contacts, optional Workspace directory | CardDAV with a Contacts app password, including the company address book |
 | [Calendar changes](docs/meetings.md) | Solo events, invitations, moves, cancellations and RSVPs. Requests guest updates on invitations. | Same actions. Provider controls notifications. |
-| [Mail](docs/mail.md) | Gmail inbox search, send and reply | IMAP inbox search and SMTP send/reply with an app password or OAuth |
+| [Mail](docs/mail.md) | Gmail inbox search, selected message text, send and reply | IMAP inbox search and selected message text, plus SMTP send/reply with an app password or OAuth |
 | [Tasks](docs/tasks.md) | Google Tasks or optional HA local list | Optional HA local list only. No personal task API |
 
 Local lists stay in HA and require a verified connection. See the linked guides for provider permissions and restrictions.

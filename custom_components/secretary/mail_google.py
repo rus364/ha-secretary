@@ -9,11 +9,14 @@ import re
 
 from .approvals import Outcome
 from .mail_model import FIELDS, MAX_HEADERS, Message, google_id, locator, mailbox
+from .mail_text import answer, gmail_parts
 from .planner import Problem
 
 _ROOT = "https://gmail.googleapis.com/gmail/v1/users/me/"
 _HEADERS = {key.lower() for key in FIELDS}
 _LABELS = {"mail": "INBOX", "drafts": "DRAFT", "sent": "SENT"}
+_RESPONSE_BYTES = 65536
+_FULL_BYTES = 1024 * 1024
 
 
 class _TooLarge(Problem):
@@ -30,7 +33,7 @@ def _session(hass):
     return async_get_clientsession(hass)
 
 
-async def _request(session, token, path, params, payload=None):
+async def _request(session, token, path, params, payload=None, *, max_bytes=_RESPONSE_BYTES):
     async with session.request(
         "GET" if payload is None else "POST",
         _ROOT + path,
@@ -50,8 +53,8 @@ async def _request(session, token, path, params, payload=None):
             raise Problem("mail_error")
         data = bytearray()
         async for chunk in response.content.iter_chunked(8192):
-            if len(data) + len(chunk) > 65536:
-                raise _TooLarge("mail_error")
+            if len(data) + len(chunk) > max_bytes:
+                raise _TooLarge("mail_text_too_large" if max_bytes == _FULL_BYTES else "mail_error")
             data.extend(chunk)
         result = json.loads(data)
         if not isinstance(result, dict) or "error" in result:
@@ -131,14 +134,23 @@ def _headers(payload):
     return headers
 
 
+def _text(data, location, binding, ref):
+    message = _metadata(data, location, "mail") if data is not None else None
+    if message is None:
+        raise Problem("mail_stale")
+    return answer(message, binding, ref, gmail_parts(data["payload"]))
+
+
 class Gmail:
     def __init__(self, gate):
         self.gate = gate
 
-    async def _read(self, path, params):
+    async def _read(self, path, params, **limits):
         access = await self.gate.authorize()
         try:
-            result = await _request(_session(self.gate.hass), access.credential, path, params)
+            result = await _request(
+                _session(self.gate.hass), access.credential, path, params, **limits,
+            )
         except _TooLarge:
             # Search may continue after abandoning this response.
             await self.gate.check(access)
@@ -164,6 +176,19 @@ class Gmail:
         if message is None and not candidate:
             raise Problem("mail_stale")
         return message
+
+    async def fetch_text(self, location, ref):
+        uid, _ = locator("google", location)
+        data = await self._read(
+            "messages/" + uid,
+            {
+                "format": "full",
+                "fields": "id,threadId,internalDate,labelIds,"
+                          "payload(mimeType,filename,headers,body(data,attachmentId),parts)",
+            },
+            max_bytes=_FULL_BYTES,
+        )
+        return await self.gate.parse(_text, data, location, self.gate.profile.binding, ref)
 
     async def search(self, query, section, receipt=None):
         params = {

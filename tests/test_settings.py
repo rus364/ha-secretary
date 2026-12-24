@@ -142,6 +142,23 @@ class AccessTest(unittest.TestCase):
                 self.assertFalse(settings.can_propose("blue", self.reader, "mail"))
                 self.assertTrue(settings.can_read("blue", self.reader, "tasks"))
 
+    def test_message_text_grant_requires_a_mail_reader_and_is_cleared_when_omitted(self):
+        self.assertEqual(self.saved["mail_text"], [])
+        form = {**self.form, "mail_text": [self.reader, self.proposer]}
+        saved = account_options(self.saved, form, self.users)
+        settings = Settings.from_options({"accounts": {"blue": saved}})
+        self.assertEqual(saved["mail_text"], [self.reader])
+        self.assertTrue(settings.can_read_text("blue", self.reader))
+        self.assertFalse(settings.can_read_text("blue", self.proposer))
+        self.assertFalse(settings.can_read_text("missing", self.reader))
+        for value in (None, True, self.reader, [self.reader, None], {self.reader: True}):
+            profile = {**saved, "mail_text": value}
+            malformed = Settings.from_options({"accounts": {"blue": profile}})
+            self.assertFalse(malformed.can_read_text("blue", self.reader))
+            updated = account_options(saved, {**form, "mail_text": value}, self.users)
+            self.assertEqual(updated["mail_text"], [])
+        self.assertEqual(account_options(saved, self.form, self.users)["mail_text"], [])
+
     def test_clear_grants_and_targets_without_losing_adapter_settings(self):
         previous = {
             **self.saved,

@@ -119,6 +119,7 @@ def apply_wizard_account(
     calendars: list[str], owner_id: str | None, hint: str,
     feature_read: Mapping[str, list[str]], feature_propose: Mapping[str, list[str]],
     users: Mapping[str, str], existing_profile: Mapping[str, Any] | None = None,
+    mail_text: list[str] | None = None,
 ) -> dict[str, Any]:
     """Commit only newly confirmed grants, never a previous dashboard publication."""
     if provider not in PROVIDERS:
@@ -139,6 +140,7 @@ def apply_wizard_account(
         "owner_id": owner_id,
         "hint": hint,
         "feature_read": feature_read,
+        "mail_text": mail_text,
         "feature_propose": {
             key: group for key, group in feature_propose.items() if key in BUILTIN_ACTIONS
         },

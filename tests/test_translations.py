@@ -116,6 +116,7 @@ class TranslationTest(unittest.TestCase):
         grants = {
             *(f"read_{feature}" for feature in FEATURES),
             *(f"propose_{op.feature}" for op in OPERATIONS.values() if op.write),
+            "text_mail",
         }
         self.assertEqual(set(en["config"]["step"]["wizard_access"]["data"]), grants)
         self.assertEqual(set(account["data"]), {"features", "owner_id", "hint", "back"})

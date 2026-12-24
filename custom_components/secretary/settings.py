@@ -37,6 +37,10 @@ def _grants(value: object, features: tuple[str, ...]) -> dict[str, tuple[str, ..
     return {key: _identifiers(value[key]) for key in features if key in value}
 
 
+def _text_readers(value, readers) -> tuple[str, ...]:
+    return tuple(uid for uid in _identifiers(value) if uid in readers.get("mail", ()))
+
+
 def _users(grants: Mapping[str, tuple[str, ...]], feature: str | None) -> tuple[str, ...]:
     if feature is not None:
         return grants.get(feature, ())
@@ -69,6 +73,7 @@ class Account:
     published: tuple[str, ...] = ()
     local_tasks: bool = False
     task_reader: str | None = None
+    mail_text: tuple[str, ...] = ()
 
     def readers(self, feature: str | None = None) -> tuple[str, ...]:
         return _users(self.feature_read, feature)
@@ -126,6 +131,7 @@ class Account:
             feature_propose=MappingProxyType(_grants(data.get("feature_propose"), features)),
             local_tasks="tasks" in features and data.get("local_tasks") is True,
             task_reader=reader if reader in readers.get("tasks", ()) else None,
+            mail_text=_text_readers(data.get("mail_text"), readers),
             published=published,
         )
 
@@ -270,6 +276,9 @@ class Settings:
             and user_id in profile.proposers(feature)
         )
 
+    def can_read_text(self, account: str, user_id: str) -> bool:
+        return self.can_read(account, user_id, "mail") and user_id in self.accounts[account].mail_text
+
 
 def telegram_channel_options(
     settings: Settings, owner_id: str, bot_id: int, chat_id: int, label: str = "",
@@ -339,6 +348,7 @@ def account_options(
         if any(user_id not in users for user_id in _users(selected, None)):
             raise Problem("unknown_user")
         updated[grant] = {key: list(group) for key, group in selected.items()}
+    updated["mail_text"] = list(_text_readers(form.get("mail_text"), updated["feature_read"]))
     tasks = "tasks" in updated["features"]
     updated["local_tasks"] = tasks and form.get("local_tasks") is True
     reader = form.get("task_reader")

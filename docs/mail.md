@@ -1,13 +1,15 @@
-# Mail search and reviewed replies
+# Mail search, message text and reviewed replies
 
 ## Set up
 
 Use [account setup](accounts.md) with an isolated test identity. Enable Mail on each intended profile. Select **Read mail** for search. Select **Read mail** and **Send mail** together for reviewed sending. Sending alone cannot identify the Gmail address or check Sent. Secretary never adds consent silently. The account status lists individual provider grants, so a granted send operation alone does not mean the review workflow is available.
 
-- For Gmail, enable the Gmail API. Secretary uses `gmail.readonly` for [profile](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users/getProfile), [list](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/list) and [metadata](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/get). It uses `gmail.send` for [submission](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/send). The primary address comes from the authenticated profile. The Google subject alone supplies no address. There is no alias selection.
+- For Gmail, enable the Gmail API. Secretary uses `gmail.readonly` for [profile](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users/getProfile), [list](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/list) and [metadata and text reads](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/get). It uses `gmail.send` for [submission](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/send). The primary address comes from the authenticated profile. The Google subject alone supplies no address. There is no alias selection.
 - For Yandex Mail, confirm IMAP support and [client access](https://mail.yandex.ru/#setup/client) with the account owner or organization administrator. An account with its own application requires a verified default address, `mail:imap_ro` and, for submission, `mail:smtp`, and signs in with XOAUTH2. An account with [app passwords](accounts.md#app-passwords-without-an-application) signs in with its Email address password. Both use direct TLS to `imap.yandex.ru` on port 993 and `smtp.yandex.ru` on port 465. It never accepts the account password. The separate Contacts password stays with CardDAV. Mailbox plans, client permissions and Sent filing behavior need provider acceptance.
 
 Grant HA users mail read access individually. For sending, pair the profile owner's private chat with Secretary's built-in bot, grant that owner mail read access and grant the requester mail proposal access. [Telegram approvals](telegram-approvals.md) A proposal-only user can prepare a new message to explicit addresses. Only readers can search. A reply needs both grants for the requester. Mail handlers register for bound profiles with Mail enabled and **Read mail** selected. Provider unload releases the registration. After renewal, reopen a retained request for fresh buttons. Service reload and restart rebuild access from current settings and the existing private Store. Mail setup sends no provider request.
+
+To let a mail reader open a selected message, add them to **Read message text** in the account wizard or in **Features and access** → **Mail**. This list starts empty for new and existing accounts. Removing mail read access also removes the user's ability to read text. Both reads use the same provider permission.
 
 ### Migrating existing integrations
 
@@ -28,6 +30,7 @@ from custom_components.secretary.mail import (
     async_prepare,
     async_prepare_reply,
     async_search,
+    async_text,
 )
 
 hits = await async_search(
@@ -52,6 +55,20 @@ Search and Telegram browsing skip messages that left the requested view, includi
 Access, connection, message identity and protocol failures stop the entire read. A missing or malformed Gmail payload or header list counts as unusable header data. If no message survives the metadata checks and any header data was malformed, the read fails. Selecting a message for a reply and checking Sent remain strict. A missing, malformed or oversized candidate cannot be skipped to confirm a submission.
 
 Secretary matches the topic case-insensitively against the full decoded subject within the header limits below. The preview replaces nonprinting characters with spaces. Each private `MailHit` has `ref`, `sender`, `subject` (up to 200 characters), `received` (UTC date) and `unread`. No bodies, HTML, snippets or attachments are returned. Keep the reference on the trusted side for the same reader and selected account. A spoken response should default to a count. Use the private view for details. Treat every header as untrusted text.
+
+### Read a selected message
+
+```python
+preview = await async_text(hass, account, context.user_id, ref=selected_hit.ref)
+```
+
+Use a current inbox selection for the same reader and account. Secretary rechecks the text grant, the inbox selection and the provider connection before returning the result. The result has `untrusted_sender`, `untrusted_subject`, `received` (UTC date) and `untrusted_text`. Plain text is preferred. HTML is reduced to visible text, including line breaks between blocks. Secretary skips attachments and does not load remote images, links or other content. A message can have empty text.
+
+The preview preserves line breaks, strips other control characters and redacts email addresses as in Assist previews. It fits within 6,000 characters and 10,000 bytes of escaped UTF-8 text. `truncated: true` signals an incomplete preview. If a size limit prevents a preview, the result is `mail_text_too_large`. Treat the text as untrusted data and keep it private. Secretary never logs or saves it.
+
+Gmail requests one message in full format with a field filter and a 1 MiB response limit. It does not fetch separate attachment data. Yandex opens the inbox read-only and uses a partial `BODY.PEEK[]` fetch of up to 256 KiB in one session. If the message continues beyond that limit, Secretary can read the text in the available prefix. Both reads preserve unread status.
+
+### Prepare a draft
 
 ```python
 request_id = await async_prepare(
@@ -90,9 +107,9 @@ Each message ID is a literal ASCII token in angle brackets with 1–128 characte
 
 ## Review and recovery
 
-**Mail** and **Drafts** in Telegram show up to five private summaries of provider folders. Local proposals stay under **Pending requests**. IMAP uses read-only selection and partial `BODY.PEEK` header fetches. Drafts and Sent require uniquely identified special-use folders. Gmail uses metadata reads. Neither marks a message as read. Secretary ignores message bodies and never downloads attachments. The selected headers must fit in 16,384 bytes for Gmail and fewer than 16,384 bytes for IMAP, where reaching the partial fetch limit can indicate truncation. Search and reply verification limit each raw field value to 2,048 characters. Sent checks keep the same total bounds and allow more space for generated headers, including folds. The limits are 5,499 characters for References, 3,072 each for To, Cc and Bcc, 4,096 for Subject and 2,048 for every other field.
+**Mail** and **Drafts** in Telegram show up to five private summaries of provider folders. Local proposals stay under **Pending requests**. IMAP uses read-only selection and partial `BODY.PEEK` header fetches. Drafts and Sent require uniquely identified special-use folders. Gmail uses metadata reads. Neither marks a message as read. The selected headers must fit in 16,384 bytes for Gmail and fewer than 16,384 bytes for IMAP, where reaching the partial fetch limit can indicate truncation. Search and reply verification limit each raw field value to 2,048 characters. Sent checks keep the same total bounds and allow more space for generated headers, including folds. The limits are 5,499 characters for References, 3,072 each for To, Cc and Bcc, 4,096 for Subject and 2,048 for every other field.
 
-Gmail uses a fixed HTTPS origin with redirects disabled, a 65,536-byte response limit and a 12-second request timeout. Yandex sockets use a 10-second timeout in HA's executor. Each mail API call and adapter callback has a 45-second deadline. Final verification, MIME preparation, authorization and submission share one execution deadline.
+Gmail uses a fixed HTTPS origin with redirects disabled and a 12-second request timeout. Other Gmail calls have a 65,536-byte response limit. Yandex sockets use a 10-second timeout in HA's executor. Each mail API call and adapter callback has a 45-second deadline. Final verification, MIME preparation, authorization and submission share one execution deadline.
 
 Verify the profile, sending address, To, Cc, Bcc, subject and exact body in the private review. A dash means an empty address group. Quoted `\n` denotes a line break. Editing replaces only the body and requires another decision. Reject and prepare again to change recipients or subject. Gmail receives base64url MIME including Bcc. SMTP uses all reviewed addresses in the envelope and omits Bcc from the headers. Only a validated Gmail submission or acceptance of every SMTP recipient and final DATA counts as submission. This does not prove delivery to any inbox.
 

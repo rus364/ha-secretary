@@ -15,6 +15,7 @@ from custom_components.secretary import accounts, assist, assist_args, review, t
 from custom_components.secretary.approvals import Book, MAX_HISTORY
 from custom_components.secretary.messages import ENGLISH, RUSSIAN
 from custom_components.secretary.planner import DOMAIN, Problem
+from custom_components.secretary.previews import _is_clock_time
 from custom_components.secretary.providers import digest, scopes
 
 if __package__:
@@ -1557,6 +1558,58 @@ class MailCalls(Calls):
                 row, = result["items"]
                 self.assertEqual(row["untrusted_subject"], expected)
 
+    async def test_message_uses_one_callers_selection_and_text_grant(self):
+        listing = {"kind": "mail", "details": True}
+        row, = (await self.call("search", **listing))["items"]
+        self.assertIs(row["text"], False)
+        message = {"kind": "message", "message": row["message"]}
+        denied = await self.call("search", **message, error=True)
+        self.assertEqual(denied["status"], "no_access")
+
+        self.t.profile["mail_text"] = [self.user.id]
+        await self.t.reload()
+        payload = self.f.google.inbox["payload"]
+        body = f"Contact {inbox.COPY}\r\nStandup @ Office\nReport\x00\u202e ready."
+        part = inbox.gmail_text(body.encode())
+        payload["mimeType"] = part["mimeType"]
+        payload["body"] = part["body"]
+        row, = (await self.call("search", **listing))["items"]
+        self.assertIs(row["text"], True)
+        message["message"] = row["message"]
+        result = await self.call("search", **message)
+        self.assertEqual(result["untrusted_text"], "Contact [redacted]\nStandup @ Office\nReport ready.")
+        self.assertNotIn("truncated", result)
+        self.assertNotIn("Report ready.", json.dumps(self.t.store.data))
+        self.assertEqual(
+            (await self.call("search", **message, account="blue"))["received"],
+            inbox.DAY.isoformat(),
+        )
+        for options in ({"account": "other"}, {"user": self.t.owner.id}):
+            failed = await self.call("search", **message, **options, error=True)
+            self.assertEqual(failed["status"], "select_again")
+        for options in ({}, {"message": "raw-id"}):
+            failed = await self.call("search", kind="message", **options, error=True)
+            self.assertEqual(failed["status"], "invalid_arguments")
+
+        choices = self.f.primary.runtime_data.assist_choices
+        choices[row["message"]] = replace(choices[row["message"]], expires=0)
+        expired = await self.call("search", **message, error=True)
+        self.assertEqual(expired["status"], "select_again")
+
+    async def test_message_text_stays_inside_the_utf8_json_budget(self):
+        self.t.profile["mail_text"] = [self.user.id]
+        await self.t.reload()
+        payload = self.f.google.inbox["payload"]
+        body = 'Ж"\\\n' * 2000
+        payload.update(mimeType="text/plain", body=inbox.gmail_text(body.encode())["body"])
+        row, = (await self.call("search", kind="mail", account="blue", details=True))["items"]
+        result = await self.call("search", kind="message", message=row["message"])
+        preview = result["untrusted_text"]
+        self.assertIs(result["truncated"], True)
+        self.assertLess(len(preview), 6000)
+        self.assertTrue(body.startswith(preview))
+        self.assertLess(len(json.dumps(result, ensure_ascii=False).encode()), 12000)
+
     async def test_status_skips_another_owners_busy_queue(self):
         await self.t.pair_owners()
         busy = telegram.get_reviews(self.hass, account="green")
@@ -1672,7 +1725,7 @@ class Contracts(unittest.TestCase):
             ("14", ":²⁰", False),
         ):
             with self.subTest(hour=hour, tail=tail):
-                self.assertEqual(assist._is_clock_time(hour + tail, 0, len(hour)), expected)
+                self.assertEqual(_is_clock_time(hour + tail, 0, len(hour)), expected)
 
     def test_localized_assist_prompts_read_first_and_ask_before_a_change(self):
         for messages, read, ask in (

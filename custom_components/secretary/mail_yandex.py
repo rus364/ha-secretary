@@ -13,6 +13,7 @@ from threading import Event
 
 from .approvals import Outcome
 from .mail_model import FIELDS, MAX_HEADERS, Message, locator
+from .mail_text import answer, imap_parts
 from .planner import Problem
 
 _MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
@@ -20,14 +21,19 @@ _ATTEMPTS = 3
 _FETCH = "(UID FLAGS INTERNALDATE BODY.PEEK[HEADER.FIELDS (" + " ".join(
     FIELDS
 ) + f")]<0.{MAX_HEADERS}>)"
+_TEXT_BYTES = 256 * 1024
+_FETCH_TEXT = f"(UID FLAGS INTERNALDATE RFC822.SIZE BODY.PEEK[]<0.{_TEXT_BYTES}>)"
+_HEADERS = {name.lower().encode("ascii") for name in FIELDS}
 
 
 class _Mailbox(imaplib.IMAP4_SSL):
     """Refuse oversized literals even if the server ignores partial FETCH."""
 
+    literal_limit = MAX_HEADERS
+
     def read(self, size):
-        if not 0 <= size <= MAX_HEADERS:
-            raise Problem("mail_error")
+        if not 0 <= size <= self.literal_limit:
+            raise Problem("mail_text_too_large" if self.literal_limit == _TEXT_BYTES else "mail_error")
         return super().read(size)
 
 
@@ -106,7 +112,7 @@ def _search(box, query, receipt, check):
             yield uid.decode("ascii")
 
 
-def _message(data, location, uid):
+def _fetched(data, uid):
     if data == [None]:  # imaplib's successful UID FETCH with no matching UID
         return None
     if (
@@ -114,7 +120,7 @@ def _message(data, location, uid):
         or len(data) == 2 and not isinstance(data[1], bytes)
     ):
         raise Problem("mail_error")
-    info, headers = data[0]
+    info, literal = data[0]
     if len(data) == 2:
         # A server may append UID, FLAGS or INTERNALDATE after the literal.
         info += b" " + data[1]
@@ -126,18 +132,56 @@ def _message(data, location, uid):
     )
     if (
         not match or match[1].decode() != uid or not flags or not stamp
-        or not isinstance(headers, bytes) or len(headers) > MAX_HEADERS
+        or not isinstance(literal, bytes)
     ):
         raise Problem("mail_stale")
     month = _MONTHS.index(stamp[2].decode().title()) + 1
     received = datetime.strptime(
         f"{int(stamp[1])}-{month}-{stamp[3].decode()}", "%d-%m-%Y %H:%M:%S %z"
     ).astimezone(UTC)
-    flags = flags[1].lower().split()
+    return info, literal, received, flags[1].lower().split()
+
+
+def _message(data, location, uid):
+    row = _fetched(data, uid)
+    if row is None:
+        return None
+    _, headers, received, flags = row
+    if len(headers) > MAX_HEADERS:
+        raise Problem("mail_stale")
     # At the BODY.PEEK limit the last header may be incomplete.
     if len(headers) == MAX_HEADERS or b"\\deleted" in flags:
         return None
     return Message(location, received.date(), b"\\seen" not in flags, headers, received)
+
+
+def _text(data, location, binding, ref):
+    _, uid = locator("yandex", location)
+    row = _fetched(data, uid)
+    if row is None:
+        raise Problem("mail_stale")
+    info, raw, received, flags = row
+    if b"\\deleted" in flags:
+        raise Problem("mail_stale")
+    size = re.search(rb"\bRFC822\.SIZE ([0-9]{1,10})\b", info, re.IGNORECASE)
+    if len(raw) > _TEXT_BYTES:
+        raise Problem("mail_text_too_large")
+    if (
+        not size or not re.search(rb"\bBODY\[\]<0> \{[0-9]+\}", info, re.IGNORECASE)
+        or len(raw) != min(int(size[1]), _TEXT_BYTES)
+    ):
+        raise Problem("mail_error")
+    truncated = len(raw) < int(size[1])
+    boundary = re.search(rb"\r?\n(\r?\n)", raw)
+    if boundary is None:
+        raise Problem("mail_text_too_large" if truncated else "mail_error")
+    # Reproduce the earlier HEADER.FIELDS selection while preserving wire folds.
+    lines = re.split(rb"(?<=\n)(?![ \t])", raw[:boundary.start(1)])
+    headers = b"".join(line for line in lines if line.partition(b":")[0].lower() in _HEADERS)
+    message = Message(
+        location, received.date(), b"\\seen" not in flags, headers + boundary[1], received,
+    )
+    return answer(message, binding, ref, imap_parts(raw, truncated), truncated=truncated)
 
 
 def _sasl(user, secret, password):
@@ -186,7 +230,7 @@ async def verify_mail(hass, user, password):
         raise Problem("mail_server") from None
 
 
-def _read(check, user, sasl, section, query, receipt, location):
+def _read(check, user, sasl, section, query, receipt, location, text=False):
     with _connect(check) as box:
         check()
         _ok(_open(box, sasl))
@@ -198,6 +242,13 @@ def _read(check, user, sasl, section, query, receipt, location):
             expected, uid = locator("yandex", location)
             if expected != validity:
                 raise Problem("mail_stale")
+            if text:
+                check()
+                box.literal_limit = _TEXT_BYTES
+                try:
+                    return _ok(box.uid("FETCH", uid, _FETCH_TEXT))
+                finally:
+                    box.literal_limit = MAX_HEADERS
             ids = [uid]
         else:
             ids = _search(box, query, receipt, check)
@@ -320,10 +371,10 @@ class YandexMail:
     async def source(self):
         return (await self.gate.authorize()).email
 
-    async def _read(self, section, query=None, receipt=None, location=None):
+    async def _read(self, section, query=None, receipt=None, location=None, *, text=False):
         access = await self.gate.authorize()
         return await self._run(
-            _read, access.email, access.credential, section, query, receipt, location
+            _read, access.email, access.credential, section, query, receipt, location, text
         )
 
     async def search(self, query, section, receipt=None):
@@ -331,6 +382,10 @@ class YandexMail:
 
     async def fetch(self, location):
         return (await self._read("mail", location=location))[0]
+
+    async def fetch_text(self, location, ref):
+        data = await self._read("mail", location=location, text=True)
+        return await self.gate.parse(_text, data, location, self.gate.profile.binding, ref)
 
     async def submit(self, proposal, targets, raw):
         token = await self.gate.write_token(proposal.source)

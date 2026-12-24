@@ -18,7 +18,7 @@ class Gate:
     """Pin this call to one loaded profile, even across authorization awaits."""
 
     def __init__(
-        self, hass, name, *, reader=None, proposer=None, reply=False, adapter=None
+        self, hass, name, *, reader=None, proposer=None, reply=False, text=False, adapter=None
     ):
         self.hass, self.name = hass, name
         self.service, self.entry = accounts.connection(hass, name)
@@ -28,6 +28,7 @@ class Gate:
         self.profile = settings.accounts[name]
         self.proposer = proposer
         self.reply = reply
+        self.text = text
         self.handler = adapter.handler if adapter else None
         self.reviews = None
         self.guard = None
@@ -62,14 +63,16 @@ class Gate:
         await self.check_token(mail_credential(self._data or self.entry.data))
         return result
 
-    def _local(self):
+    def check_local(self):
         service, entry = accounts.connection(self.hass, self.name)
+        settings = Settings.from_options(service.options)
+        if self.text and not settings.can_read_text(self.name, self.reader):
+            raise Problem("no_access")
         if (
             service is not self.service or entry is not self.entry
             or entry.runtime_data is not self.runtime or service.options is not self.options
         ):
             raise Problem("detached")
-        settings = Settings.from_options(service.options)
         operations = entry.data.get("operations")
         if (
             settings.accounts.get(self.name) != self.profile
@@ -95,9 +98,9 @@ class Gate:
             self.guard()
 
     async def _users(self):
-        self._local()
+        self.check_local()
         users = await self.hass.auth.async_get_users()
-        self._local()
+        self.check_local()
         active = {u.id for u in users if u.is_active and not u.system_generated}
         if self.reader not in active or self.proposer is not None and self.proposer not in active:
             raise Problem("no_access")
@@ -138,7 +141,7 @@ class Gate:
             self.hass, self.name, "mail_read",
             self.proposer if self.reply else self.reader,
         )
-        self._local()
+        self.check_local()
         if access.provider == "yandex":
             access = replace(access, email=mailbox(access.email))
         if (

@@ -437,13 +437,18 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(access["step_id"], "wizard_access")
         fields = access["data_schema"].schema
         self.assertNotIn("propose_contacts", fields)
-        self.assertEqual(len(fields), 7)
+        self.assertEqual(len(fields), 8)
+        self.assertIn("text_mail", fields)
         for key in fields:
-            self.assertEqual(self.suggested(access, key), [self.user.id])
+            if key == "text_mail":
+                self.assertIsNone(key.description)
+            else:
+                self.assertEqual(self.suggested(access, key), [self.user.id])
         self.assertNotIn("accounts", self.service.options)
         flow._abort_if_unique_id_configured.reset_mock()
         saved = await flow.async_step_wizard_access({
             "read_calendars": [self.user.id, self.kiosk.id], "read_mail": [self.user.id],
+            "text_mail": [self.user.id, self.kiosk.id],
             "read_tasks": [self.kiosk.id], "propose_tasks": [self.user.id],
         })
         flow._abort_if_unique_id_configured.assert_called_once()
@@ -460,6 +465,7 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(account.calendars, ("team",))
         self.assertIn(self.kiosk.id, account.readers("tasks"))
         self.assertNotIn(self.kiosk.id, account.readers("mail"))
+        self.assertEqual(account.mail_text, (self.user.id,))
         self.assertEqual(account.proposers("tasks"), (self.user.id,))
 
     async def test_free_busy_alone_accepts_manual_ids_without_event_read_access(self):
