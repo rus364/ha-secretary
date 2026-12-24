@@ -621,14 +621,9 @@
         },
         "sections": {
           "name": "Sections",
-          "description": "What to include. Everything if empty."
+          "description": "What to include. Leave it out for everything."
         }
       }
-    }
-  },
-  "exceptions": {
-    "briefing_user": {
-      "message": "Secretary needs to know whose data to read. Start the script by voice or from a signed-in Home Assistant user, not from an automation trigger."
     }
   }
 }

@@ -1031,7 +1031,7 @@ def _response(settings, language, data, feature=None, *, error=False):
     return data, error
 
 
-async def async_call(hass, context, tool, args) -> tuple[dict, bool]:
+async def async_call(hass, context, tool, args, **options) -> tuple[dict, bool]:
     """Use only the authenticated HA Context. Never serialize exceptions."""
     from . import assist_scope
 
@@ -1042,7 +1042,7 @@ async def async_call(hass, context, tool, args) -> tuple[dict, bool]:
         if service := current_service(hass):
             settings = service.runtime_data
         async with asyncio.timeout(90):
-            data, feature = await assist_scope.run(hass, context, tool, args)
+            data, feature = await assist_scope.run(hass, context, tool, args, **options)
         if len(json.dumps(data, ensure_ascii=False).encode()) <= 12000:
             return _response(settings, language, data, feature)
         code = "partial"

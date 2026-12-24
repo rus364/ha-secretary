@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import Mock, patch
 from zoneinfo import ZoneInfo
 
-from custom_components.secretary import assist, briefing, calendars, mail
+from custom_components.secretary import assist, briefing, calendars, mail, tasks
 from custom_components.secretary.planner import Problem
 
 if __package__:
@@ -82,7 +82,7 @@ class Agenda(Briefing):
         self.assertEqual(found["tasks"], {"status": "no_access"})
         self.assertEqual(found["mail"], {"status": "no_access"})
 
-        async def stall(hass, context, tool, args):
+        async def stall(hass, context, tool, args, **options):
             if args["kind"] == "mail":
                 await asyncio.sleep(60)
             return {"status": "no_access"}, True
@@ -91,6 +91,54 @@ class Agenda(Briefing):
             found = await self.read()
         self.assertEqual(found["mail"], {"status": "unavailable"})
         self.assertEqual(found["agenda"], {"status": "no_access"})
+
+    async def test_a_stalled_account_leaves_the_rest_of_its_section(self):
+        self.f.blue.existing()
+        original = calendars.async_agenda
+
+        async def stall(hass, user, refs, *args, **kwargs):
+            if refs[0].account == "green":
+                await asyncio.sleep(60)
+            return await original(hass, user, refs, *args, **kwargs)
+
+        self.assertLess(briefing._SOURCE_SECONDS, briefing._SECONDS)
+        with (
+            patch.object(calendars, "async_agenda", side_effect=stall),
+            patch.object(briefing, "_SOURCE_SECONDS", 0.3),
+        ):
+            section = (await self.read(sections=["agenda"]))["agenda"]
+        self.assertEqual(section["not_checked"], {"green": "unavailable"})
+        self.assertEqual(len(section["items"]), 1)
+
+    async def test_a_section_is_withdrawn_if_access_ends_before_the_answer(self):
+        self.f.blue.existing()
+        original = assist.async_call
+        readers = self.f.service.options["accounts"]["blue"]["feature_read"]["calendars"]
+
+        async def revoke(hass, context, tool, args, **options):
+            result = await original(hass, context, tool, args, **options)
+            if args["kind"] == "mail":
+                await asyncio.sleep(0.3)
+                readers.remove(self.user.id)
+                await self.f.restart()
+            return result
+
+        with patch.object(assist, "async_call", revoke):
+            found = await self.read()
+        self.assertEqual(found["agenda"], {"status": "no_access"})
+
+    async def test_an_address_as_a_nickname_is_masked(self):
+        async def named(hass, context, tool, args, **options):
+            return {
+                "status": "ok", "not_checked": {"pat@example.com": "unavailable"},
+                "items": [{
+                    "start": "2027-03-15", "end": "2027-03-16", "accounts": ["lee@example.com"],
+                }],
+            }, False
+
+        with patch.object(assist, "async_call", named):
+            section = (await self.read(sections=["agenda"]))["agenda"]
+        self.assertEqual((len(section["items"]), len(section["not_checked"])), (1, 1))
 
     async def test_only_the_callers_grants_count(self):
         self.f.blue.existing()
@@ -108,34 +156,37 @@ class Tasks(Briefing):
         await self.f.restart()
 
     async def test_due_and_overdue_tasks(self):
-        rows = [
-            {"untrusted_title": title, "deadline": deadline, "scheduled": scheduled,
-             "untrusted_label": "Inbox", "account": "one", "task": "0" * 32}
-            for title, deadline, scheduled in (
-                ("Late", "2027-03-01", "2027-03-20"), ("Now", "", "2027-03-15"),
-                ("Next", "2027-03-16", ""), ("Someday", "", ""),
-            )
-        ]
-
         class Day(datetime):
             @classmethod
             def now(cls, tz=None):
                 return cls(2027, 3, 15, 8, tzinfo=tz)
 
-        with (
-            patch.object(briefing, "datetime", Day),
-            patch.object(assist, "async_call", return_value=({"items": rows, "more": True}, False)),
-        ):
+        rows = [
+            NS(title=title, done=done, scheduled=scheduled, deadline=deadline,
+               due=deadline or scheduled, notes="", assigned=False, id=title, revision="r")
+            for title, deadline, scheduled, done in (
+                ("Late", "2027-03-01", "2027-03-20", False), ("Now", "", "2027-03-15", False),
+                ("Next", "2027-03-16", "", False), ("Someday", "", "", False),
+                ("Done", "2027-03-01", "", True),
+            )
+        ]
+
+        async def items(adapter, user, target):
+            return rows if target.source == "local" else []
+
+        with patch.object(briefing, "datetime", Day), patch.object(tasks.TaskAdapter, "items", items):
             one = (await self.read(sections=["tasks"]))["tasks"]
             two = (await self.read(sections=["tasks"], days=2))["tasks"]
-        self.assertEqual(one["items"], [
-            {"title": "Late", "due": "2027-03-01", "overdue": True, "list": "Inbox",
-             "account": "one"},
-            {"title": "Now", "due": "2027-03-15", "overdue": False, "list": "Inbox",
-             "account": "one"},
-        ])
+        self.assertEqual(
+            [(row["title"], row["due"], row["overdue"]) for row in one["items"]],
+            [("Late", "2027-03-01", True), ("Now", "2027-03-15", False)],
+        )
         self.assertFalse(one["more"])
         self.assertEqual([row["title"] for row in two["items"]], ["Late", "Now", "Next"])
+
+    async def test_lists_that_were_not_searched_are_reported(self):
+        with patch.object(assist, "async_call", return_value=({"items": [], "more": True}, False)):
+            self.assertTrue((await self.read(sections=["tasks"]))["tasks"]["more"])
 
     async def test_live_shape(self):
         found = (await self.read(sections=["tasks"], days=7))["tasks"]
@@ -170,6 +221,8 @@ class Action(unittest.IsolatedAsyncioTestCase):
         from homeassistant.exceptions import ServiceValidationError
 
         hass = Mock()
+        hass.config.language = "en"
+        hass.config_entries.async_entries.return_value = []
         briefing.async_register(hass)
         (domain, name, handler), options = hass.services.async_register.call_args
         self.assertEqual((domain, name), ("secretary", "briefing"))
@@ -186,7 +239,15 @@ class Action(unittest.IsolatedAsyncioTestCase):
             read.assert_awaited_once_with(hass, context, days=1, sections=list(briefing.SECTIONS))
             with self.assertRaises(ServiceValidationError) as refused:
                 await handler(NS(context=NS(user_id=None), data=schema({})))
-        self.assertEqual(refused.exception.translation_key, "briefing_user")
+            self.assertIn("automation trigger", str(refused.exception))
+            # The language chosen in Secretary wins over the one of Home Assistant.
+            service = NS(runtime_data=NS(language="ru"))
+            with (
+                patch.object(assist, "current_service", return_value=service),
+                self.assertRaises(ServiceValidationError) as refused,
+            ):
+                await handler(NS(context=NS(user_id=None), data=schema({})))
+        self.assertIn("Секретарю", str(refused.exception))
 
 
 if __name__ == "__main__":

@@ -36,20 +36,27 @@ _OUTAGES = (
 _NOT_FOUND = ("unknown_person", "clarify_person", "clarify_address")
 
 
-async def run(hass, context, tool, args):
-    """Run one validated request. Return its data and feature like a plain call."""
+async def run(hass, context, tool, args, *, seconds=None, calls=None):
+    """Run one validated request. Return its data and feature like a plain call.
+
+    A caller that holds the answer back can shorten the time for each source and
+    collect the finished calls to check them again.
+    """
     tz = ZoneInfo(hass.config.time_zone)
     args = normalize_arguments(tool, args, tz, datetime.now(tz).date())
     values = _arguments(tool, args)
-    scope = _Scope(hass, context, tz)
-    return await scope.run(tool, args, values)
+    scope = _Scope(hass, context, tz, seconds or _SOURCE_SECONDS)
+    result = await scope.run(tool, args, values)
+    if calls is not None:
+        calls.extend(scope.calls)
+    return result
 
 
 class _Scope:
     """Resolve names and handles for one caller, then combine plain calls."""
 
-    def __init__(self, hass, context, tz):
-        self.hass, self.context, self.tz = hass, context, tz
+    def __init__(self, hass, context, tz, seconds):
+        self.hass, self.context, self.tz, self.seconds = hass, context, tz, seconds
         self.user = getattr(context, "user_id", None)
         self.service = current_service(hass)
         self.calls = []
@@ -111,7 +118,7 @@ class _Scope:
         """
         async def read(job):
             tool, args, options = job if type(job) is tuple else ("search", job, {})
-            async with asyncio.timeout(_SOURCE_SECONDS):
+            async with asyncio.timeout(self.seconds):
                 return await self.perform(tool, args, **options)
 
         found = await asyncio.gather(*map(read, jobs.values()), return_exceptions=True)
@@ -457,7 +464,7 @@ class _Scope:
         """Combine address books. One address in several books is still one person."""
         async def look(args):
             try:
-                async with asyncio.timeout(_SOURCE_SECONDS):
+                async with asyncio.timeout(self.seconds):
                     return await self.one("search", args)
             except TimeoutError:
                 return Problem("unavailable")

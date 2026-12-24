@@ -451,7 +451,7 @@ Home Assistant keeps the last runs of a script, including these titles, in its t
     {"sender":"Pat Reed","subject":"Agenda","received":"2027-03-15","account":"Work"}]}}
 ```
 
-Each section has its own `status`, so one failing provider never hides the rest. An event without `title` is hidden by its owner, but the time is taken. Each list holds up to ten rows. `more` tells that some are left out. `unread` counts a sample of recent messages, so say “at least”. Each section stops after 14 seconds with `unavailable`, in time for a voice client.
+Each section has its own `status`, so one failing provider never hides the rest. An event without `title` is hidden by its owner, but the time is taken. Each list holds up to ten rows. `more` tells that some are left out. `unread` counts a sample of recent messages, so say “at least”. An account that takes longer than 11 seconds is named in `not_checked`, and a section stops after 15 seconds with `unavailable`, in time for a voice client. An address in an account nickname is masked.
 
 The action needs a user. Voice commands, dashboard buttons and API calls have one. An automation started by a time or a sensor has none, and the action refuses to run there.
 

@@ -7,13 +7,16 @@ from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 from . import assist
-from .planner import DOMAIN
+from .messages import message
+from .planner import DOMAIN, Problem
 
 ACTION = "briefing"
 SECTIONS = ("agenda", "tasks", "mail")
 MAX_DAYS = 7
 # Voice clients give up after about twenty seconds, and the script has other steps.
-_SECONDS = 14
+# A slow source ends first, so its section can still name it and return the rest.
+_SOURCE_SECONDS = 11
+_SECONDS = 15
 
 
 def async_register(hass) -> None:
@@ -25,8 +28,10 @@ def async_register(hass) -> None:
 
     async def briefing(call):
         if not call.context.user_id:
+            service = assist.current_service(hass)
+            preference = service.runtime_data.language if service else "follow"
             raise ServiceValidationError(
-                translation_domain=DOMAIN, translation_key="briefing_user",
+                message("briefing_user", preference, hass.config.language)
             )
         return await async_briefing(hass, call.context, **call.data)
 
@@ -49,15 +54,19 @@ async def async_briefing(hass, context, days=1, sections=SECTIONS) -> dict:
     today = datetime.now(tz).date()
     end = today + timedelta(days=days)
 
-    async def read(args, shape):
+    async def read(args, shape, calls):
         try:
             async with asyncio.timeout(_SECONDS):
-                data, failed = await assist.async_call(hass, context, "search", args)
+                data, failed = await assist.async_call(
+                    hass, context, "search", args, seconds=_SOURCE_SECONDS, calls=calls,
+                )
         except TimeoutError:
             return {"status": "unavailable"}
         if failed:
             return {"status": data["status"]}
-        rest = {"not_checked": data["not_checked"]} if "not_checked" in data else {}
+        rest = {
+            "not_checked": {_label(name): code for name, code in data["not_checked"].items()},
+        } if "not_checked" in data else {}
         return {"status": "ok", **shape(data), **rest}
 
     readers = {
@@ -69,8 +78,9 @@ async def async_briefing(hass, context, days=1, sections=SECTIONS) -> dict:
             },
         }, _agenda),
         "tasks": (
-            {"kind": "tasks", "view": "open", "limit": 10},
-            lambda data: _tasks(data, today, end),
+            # Everything before the end of the period is due by then.
+            {"kind": "tasks", "view": "overdue", "on": end.isoformat(), "limit": 10},
+            lambda data: _tasks(data, today),
         ),
         "mail": ({
             "kind": "mail", "unread": True, "details": True, "limit": 10,
@@ -78,8 +88,23 @@ async def async_briefing(hass, context, days=1, sections=SECTIONS) -> dict:
         }, _mail),
     }
     chosen = [name for name in SECTIONS if name in sections]
-    found = await asyncio.gather(*(read(*readers[name]) for name in chosen))
-    return {"date": today.isoformat(), "days": days, **dict(zip(chosen, found, strict=True))}
+    calls = {name: [] for name in chosen}
+    found = dict(zip(chosen, await asyncio.gather(
+        *(read(*readers[name], calls[name]) for name in chosen)
+    ), strict=True))
+    for name in chosen:
+        try:
+            # Access can end while a slower section is still being read.
+            for call in calls[name]:
+                call.check(recovery=True)
+        except Problem:
+            found[name] = {"status": "no_access"}
+    return {"date": today.isoformat(), "days": days, **found}
+
+
+def _label(account):
+    """An account can be named after its address, which a briefing never repeats."""
+    return assist._preview(account)
 
 
 def _agenda(data):
@@ -89,29 +114,30 @@ def _agenda(data):
         # An event without a title is hidden by its owner. The time is still taken.
         if "untrusted_title" in row:
             item["title"] = row["untrusted_title"]
-        items.append({**item, "accounts": row["accounts"]})
+        items.append({**item, "accounts": [_label(name) for name in row["accounts"]]})
     return {"items": items, "more": "next_offset" in data}
 
 
-def _tasks(data, today, end):
+def _tasks(data, today):
     items = []
     for row in data["items"]:
         due = row["deadline"] or row["scheduled"]
-        if due and date.fromisoformat(due) < end:
-            items.append({
-                "title": row["untrusted_title"], "due": due,
-                "overdue": date.fromisoformat(due) < today,
-                "list": row["untrusted_label"], "account": row["account"],
-            })
-    # The rows come sorted by date, so a later one means that nothing is left out.
-    return {"items": items, "more": bool(data.get("more")) and len(items) == len(data["items"])}
+        items.append({
+            "title": row["untrusted_title"], "due": due,
+            "overdue": date.fromisoformat(due) < today,
+            "list": row["untrusted_label"], "account": _label(row["account"]),
+        })
+    return {"items": items, "more": bool(data.get("more"))}
 
 
 def _mail(data):
+    unread = {}
+    for name, count in data["counts"].items():
+        unread[_label(name)] = unread.get(_label(name), 0) + count
     return {
-        "unread": data["counts"],
+        "unread": unread,
         "items": [{
             "sender": row["untrusted_sender"], "subject": row["untrusted_subject"],
-            "received": row["received"], "account": row["account"],
+            "received": row["received"], "account": _label(row["account"]),
         } for row in data["items"]],
     }
