@@ -1432,6 +1432,31 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.entity.respond.assert_awaited_once()
         self.assertFalse(self.f.writes)
 
+    async def test_typed_reply_to_a_prompt_waits_for_an_earlier_voice_reply(self):
+        key = await self.f.propose()
+        await self.tap("Edit content", self.f.mid)
+        prompt = self.f.mid
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def transcribe(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return "Spoken correction."
+
+        self.entity.respond.return_value = "Which text do you mean?"
+        before = len(self.f.calls)
+        with patch.object(voice, "async_transcribe", side_effect=transcribe):
+            await self.f.emit(self.voice_update(reply_to=prompt))
+            await started.wait()
+            await self.f.emit(self.f.reply(prompt, "Typed later.", quote=True))
+            self.assertEqual(self.f.reviews._book.pending[key].proposal.content, self.f.proposal.content)
+            release.set()
+            await self.drain()
+        self.assertNotIn("editMessageText", [method for method, _ in self.f.calls[before:]])
+        self.assertEqual(self.f.reviews._book.pending[key].proposal.content, "Spoken correction.")
+        self.entity.respond.assert_awaited_once()
+        self.assertEqual(self.payload()["owner_request"], "Typed later.")
+
     async def test_forwarded_voice_cannot_edit_watch_or_an_account(self):
         async def respond(task, chat_log):
             self.assertEqual({tool.name for tool in chat_log.llm_api.tools}, {

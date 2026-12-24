@@ -1073,15 +1073,22 @@ class Reviews:
             if incoming.chat_id == self._channel.chat_id and runner and runner.chat.enabled(self._owner):
                 runner.chat.enqueue(self._owner, incoming)
             return True
+        if (
+            incoming.reply_to is not None and not incoming.forwarded and self._channel.selected(self._owner)
+            and incoming.chat_id == self._channel.chat_id and runner and runner.chat.busy(self._owner)
+        ):
+            # An earlier voice reply may still be recognized.
+            runner.chat.enqueue(self._owner, incoming, reply=True)
+            return True
 
         return await self._receive_interaction(incoming, runner) is not False
 
-    async def voice_reply_needs_assistant(self, incoming: Incoming) -> bool:
-        """Handle a transcribed owner reply or continue the current Watch turn."""
-        return await self._receive_interaction(incoming, self._watch_runner(), transcribed=True) is None
+    async def queued_reply_needs_assistant(self, incoming: Incoming) -> bool:
+        """Handle an owner reply from the chat queue or continue the current Watch turn."""
+        return await self._receive_interaction(incoming, self._watch_runner(), queued=True) is None
 
-    async def _receive_interaction(self, incoming, runner, *, transcribed=False) -> bool | None:
-        """Return None when Watch should continue a voice turn inline."""
+    async def _receive_interaction(self, incoming, runner, *, queued=False) -> bool | None:
+        """Return None when Watch should continue a queued turn inline."""
         async def converse():
             runner.chat.enqueue(self._owner, incoming)
 
@@ -1104,14 +1111,14 @@ class Reviews:
             users = await self._channel.users(self._owner)
             if not users:
                 return self._channel.closed or self._channel.selected(self._owner)
-            self._reply_to = incoming.message_id
+            self._reply_to = None if queued else incoming.message_id
             submit = None
             try:
                 if incoming.reply_to is not None:
                     watch_enabled = runner and runner.chat.enabled(self._owner)
-                    if transcribed and not watch_enabled:
+                    if queued and not watch_enabled:
                         return True
-                    if watch_enabled and not transcribed and not incoming.forwarded and is_bot_command(incoming.value):
+                    if watch_enabled and not queued and not incoming.forwarded and is_bot_command(incoming.value):
                         return True
                     target = self._delivered_cards.get(incoming.reply_to)
                     prompt_reply = (
@@ -1132,7 +1139,7 @@ class Reviews:
             finally:
                 self._reply_to = None
         # Chat and menu submissions can both acquire the queue lock.
-        if transcribed and submit is converse:
+        if queued and submit is converse:
             return None
         if submit is not None:
             await submit()

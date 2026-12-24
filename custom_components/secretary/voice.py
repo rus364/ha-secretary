@@ -4,6 +4,7 @@ import asyncio
 from contextlib import suppress
 from dataclasses import replace
 from itertools import product
+import shutil
 
 from .planner import Problem
 from .telegram_bot_api import VOICE_BYTE_LIMIT, Voice, async_download_voice
@@ -34,7 +35,7 @@ def _ffmpeg_binary(hass):
     try:
         from homeassistant.components.ffmpeg import get_ffmpeg_manager
 
-        return get_ffmpeg_manager(hass).binary
+        return shutil.which(get_ffmpeg_manager(hass).binary)
     except (ImportError, ValueError):
         return None
 

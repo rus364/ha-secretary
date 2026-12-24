@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 from importlib.util import find_spec
+import sys
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -250,6 +251,15 @@ class VoiceRecognition(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(voice.VoiceError, "^watch_voice_no_engine$"):
                 await self.recognize()
         self.download.assert_not_awaited()
+
+    async def test_missing_ffmpeg_binary_counts_as_no_converter(self):
+        manager = NS(binary="/synthetic/missing/ffmpeg")
+        with patch.dict(sys.modules, {
+            "homeassistant.components.ffmpeg": NS(get_ffmpeg_manager=lambda _: manager),
+        }):
+            self.assertIsNone(voice._ffmpeg_binary(None))
+            manager.binary = sys.executable
+            self.assertEqual(voice._ffmpeg_binary(None), sys.executable)
 
     async def test_pcm_conversion_prefers_standard_metadata_then_uses_declared_options(self):
         engine = self.engine

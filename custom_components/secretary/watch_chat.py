@@ -495,13 +495,16 @@ class WatchChat:
             incoming.forwarded or not is_bot_command(incoming.value)
         )
 
-    def enqueue(self, owner, incoming):
+    def busy(self, owner):
+        return self.enabled(owner) and owner in self.queues
+
+    def enqueue(self, owner, incoming, *, reply=False):
         if not self.accepts(incoming):
             return
         now = utcnow()
         sent = incoming.date
         at = datetime.fromtimestamp(sent, UTC) if sent is not None and sent <= now.timestamp() else now
-        turn = incoming, at.astimezone(self.runner.zone).isoformat()
+        turn = incoming, at.astimezone(self.runner.zone).isoformat(), reply
         if owner in self.queues:
             if len(self.queues[owner]) < 8:
                 self.queues[owner].append(turn)
@@ -561,7 +564,7 @@ class WatchChat:
         await authorize()
         return text
 
-    async def _turn(self, owner, incoming, at):
+    async def _turn(self, owner, incoming, at, reply=False):
         from homeassistant.core import Context
 
         from .assist_scope import replied_review
@@ -582,12 +585,13 @@ class WatchChat:
                 if request is None:
                     return
                 incoming = replace(incoming, value=request)
-                if incoming.reply_to is not None and not incoming.forwarded:
-                    from .telegram import get_reviews
+                reply = incoming.reply_to is not None and not incoming.forwarded
+            if reply:
+                from .telegram import get_reviews
 
-                    reviews = get_reviews(self.runner.hass, owner_id=owner)
-                    if reviews is not None and not await reviews.voice_reply_needs_assistant(incoming):
-                        return
+                reviews = get_reviews(self.runner.hass, owner_id=owner)
+                if reviews is not None and not await reviews.queued_reply_needs_assistant(incoming):
+                    return
             request = incoming.value if incoming.voice is not None else incoming.value[:4096]
             book = self.runner.runtime.notebook(owner)
             data = await book.async_read(caller=owner)
