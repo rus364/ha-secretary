@@ -111,7 +111,7 @@ class Pages:
             if picker is None else menu.back(menu.label("choose_calendar" if calendar else "choose_account"))
         )
         choices = []
-        visible_labels = choice_labels(labels, selected=index)
+        visible_labels = choice_labels(labels, selected=index, reserved=self._control_labels())
         for position, (label, (name, _)) in enumerate(zip(visible_labels, targets, strict=True)):
             choices.append((label, PageButton(
                 name, self._channel.registration(name, feature), partial(self.browse, section, position),
@@ -140,6 +140,12 @@ class Pages:
         token = PAGE + secrets.token_urlsafe(18)
         buttons[token] = button
         return f"{label}:{token}"
+
+    def _control_labels(self):
+        menu = self._channel.menu
+        return {menu.label(key) for key in ("previous", "next", "menu_back", "menu_add", "home")} | {
+            menu.titled(key) for key in ("pending", "secretary")
+        }
 
     def _choice_buttons(self, buttons, choices, page, account, registration, navigate):
         start, end = page * _PAGE_SIZE, (page + 1) * _PAGE_SIZE
@@ -194,11 +200,12 @@ class Pages:
         menu = self._channel.menu
         screen = menu.back(menu.label("choose_list"))
         buttons = {}
+        labels = choice_labels((label for label, _ in choices), reserved=self._control_labels())
         options = [
             (label, PageButton(
                 account, registration, partial(self._begin_action, section, account, registration, action),
             ))
-            for label, (_, action) in zip(choice_labels(label for label, _ in choices), choices)
+            for label, (_, action) in zip(labels, choices, strict=True)
         ]
         screen.rows[:0] = self._choice_buttons(
             buttons, options, page, account, registration,

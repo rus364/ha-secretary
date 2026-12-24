@@ -1474,24 +1474,30 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(self.blue.writes), before + 1)
 
     async def test_calendar_buttons_use_the_names_from_one_inventory(self):
-        self.blue.name = "Design"
-        self.service.options["accounts"]["blue"]["calendars"].append("another")
+        self.blue.name = "Work@HQ"
+        self.service.options["accounts"]["blue"]["calendars"].extend(("another", "private-name"))
         await self.restart()
         respond = self.blue.respond
         inventory = GOOGLE + "/users/me/calendarList"
+        private_address = "alternate@example.invalid"
 
         def names(method, url, *args):
             status, data = respond(method, url, *args)
             if url == inventory:
-                data["items"].append({"id": "another", "summary": "Team: design, planning",
-                                      "accessRole": "reader"})
+                data["items"].extend((
+                    {"id": "another", "summary": "Team: design, planning", "accessRole": "reader"},
+                    {"id": "private-name", "summary": private_address, "accessRole": "reader"},
+                ))
             return status, data
 
         with patch.object(self.blue, "respond", names):
             await self.open_menu()
             await self.tap("Agenda")
-            self.assertIn("Design", self.buttons())
+            self.assertIn("Work@HQ", self.sent[-1]["message"].replace("\u2060", ""))
+            self.assertIn("Work@HQ", self.buttons())
             self.assertIn("Team: design, planning", self.buttons())
+            self.assertIn("blue · Calendar 3", self.buttons())
+            self.assertNotIn(private_address, self.buttons())
             self.assertEqual(self.blue.calls.count(("GET", inventory)), 1)
             for label in self.buttons():
                 self.assertNotIn(HOST, label)

@@ -25,7 +25,7 @@ from custom_components.secretary.approvals import Outcome, Proposal
 from custom_components.secretary.planner import DOMAIN, Problem
 from custom_components.secretary.providers import GOOGLE
 from custom_components.secretary.settings import account_options
-from custom_components.secretary.telegram_ui import COMMAND, PREFIX, VIEW, split_button
+from custom_components.secretary.telegram_ui import COMMAND, PREFIX, VIEW, button_label, split_button
 
 if __package__:
     from .test_telegram import (
@@ -428,6 +428,48 @@ class TaskTest(ProviderChat, unittest.IsolatedAsyncioTestCase):
         await self.tap("1")
         self.assertNotIn("Delete", self.buttons())
 
+    async def test_menu_add_allows_a_list_choice_when_the_default_is_missing(self):
+        profile = self.service.options["accounts"]["one"]
+        profile["feature_propose"]["tasks"].append(self.owner.id)
+        profile["default_task_list"] = "missing-list"
+        await self.restart()
+        targets = await self.lists()
+        self.assertEqual(len(targets), 2)
+        await self.menu_tasks("one")
+        await self.tap("Add")
+        self.assertFalse(self.sent[-1]["force_reply"])
+        self.assertTrue({button_label(target.label) for target in targets} <= self.buttons().keys())
+        target = targets[-1]
+        await self.tap(button_label(target.label))
+        self.assertTrue(self.sent[-1]["force_reply"])
+        await self.reply("Check the window")
+        draft = self.book.data["pending"][0]["proposal"]
+        self.assertEqual((draft["action"], draft["destination"]), ("create", target.list_id))
+        self.assertFalse(self.google.writes)
+
+    async def test_menu_add_keeps_all_lists_when_the_default_id_matches_both_sources(self):
+        profile = self.service.options["accounts"]["one"]
+        profile["feature_propose"]["tasks"].append(self.owner.id)
+        default = task_data.local_list_id(profile["binding"])
+        profile.update(local_tasks=True, default_task_list=default)
+        await self.restart()
+        request = self.google.request
+
+        def duplicate_id(method, url, **kwargs):
+            if url == LISTS and "pageToken" not in kwargs["params"]:
+                return Response({
+                    "items": [{"id": default, "title": "Remote list"}], "nextPageToken": "next",
+                })
+            if url == f"{ROOT}/lists/{default}/tasks":
+                return Response({})
+            return request(method, url, **kwargs)
+
+        with patch.object(self.google, "request", side_effect=duplicate_id):
+            await self.menu_tasks("one")
+            await self.tap("Add")
+        self.assertFalse(self.sent[-1]["force_reply"])
+        self.assertTrue({"Remote list", "Inbox", "HA local only · no sync"} <= self.buttons().keys())
+
     async def test_conditional_delete_and_lost_acknowledgement_reconcile_without_retry(self):
         target = (await self.lists())[-1]
         task, = await self.search(target)
@@ -536,6 +578,9 @@ class TaskTest(ProviderChat, unittest.IsolatedAsyncioTestCase):
         self.assertIn("Untitled task", self.sent[-1]["message"])
         await self.tap("1")
         self.assertIn("Untitled task", self.sent[-1]["message"])
+        self.assertIn("Edit title", self.buttons())
+        for unavailable in ("Finish", "tomorrow", "Next week", "Choose a date"):
+            self.assertNotIn(unavailable, self.buttons())
         await self.tap("Delete")
         self.assertEqual(self.book.data["pending"][0]["proposal"]["title"], "")
         for value in ("Permanently delete task", "Untitled task", "Inbox", "Window", "Scheduled day", "Deadline"):
@@ -545,6 +590,21 @@ class TaskTest(ProviderChat, unittest.IsolatedAsyncioTestCase):
         await self.tap("Approve")
         self.assertEqual(self.google.writes, [("DELETE", ITEM, None)])
         self.assertEqual(self.book.data["history"][0]["status"], "applied")
+
+    async def test_menu_can_rename_a_task_with_a_whitespace_title(self):
+        self.service.options["accounts"]["one"]["feature_propose"]["tasks"].append(self.owner.id)
+        self.google.row["title"] = " \t "
+        await self.restart()
+        await self.menu_tasks("one")
+        await self.tap("1")
+        self.assertIn("Delete", self.buttons())
+        for unavailable in ("Finish", "tomorrow", "Next week", "Choose a date"):
+            self.assertNotIn(unavailable, self.buttons())
+        await self.tap("Edit title")
+        await self.reply("Window")
+        draft = self.book.data["pending"][0]["proposal"]
+        self.assertEqual((draft["action"], draft["title"]), ("edit", "Window"))
+        self.assertFalse(self.google.writes)
 
     async def test_google_page_accepts_one_hundred_maximum_length_multibyte_notes(self):
         target = (await self.lists())[-1]

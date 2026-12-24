@@ -797,10 +797,13 @@ class MeetingAdapter:
 
     @staticmethod
     def menu_name(calendar, name):
-        if isinstance(name, str) and name != calendar:
-            label = button_label(name)
-            if "@" not in label or " " in label:
-                return label
+        if not isinstance(name, str) or name == calendar:
+            return ""
+        label = button_label(name)
+        try:
+            literal_address(label)
+        except Problem:
+            return label
         return ""
 
     def menu_names(self):

@@ -536,14 +536,19 @@ class TaskAdapter:
         async def remove(_):
             await propose(action="delete")
 
+        delete = MenuAction("menu_delete", remove)
         if task.done:
-            return (MenuAction("menu_delete", remove),)
-
-        async def complete(_):
-            await propose(action="complete")
+            return (delete,)
 
         async def rename(title):
             await propose(action="edit", title=title)
+
+        rename_or_delete = (MenuAction("menu_rename", rename, "menu_title_prompt"), delete)
+        if not task.title.strip():
+            return rename_or_delete
+
+        async def complete(_):
+            await propose(action="complete")
 
         async def postpone(value):
             try:
@@ -566,8 +571,7 @@ class TaskAdapter:
             MenuAction("tomorrow", partial(shortcut, days=1)),
             MenuAction("menu_next_week", partial(shortcut, days=7)),
             MenuAction("menu_choose_day", postpone, "menu_day_prompt"),
-            MenuAction("menu_rename", rename, "menu_title_prompt"),
-            MenuAction("menu_delete", remove),
+            *rename_or_delete,
         )
 
     def menu_add(self, target):
@@ -617,9 +621,9 @@ class TaskAdapter:
         if self.reviews() is not reviews:
             raise Problem("no_access")
         if default := self.profile.default_task_list:
-            writable = [target for target in writable if target.list_id == default]
-            if len(writable) != 1:
-                writable = []
+            matches = [target for target in writable if target.list_id == default]
+            if len(matches) == 1:
+                writable = matches
         return Listing(tuple(entries), notes=tuple(notes), add=tuple(map(self.menu_add, writable)))
 
 

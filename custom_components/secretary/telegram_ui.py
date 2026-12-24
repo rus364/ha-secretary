@@ -161,20 +161,25 @@ def button_label(value: str) -> str:
     return " ".join("".join(char if shown else " " for char, shown in _marked(value)).split())
 
 
-def choice_labels(names: Iterable[str], *, selected: int | None = None) -> list[str]:
-    """Fit button labels while distinguishing names with the same visible prefix."""
+def choice_labels(
+    names: Iterable[str], *, selected: int | None = None, reserved: Iterable[str] = (),
+) -> list[str]:
+    """Fit button labels while distinguishing matching names and controls."""
     mark = "✓ "
     labels = [button_label(name)[:60] or "…" for name in names]
     keys = [normalize("NFKC", label).casefold() for label in labels]
     counts = Counter(keys)
-    used = set()
+    used = {normalize("NFKC", button_label(label)).casefold() for label in reserved}
     numbers = {}
     result = []
     for index, (label, key) in enumerate(zip(labels, keys, strict=True)):
         number = numbers.get(key, 1)
         candidate = label
         # A name with a literal check mark needs a number to distinguish it from the selection.
-        if counts[key] > 1 or (selected is not None and index != selected and key.startswith(mark)):
+        if (
+            counts[key] > 1 or key in used
+            or (selected is not None and index != selected and key.startswith(mark))
+        ):
             while True:
                 candidate = f"{number}. {label}"
                 candidate_key = f"{number}. {key}"

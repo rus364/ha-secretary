@@ -44,7 +44,9 @@ from custom_components.secretary.settings import (
     account_options,
     telegram_channel_options,
 )
-from custom_components.secretary.telegram_ui import COMMAND, DECIDE, NAV, PAGE, PREFIX, VIEW
+from custom_components.secretary.telegram_ui import (
+    COMMAND, DECIDE, NAV, PAGE, PREFIX, VIEW, Listing, MenuAction,
+)
 
 
 class MemoryStore:
@@ -154,9 +156,11 @@ class BotApiTest(unittest.IsolatedAsyncioTestCase):
 
     def test_command_ignores_surrounding_whitespace_and_preserves_edit_text(self):
         for value in ("/secretary ", " /secretary\n"):
-            self.assertEqual(
-                api.parse_update(message(self.chat, value)), api.Incoming(self.chat, COMMAND)
-            )
+            for reply_to in (None, 7):
+                self.assertEqual(
+                    api.parse_update(message(self.chat, value, reply_to=reply_to)),
+                    api.Incoming(self.chat, COMMAND),
+                )
         self.assertIsNone(api.parse_update(message(self.chat, "/secretary extra")))
         edit = " body with trailing space "
         self.assertEqual(
@@ -3938,6 +3942,19 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         await self.tap("Approve")
         self.execute.assert_awaited_once_with(key, self.proposal)
 
+    async def test_menu_command_sent_as_a_reply_expires_the_edit_prompt(self):
+        await self.propose()
+        await self.tap("Edit content")
+        prompt = self.mid
+        self.assertEqual(self.sent[prompt]["reply_markup"], {"force_reply": True})
+        await self.emit(self.reply(prompt, COMMAND))
+        self.assertIn("Agenda", self.buttons())
+        self.assertIn("Recent decisions", self.buttons())
+        await self.emit(self.reply(prompt, "Late replacement"))
+        self.assertIn("That prompt has expired", self.text)
+        self.assertEqual(self.store.data["pending"][0]["proposal"]["content"], self.proposal.content)
+        self.execute.assert_not_awaited()
+
     async def test_mixed_proposal_fields_denied_at_intake_and_refresh(self):
         meeting = Meeting(scope="single", original="", notification="all", organizer="team")
         for proposal in (
@@ -4812,6 +4829,51 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(target_labels(), ["Work", "✓ ✓ Work", "1. ✓ Work"])
         await self.tap("1. ✓ Work")
         self.browse.assert_awaited_with("agenda", "numbered")
+
+    async def test_calendar_choices_are_distinct_from_localized_page_controls(self):
+        calendars = [f"calendar-{n}" for n in range(21)]
+        self.unregister["calendars"]()
+        names = {}
+        self.register(self.profile, replace(self.handler, calendar_names=lambda: names))
+        accounts = {"blue": {**self.profile, "calendars": calendars}}
+        for language, section, control in (("en", "Agenda", "Next"), ("ru", "Расписание", "Далее")):
+            with self.subTest(language=language):
+                target = control.swapcase()
+                names.update({calendars[1]: target, calendars[2]: f"1. {control}"})
+                await self.reload(accounts=accounts, language=language)
+                await self.emit(self.message(COMMAND))
+                await self.tap(section)
+                labels = [
+                    button["text"] for row in self.sent[self.mid]["reply_markup"]["inline_keyboard"]
+                    for button in row
+                ]
+                self.assertEqual(sum(label.casefold() == control.casefold() for label in labels), 1)
+                await self.tap(f"2. {target}")
+                self.browse.assert_awaited_with("agenda", calendars[1])
+                await self.tap(control)
+                last = next(label for label in self.buttons() if label.endswith(" 21"))
+                await self.tap(last)
+                self.browse.assert_awaited_with("agenda", calendars[-1])
+
+    async def test_task_list_choice_is_distinct_from_the_back_button(self):
+        submit = AsyncMock()
+        listing = Listing(add=(
+            ("Back", MenuAction("menu_add", submit, "menu_title_prompt")),
+            ("Other list", MenuAction("menu_add", AsyncMock(), "menu_title_prompt")),
+        ))
+        telegram.register_builtin(
+            self.hass, "blue", "tasks", replace(self.handler, browse=AsyncMock(return_value=listing)),
+            profile=self.entry.runtime_data.accounts["blue"],
+        )
+        await self.emit(self.message(COMMAND))
+        await self.tap("Tasks")
+        await self.tap("Add")
+        await self.tap("Back")
+        self.assertIn("Add", self.buttons())
+        await self.tap("Add")
+        await self.tap("1. Back")
+        await self.emit(self.reply(self.mid, "New task"))
+        submit.assert_awaited_once_with("New task")
 
     async def test_browse_rejects_stale_forged_or_unauthorized_navigation(self):
         profile = {**self.profile, "calendars": ["team", "other"]}

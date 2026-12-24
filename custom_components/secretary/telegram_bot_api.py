@@ -207,11 +207,11 @@ def parse_update(update: dict) -> Incoming | None:
     else:
         value = update["message"].get("text")
         if isinstance(value, str):
+            if value.strip() == COMMAND:
+                return Incoming(chat, COMMAND)
             reply = update["message"].get("reply_to_message")
             if isinstance(reply, dict) and _positive(reply.get("message_id")):
                 return Incoming(chat, value, reply_to=reply["message_id"])
-            if value.strip() == COMMAND:
-                return Incoming(chat, COMMAND)
     return None
 
 
