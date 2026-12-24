@@ -161,7 +161,7 @@ For an exact contact with two to five distinct addresses, `clarify_address` incl
   "untrusted_name":"Review Desk"}
 ```
 
-If none of the contact choices fits, ask for a literal address. Ask for separate confirmation in voice. In WatchChat, an address the owner types in the latest request is already confirmed. With `source: "email"`, supply the address as both `query` and `confirmed_email`. You can omit `account` and `calendar` during address lookup. Choose the destination when preparing the invitation. Preserve case before `@`. Only the domain is lowercased. A match records the caller's choice of address.
+If none of the contact choices fits, ask for a literal address. Ask for separate confirmation in voice. In WatchChat, an address the owner typed in the conversation is already confirmed, and so is one in a handoff draft the owner continues. The approval card shows the exact address. With `source: "email"`, supply the address as both `query` and `confirmed_email`. You can omit `account` and `calendar` during address lookup. Choose the destination when preparing the invitation. Preserve case before `@`. Only the domain is lowercased. A match records the caller's choice of address.
 
 ```json
 {"kind":"contact","source":"email",
