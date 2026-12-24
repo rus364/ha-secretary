@@ -21,7 +21,7 @@ from .settings import Settings
 from .telegram import all_reviews, get_reviews
 
 _CHOICE_SECONDS = 900
-_MAX_CHOICES = 128
+_MAX_CHOICES = 512
 _DOMAIN_DOTS = frozenset(".\uff0e")
 _IDEOGRAPHIC_DOTS = frozenset("\u3002\uff61")
 _TIME_COLONS = frozenset(":\uff1a")
@@ -399,7 +399,10 @@ class _Call:
             or self.service.options is not self.options
         ):
             raise Problem("no_access")
-        if any(runtime.calendar_roles.get(name) is not role for runtime, name, role in self.roles):
+        if any(
+            runtime.calendar_roles is not roles or roles.get(name) is not role
+            for runtime, roles, name, role in self.roles
+        ):
             # Another read has found that this calendar is no longer shared.
             raise Problem("no_access")
         for source in self.sources:
@@ -461,9 +464,11 @@ class _Call:
             raise Problem(result.status)
         if isinstance(result, calendars.Result):
             self.roles = [
-                (source.runtime, calendar, source.runtime.calendar_roles.get(calendar))
+                (source.runtime, roles, calendar, roles.get(calendar))
                 for source in self.sources if "calendar_read" in source.required
-                for calendar in (self.calendar(source).calendar,)
+                for roles, calendar in (
+                    (source.runtime.calendar_roles, self.calendar(source).calendar),
+                )
             ]
         guards = [
             accounts.calendar_review_guard(self.hass, source.account, self.calendar(source).calendar)

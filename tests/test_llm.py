@@ -711,9 +711,11 @@ class Scheduling(Calls):
         original = assist.calendars.async_agenda
         readers = self.f.service.options["accounts"]["blue"]["feature_read"]["calendars"]
 
-        async def change_after_read(*args, **kwargs):
-            result = await original(*args, **kwargs)
+        async def change_after_read(hass, user, refs, *args, **kwargs):
+            result = await original(hass, user, refs, *args, **kwargs)
             self.assertEqual(result.status, "ok")
+            if refs[0].account != "green":
+                return result
             runtime.granted = ()
             runtime.status = "partial" if revoke == "none" else "unavailable"
             if revoke == "local":

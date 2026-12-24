@@ -138,14 +138,17 @@ class _Scope:
         return done, failed
 
     def lost(self):
-        """Forget the calls of accounts that lost access since. Their rows must go too."""
+        """Forget task sources that lost access since. Their rows must go too."""
         names = set()
         for call in self.calls:
             try:
                 call.check(recovery=True)
             except Problem:
-                names.add(call.args["account"])
-        self.calls = [call for call in self.calls if call.args["account"] not in names]
+                names.add((call.args["account"], call.args["source"]))
+        self.calls = [
+            call for call in self.calls
+            if (call.args["account"], call.args["source"]) not in names
+        ]
         return names
 
     def failures(self, failed):
@@ -305,6 +308,13 @@ class _Scope:
             raise Problem("no_access")
         return {alias: keys for alias, keys in groups.items() if keys}
 
+    @staticmethod
+    def parts(groups, chosen):
+        """Chosen calendars stand or fall together. Otherwise a lost one hides no others."""
+        if chosen:
+            return [tuple(group) for group in groups.values()]
+        return [(key,) for group in groups.values() for key in group]
+
     async def agenda(self, args, values):
         groups = self.selection(args)
         chosen = "calendars" in args or "calendar" in args
@@ -317,14 +327,17 @@ class _Scope:
             page = await self.one("search", {
                 **base, **paging, "account": next(iter(groups)), "calendar": keys[0],
             })
-        elif chosen:
+        elif chosen and len(groups) == 1:
             page = await self.one("search", {**base, **paging, "calendars": tuple(keys)})
         else:
-            # One lost calendar must not hide the others. Copies merge without another request.
+            # Accounts are read side by side. Copies merge without another request.
+            parts = self.parts(groups, chosen)
             done, failed = await self.each({
-                key: ("search", {**base, "calendars": (key,)}, {"raw": True}) for key in keys
+                part[0]: ("search", {**base, "calendars": part}, {"raw": True}) for part in parts
             })
-            keys = tuple(done)
+            if chosen and failed:
+                raise next(iter(failed.values()))
+            keys = tuple(key for part in parts if part[0] in done for key in part)
             events = merge([
                 copy for page in done.values() for row in page["events"] for copy in row["sources"]
             ], self.tz)
@@ -345,10 +358,9 @@ class _Scope:
             **_pick(values, "start end minutes time_zone first_hour last_hour"),
             "limit": _ALL_SLOTS,
         }
-        keys = tuple(key for group in groups.values() for key in group)
         jobs = {
             part[0]: ("availability", {**base, "calendars": part}, {})
-            for part in ([keys] if chosen else [(key,) for key in keys])
+            for part in self.parts(groups, chosen)
         }
         if "people" in args:
             # Only the account that found the guests can ask for their schedule.
@@ -566,14 +578,17 @@ class _Scope:
             }, {"raw": True}) for key in lists
         }) if lists else ({}, {})
         rows = [
-            {**_pick(lists[key], "account untrusted_label"), **item}
+            (key, {**_pick(lists[key], "account untrusted_label"), **item})
             for key, page in done.items() for item in page["items"]
         ]
         if lost := self.lost():
-            missing.update(dict.fromkeys(lost, Problem("no_access")))
-            if all(item["account"] in lost for item in lists.values()):
+            missing.update((alias, Problem("no_access")) for alias, _ in lost)
+            kept = {key for key, item in lists.items() if (item["account"], item["source"]) not in lost}
+            if not kept:
                 raise Problem("no_access")
-            rows = [row for row in rows if row["account"] not in lost]
+            rows = [row for key, row in rows if key in kept]
+        else:
+            rows = [row for _, row in rows]
         rows.sort(key=lambda row: row["deadline"] or row["scheduled"] or "9")
         limit = args.get("limit", 5)
         more = more or len(rows) > limit or any("next_offset" in page for page in done.values())

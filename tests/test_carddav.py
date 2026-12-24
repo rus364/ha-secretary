@@ -162,6 +162,21 @@ class CardDAVTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn(b"/one", self.calls[-1][2])
         self.assertEqual([len(cards) for cards in cache.values()], [1])
 
+    async def test_an_interrupted_load_continues_where_it_stopped(self):
+        listing, cards = self.book(
+            one=("a", "FN:Lee\nEMAIL:one@example.invalid"),
+            two=("b", "FN:Reed\nEMAIL:two@example.invalid"),
+        )
+        cache = {}
+        with patch.object(yandex, "BATCH", 1):
+            self.responses.extend([*self.discovery(), listing, cards("one"), TimeoutError()])
+            with self.assertRaises(Problem):
+                await self.lookup("Reed", cache=cache)
+            self.responses.extend([*self.discovery(), listing, cards("two")])
+            (_, _, emails), = await self.lookup("Reed", cache=cache)
+        self.assertEqual(emails, ["two@example.invalid"])
+        self.assertEqual([len(book) for book in cache.values()], [2])
+
     async def test_reads_large_books_in_batches(self):
         listing, cards = self.book(**{
             f"n{i}": ("a", f"FN:Person {i}\nEMAIL:n{i}@example.invalid") for i in range(5)

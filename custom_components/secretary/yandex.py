@@ -169,8 +169,11 @@ async def _multiget(session, user, password, url, keys):
     return found
 
 
-async def _book(session, user, password, url, known, check):
-    """Yandex rejects addressbook-query, so list the cards and read the changed ones."""
+async def _book(session, user, password, url, cache, check):
+    """Yandex rejects addressbook-query, so list the cards and read the changed ones.
+
+    A large book can outlast the caller's patience. Finished parts stay in the cache.
+    """
     await check()
     listing = await _dav(
         session, user, password, "PROPFIND", url,
@@ -181,6 +184,7 @@ async def _book(session, user, password, url, known, check):
         key = safe_path(url, item.findtext("{DAV:}href"))
         if key.rstrip("/") != url.rstrip("/"):
             tags[key] = item.findtext(".//{DAV:}getetag")
+    known = cache.get(url, {})
     cards = {
         key: known[key] for key, tag in tags.items()
         if tag and key in known and known[key][0] == tag
@@ -188,8 +192,9 @@ async def _book(session, user, password, url, known, check):
     stale = [key for key in tags if key not in cards]
     for start in range(0, len(stale), BATCH):
         batch = stale[start:start + BATCH]
-        for key, card in (await _changed(session, user, password, url, batch, check)).items():
-            cards[key] = (tags[key], *card)
+        found = await _changed(session, user, password, url, batch, check)
+        cards.update((key, (tags[key], *card)) for key, card in found.items())
+        cache[url] = {**cards}
     return cards
 
 
@@ -226,7 +231,7 @@ async def contacts(
             raise Problem("contact_server")
         reads = [
             asyncio.ensure_future(
-                _book(session, user, password, url, cache.get(url, {}), check)
+                _book(session, user, password, url, cache, check)
             )
             for url in books
         ]

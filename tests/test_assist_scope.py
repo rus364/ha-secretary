@@ -161,18 +161,55 @@ class Scheduling(base.Calls):
 
     async def test_openings_need_every_role_until_the_end(self):
         original = calendars.async_common_slots
-        blue = self.f.providers["blue"].runtime_data
+        handles = [
+            (await self.call("search", kind="calendars", account=name))["items"][0]["calendar"]
+            for name in ("blue", "green")
+        ]
+        # A Yandex calendar has no role of its own, so a refusal resets the account.
+        for lost, other in (("blue", "green"), ("green", "blue")):
+            async def revoke(hass, user, refs, *args, **kwargs):
+                result = await original(hass, user, refs, *args, **kwargs)
+                if refs[0].account == other:
+                    await asyncio.sleep(0.05)
+                    self.f.providers[lost].runtime_data.reset_calendars()
+                return result
 
-        async def revoke(hass, user, refs, *args, **kwargs):
-            result = await original(hass, user, refs, *args, **kwargs)
-            if refs[0].account == "green":
-                await asyncio.sleep(0.05)
-                blue.calendar_roles.clear()
-            return result
+            with self.subTest(lost=lost), patch.object(
+                calendars, "async_common_slots", side_effect=revoke,
+            ) as read:
+                found = await self.call("availability", **SPAN, minutes=30)
+                self.assertEqual(found["accounts"], [other])
+                self.assertEqual(found["not_checked"], {lost: "no_access"})
+                read.reset_mock()
+                failed = await self.call(
+                    "availability", **SPAN, minutes=30, calendars=handles, error=True,
+                )
+                self.assertEqual(failed["status"], "no_access")
+                # Each account has its own time limit.
+                self.assertEqual(read.await_count, 2)
 
-        with patch.object(calendars, "async_common_slots", side_effect=revoke):
-            found = await self.call("availability", **SPAN, minutes=30)
-        self.assertEqual((found["accounts"], found["not_checked"]), (["green"], {"blue": "no_access"}))
+    async def test_chosen_calendars_of_two_accounts_are_read_side_by_side(self):
+        handles = [
+            (await self.call("search", kind="calendars", account=name))["items"][0]["calendar"]
+            for name in ("blue", "green")
+        ]
+        together = asyncio.Barrier(2)
+        for method, tool, extra in (
+            ("async_agenda", "search", {"kind": "agenda"}),
+            ("async_common_slots", "availability", {"minutes": 30}),
+        ):
+            original = getattr(calendars, method)
+
+            async def wait(*args, **kwargs):
+                # A serial read would never let the second one arrive.
+                async with asyncio.timeout(2):
+                    await together.wait()
+                return await original(*args, **kwargs)
+
+            with self.subTest(tool=tool), patch.object(calendars, method, wait):
+                found = await self.call(tool, **SPAN, **extra, calendars=handles)
+                self.assertEqual(found["status"], "ok")
+                self.assertNotIn("not_checked", found)
 
     async def test_one_lost_calendar_does_not_hide_the_others(self):
         self.f.blue.existing()
@@ -740,6 +777,28 @@ class TaskCalls(base.Calls):
             runtime.status = "ready"
             failed = await self.call("search", kind="tasks", account="two", error=True)
         self.assertEqual(failed["status"], "no_access")
+
+    async def test_local_lists_survive_a_lost_google_grant(self):
+        self.f.service.options["accounts"]["one"]["local_tasks"] = True
+        await self.f.restart()
+        entry = self.f.providers["one"]
+        original = tasks.async_search
+
+        async def lose(hass, user, target, **kwargs):
+            if target.source == "google":
+                entry.runtime_data.granted = tuple(
+                    op for op in entry.runtime_data.granted if not op.startswith("tasks_")
+                )
+                raise Problem("no_access")
+            return [NS(
+                title="Local", done=False, scheduled="", deadline="", assigned=False,
+                source=target.source, list_id=target.list_id, task_id="t", revision="r",
+            )]
+
+        with patch.object(tasks, "async_search", side_effect=lose):
+            found = await self.call("search", kind="tasks", account="one")
+        self.assertEqual([row["untrusted_title"] for row in found["items"]], ["Local"])
+        self.assertEqual(found["not_checked"], {"one": "no_access"})
 
     async def test_a_proposal_never_pushes_out_its_own_task(self):
         found = await self.call("search", kind="tasks", account="one")

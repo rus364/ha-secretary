@@ -158,7 +158,8 @@ class Connection:
             self.on_calendar_reset()
 
     def reset_calendars(self):
-        self.calendar_roles.clear()
+        # A new object also tells finished reads of Yandex calendars, which have no roles.
+        self.calendar_roles = {}
         self.calendar_settings = None
         self.invalidate_events()
 
