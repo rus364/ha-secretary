@@ -41,6 +41,8 @@ Choose a conversation agent that supports tools and give it the built-in Assist 
 
 In the private `/secretary` menu, open a numbered task or event and choose an action. You can add, finish, postpone, rename or delete tasks, cancel eligible events and respond to invitations. Review the proposal and tap **Approve** to apply it. [Telegram menu](docs/telegram-approvals.md)
 
+With Watch enabled, send text or a voice message in the paired Telegram chat. Secretary replies to a voice message with the recognized text, then handles it like a typed message. The selected Home Assistant speech engine receives the audio and may be a cloud service. [Telegram voice settings](docs/watch.md#voice-messages)
+
 Reads never require choosing an account. A new event, message, contact or task needs one only when several accounts accept it. To avoid the calendar or list question, set **Default calendar ID** and **Default task list ID** in **Manage accounts → Features and access → Advanced**.
 
 **If the agent keeps asking or says it has no access:**

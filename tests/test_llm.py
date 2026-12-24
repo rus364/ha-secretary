@@ -558,6 +558,10 @@ class Scheduling(Calls):
         self.assertEqual(moved["proposal"]["meeting"]["notification"], "provider")
         await self.f.assert_stale_alert(*old_button)
         self.assertFalse(self.f.blue.writes + self.f.green.writes)
+        for ref in (self.f.blue.ref, self.f.green.ref):
+            self.assertEqual(await schedule.meetings.async_status(
+                self.hass, self.user.id, ref, original["id"],
+            ), "pending")
         # Resetting the calendar uses the book again and restores a local proof.
         reset = await self.call("prepare", action="revise", request=key, calendar="", user=self.f.owner.id)
         self.assertEqual((reset["request"], reset["account"]), (key, "blue"))

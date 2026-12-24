@@ -388,7 +388,9 @@ class Telegram:
         if self.selected(self.owner):
             await api.async_send_chat_action(self.hass, self.bot.token, self.chat_id, "typing")
 
-    async def send(self, screen: Screen, message_id: int | None = None, *, raise_rejected=False) -> int | None:
+    async def send(
+        self, screen: Screen, message_id: int | None = None, *, raise_rejected=False, reply_to=None,
+    ) -> int | None:
         """Only arm buttons on an acknowledged message in this private chat."""
         if not screen.fits() or not self.selected(self.owner):
             return None
@@ -406,6 +408,8 @@ class Telegram:
             message_id is None or await self.users(self.owner)
         ):
             options = {"raise_rejected": True} if raise_rejected else {}
+            if reply_to is not None:
+                options["reply_to"] = reply_to
             sent = await api.async_send_message(
                 self.hass, self.bot.token, self.chat_id, screen.text, screen.rows, **options,
             )
