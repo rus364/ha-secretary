@@ -203,6 +203,7 @@ class MailHit:
     subject: str
     received: date
     unread: bool
+    sender_name: str = ""
 
 
 def google_id(value) -> str:
@@ -356,7 +357,12 @@ class Message:
             preview = "".join(c if c.isprintable() else " " for c in title[:200])
         else:
             preview = subject_preview(title)
-        return MailHit(self._ref(binding), sender, preview, self.received, self.unread)
+        name = " ".join(_single(msg, "From").addresses[0].display_name.split())
+        return MailHit(
+            self._ref(binding), sender, preview, self.received, self.unread,
+            # A repeated address is no name. The domain still tells who wrote.
+            name if name and "@" not in name else sender.rpartition("@")[2],
+        )
 
     def _ref(self, binding):
         stamp = digest(f"{binding}:{self.location}:{self.headers.hex()}")

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 import re
 from unicodedata import normalize
 
@@ -15,28 +15,32 @@ from .task_data import day
 COMMON = {
     "search": "kind",
     "availability": "start end minutes",
-    "prepare": "account action",
+    "prepare": "action",
     "status": "request",
 }
 _SEARCH = {
     "profiles": ("", "offset limit"),
-    "calendars": ("account", "offset limit"),
-    "contact": ("account calendar source query", "confirmed_email"),
+    "calendars": ("", "account offset limit"),
+    "contact": ("query", "account calendar source confirmed_email"),
     "agenda": ("start end", "account calendar calendars offset limit"),
-    "lists": ("account source", "offset limit"),
-    "tasks": ("account source task_list", "query view on offset limit"),
-    "mail": ("account", "sender topic since before unread limit details"),
+    "lists": ("", "account source offset limit"),
+    "tasks": ("", "account source task_list query view on offset limit"),
+    "mail": ("", "account sender topic since before unread limit details"),
 }
 _PREPARE = {
-    "create": ("calendar notification title start minutes time_zone", "location people"),
-    "reschedule": ("calendar notification event scope start minutes time_zone", ""),
-    **{action: ("calendar notification event scope", "")
+    "create": (
+        "title start minutes", "account calendar notification time_zone location people",
+    ),
+    "reschedule": (
+        "event start minutes", "account calendar notification scope time_zone",
+    ),
+    **{action: ("event", "account calendar notification scope")
        for action in ("cancel", *meeting_api.RESPONSES)},
-    "send": ("to subject body", "cc bcc"),
-    "reply": ("message recipient body", "cc bcc"),
-    "create_task": ("source task_list title", "notes scheduled deadline"),
-    "edit_task": ("source task_list task", "title notes scheduled deadline"),
-    "complete_task": ("source task_list task", ""),
+    "send": ("to subject body", "account cc bcc"),
+    "reply": ("message recipient body", "account cc bcc"),
+    "create_task": ("title", "account source task_list notes scheduled deadline"),
+    "edit_task": ("task", "account source task_list title notes scheduled deadline"),
+    "complete_task": ("task", "account source task_list"),
 }
 VARIANTS = {
     "search": _SEARCH,
@@ -93,9 +97,77 @@ def fields(tool):
     return sorted(names)
 
 
-def _require(condition):
+# Paging and preview switches never change what a request means.
+_IGNORABLE = ("limit", "offset", "details", "time_zone")
+_CLEARABLE = ("location", "notes", "scheduled", "deadline")
+
+
+class InvalidArguments(Problem):
+    """Name the fields to fix. The hint never repeats a supplied value."""
+
+    def __init__(self, hint=""):
+        super().__init__("invalid_arguments")
+        self.hint = hint
+
+
+def _require(condition, hint=""):
     if not condition:
-        raise Problem("invalid_arguments")
+        raise InvalidArguments(hint)
+
+
+def normalize_arguments(tool, args, tz, today):
+    """Drop fields that say nothing and give local times their zone.
+
+    Agents fill optional fields with blanks and send paging everywhere. Anything that
+    could change the meaning of a request still fails validation.
+    """
+    if type(args) is not dict:
+        return args
+    selector = {"search": "kind", "prepare": "action"}.get(tool)
+    variant = args.get(selector) if selector else None
+    known = VARIANTS.get(tool, {}).get(variant) if type(variant) in (str, type(None)) else None
+    if known is None:
+        return args
+    allowed = {selector, *COMMON[tool].split(), *known[0].split(), *known[1].split()}
+    fields = {}
+    for name, value in args.items():
+        if value is None or name in _IGNORABLE and name not in allowed:
+            continue
+        if name in ("body", "notes"):
+            pass
+        elif type(value) is str:
+            value = value.strip()
+        if value == "" and not (tool == "prepare" and name in _CLEARABLE):
+            continue
+        if value == [] and name in ARRAYS:
+            continue
+        if name == "limit" and type(value) is int and value > 0:
+            value = min(value, 3 if variant == "calendars" else NUMBERS["limit"][1])
+        fields[name] = value
+    for name in ("start", "end"):
+        if type(value := fields.get(name)) is str and name in allowed:
+            fields[name] = _localized(value, args.get("time_zone"), tz)
+    if fields.get("start") == fields.get("end") and re.fullmatch(_DATE, str(args.get("end"))):
+        # One plain day given as both ends means that whole day.
+        end = datetime.fromisoformat(fields["end"]).replace(tzinfo=None) + timedelta(days=1)
+        fields["end"] = _localized(end.isoformat(), args.get("time_zone"), tz)
+    if variant == "tasks" and fields.get("view") in ("due", "overdue"):
+        fields.setdefault("on", today.isoformat())
+    return fields
+
+
+_DATE = "[0-9]{4}-[0-9]{2}-[0-9]{2}"
+
+
+def _localized(value, name, tz):
+    """Read a date or a time without an offset as local time."""
+    if not re.fullmatch(_DATE + r"(?:T[0-9]{2}:[0-9]{2}(?::[0-9]{2})?)?", value):
+        return value
+    try:
+        zone = meeting_api.zone(name) if type(name) is str else tz
+        return datetime.fromisoformat(value).replace(tzinfo=zone).isoformat()
+    except (Problem, ValueError, OverflowError):
+        return value
 
 
 def _string(name, value):
@@ -111,11 +183,31 @@ def _string(name, value):
         _require(value or name in ("scheduled", "deadline", "location"))
 
 
+def _value(name, value, variant):
+    """Check one field alone and return its immutable form."""
+    if name in FLAGS:
+        _require(type(value) is bool)
+    elif name in NUMBERS:
+        low, high = NUMBERS[name]
+        _require(type(value) is int and low <= value <= high)
+    elif name in ARRAYS:
+        minimum = 0 if name == "people" and variant == "create" else 1
+        maximum = 5 if name in HANDLE_LISTS else 10
+        _require(type(value) is list and minimum <= len(value) <= maximum)
+        for item in value:
+            _string(name, item)
+        _require(len(set(value)) == len(value))
+        return tuple(value)
+    else:
+        _string(name, value)
+    return value
+
+
 def _timestamp(value, zone):
     _require(re.fullmatch(
         r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(?::[0-9]{2})?"
         r"(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])", value,
-    ))
+    ), "Use ISO dates and times")
     stamp = datetime.fromisoformat(value)
     if zone:
         here = stamp.astimezone(zone)
@@ -135,41 +227,52 @@ def validate(tool: str, args: dict) -> dict:
         _string(selector, variant)
     required, optional = VARIANTS[tool][variant]
     required = set(required.split() + COMMON[tool].split())
-    _require(required <= args.keys() <= required.union(optional.split()))
+    allowed = required.union(optional.split())
+    problems = []
+    if missing := sorted(required - args.keys()):
+        problems.append("Missing: " + ", ".join(missing))
+    if extra := sorted(args.keys() - allowed):
+        known = set(fields(tool))
+        problems.append("Not used here: " + ", ".join(
+            name if name in known else "unknown field" for name in extra
+        ))
+    _require(not problems, ". ".join(problems))
     values = {}
     for name, value in args.items():
-        if name in FLAGS:
-            _require(type(value) is bool)
-        elif name in NUMBERS:
-            low, high = NUMBERS[name]
-            _require(type(value) is int and low <= value <= high)
-        elif name in ARRAYS:
-            minimum = 0 if name == "people" and variant == "create" else 1
-            maximum = 5 if name in HANDLE_LISTS else 10
-            _require(type(value) is list and minimum <= len(value) <= maximum)
-            for item in value:
-                _string(name, item)
-            _require(len(set(value)) == len(value))
-            value = tuple(value)
-        else:
-            _string(name, value)
-        values[name] = value
+        try:
+            values[name] = _value(name, value, variant)
+        except Problem as err:
+            if str(err) != "invalid_arguments":
+                raise
+            raise InvalidArguments(f"Invalid value: {name}") from None
 
     if variant == "agenda" or tool == "availability":
-        selection = args.keys() & {"account", "calendar", "calendars"}
-        _require(selection in ({"account", "calendar"}, {"calendars"}))
+        _require(
+            "calendars" not in args or not args.keys() & {"account", "calendar"},
+            "Use calendars without account and calendar",
+        )
     if variant == "contact":
-        _require(args["source"] in ("contacts", "directory", "email"))
-        _require(("confirmed_email" in args) == (args["source"] == "email"))
+        source = args.get("source")
+        _require(source in (None, "contacts", "directory", "email"), "Invalid value: source")
+        _require(
+            ("confirmed_email" in args) == (source == "email"),
+            "confirmed_email goes with source email only",
+        )
     elif "source" in args:
-        _require(args["source"] in ("google", "local"))
+        _require(args["source"] in ("google", "local"), "Invalid value: source")
     if variant == "tasks":
-        _require(len(args.get("query", "")) <= 200)
-        _require(("on" in args) == (args.get("view") in ("due", "overdue")))
+        _require(len(args.get("query", "")) <= 200, "Invalid value: query")
+        _require(
+            ("on" in args) == (args.get("view") in ("due", "overdue")),
+            "on goes with view due or overdue only",
+        )
     if variant == "edit_task":
-        _require(args.keys() & {"title", "notes", "scheduled", "deadline"})
+        _require(
+            args.keys() & {"title", "notes", "scheduled", "deadline"},
+            "Missing: title, notes, scheduled or deadline",
+        )
     if variant == "calendars":
-        _require(args.get("limit", 3) <= 3)
+        _require(args.get("limit", 3) <= 3, "Invalid value: limit")
     try:
         for key in ("since", "before"):
             if key in args:
@@ -185,7 +288,10 @@ def validate(tool: str, args: dict) -> dict:
                 values["end"] = _timestamp(args["end"], zone)
                 window(values, values["start"])
         if "first_hour" in args or "last_hour" in args:
-            _require(args.get("first_hour", 24) < args.get("last_hour", 0))
+            _require(
+                args.get("first_hour", 24) < args.get("last_hour", 0),
+                "Give first_hour and a later last_hour together",
+            )
     except (ValueError, OverflowError):
-        raise Problem("invalid_arguments") from None
+        raise InvalidArguments("Invalid date or time") from None
     return values

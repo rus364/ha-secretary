@@ -18,7 +18,33 @@ Restart Home Assistant and refresh the browser. Open **Settings → Devices & se
 3. Sign in to **Google** in the browser consent window. For **Yandex**, enter the address and an app password for each feature, or sign in through your own application with a code. Return to HA, review granted operations, select or enter allowed calendars, then choose who can read and propose changes for each feature. Repeat for each account. Further Google accounts, [including work accounts with SSO](docs/setup.md#work-accounts), reuse the same application.
 4. Open **Configure** on the Secretary service any time to manage accounts, Telegram and language. Use **Save & close** to apply drafts or **Done** to close when there are no pending changes. **Setup guides** covers Google, Yandex, Telegram and household approvals, and Assist and shared devices.
 5. For changes, create a dedicated bot with BotFather and enter its token under **Telegram bot and approval owners** in Secretary. The built-in bot uses long polling and registers `/secretary`. Pair each HA owner to a separate private chat with `/start <code>` or a verified manual chat ID. Give the owner read access to the feature under review. Each owner gets a separate queue, with in-place menu updates and stale-button alerts. [Set up the bot and review a request](docs/telegram-approvals.md).
-6. On a shared speaker or kiosk, grant the device's HA identity only the features it needs. Assist can use profile hints and owner display names to ask whose account to use. For personal events, request a time and title and leave guests and location empty. [Use Secretary with Assist](docs/assist.md).
+6. On a shared speaker or kiosk, grant the device's HA identity only the features it needs. A question covers every account that identity can read. [Talk to Secretary](#talk-to-secretary).
+
+## Talk to Secretary
+
+Choose a conversation agent that supports tools and give it the built-in Assist API. No prompt changes are needed. The tools tell the agent how to use them.
+
+| Say | What happens |
+| --- | --- |
+| “What's on tomorrow?” | One answer from all calendars you can read |
+| “Anything at work on Friday?” | Accounts whose name or hint matches “work” |
+| “When am I free for an hour on Tuesday afternoon?” | Openings that suit all your calendars |
+| “When can Pat Reed and I meet this week?” | The contact is found by full name and their schedule is checked where the provider shows it |
+| “Any unread mail today?” “Who wrote?” | A sampled count per account, then senders and subjects. Message texts are not available. |
+| “What do I still have to do?” | Open tasks from all lists |
+| “Add a dentist visit tomorrow at three for an hour.” “Cancel tomorrow's planning.” | The change waits for the owner in Telegram |
+
+Reads never require choosing an account. A new event, message or task needs one only when several accounts accept it. To avoid the calendar or list question, set **Default calendar ID** and **Default task list ID** in **Manage accounts → Features and access → Advanced**.
+
+**If the agent keeps asking or says it has no access:**
+
+1. Check which HA user the device signs in with. Grants belong to that user. In **Features and access**, that user needs read access for each feature, and the calendars must be selected.
+2. Give each account a short hint, such as “work” or “personal”. The agent uses it to match your words.
+3. If an account shows **Reconfigure** or a repair, renew it. Until then the answer names it as not checked.
+4. Let the agent reload its tools after an update. Restart the voice client or start a new conversation.
+5. If the agent has long instructions of its own that tell it to confirm everything, add this line: “For calendars, mail, contacts and tasks call the Secretary tools first and answer from the result. Ask only when a tool returns choices.” A client in which one model talks and another calls the tools may need the line in both.
+
+[Tool reference](docs/assist.md).
 
 ## Provider coverage
 

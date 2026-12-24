@@ -452,7 +452,8 @@ class MeetingAdapter:
         # CardDAV authorization is verified by the account check, outside OAuth.
         scoped = required if self.google else required - {"contacts_read"}
         if (
-            data is not self.entry.data or self.runtime.status not in ("ready", "partial")
+            not accounts.same_grant(data, self.entry.data)
+            or self.runtime.status not in ("ready", "partial")
             or self.runtime._invalid or not required.issubset(data["operations"])
             or not required.issubset(self.runtime.granted)
             or not scoped.issubset(permissions(data, None))

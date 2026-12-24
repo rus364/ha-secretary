@@ -193,8 +193,12 @@ async def _book(session, user, password, url, known, check):
     return cards
 
 
-async def contacts(session, user, password, query, *, authorize=None, cache=None):
+async def contacts(
+    session, user, password, query, *, authorize=None, cache=None, everyone=None,
+):
     """Return one row per card with this exact name. Card URLs are only identity evidence.
+
+    When given, the everyone list receives the readable names of all cards.
 
     The cache keeps cards of one connection in memory between lookups.
     """
@@ -240,6 +244,8 @@ async def contacts(session, user, password, query, *, authorize=None, cache=None
                 # An unreadable name can be anyone, so a single match proves nothing.
                 if names is None:
                     raise Problem("contact_server")
+                if everyone is not None:
+                    everyone.append(names)
                 if any(folded(name) == wanted for name in names):
                     if emails is None:
                         raise Problem("contact_server")

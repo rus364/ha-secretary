@@ -1026,15 +1026,30 @@ class TaskTest(ProviderChat, unittest.IsolatedAsyncioTestCase):
             await self.lists()
         self.assertFalse(self.google.calls)
 
-    async def test_late_task_page_after_session_replacement_is_discarded(self):
-        async def renew(*args, **kwargs):
-            provider = self.providers["one"]
-            provider.data = dict(provider.data)
-            return {"items": [{"id": "old", "title": "Previous session"}]}
+    async def test_late_task_page_survives_a_token_refresh_but_no_other_change(self):
+        provider = self.providers["one"]
+        original = provider.data
 
-        with patch.object(task_data, "request", side_effect=renew):
-            with self.assertRaisesRegex(Problem, "no_access"):
-                await self.lists()
+        def replace(**changes):
+            async def renew(*args, **kwargs):
+                provider.data = {**original, **changes}
+                return {"items": [{"id": "old", "title": "Previous session"}]}
+
+            return patch.object(task_data, "request", side_effect=renew)
+
+        with replace(token={**original["token"], "access_token": "synthetic-refreshed"}):
+            self.assertTrue(await self.lists())
+        for changes in (
+            {"binding": "another-account"},
+            {"operations": []},
+            {"token": {**original["token"], "scope": "openid"}},
+            {"token": None},
+        ):
+            provider.data = original
+            with self.subTest(changes=changes), replace(**changes):
+                with self.assertRaisesRegex(Problem, "no_access|detached"):
+                    await self.lists()
+        provider.data = original
         self.assertEqual(len(await self.lists()), 2)
 
     async def test_dashboard_opt_in_clears_on_grant_removal(self):

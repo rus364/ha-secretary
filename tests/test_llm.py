@@ -135,6 +135,8 @@ class Calls(unittest.IsolatedAsyncioTestCase):
         self.fixture.enterContext = self.enterContext
         await self.fixture.asyncSetUp()
         self.hass = self.fixture.hass
+        if not hasattr(self.hass.config, "time_zone"):
+            self.hass.config.time_zone = "UTC"
         return self.fixture
 
     async def call(self, tool, *, error=False, user=None, **args):
@@ -302,15 +304,17 @@ class Scheduling(Calls):
                 (_, _, _, body, _), = backend.writes
                 self.assertEqual(body["location"], "Room A")
 
-    async def test_only_create_accepts_empty_people_and_empty_location(self):
+    async def test_empty_people_and_location_mean_none(self):
         calendar = await self.calendar()
-        invalid = await self.call(
-            "availability", **calendar, start=START, end=END, minutes=60, people=[], error=True,
+        alone = await self.call(
+            "availability", **calendar, start=START, end=END, minutes=60, people=[],
         )
-        self.assertEqual(invalid["status"], "invalid_arguments")
-        invalid = await self.call("prepare", **self.solo_fields(calendar), location="   ", error=True)
-        self.assertEqual(invalid["status"], "invalid_arguments")
-        self.assertFalse(self.f.sent)
+        self.assertEqual(alone["slots"], [[START, END]])
+        self.assertFalse(self.f.blue.busy_queries)
+        pending = await self.call(
+            "prepare", **self.solo_fields(calendar), location="   ", people=[],
+        )
+        self.assertEqual(pending["status"], "pending")
 
     async def test_shared_caller_queues_to_two_owners_and_only_caller_can_check_status(self):
         second, unrelated = schedule.harness.user(), schedule.harness.user()
@@ -502,7 +506,7 @@ class Scheduling(Calls):
         second = await self.call("search", **args, offset=first["next_offset"])
         self.assertLessEqual(len(first["items"][0]["untrusted_title"]), 160)
         self.assertNotIn("\n", first["items"][0]["untrusted_title"])
-        self.assertEqual(set(second["items"][0]), {"start", "end"})
+        self.assertEqual(set(second["items"][0]), {"start", "end", "accounts"})
         self.assertNotIn("private-uid", json.dumps(first))
         self.assertFalse(self.f.sent)
 
@@ -549,7 +553,8 @@ class Scheduling(Calls):
         self.assertEqual(invalid["status"], "invalid_arguments")
         self.f.blue.row.update(visibility="private")
         hidden = await self.call("search", **args)
-        self.assertEqual(set(hidden["items"][0]), {"start", "end", "calendars"})
+        self.assertEqual(set(hidden["items"][0]), {"start", "end", "calendars", "accounts"})
+        self.assertEqual(hidden["items"][0]["accounts"], ["blue", "green"])
         exact = await self.call("search", **green, kind="agenda", start=START, end=END)
         self.assertIn("event", exact["items"][0])
         self.assertFalse(self.f.sent)
@@ -595,7 +600,7 @@ class Scheduling(Calls):
         calendar = await self.calendar()
         for name, code in (
             ("Invalid/Zone", "bad_interval"), ("x" * 129, "invalid_arguments"),
-            (None, "invalid_arguments"),
+            (1, "invalid_arguments"),
         ):
             with self.subTest(zone=name):
                 result = await self.call(
@@ -1654,23 +1659,23 @@ class Contracts(unittest.TestCase):
             with self.subTest(hour=hour, tail=tail):
                 self.assertEqual(assist._is_clock_time(hour + tail, 0, len(hour)), expected)
 
-    def test_localized_assist_prompts_require_profile_disambiguation(self):
-        for messages, multiple, ask in (
-            (ENGLISH, "multiple Secretary profiles", "ask whose profile or which account"),
-            (RUSSIAN, "несколько профилей Secretary", "спросите, чей профиль или какой аккаунт"),
+    def test_localized_assist_prompts_read_first_and_ask_before_a_change(self):
+        for messages, read, ask in (
+            (ENGLISH, "without asking first", "ask which one"),
+            (RUSSIAN, "не переспрашивайте", "спросите, какой использовать"),
         ):
-            self.assertIn(multiple, messages["assist_prompt"])
+            self.assertIn(read, messages["assist_prompt"])
             self.assertIn(ask, messages["assist_prompt"])
 
-
-    def test_calendar_arrays_require_one_to_five_distinct_handles_and_no_account(self):
+    def test_calendar_arrays_take_one_to_five_distinct_handles_and_no_account(self):
         keys = [uuid4().hex for _ in range(5)]
         for tool, extra in (("search", {"kind": "agenda"}), ("availability", {"minutes": 30})):
             base = {"start": START, "end": END, **extra}
             valid = assist_args.validate(tool, {**base, "calendars": keys})
             self.assertEqual(valid["calendars"], tuple(keys))
+            for single in ({}, {"calendar": keys[0]}, {"account": "blue"}):
+                self.assertNotIn("calendars", assist_args.validate(tool, {**base, **single}))
             for change in (
-                {}, {"calendar": keys[0]}, {"account": "blue"},
                 {"calendars": []}, {"calendars": keys + [uuid4().hex]},
                 {"calendars": [keys[0]] * 2}, {"calendars": "primary"},
                 {"calendars": ["primary"]}, {"calendars": [{}]},

@@ -249,7 +249,10 @@ class TaskAdapter:
     def _verified(self, data, source, *, write=False):
         """Reject stale responses and revoked operations even before HA reloads."""
         self.current()
-        if self.entry.data is not data or self.runtime.status not in ("ready", "partial"):
+        if (
+            not accounts.same_grant(data, self.entry.data)
+            or self.runtime.status not in ("ready", "partial")
+        ):
             raise Problem("no_access")
         if source == "google":
             required = {"tasks_read", "tasks_write"} if write else {"tasks_read"}

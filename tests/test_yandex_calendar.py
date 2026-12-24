@@ -329,6 +329,18 @@ class CalDAVTest(harness.harness.ProviderChat, unittest.IsolatedAsyncioTestCase)
         event, = (await self.agenda()).events
         self.assertEqual((event["title"], event["sources"][0]["organizer"]), ("", None))
 
+    async def test_confidential_is_not_reported_as_the_private_default(self):
+        for level, visibility, title in (
+            ("PRIVATE", "PRIVATE", ""), ("CONFIDENTIAL", "CONFIDENTIAL", ""),
+            ("PUBLIC", "PUBLIC", "Design"), ("X-OTHER", "PUBLIC", "Design"),
+        ):
+            with self.subTest(level=level):
+                self.server.put("one", ics(ORGANIZER=f"mailto:{GUEST}", CLASS=level))
+                event, = (await self.agenda()).events
+                self.assertEqual(
+                    (event["sources"][0]["visibility"], event["title"]), (visibility, title),
+                )
+
     async def test_an_event_without_participants_belongs_to_the_calendar_owner(self):
         self.server.put("one", ics(CLASS="PRIVATE"))
         event, = (await self.agenda()).events

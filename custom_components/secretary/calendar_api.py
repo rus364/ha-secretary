@@ -256,7 +256,7 @@ def _event(item, google, ref, tz, role):
     if not isinstance(title, str):
         raise Problem("partial")
     obscured = google_obscured(item, role) if google else (
-        visibility == "PRIVATE" and role not in YANDEX_PARTICIPANT_ROLES
+        visibility in ("PRIVATE", "CONFIDENTIAL") and role not in YANDEX_PARTICIPANT_ROLES
     )
     return {
         "provider": "google" if google else "yandex",

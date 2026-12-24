@@ -15,6 +15,7 @@ from .providers import digest
 
 _PEOPLE = "https://people.googleapis.com/v1/people:"
 _MASK = "names,nicknames,emailAddresses"
+SUGGESTIONS = 5
 
 
 @dataclass(frozen=True, repr=False)
@@ -37,6 +38,29 @@ def _fold(value):
     if not isinstance(value, str) or not value.isprintable():
         raise Problem("contact_server")
     return " ".join(normalize("NFC", value).casefold().split())
+
+
+class UnknownPerson(Problem):
+    """No exact match. Similar names help to ask again and never select anyone."""
+
+    def __init__(self, names=()):
+        super().__init__("unknown_person")
+        self.names = names
+
+
+def _similar(query, people):
+    """Offer a few people who share a whole word of the name. Too many say nothing."""
+    words = set(folded(query).split())
+    scores = {}
+    for names in people:
+        for name in names:
+            shared = {w for w in words & set(folded(name).split()) if len(w) > 2}
+            if shared:
+                best = max(names, key=lambda n: len(n.split()))
+                scores[best] = max(scores.get(best, 0), len(shared))
+    top = max(scores.values(), default=0)
+    found = sorted(name for name, score in scores.items() if score == top)
+    return tuple(found) if len(found) <= SUGGESTIONS else ()
 
 
 def _match(query, rows):
@@ -137,7 +161,7 @@ async def async_resolve(
         if (
             live is not service or connected is not entry or entry.runtime_data is not runtime
             or service.options is not options or entry.data["binding"] != binding
-            or (data is not None and entry.data is not data)
+            or (data is not None and not accounts.same_grant(data, entry.data))
         ):
             raise Problem("no_access")
 
@@ -172,17 +196,21 @@ async def async_resolve(
                     await _google(session, grant, "", False)
                     grant = await access()
                 page = await _google(session, grant, query, directory)
-                rows = _google_rows(page, directory)
+                rows = list(_google_rows(page, directory))
+                everyone = [names for _, names, _ in rows]
             elif grant.provider == "yandex" and not directory:
                 from .yandex import contacts
 
+                everyone = []
                 rows = await contacts(
                     session, grant.email, grant.credential, query,
-                    authorize=current, cache=runtime.contact_cards,
+                    authorize=current, cache=runtime.contact_cards, everyone=everyone,
                 )
             else:
                 raise Problem("no_access")
             await current()
+            if not rows or not any(folded(query) in map(folded, names) for _, names, _ in rows):
+                raise UnknownPerson(_similar(query, everyone))
             email, fingerprint = _match(query, rows)
             return Person(user_id, via, binding, email, source, query, fingerprint)
     except Problem:

@@ -32,12 +32,14 @@ ENGLISH = {
     "select_again": "Select the exact item again from a fresh search.",
     "invitation_conflict": "The invitation conflicts with your schedule.",
     "assist_prompt": (
-        "Answer Secretary requests in English. When multiple Secretary profiles are accessible "
-        "and the user did not specify one, ask whose profile or which account to use before "
-        "reading or preparing changes."
+        "Answer Secretary requests in English. Read across all accessible accounts "
+        "without asking first. Before a change with several possible accounts, ask which one "
+        "to use."
     ),
     "invalid_app_password": "Contacts rejected the app password. Reconnect Contacts.",
     "choose_calendar": "Choose one connected account and an allowed calendar.",
+    "choose_account": "Choose the account for this change.",
+    "choose_list": "Choose the task list for this change.",
     "clarify_person": "Give one full name or confirm the exact email address.",
     "clarify_address": "Confirm one exact email address.",
     "unknown_person": "No exact match. Confirm an email address or try a different name.",
@@ -206,12 +208,14 @@ RUSSIAN = {
     "select_again": "Повторите поиск и выберите нужный вариант заново.",
     "invitation_conflict": "Приглашение совпадает по времени с другим событием.",
     "assist_prompt": (
-        "Отвечайте на запросы к Secretary по-русски. Если доступно несколько профилей Secretary "
-        "и пользователь не уточнил нужный, спросите, чей профиль или какой аккаунт использовать, "
-        "прежде чем читать данные или готовить изменения."
+        "Отвечайте на запросы к Secretary по-русски. Читайте данные сразу из всех доступных "
+        "аккаунтов и не переспрашивайте. Если изменение можно внести в нескольких аккаунтах, "
+        "спросите, какой использовать."
     ),
     "invalid_app_password": "Контакты отклонили пароль приложения. Подключите Контакты заново.",
     "choose_calendar": "Выберите один подключённый аккаунт и доступный календарь.",
+    "choose_account": "Выберите аккаунт для этого изменения.",
+    "choose_list": "Выберите список задач для этого изменения.",
     "clarify_person": "Укажите одно полное имя или подтвердите точный адрес почты.",
     "clarify_address": "Подтвердите один точный адрес почты.",
     "unknown_person": "Точного совпадения нет. Подтвердите адрес почты или укажите другое имя.",

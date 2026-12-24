@@ -313,6 +313,21 @@ def calendar_credentials(entry) -> ReadAccess:
     return ReadAccess(provider, entry.data["calendar_password"], login, caldav=True)
 
 
+def same_grant(before, after) -> bool:
+    """HA replaces the entry data to store a refreshed token. The consent stays the same."""
+    if before is after:
+        return True
+    old, new = before.get("token"), after.get("token")
+    if not isinstance(old, Mapping) or not isinstance(new, Mapping):
+        return False
+    scopes = [token.get("scope") for token in (old, new)]
+    return (
+        all(isinstance(scope, str) for scope in scopes)
+        and set(scopes[0].split()) == set(scopes[1].split())
+        and {**before, "token": None} == {**after, "token": None}
+    )
+
+
 def connection(hass, name: str):
     service = service_entry(hass)
     if service and service.state.value == "loaded":
@@ -374,7 +389,7 @@ async def _authorize(
     await active_user(hass, user_id)
     if (
         not current()
-        or entry.data is not verified
+        or not same_grant(verified, entry.data)
         or runtime.status not in ("ready", "partial")
         or (not local and (
             operation not in allowed or operation not in runtime.granted
@@ -459,7 +474,7 @@ def calendar_review_guard(hass, name: str, calendar: str, *, create=False):
 
     def unchanged():
         return (
-            getattr(entry, "runtime_data", None) is runtime and entry.data is data
+            getattr(entry, "runtime_data", None) is runtime and same_grant(data, entry.data)
             and data.get("token") is token and token.get("scope") == scope
             and data.get("operations") == operations
             and runtime.status in ("ready", "partial") and not runtime._invalid

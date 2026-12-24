@@ -40,7 +40,7 @@ _ERRORS = {
     "missing_event", "bad_interval", "stale", "denied", "rate_limited", "partial",
     "invalid_task", "stale_task", "unsupported_tasks", "mail_stale", "mail_content",
     "mail_filter", "too_long", "no_access", "uncertain", "yandex_organizer",
-    "calendar_plan",
+    "calendar_plan", "choose_account",
 }
 
 
@@ -337,8 +337,8 @@ class _Source:
 class _Call:
     """Pin one invocation to its caller, settings and selected provider runtimes."""
 
-    def __init__(self, hass, context, tool, args):
-        self.hass, self.context = hass, context
+    def __init__(self, hass, context, tool, args, *, refresh=True):
+        self.hass, self.context, self.refresh = hass, context, refresh
         self.user = getattr(context, "user_id", None)
         self.service = current_service(hass)
         if self.service is None or type(self.user) is not str or not self.user:
@@ -435,7 +435,7 @@ class _Call:
         else:
             await accounts.active_user(self.hass, self.user)
         self.check(local_only=local_only)
-        if any(entry.data is not previous for entry, previous in data):
+        if any(not accounts.same_grant(previous, entry.data) for entry, previous in data):
             raise Problem("no_access")
 
     async def checked(self, operation, *required):
@@ -543,9 +543,12 @@ class _Call:
             person = self.selected("person", key)
             if (
                 not isinstance(person, people.Person) or person.user_id != self.user
-                or person.via != via or person.binding != self.primary.entry.data["binding"]
+                or person.via.account != via.account
+                or person.binding != self.primary.entry.data["binding"]
             ):
                 raise Problem("select_again")
+            # The address book belongs to the account. Each calendar is checked itself.
+            person = replace(person, via=via)
             if person.source != "email":
                 self.primary.required.add(
                     "directory_read" if person.source == "directory" else "contacts_read"
@@ -705,6 +708,17 @@ class _Call:
         )
         return {"person": self.remember("person", person), "email": person.email}
 
+    def hidden(self, row):
+        """Keep private titles silent, except for the user's own ordinary Yandex events."""
+        level = (row.get("visibility") or "").lower()
+        if (
+            level == "private" and self.settings.accounts[row["account"]].provider == "yandex"
+            and row["access"] in calendar_api.YANDEX_PARTICIPANT_ROLES
+        ):
+            # Yandex marks every event private by default, so there it tells nothing.
+            return False
+        return level in ("private", "confidential")
+
     def agenda_item(self, selected, row):
         copies = row.get("sources", [row])
         refs = dict.fromkeys(calendars.CalendarRef(r["account"], r["calendar"]) for r in copies)
@@ -715,7 +729,7 @@ class _Call:
         item = {"start": start.isoformat(), "end": end.isoformat()}
         if "calendars" in self.args:
             item["calendars"] = [selected[ref].key for ref in refs]
-        if any((r.get("visibility") or "").lower() in ("private", "confidential") for r in copies):
+        if any(self.hidden(r) for r in copies):
             return item
         item["untrusted_title"] = _preview(row["title"])
         item["invitation"] = any(r["invitation"] for r in copies)
@@ -739,7 +753,7 @@ class _Call:
         result = await self.checked(
             calendars.async_agenda(
                 self.hass, self.user, list(selected), self.args["start"], self.args["end"],
-                refresh=True,
+                refresh=self.refresh,
             )
         )
         rows = result.events
@@ -800,7 +814,8 @@ class _Call:
         if self.args.get("details"):
             result["items"] = [
                 {"message": self.remember("mail", row.ref), "received": row.received.isoformat(),
-                 "unread": row.unread, "untrusted_subject": row.subject}
+                 "unread": row.unread, "untrusted_sender": _preview(row.sender_name),
+                 "untrusted_subject": row.subject}
                 for row in rows
             ]
         return result
@@ -988,16 +1003,16 @@ def _response(settings, language, data, feature=None, *, error=False):
 
 async def async_call(hass, context, tool, args) -> tuple[dict, bool]:
     """Use only the authenticated HA Context. Never serialize exceptions."""
+    from . import assist_scope
+
     settings = Settings.from_options({})
     language = getattr(hass.config, "language", "en")
-    code = "unavailable"
+    code, hint = "unavailable", ""
     try:
         if service := current_service(hass):
             settings = service.runtime_data
-        call = _Call(hass, context, tool, _arguments(tool, args))
         async with asyncio.timeout(90):
-            data, feature = await call.run(tool)
-        call.check()
+            data, feature = await assist_scope.run(hass, context, tool, args)
         if len(json.dumps(data, ensure_ascii=False).encode()) <= 12000:
             return _response(settings, language, data, feature)
         code = "partial"
@@ -1006,9 +1021,11 @@ async def async_call(hass, context, tool, args) -> tuple[dict, bool]:
             code = str(err)
         elif str(err) == "detached":
             code = "no_access"
+        hint = getattr(err, "hint", "")
     except Exception:
         # Provider and parsing errors can contain correspondence or credentials.
         pass
     if tool == "status" and code != "invalid_arguments":
         code = "no_access"
-    return _response(settings, language, {"status": code}, error=True)
+    data = {"status": code, "hint": hint} if hint else {"status": code}
+    return _response(settings, language, data, error=True)

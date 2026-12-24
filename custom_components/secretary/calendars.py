@@ -208,7 +208,7 @@ class _Reader:
             or service.runtime_data is not self.settings
             or entry is not self.entry
             or entry.runtime_data is not self.runtime
-            or entry.data is not self.data
+            or not accounts.same_grant(self.data, entry.data)
             or self.cache is not self.runtime.calendar_cache
             or (not starting and self.runtime.calendar_settings is not self.settings)
             or (
@@ -335,6 +335,11 @@ class _Reader:
 
     async def run(self, action, *args):
         async with self.runtime.calendar_lock:
+            if accounts.same_grant(self.data, self.entry.data):
+                # A reader that held the lock may have refreshed the token. This one
+                # has no event data yet, so it starts from the current state.
+                self.data = self.entry.data
+                self.cache = self.runtime.calendar_cache
             self.check(starting=True)
             if self.runtime.calendar_settings is not self.settings:
                 if self.runtime.calendar_settings is not None:

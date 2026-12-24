@@ -457,6 +457,7 @@ class CalDAV:
             relation = "NONE"
         start, end = map(edge, self._times(event))
         updated = event.get("LAST-MODIFIED")
+        access = str(event.get("CLASS", "")).upper()
         return {
             "event_id": eid,
             "etag": etag,
@@ -475,9 +476,7 @@ class CalDAV:
             "relation_type": relation,
             "organizer": {"email": organizer} if organizer else None,
             "rules": {
-                "visibility": "PRIVATE" if str(event.get("CLASS", "")).upper() in (
-                    "PRIVATE", "CONFIDENTIAL"
-                ) else "PUBLIC"
+                "visibility": access if access in ("PRIVATE", "CONFIDENTIAL") else "PUBLIC",
             },
         }
 

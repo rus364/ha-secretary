@@ -357,8 +357,8 @@
             },
             "data_description": {
               "calendars": "Enter one ID per line or use Discover and select calendars if available. For contact lookup alone in Assist, enable Calendars and enter contacts as a local ID. An empty list blocks calendar access. Publishing to Home Assistant is a separate choice.",
-              "default_calendar": "Use an ID from the allowed list or leave blank to choose later.",
-              "default_task_list": "A hint only. Choose the source and list ID explicitly for every operation.",
+              "default_calendar": "New events go here unless the request names another calendar. Use an ID from the allowed list. If blank, Assist asks which one to use.",
+              "default_task_list": "New tasks go here unless the request names another list. If blank, Assist asks which one to use.",
               "local_tasks": "Enable Tasks. Yandex personal tasks are unavailable. This list stays in HA and never syncs with Yandex or Google.",
               "task_reader": "Optional. Choose a user with task read access to share all task lists and notes for this profile through HA entities. Viewers need no Secretary grant. Leave blank to keep sharing off."
             }
@@ -516,7 +516,7 @@
       },
       "guide_assist": {
         "title": "Assist and shared devices",
-        "description": "1. In Home Assistant, choose a conversation agent that supports tools, enable its built-in Assist API and select the agent in your voice assistant.\n2. Give a shared terminal its own non-admin HA user, such as Kiosk. Sign in on the device as that user. Secretary checks the authenticated HA user. Saying someone else’s name cannot change access.\n3. In Secretary → Configure → Manage accounts, choose a profile. Add a short hint such as Alex — Personal to distinguish similar accounts. Keep secrets out of hints.\n4. Give Kiosk read access to Calendars and Tasks only, choose allowed calendars and leave Mail and Contacts private. Keep dashboard publication off for private data. HA entities can reach viewers outside Secretary grants.\n5. Add proposal access only where needed. Changes require private Telegram approval by the owner. Save and close, then ask Assist “Which Secretary profiles can I read?” on the shared device.\n\nSubmit to return to Setup guides."
+        "description": "1. In Home Assistant, choose a conversation agent that supports tools, enable its built-in Assist API and select the agent in your voice assistant.\n2. Give a shared terminal its own non-admin HA user, such as Kiosk. Sign in on the device as that user. Secretary checks the authenticated HA user. Saying someone else’s name cannot change access.\n3. In Secretary → Configure → Manage accounts, choose a profile. Add a short hint such as Alex — Personal to distinguish similar accounts. Keep secrets out of hints.\n4. Give Kiosk read access to Calendars and Tasks only, choose allowed calendars and leave Mail and Contacts private. Keep dashboard publication off for private data. HA entities can reach viewers outside Secretary grants.\n5. Add proposal access only where needed. Changes require private Telegram approval by the owner. Save and close, then ask on the shared device “What’s on my calendar tomorrow?” Assist answers from all accounts this user can read.\n\nSubmit to return to Setup guides."
       }
     },
     "error": {
