@@ -102,6 +102,12 @@ def _duration(start, end):
     return int(seconds // 60)
 
 
+def _calendar_name(info):
+    """Providers repeat the ID if there is no name."""
+    name = info.name
+    return name if isinstance(name, str) and name.strip() and name != info.id else ""
+
+
 def _proposal(
     adapter, via, action, before, *, notification, start, minutes, time_zone, title,
     location, proofs,
@@ -213,6 +219,7 @@ async def async_prepare(
     p = adapter.bind_organizer(p)
     async with _deadline():
         info, verified = await adapter.verify_selection(user_id, p)
+    p = replace(p, meeting=replace(p.meeting, calendar_name=_calendar_name(info)))
     if reviews is not get_reviews(hass, account=via.account):
         raise Problem("unavailable")
     registration = await reviews.check_meeting(user_id, p, adapter.handler)
@@ -407,7 +414,10 @@ class MeetingAdapter:
             location=p.content if not before else None, proofs=p.meeting.proofs,
         )
         current = replace(
-            current, meeting=replace(current.meeting, unchecked=p.meeting.unchecked)
+            current, meeting=replace(
+                current.meeting, unchecked=p.meeting.unchecked,
+                calendar_name=p.meeting.calendar_name,
+            )
         )
         if self.bind_organizer(current) != p:
             raise Problem("stale")
@@ -470,7 +480,7 @@ class MeetingAdapter:
             raise Problem("no_access")
 
     async def _check(self, p):
-        """Return the current event and guests the owner has not been warned about."""
+        """Return the event, guests the owner was not warned about and the calendar name."""
         info, verified = await self.verify_selection(self.owner, p)
         data = self.entry.data
         projection = self.runtime.calendar_roles.get(p.destination)
@@ -480,7 +490,7 @@ class MeetingAdapter:
             raise Problem("meeting_conflict")
         self._check_access(p, info, data, projection)
         unchecked = set(result.unchecked) if result else set()
-        return before, unchecked - set(p.meeting.unchecked)
+        return before, unchecked - set(p.meeting.unchecked), _calendar_name(info)
 
     async def refresh(self, p):
         try:
@@ -489,13 +499,16 @@ class MeetingAdapter:
                 if not reviews:
                     raise Problem("no_access")
                 _, guard = reviews.handler_guard(self.handler, p, None)
-                _, unchecked = await self._check(p)
+                _, unchecked, name = await self._check(p)
                 guard()
-                if not unchecked:
+                if not unchecked and name == p.meeting.calendar_name:
                     return p
                 # The queue shows the changed review again before any approval counts.
-                unchecked = tuple(sorted(unchecked.union(p.meeting.unchecked)))
-                return replace(p, meeting=replace(p.meeting, unchecked=unchecked))
+                if unchecked:
+                    unchecked = tuple(sorted(unchecked.union(p.meeting.unchecked)))
+                return replace(p, meeting=replace(
+                    p.meeting, unchecked=unchecked or p.meeting.unchecked, calendar_name=name,
+                ))
         except (Problem, TimeoutError):
             return None
 
@@ -631,6 +644,7 @@ class MeetingAdapter:
         # The meeting payload predates the shared adapter marker and some fields of tasks.
         for key in ("builtin", *PREVIOUS):
             del snapshot[key]
+        del snapshot["meeting"]["calendar_name"]
         # Older receipts predate these fields. Keep their exact digest.
         for key in ("previous_zones", "unchecked"):
             if not snapshot["meeting"][key]:
@@ -689,7 +703,7 @@ class MeetingAdapter:
             try:
                 async with asyncio.timeout_at(deadline):
                     guard()
-                    before, unchecked = await self._check(p)
+                    before, unchecked, _ = await self._check(p)
                     if unchecked:
                         raise Problem("stale")
                     guard()
@@ -773,9 +787,8 @@ class MeetingAdapter:
         """
         with suppress(Problem, TimeoutError):
             async with asyncio.timeout(_NAME_SECONDS):
-                name = (await calendars.async_calendar(self.hass, self.owner, via)).name
-            # Providers repeat the ID if there is no name.
-            if isinstance(name, str) and name.strip() and name != via.calendar:
+                info = await calendars.async_calendar(self.hass, self.owner, via)
+            if name := _calendar_name(info):
                 return name
         if "@" in via.calendar and not via.calendar.endswith(".calendar.google.com"):
             return via.calendar

@@ -235,6 +235,12 @@ class _Reader:
         old = roles.get(calendar)
         if old and role == old.role:
             return
+        if old and old.role == "interrupted" and role == "none":
+            # The events are gone already. Only keep the reason.
+            roles[calendar] = _Projection(role)
+            if self.operation == "calendar_read":
+                self.projection = roles[calendar]
+            return
         if old and not old.readable:
             # Require a complete read before lifting a previous restriction.
             self.upgrades.setdefault(calendar, _Projection(role))

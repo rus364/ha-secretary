@@ -108,6 +108,7 @@ class Meeting:
     previous_zones: tuple[str, ...] = ()
     proofs: tuple[tuple[str, str, str, str], ...] = ()
     unchecked: tuple[str, ...] = ()  # The provider hides these guests' availability.
+    calendar_name: str = ""  # Only for the reader. The destination is the exact ID.
 
     @property
     def contact_operations(self) -> set[str]:

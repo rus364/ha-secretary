@@ -49,12 +49,13 @@ class Refreshed:
     def verifies(self, proposal: Proposal, registration: Registration | None) -> bool:
         """Only release the exact meeting verified during this interaction.
 
-        Guests whose availability became unknown only add a warning. Callers show the
-        changed review again before it can be approved.
+        Guests whose availability became unknown only add a warning, and a calendar
+        can be renamed. Callers show the changed review again before it can be approved.
         """
         if proposal.meeting and self.proposal.meeting:
             proposal = replace(proposal, meeting=replace(
-                proposal.meeting, unchecked=self.proposal.meeting.unchecked
+                proposal.meeting, unchecked=self.proposal.meeting.unchecked,
+                calendar_name=self.proposal.meeting.calendar_name,
             ))
         return (
             self.registration is registration and self.proposal == proposal

@@ -66,6 +66,7 @@ class Provider:
         self.guests = []
         self.original = ""
         self.on_read = None
+        self.name = ""
         self.on_write = None
 
     def use_primary_calendar(self):
@@ -141,6 +142,8 @@ class Provider:
             return 200, {"results": [{"person": c} for c in self.contacts]}
         if url == GOOGLE + "/users/me/calendarList":
             item = {"id": HOST, "accessRole": self.role}
+            if self.name:
+                item["summary"] = self.name
             if self.primary is not None:
                 item["primary"] = self.primary
             return 200, {"items": [item]}
@@ -1135,6 +1138,18 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.book.data["history"][0]["status"], "applied")
         self.assertEqual(len(self.blue.writes), 1)
 
+    async def test_review_names_the_calendar_and_shows_a_new_name_before_approval(self):
+        self.blue.name = "Family"
+        await self.prepare(self.blue)
+        self.assertIn("Calendar: <code>Family</code>\nCalendar ID: ", self.sent[-1]["message"])
+        self.blue.name = "Work"
+        await self.tap("Approve")
+        self.assertIn("Calendar: <code>Work</code>", self.sent[-1]["message"])
+        self.assertFalse(self.blue.writes)
+        await self.tap("Approve")
+        self.assertEqual(self.book.data["history"][0]["status"], "applied")
+        self.assertEqual(len(self.blue.writes), 1)
+
     async def test_old_single_zone_receipt_uses_original_digest(self):
         self.green.existing()
         result = await self.prepare(self.green, "reschedule")
@@ -1151,7 +1166,8 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(saved.pop("builtin"))
         for key in PREVIOUS:
             self.assertIsNone(saved.pop(key))
-        del saved["meeting"]["previous_zones"], saved["meeting"]["unchecked"]
+        for key in ("previous_zones", "unchecked", "calendar_name"):
+            del saved["meeting"][key]
         receipt = self.receipts[entry.entry_id].data[result.request_id]
         self.assertEqual(receipt[0], digest(json.dumps(saved, sort_keys=True)))
         await self.restart()
@@ -1178,7 +1194,8 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(saved.pop("builtin"))
         for key in PREVIOUS:
             self.assertIsNone(saved.pop(key))
-        del saved["meeting"]["previous_zones"], saved["meeting"]["unchecked"]
+        for key in ("previous_zones", "unchecked", "calendar_name"):
+            del saved["meeting"][key]
         receipt = self.receipts[entry.entry_id].data[result.request_id]
         self.assertEqual(receipt, [digest(json.dumps(saved, sort_keys=True)), self.green.key])
         await self.restart()
@@ -1378,7 +1395,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await adapter.place(made), "Calendar 2")
         # A provider without a name repeats the ID.
         for name in ("c0ffee", " ", 42):
-            with patch.object(calendars, "async_calendar", return_value=NS(name=name)):
+            with patch.object(calendars, "async_calendar", return_value=NS(id="c0ffee", name=name)):
                 self.assertEqual(await adapter.place(random), "Calendar 1")
 
     async def test_menu_reads_events_after_the_calendar_name(self):
@@ -1396,7 +1413,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
     async def test_a_failed_calendar_keeps_its_name(self):
         adapter = self.providers["blue"].runtime_data.meetings
         with (
-            patch.object(calendars, "async_calendar", return_value=NS(name="Family")),
+            patch.object(calendars, "async_calendar", return_value=NS(id="", name="Family")),
             patch.object(calendars, "async_agenda", return_value=NS(status="unavailable")),
         ):
             listing = await adapter.browse("agenda", self.blue.ref.calendar)

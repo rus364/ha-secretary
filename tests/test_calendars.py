@@ -1041,6 +1041,8 @@ class CalendarTest(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((result.status, result.events), ("denied", ()))
                 runtime.on_calendar_reset.assert_called_once_with(BLUE.calendar)
                 self.assertFalse(runtime.calendar_cache)
+                # The reason stays known although the read was interrupted before it.
+                self.assertTrue(runtime.calendar_roles[BLUE.calendar].denied)
 
     async def test_timeout_and_cancellation_during_google_403_body(self):
         async def slow_json():

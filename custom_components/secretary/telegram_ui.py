@@ -518,6 +518,8 @@ class Menu:
         if p.feature == "mail" and p.resource:
             add("reply_parent", exact(p.resource))
         if p.meeting:
+            if p.meeting.calendar_name:
+                add("calendar_place", exact(p.meeting.calendar_name))
             add("meeting_calendar", exact(p.destination))
         add("expires", self.timestamp(request.expires, relative=False))
         return lines
