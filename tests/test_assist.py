@@ -150,6 +150,7 @@ class ContactCalls(base.Calls):
     async def test_common_name_and_long_notes_keep_a_usable_answer(self):
         card = self.f.people.card
         card["biographies"][0]["value"] = "あ" * 4096
+        card["names"][0]["displayName"] = "Robin Fox"
         row, = (await self.find(details=True))["contacts"]
         self.assertEqual((len(row["untrusted_note"]), row["note_truncated"]), (1500, True))
         self.personal = [
@@ -161,6 +162,11 @@ class ContactCalls(base.Calls):
         result = await self.find(details=True)
         self.assertTrue(result["contact_partial"])
         self.assertTrue(result["contacts"])
+        short = {**deepcopy(card), "resourceName": "people/short", "emailAddresses": []}
+        short["names"][0].update(displayName="Robin", givenName="Robin", familyName="")
+        self.personal.append(short)
+        first = (await self.find())["contacts"][0]
+        self.assertEqual((first["untrusted_name"], first["emails"]), ("Robin", []))
 
     async def test_create_chooses_only_eligible_accounts(self):
         f = self.f

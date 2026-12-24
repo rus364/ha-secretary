@@ -751,7 +751,11 @@ class _Call:
             return match, key, card, editable
 
         # A common first name can match dozens of cards. The user then gives a fuller name.
-        first = sorted(cards, key=lambda match: not match.emails)[:people.SUGGESTIONS]
+        # A card saved under just that name has no fuller one, so it comes first.
+        wanted = folded(self.args["query"])
+        first = sorted(
+            cards, key=lambda match: (folded(match.name) != wanted, not match.emails),
+        )[:people.SUGGESTIONS]
         rows = {}
         for match, key, card, editable in await asyncio.gather(*map(read, first)):
             reason = self.contact_reason(source, editable)

@@ -46,7 +46,7 @@ _OUTAGES = (
 )
 _NOT_FOUND = ("unknown_person", "clarify_person", "clarify_address")
 _PENDING_LIMIT = 5
-_CONTACT_BYTES = 8000
+_CONTACT_BYTES = 10000
 _PUBLIC_MAIL = frozenset("""
     163.com aol.com gmail.com gmx.com googlemail.com hotmail.com icloud.com live.com
     mail.com mail.ru me.com msn.com outlook.com pm.me proton.me protonmail.com qq.com
@@ -779,7 +779,9 @@ class _Scope:
         names = exact_names | similar_names
         suggestions = {"suggestions": list(names)[:people.SUGGESTIONS]} if names else {}
         cards.sort(key=lambda row: not row["exact"])
-        while len(cards) > 1 and len(json.dumps(cards, ensure_ascii=False).encode()) > _CONTACT_BYTES:
+        while len(cards) > 1 and len(
+            json.dumps([cards, matches, choices], ensure_ascii=False).encode()
+        ) > _CONTACT_BYTES:
             cards.pop()
             incomplete = True
         extras = {
