@@ -106,6 +106,13 @@ def _duration(start, end):
     return int(seconds // 60)
 
 
+def _wall_time(day, clock, tz):
+    stamp = local(datetime.fromisoformat(f"{day}T{clock}"), tz)
+    if stamp.replace(fold=0).utcoffset() != stamp.replace(fold=1).utcoffset():
+        raise Problem("edit_bad_time")
+    return stamp
+
+
 def _edited_interval(p, text):
     """Interpret a duration or wall times in the draft's time zone."""
     match = re.fullmatch(
@@ -121,9 +128,9 @@ def _edited_interval(p, text):
     if not clock:
         return start, int(duration)
     day = day or start.date().isoformat()
-    start = local(datetime.fromisoformat(f"{day}T{clock}"), tz)
+    start = _wall_time(day, clock, tz)
     if end_clock:
-        end = local(datetime.fromisoformat(f"{day}T{end_clock}"), tz)
+        end = _wall_time(day, end_clock, tz)
         return start, _duration(start, end)
     return start, int(minutes)
 

@@ -663,6 +663,8 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
             ("Time and duration", "25:00 30", "Enter 1 to 1440 minutes"),
             ("Time and duration", "12:00-11:00", "Enter 1 to 1440 minutes"),
             ("Time and duration", "2027-03-14 02:30 60", "Enter 1 to 1440 minutes"),
+            ("Time and duration", "2027-11-07 01:30 15", "Enter 1 to 1440 minutes"),
+            ("Time and duration", "2027-11-07 00:30-01:30", "Enter 1 to 1440 minutes"),
             ("Time and duration", f"{local_start:%H:%M} 30", "Time is busy."),
         ):
             with self.subTest(value=value):
