@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import takewhile
 import json
 from unicodedata import normalize
@@ -32,6 +32,35 @@ class Person:
     query: str
     fingerprint: str
     name: str = field(default="", compare=False)
+    alternatives: tuple[Person, ...] = field(default=(), compare=False)
+
+    def copies(self):
+        return (self, *self.alternatives)
+
+    def with_copies(self, copies):
+        return replace(self, alternatives=tuple(copy for copy in copies if copy is not self))
+
+    def available(self, hass, settings, *users, recovery=False):
+        """Keep only copies whose original connections and grants still hold."""
+        if self.source == "email":
+            _, entry = accounts.connection(hass, self.via.account)
+            if self.binding != entry.data["binding"]:
+                raise Problem("select_again")
+            return (self,)
+        found = []
+        for copy in self.copies():
+            if book_available(
+                hass, settings, copy.via.account, copy.binding, copy.source, *users, recovery=recovery,
+            ):
+                found.append(copy)
+        return tuple(found)
+
+    def candidate_rows(self):
+        if not self.alternatives:
+            return ()
+        return tuple(dict.fromkeys(
+            (self.email, copy.via.account, copy.binding, copy.source) for copy in self.copies()
+        ))
 
     def proof(self):
         return self.email, self.source, self.query, self.fingerprint
@@ -41,6 +70,20 @@ class Person:
         if self.source != "email" and self.via.account != target_account:
             return (*proof, self.via.account)
         return proof
+
+
+def book_available(hass, settings, account, binding, source, *users, recovery=False):
+    if not all(settings.can_read(account, user, "contacts") for user in users):
+        return False
+    try:
+        _, entry = accounts.connection(hass, account)
+    except Problem:
+        return False
+    operation = "directory_read" if source == "directory" else "contacts_read"
+    return (
+        entry.data["binding"] == binding
+        and accounts.operation_available(entry, operation, recovery=recovery, retry_carddav=recovery)
+    )
 
 
 def _fold(value):

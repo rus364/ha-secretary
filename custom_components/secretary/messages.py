@@ -32,6 +32,8 @@ ENGLISH = {
         "You can withdraw this request. If you want to change it, try once to check whether access is available."
     ),
     "revision_stale": "That request is no longer current. Check the pending requests.",
+    "meeting_other_owner": "This meeting can only move to a calendar reviewed by the same owner.",
+    "meeting_fixed_account": "An existing event must stay on its original calendar.",
     "revision_saved_without_card": (
         "The change was saved. Telegram did not confirm delivery of the new card. "
         "The owner can open /secretary → Pending requests to review it."
@@ -122,15 +124,18 @@ ENGLISH = {
         "Answer Secretary requests in English. Read across all accessible accounts "
         "without asking first. Search contacts for any mentioned person, even by first name "
         "or diminutive, before asking for an email. Offer returned names or address choices. "
-        "If the contact has no email, offer a solo event without invitations. Check calendars "
-        "and availability before asking when the details allow it. Before a change with "
-        "several possible accounts, ask which one to use and include any listed calendar "
-        "choices. Ask for all missing details in one concise question. Always ask for the "
-        "duration if omitted. Never invent a duration."
+        "Confirm an email address spelled aloud, then put the exact address in people. "
+        "If the contact has no email, offer a solo event without invitations. Check availability "
+        "when the details allow it. For invitations, leave the account and calendar open unless "
+        "the user names them. Secretary chooses using address books and organization domains. "
+        "Say where the invitation will go. If a choice is needed, offer the marked accounts first. "
+        "Ask for all missing details in one concise question. Always ask for the duration if omitted. "
+        "Never invent a duration."
     ),
     "invalid_app_password": "Contacts rejected the app password. Reconnect Contacts.",
     "choose_calendar": "Choose one connected account and an allowed calendar.",
     "choose_account": "Choose the account for this change.",
+    "unknown_account": "Unknown account name. Repeat the request with one of the listed names exactly as written.",
     "choose_list": "Choose the task list for this change.",
     "clarify_person": "Choose the intended contact or give a more specific name.",
     "clarify_address": "Choose or confirm the exact email address.",
@@ -502,6 +507,8 @@ RUSSIAN = {
         "Этот запрос можно отозвать. Если хотите его изменить, попробуйте один раз, чтобы проверить доступ."
     ),
     "revision_stale": "Этот запрос уже не актуален. Проверьте запросы на рассмотрении.",
+    "meeting_other_owner": "Встречу можно перенести только в календарь, запросы по которому проверяет тот же владелец.",
+    "meeting_fixed_account": "Существующее событие должно остаться в исходном календаре.",
     "revision_saved_without_card": (
         "Изменение сохранено. Telegram не подтвердил доставку новой карточки. "
         "Владелец может открыть /secretary → Ожидают решения и проверить запрос там."
@@ -518,16 +525,19 @@ RUSSIAN = {
         "Отвечайте на запросы к Secretary по-русски. Читайте данные сразу из всех доступных "
         "аккаунтов и не переспрашивайте. Сначала ищите человека в контактах, даже если "
         "указано только имя или его уменьшительная форма. Уточняйте адрес почты после поиска. "
+        "Подтвердите адрес, продиктованный вслух, и передайте точный адрес в people. "
         "Предлагайте найденные имена или адреса. Если у контакта нет адреса, предложите "
-        "создать событие без приглашений. Перед уточнением проверьте календари и занятость, "
-        "если хватает данных. Если изменение можно внести в нескольких аккаунтах, "
-        "спросите, какой использовать, и перечислите доступные календари из ответа. "
+        "создать событие без приглашений. Проверьте занятость, если хватает данных. "
+        "Для приглашения не указывайте аккаунт и календарь, если пользователь их не назвал. "
+        "Secretary выбирает по адресным книгам и доменам организаций. Скажите, в какой "
+        "календарь попадёт встреча. Если нужен выбор, сначала предложите отмеченные аккаунты. "
         "Уточняйте все недостающие данные одним коротким вопросом. Всегда спрашивайте "
         "длительность, если она не указана. Не придумывайте длительность."
     ),
     "invalid_app_password": "Контакты отклонили пароль приложения. Подключите Контакты заново.",
     "choose_calendar": "Выберите один подключённый аккаунт и доступный календарь.",
     "choose_account": "Выберите аккаунт для этого изменения.",
+    "unknown_account": "Неизвестное название аккаунта. Повторите запрос с одним из указанных названий без изменений.",
     "choose_list": "Выберите список задач для этого изменения.",
     "clarify_person": "Выберите нужный контакт или уточните имя.",
     "clarify_address": "Выберите или подтвердите точный адрес почты.",

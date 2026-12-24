@@ -129,8 +129,10 @@ async def _pages(request, google, url, params, body=None, *, observe_page=None):
     raise Problem("partial")
 
 
-async def calendars(request, google, selected=None, observe=None, names=None):
-    """Only the administrator's settings flow can omit the selection."""
+async def calendars(request, google, selected=None, observe=None, names=None, primary=None):
+    """Read the whole list, returning only the selected calendars when supplied."""
+    if isinstance(selected, str):
+        selected = {selected}
     url = GOOGLE + "/users/me/calendarList" if google else YANDEX + "/user-calendars"
     result = []
     primaries = []
@@ -158,7 +160,7 @@ async def calendars(request, google, selected=None, observe=None, names=None):
             name = (item.get("summaryOverride") or item.get("summary")) if google else item.get("name")
             if names is not None:
                 names[cid] = name if isinstance(name, str) and name.strip() else ""
-            if selected is not None and cid != selected:
+            if selected is not None and cid not in selected:
                 continue
             if google:
                 role = _id(item["accessRole"])
@@ -173,6 +175,8 @@ async def calendars(request, google, selected=None, observe=None, names=None):
                 edit = user_calendar and caps.get("can_edit_events") is True
             result.append(CalendarInfo(cid, name or cid, role, create, edit))
     if len(primaries) == 1:
+        if primary is not None and primaries[0] is not None:
+            primary.append(primaries[0])
         return [replace(info, primary=info.id == primaries[0]) for info in result]
     return result
 

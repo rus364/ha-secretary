@@ -417,13 +417,23 @@ class Reviews:
             await self._current_pending(caller, request, registration, recovery=True)
             if not registration:
                 raise Problem("no_access")
+            target = registration
+            original = request.proposal
+            if draft.account != original.account:
+                if not (original.meeting and draft.meeting and draft.action == original.action == "create"):
+                    raise Problem("meeting_fixed_account")
+                if self._settings.owner_for(draft.account) != self._owner:
+                    raise Problem("meeting_other_owner")
+                target = self._registration(draft)
+                if not target:
+                    raise Problem("no_access")
             edited = replace(request, proposal=draft)
             if self._duplicate(request, draft):
                 raise Problem("unavailable")
-            refreshed = await self._refresh(registration, edited, report_errors=True)
+            refreshed = await self._refresh(target, edited, report_errors=True)
             # The refresh checked everything the new draft needs. A removed guest can still have an outage.
             await self._current_pending(caller, request, registration, recovery=True)
-            if refreshed is None or not await self._can_proceed(edited, registration, refreshed):
+            if refreshed is None or not await self._can_proceed(edited, target, refreshed):
                 raise Problem("unavailable")
             if request.expires <= _now():
                 raise Problem("revision_stale")
@@ -1519,12 +1529,9 @@ class Reviews:
                 if editor == request.proposer:
                     known.update(author_keys(after, supplied_fields) - author_keys(before, supplied_fields))
                 revised.requester_contact_fields = tuple(sorted(keys & known))
-            self._book.pending[request.id] = revised
-            try:
-                await self._channel.save(self._book)
-            except BaseException:
-                self._book.pending[request.id] = request
-                raise
+            pending = {**self._book.pending, request.id: revised}
+            await self._channel.save(replace(self._book, pending=pending))
+            self._book.pending = pending
             # The caller can report the saved draft even if its deadline interrupts delivery.
             if on_saved is not None:
                 on_saved()
