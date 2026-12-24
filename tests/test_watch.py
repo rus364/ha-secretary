@@ -176,7 +176,7 @@ class NotebookTest(unittest.IsolatedAsyncioTestCase):
         await self.book.async_edit("undo", change_id=change["change_id"])
         restored = await self.book.async_read()
         self.assertEqual(restored["wishes"], "Check the garden")
-        self.assertEqual(restored["tasks"][1], {**task, "next_run": None})
+        self.assertEqual(restored["tasks"][1], {**task, "next_run": None, "completed": True})
 
     async def test_pause_resume_distinguishes_pending_and_completed_moments(self):
         task = (await self.book.async_edit(
@@ -190,8 +190,33 @@ class NotebookTest(unittest.IsolatedAsyncioTestCase):
         await self.restart()
         resumed = await self.book.async_edit("change", task=key, paused=False, notify=False)
         self.assertIsNone(resumed["task"]["next_run"])
-        rescheduled = await self.book.async_edit("change", task=key, schedule="2099-03-16T18:00", notify=False)
+        self.assertTrue(resumed["task"]["completed"])
+        rescheduled = await self.book.async_edit("change", task=key, schedule=task["schedule"], notify=False)
         self.assertIsNotNone(rescheduled["task"]["next_run"])
+        self.assertFalse(rescheduled["task"]["completed"])
+
+    async def test_legacy_null_one_time_run_distinguishes_paused_and_completed_tasks(self):
+        await self.book.async_read()
+        path = self.directory / self.book.key
+        data = json.loads(path.read_text())
+        for key, paused in (("pending", True), ("finished", False)):
+            data["tasks"].append({
+                "id": key, "text": "Check the workshop", "schedule": "2000-01-01T12:00",
+                "paused": paused, "builtin": False, "next_run": None,
+            })
+        path.write_text(json.dumps(data))
+
+        await self.restart()
+        tasks = {task["id"]: task for task in (await self.book.async_read())["tasks"]}
+        self.assertFalse(tasks["pending"]["completed"])
+        self.assertTrue(tasks["finished"]["completed"])
+        pending = (await self.book.async_edit("change", task="pending", paused=False, notify=False))["task"]
+        due = schedule.moment(tasks["pending"]["schedule"], self.runtime.runner.zone)
+        self.assertEqual(pending["next_run"], due.isoformat())
+        for paused in (True, False):
+            finished = (await self.book.async_edit("change", task="finished", paused=paused, notify=False))["task"]
+            self.assertIsNone(finished["next_run"])
+            self.assertTrue(finished["completed"])
 
     async def test_notice_capacity_preserves_edits_that_can_become_undoable(self):
         original = await self.book.async_edit("set_wishes", wishes="Original preference.")

@@ -885,9 +885,12 @@ class Reviews:
                 key for key, feature in SECTIONS.items()
                 if any(self._pages.targets(feature))
             ]
-            if (runner := self._watch_runner()) and runner.chat.enabled(self._owner):
+            runner = self._watch_runner()
+            if runner and runner.chat.enabled(self._owner):
                 sections.append("watch_title")
             await self._send(menu.home(sections))
+            if runner and incoming.callback_id is None:
+                runner.launch(runner.chat.flush_notices, self._owner)
         elif value == PREFIX + "watch_title":
             if runner := self._watch_runner():
                 runner.launch(runner.chat.show, self._owner)

@@ -10,12 +10,14 @@ from uuid import uuid4
 from . import schedule, watch_reads
 from .planner import Problem
 from .telegram_ui import WATCH_CALLBACK, Screen
-from .watch import BUILTIN_TASK, MAX_WISHES
+from .watch import BUILTIN_TASK, append_wish
 from .watch_runner import REPORT_LIMIT, counts, output_text, utcnow
 
 _TOKEN = re.compile(r"([a-z]+):([0-9a-f]{32}|0)\Z")
 _REMINDERS = {"hour": "watch_hour", "eve": "watch_evening", "tom": "watch_tomorrow"}
 _REPORT_BUTTONS = {"ni": "watch_not_interesting", "lat": "watch_later", "why": "watch_why"}
+_FEEDBACK_LIMIT = 20
+_FEEDBACK_ERRORS = ("watch_wishes_same", "watch_wishes_limit")
 _NOTICE_AGE = timedelta(days=1)
 
 
@@ -98,7 +100,7 @@ class WatchChat:
         await self._send(owner, self.label(key), **options)
 
     async def send_report(self, owner, report, *, guard=None):
-        await self._send(
+        return await self._send(
             owner, escape(report["message"], quote=False),
             [tuple(self.button(label, verb, report["id"]) for verb, label in _REPORT_BUTTONS.items())],
             guard=guard,
@@ -151,14 +153,16 @@ class WatchChat:
             "at": utcnow().isoformat(), "text": "\n".join(lines),
         }
 
-    async def retry_notices(self, book):
-        owner = book.owner
+    async def flush_notices(self, owner):
         if owner in self.delivering or self.runner.channel(owner) is None:
             return
         self.delivering.add(owner)
         try:
             await self.runner.authorize(owner, enabled_only=False)
-            data = await book.async_read(caller=owner, enabled_only=False)
+            book = self.runner.runtime.notebook(owner)
+            data = await book.async_read(caller=owner, enabled_only=False, create=False)
+            if data is None:
+                return
             audience = self.runner.audience(owner)
             cutoff = utcnow() - _NOTICE_AGE
             finished = set()
@@ -196,7 +200,7 @@ class WatchChat:
     async def show(self, owner):
         config = self.runner.config(owner)
         book = self.runner.runtime.notebook(owner)
-        await self.retry_notices(book)
+        await self.flush_notices(owner)
         data = await book.async_read(caller=owner)
         now = utcnow()
         today = counts(data["state"], now, self.runner.zone)
@@ -253,6 +257,16 @@ class WatchChat:
                     "undo", caller=owner, enabled_only=False, change_id=key,
                     expected_audience=self.runner.audience(owner),
                 )
+            elif verb in ("fa", "fc") and key != "0":
+                def guard():
+                    self.runner.alive(owner)
+
+                if verb == "fa":
+                    await book.async_edit("set_wishes", caller=owner, feedback_id=key, guard=guard)
+                else:
+                    await book.async_cancel_feedback(key, guard=guard)
+                    await channel.answer(incoming.callback_id, label="watch_feedback_cancelled")
+                    return
             elif verb in ("now", "pause", "resume") and key == "0":
                 if verb == "now":
                     await channel.answer(incoming.callback_id)
@@ -267,7 +281,7 @@ class WatchChat:
                     raise Problem("stale")
                 await channel.answer(incoming.callback_id)
                 if data["state"].get("pending_notices"):
-                    await self.retry_notices(book)
+                    await self.flush_notices(owner)
                 await self._report_action(book, verb, report, data)
                 return
             else:
@@ -275,12 +289,13 @@ class WatchChat:
             await channel.answer(incoming.callback_id)
         except Problem as err:
             if await channel.users(owner):
+                key = str(err)
                 await channel.answer(
                     incoming.callback_id, stale=True,
-                    label={
-                        "stale": "watch_outdated", "watch_no_undo": "watch_no_undo",
-                        "unavailable": "watch_unavailable",
-                    }.get(str(err), "watch_outdated"),
+                    label=(
+                        key if key in (*_FEEDBACK_ERRORS, "watch_no_undo")
+                        else {"unavailable": "watch_unavailable"}.get(key, "watch_outdated")
+                    ),
                 )
 
     def _report(self, owner, state, key):
@@ -348,17 +363,25 @@ class WatchChat:
             line = result["rule"].strip().partition("\n")[0]
             rule = "".join(char for char in line if char.isprintable()).strip()[:200].rstrip()
             current = (await book.async_read(caller=owner))["wishes"]
-            if not rule or any(rule.casefold() == line.strip().casefold() for line in current.splitlines()):
-                await self.send_notice(owner, "watch_wishes_same")
-                return
-            updated = f"{current}\n{rule}" if current else rule
-            if len(updated) > MAX_WISHES:
-                await self.send_notice(owner, "watch_wishes_limit")
-                return
-            await book.async_edit(
-                "set_wishes", caller=owner, wishes=updated, expected_wishes=current,
-                guard=lambda: self.runner.alive(owner),
+            append_wish(current, rule)
+            key = uuid4().hex
+
+            def save(state, _tasks):
+                if self._report(owner, state, report["id"]) is None:
+                    raise Problem("stale")
+                drafts = state.setdefault("feedback_drafts", [])
+                drafts.append({"id": key, "rule": rule, "report_id": report["id"]})
+                del drafts[:-_FEEDBACK_LIMIT]
+                return {}
+
+            await book.async_update_checks(save, guard=lambda: self.runner.alive(owner))
+            await self._send(
+                owner, f"{self.label('watch_feedback_proposal')}\n{escape(rule, quote=False)}",
+                [(self.button("watch_feedback_save", "fa", key), self.button("watch_feedback_cancel", "fc", key))],
             )
+        except Problem as err:
+            key = str(err)
+            await self.send_notice(owner, key if key in _FEEDBACK_ERRORS else "watch_unavailable")
         except Exception:
             await self.send_notice(owner, "watch_unavailable")
         finally:
@@ -395,7 +418,7 @@ class WatchChat:
             book = self.runner.runtime.notebook(owner)
             data = await book.async_read(caller=owner)
             if data["state"].get("pending_notices"):
-                await self.retry_notices(book)
+                await self.flush_notices(owner)
             kind = "untrusted_forwarded_text" if incoming.forwarded else "owner_request"
             mode = "forwarded" if incoming.forwarded else "chat"
             result = await generate(self.runner, owner, mode, {

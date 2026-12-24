@@ -159,8 +159,7 @@ class WatchRunner:
 
     async def tick(self, _now):
         owners = sorted(
-            owner for owner, config in self.runtime.settings.watch.items()
-            if config.enabled and self.runtime.paired(owner)
+            owner for owner in self.runtime.settings.watch if self.runtime.paired(owner)
         )
         for index, owner in enumerate(owners):
             if owner not in self.running:
@@ -182,21 +181,25 @@ class WatchRunner:
 
     async def _run_owner(self, owner, clock, *, manual):
         try:
-            await self.authorize(owner)
+            await self.authorize(owner, enabled_only=manual)
         except Problem:
             return
         if not self.channel(owner):
             return
+        if not self.config(owner, enabled_only=False).enabled:
+            await self.chat.flush_notices(owner)
+            return
         book = self.runtime.notebook(owner)
         data = await book.async_read(caller=owner)
         if data["state"].get("pending_notices"):
-            await self.chat.retry_notices(book)
+            await self.chat.flush_notices(owner)
             data = await book.async_read(caller=owner)
         if manual:
             await self._check(book, Run(), data, clock)
             return
         for reminder in data["state"].get("reminders", ()):
-            if datetime.fromisoformat(reminder["at"]) > clock() or reminder not in data["state"].get("reminders", ()):
+            now = clock()
+            if datetime.fromisoformat(reminder["at"]) > now or reminder not in data["state"].get("reminders", ()):
                 continue
             if reminder["kind"] == "repeat":
                 await self._repeat(book, Run(reminder=reminder))
@@ -207,6 +210,8 @@ class WatchRunner:
                 if task is None or task["paused"]:
                     await self._drop_follow_up(book, reminder, task_id)
                 else:
+                    if (task["builtin"] or schedule.interval(task["schedule"])) and not self._active_hours(owner, now):
+                        continue
                     await self._check(book, Run(task=task, reminder=reminder), data, clock)
             data = await book.async_read(caller=owner)
         for task_id in [task["id"] for task in data["tasks"]]:
@@ -218,9 +223,8 @@ class WatchRunner:
             if due > now:
                 continue
             text = task["schedule"]
-            config = self.config(owner)
             if schedule.interval(text):
-                if not config.first_hour <= now.astimezone(self.zone).hour < config.last_hour:
+                if not self._active_hours(owner, now):
                     continue
                 skip = False
             else:
@@ -231,6 +235,10 @@ class WatchRunner:
             else:
                 await self._check(book, run, data, clock)
             data = await book.async_read(caller=owner)
+
+    def _active_hours(self, owner, now):
+        config = self.config(owner)
+        return config.first_hour <= now.astimezone(self.zone).hour < config.last_hour
 
     async def _drop_follow_up(self, book, reminder, task_id):
         def drop(state, tasks):
@@ -442,13 +450,21 @@ class WatchRunner:
     async def _repeat(self, book, run):
         report = run.reminder["report"]
         owner = book.owner
-        removed = False
 
         def remove(state, tasks):
-            nonlocal removed
-            removed = run.current(state, tasks)
-            return run.advance(state, None) if removed else {}
+            return run.advance(state, None) if run.current(state, tasks) else {}
 
-        await book.async_update_checks(remove, guard=lambda: self.alive(owner))
-        if removed and report["audience"] == self.audience(owner):
-            await self.chat.send_report(owner, report)
+        def guard():
+            self.alive(owner)
+
+        data = await book.async_read(caller=owner)
+        if not run.current(data["state"], data["tasks"]):
+            return
+        if report["audience"] == self.audience(owner):
+            try:
+                sent = await self.chat.send_report(owner, report, guard=guard)
+            except Exception:
+                return
+            if sent is None:
+                return
+        await book.async_update_checks(remove, guard=guard)

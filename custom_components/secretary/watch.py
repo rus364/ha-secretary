@@ -39,6 +39,16 @@ def checked_text(field: str, value: object) -> str:
     raise Problem("invalid_wishes" if field == "wishes" else "invalid_watch_text")
 
 
+def append_wish(wishes: str, rule: str) -> str:
+    """Build wishes with one new preference within the notebook's limits."""
+    if not rule or any(rule.casefold() == line.strip().casefold() for line in wishes.splitlines()):
+        raise Problem("watch_wishes_same")
+    updated = f"{wishes}\n{rule}" if wishes else rule
+    if len(updated) > MAX_WISHES:
+        raise Problem("watch_wishes_limit")
+    return updated
+
+
 def _store(hass, key):
     from homeassistant.helpers.storage import Store
 
@@ -100,16 +110,29 @@ class Notebook:
         hass = self.runtime.hass
         return await hass.async_add_executor_job(_upcoming, text, hass.config.time_zone)
 
-    async def _load(self):
+    async def _load(self, *, create=True):
         data = await _store(self.runtime.hass, self.key).async_load()
         if data is not None:
+            for task in data["tasks"]:
+                self._load_task(task)
             return data, False
+        if not create:
+            return None, False
         text = "every 30m"
         builtin = {
             "id": BUILTIN_TASK, "text": "Check the accounts", "schedule": text,
-            "paused": False, "builtin": True, "next_run": await self._next_run(text, False),
+            "paused": False, "builtin": True, "completed": False,
+            "next_run": await self._next_run(text, False),
         }
         return {"wishes": "", "tasks": [builtin], "state": {}, "history": []}, True
+
+    def _load_task(self, task):
+        if "completed" not in task:
+            # Older paused one-time tasks could have a null next run before execution.
+            task["completed"] = (
+                task["next_run"] is None and not task["paused"]
+                and schedule.moment(task["schedule"], self.runtime.runner.zone) is not None
+            )
 
     async def _save(self, data, caller=None, enabled_only=True, guard=None):
         async def persist():
@@ -130,12 +153,16 @@ class Notebook:
             await task
             raise
 
-    async def async_read(self, *, caller: str | None = None, enabled_only: bool = True) -> dict:
+    async def async_read(
+        self, *, caller: str | None = None, enabled_only: bool = True, create: bool = True,
+    ) -> dict | None:
         """Read a detached snapshot, including the checks' private state."""
         async with self.lock:
             self._check(caller, enabled_only)
-            data, new = await self._load()
+            data, new = await self._load(create=create)
             self._check(caller, enabled_only)
+            if data is None:
+                return None
             if new:
                 await self._save(data, caller, enabled_only)
                 self._check(caller, enabled_only)
@@ -155,7 +182,7 @@ class Notebook:
 
     async def async_edit(
         self, operation: str, *, caller: str | None = None, enabled_only: bool = True,
-        change_id: str | None = None, notify: bool = True, expected_wishes: str | None = None,
+        change_id: str | None = None, notify: bool = True, feedback_id: str | None = None,
         expected_audience: str | None = None, guard=None, **fields,
     ) -> dict:
         """Commit a notebook edit and return a record for notification or undo."""
@@ -179,13 +206,20 @@ class Notebook:
                     once = schedule.moment(spec, self.runtime.runner.zone) is not None
                     return task["id"], spec, None if once else task["paused"]
 
-                current_runs = {run_key(task): task["next_run"] for task in data["tasks"]}
+                current_runs = {run_key(task): task for task in data["tasks"]}
                 for task in before["tasks"]:
-                    task["next_run"] = current_runs.get(run_key(task), task["next_run"])
+                    self._load_task(task)
+                    if not task["completed"] and (current := current_runs.get(run_key(task))) is not None:
+                        task.update(next_run=current["next_run"], completed=current["completed"])
                 data.update(before)
             else:
-                if expected_wishes is not None and expected_wishes != data["wishes"]:
-                    raise Problem("stale")
+                if operation == "set_wishes" and feedback_id is not None:
+                    rule = self._take_feedback(data["state"], feedback_id)["rule"]
+                    try:
+                        fields["wishes"] = append_wish(data["wishes"], rule)
+                    except Problem:
+                        await self._save(data, caller, enabled_only, guard=guard)
+                        raise
                 result.update(await self._edit(data, operation, fields))
                 self._check(caller, enabled_only)
                 if all(data[key] == value for key, value in previous.items()):
@@ -216,8 +250,29 @@ class Notebook:
             await self._save(data, caller, enabled_only, guard=guard)
             self._check(caller, enabled_only)
         if notify:
-            await self.runtime.runner.chat.retry_notices(self)
+            await self.runtime.runner.chat.flush_notices(self.owner)
         return deepcopy(result)
+
+    def _take_feedback(self, state, key):
+        drafts = state.get("feedback_drafts", [])
+        draft = next((item for item in drafts if item["id"] == key), None)
+        audience = self.runtime.runner.audience(self.owner)
+        if draft is None or not any(
+            report["id"] == draft["report_id"] and report["audience"] == audience
+            for report in state.get("reports", ())
+        ):
+            raise Problem("stale")
+        drafts.remove(draft)
+        if not drafts:
+            state.pop("feedback_drafts")
+        return draft
+
+    async def async_cancel_feedback(self, key, *, guard):
+        def cancel(state, _tasks):
+            self._take_feedback(state, key)
+            return {}
+
+        await self.async_update_checks(cancel, guard=guard)
 
     async def _edit(self, data, operation, fields):
         if operation == "set_wishes":
@@ -253,10 +308,14 @@ class Notebook:
         if spec is None or type(paused) is not bool:
             raise Problem("invalid_arguments")
         once = schedule.moment(spec, self.runtime.runner.zone) is not None
-        if operation == "add" or spec != task["schedule"] or not once and paused != task["paused"]:
-            # Retain a pending moment while paused. A null time for a moment stays completed.
+        completed = task.get("completed", False) and "schedule" not in fields
+        if (
+            operation == "add" or spec != task["schedule"]
+            or once and not completed and ("schedule" in fields or task["paused"] and not paused)
+            or not once and paused != task["paused"]
+        ):
             task["next_run"] = await self._next_run(spec, paused and not once)
-        task.update(text=text, schedule=spec, paused=paused)
+        task.update(text=text, schedule=spec, paused=paused, completed=completed)
         if operation == "add":
             tasks.append(task)
         return {"task": task}
@@ -267,6 +326,7 @@ class Notebook:
         The synchronous callback receives the state and current task snapshots. It
         returns a mapping of task IDs to their new UTC datetimes or None. It may
         leave a task's schedule progress untouched by omitting its ID.
+        Clearing a one-time task's next run records its completion.
         """
         async with self.lock:
             self._check(self.owner, enabled_only)
@@ -281,6 +341,8 @@ class Notebook:
                     if run is not None and run.utcoffset() != timedelta(0):
                         raise ValueError("Check progress requires UTC timestamps")
                     task["next_run"] = run.isoformat() if run is not None else None
+                    if run is None and schedule.moment(task["schedule"], self.runtime.runner.zone) is not None:
+                        task["completed"] = True
             await self._save(data, self.owner, enabled_only, guard=guard)
 
 
@@ -381,7 +443,7 @@ async def async_start(hass, entry) -> None:
     await runtime._cleanup(lambda key, owner: key not in active or (
         key == entry.entry_id and entry.options is runtime.options and owner not in owners
     ))
-    if runtime.settings.watch_enabled() and hasattr(hass, "loop"):
+    if runtime.settings.watch and hasattr(hass, "loop"):
         runtime.runner.start()
 
 
