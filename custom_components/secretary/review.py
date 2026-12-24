@@ -26,6 +26,7 @@ from .approvals import (
     decision_key,
     status_key,
 )
+from .assist_args import REVISION_FIELDS
 from .mail_model import MAIL_REPLY, MAIL_SEND, body, draft_values, subject
 from .messages import ENGLISH, RUSSIAN
 from .planner import EditFormatError, Problem
@@ -895,6 +896,13 @@ class Reviews:
             elif p.builtin is not None:
                 edit = "edit_fields" if _edit_fields(p) else "edit"
                 verbs = ("approve", "reject", edit, "defer")
+        if (conflict or "approve" in verbs) and REVISION_FIELDS.get(request_action(p)):
+            runner = self._watch_runner()
+            if runner and runner.chat.enabled(self._owner):
+                verbs = tuple(verb for verb in verbs if verb not in ("edit", "edit_fields"))
+                hinted = replace(screen, text=f"{screen.text}\n\n{menu.label('review_reply_hint')}")
+                if hinted.fits():
+                    screen = hinted
         await self._send_card(request, registration, screen, verbs)
         return True
 

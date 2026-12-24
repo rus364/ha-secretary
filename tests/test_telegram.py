@@ -1497,6 +1497,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         )
         submit = self.enterContext(patch.object(mail_google.Gmail, "submit"))
         key = await self.propose(draft)
+        self.assertNotIn("To correct it, reply to this message by text.", self.text)
         approve = self.callback(self.buttons()["Approve"])
         await self.tap("Edit")
         self.assertEqual(set(self.buttons()), {"Subject", "Body", "Back"})
@@ -1515,6 +1516,51 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         await self.assert_stale_alert(approve)
         submit.assert_not_awaited()
         self.assertIn("Approve", self.buttons())
+
+    async def test_chat_enabled_mail_card_omits_edit_and_drops_hint_at_size_limit(self):
+        await self.reload(language="ru", watch={self.owner.id: {"enabled": True}})
+        telegram.register_builtin(
+            self.hass, "blue", "mail", self.handler,
+            profile=self.entry.runtime_data.accounts["blue"],
+        )
+        key = await self.propose(replace(self.mail_proposal(), content="Sample update 🧪"))
+        hint = "\n\nЧтобы исправить, ответьте на это сообщение."
+        self.assertTrue(self.text.endswith(hint), self.text)
+        card = self.text.removesuffix(hint)
+        buttons = {"Подтвердить", "Отклонить", "Отложить", "Ожидают решения", "Секретарь"}
+        self.assertEqual(set(self.buttons()), buttons)
+
+        limit = len(self.text.encode("utf-16-le")) // 2
+        for cap, expected in ((limit, card + hint), (limit - 1, card)):
+            with self.subTest(cap=cap), patch("custom_components.secretary.telegram_ui.MESSAGE_LIMIT", cap):
+                await self.open_request(key)
+                self.assertEqual(self.text, expected)
+                self.assertEqual(set(self.buttons()), buttons)
+
+        self.execute.side_effect = TimeoutError
+        await self.tap("Подтвердить")
+        self.assertEqual(set(self.buttons()), {"Проверить результат", "Ожидают решения", "Секретарь"})
+        self.assertNotIn(hint, self.text)
+
+    async def test_chat_enabled_mail_reply_has_hint_and_custom_keeps_edit(self):
+        await self.reload(watch={self.owner.id: {"enabled": True}})
+        telegram.register_builtin(
+            self.hass, "blue", "mail", self.handler,
+            profile=self.entry.runtime_data.accounts["blue"],
+        )
+        draft = replace(
+            self.mail_proposal(), action=MAIL_REPLY,
+            resource="<original@example.invalid>", revision="message-id:thread-id",
+        )
+        await self.propose(draft)
+        hint = "To correct it, reply to this message by text."
+        self.assertTrue(self.text.endswith("\n\n" + hint), self.text)
+        self.assertNotIn("Edit content", self.buttons())
+        self.assertIn("Approve", self.buttons())
+
+        await self.propose(replace(self.proposal, action="create"))
+        self.assertNotIn(hint, self.text)
+        self.assertIn("Edit content", self.buttons())
 
     async def test_send_card_rejects_invalid_and_duplicate_field_edits(self):
         telegram.register_builtin(
@@ -1555,7 +1601,8 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             self.mail_proposal(), action=MAIL_REPLY,
             resource="<original@example.invalid>", revision="message-id:thread-id",
         )
-        key = await self.propose(draft)
+        with patch.object(self.reviews, "_watch_runner", return_value=None):
+            key = await self.propose(draft)
         self.assertNotIn("Edit", self.buttons())
         for value, error in ((" ", "The reply was empty"), ("x" * 3201, "Use a short plain-text subject")):
             with self.subTest(error=error):
