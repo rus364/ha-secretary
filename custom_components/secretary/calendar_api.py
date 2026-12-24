@@ -19,6 +19,10 @@ MAX_PAGES = 20
 MAX_ITEMS = PAGE_SIZE * MAX_PAGES
 
 
+class LostCalendar(Problem):
+    """One collection is gone. The account and its other calendars are intact."""
+
+
 @dataclass(frozen=True)
 class CalendarRef:
     account: str

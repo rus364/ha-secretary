@@ -13,7 +13,9 @@ from uuid import uuid4
 from xml.sax.saxutils import escape
 from zoneinfo import ZoneInfo
 
-from custom_components.secretary import calendars, meeting_api, meetings, people, review
+from custom_components.secretary import (
+    accounts, calendars, meeting_api, meetings, people, review,
+)
 from custom_components.secretary.calendar_api import YANDEX, CalendarRef
 from custom_components.secretary.planner import Problem
 from custom_components.secretary.providers import digest, permissions, scopes
@@ -803,6 +805,36 @@ class CalDAVTest(harness.harness.ProviderChat, unittest.IsolatedAsyncioTestCase)
         self.assertEqual((await self.agenda()).status, "denied")
         self.server.fail.update(REPORT=503)
         self.assertEqual((await self.agenda()).status, "unavailable")
+
+    async def test_a_lost_calendar_leaves_the_others_of_its_account(self):
+        self.service.options["accounts"]["green"]["calendars"].append("events-2")
+        await self.restart()
+        self.server.put("one", ics())
+        runtime = self.providers["green"].runtime_data
+        gone = calendars.CalendarRef("green", "events-2")
+
+        async def read(ref):
+            result = await calendars.async_agenda(
+                self.hass, self.writer.id, [ref], START, END, refresh=True
+            )
+            return result.status
+
+        self.assertEqual(await read(self.server.ref), "ok")
+        before = runtime.calendar_roles, runtime.calendar_cache, runtime.calendar_roles.get(CAL)
+        kept, lost = (
+            accounts.calendar_review_guard(self.hass, "green", name) for name in (CAL, "events-2")
+        )
+        self.assertEqual(await read(gone), "denied")
+        self.assertIs(runtime.calendar_roles, before[0])
+        self.assertIs(runtime.calendar_cache, before[1])
+        self.assertIs(runtime.calendar_roles.get(CAL), before[2])
+        self.assertTrue(kept())
+        # An earlier answer from the lost calendar is still withheld.
+        self.assertFalse(lost())
+        self.server.fail.update(REPORT=403)
+        self.assertEqual(await read(gone), "denied")
+        self.assertIsNot(runtime.calendar_roles, before[0])
+        self.assertFalse(kept())
 
     async def test_password_works_only_for_the_verified_address(self):
         entry = self.providers["green"]

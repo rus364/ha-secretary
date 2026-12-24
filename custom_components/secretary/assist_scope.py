@@ -162,12 +162,18 @@ class _Scope:
     # Accounts and handles
 
     def aliases(self, feature, *operations, propose=False):
-        """List connected accounts where this caller may use the feature now."""
+        """List connected accounts where this caller may use the feature now.
+
+        A read needs any of the operations, a proposal needs all of them.
+        """
         found = []
         for alias, name in _account_aliases(self.settings).items():
             profile = self.settings.accounts[name]
             users = profile.proposers(feature) if propose else profile.readers(feature)
             if feature not in profile.features or self.user not in users:
+                continue
+            # Only a new message can be proposed without reading anything first.
+            if propose and feature != "mail" and self.user not in profile.readers(feature):
                 continue
             if feature in ("calendars", "contacts") and not profile.calendars:
                 continue
@@ -183,7 +189,7 @@ class _Scope:
                 if not propose and profile.connection:
                     self.missing[alias] = "no_access"
                 continue
-            if not operations or any(
+            if not operations or (all if propose else any)(
                 accounts.operation_available(
                     entry, op, recovery=True, retry_carddav=op == "contacts_read",
                 ) for op in operations
@@ -283,7 +289,7 @@ class _Scope:
         ))
         if not names:
             raise Problem("no_access")
-        paging = {"offset": args.get("offset", 0), "limit": args.get("limit", 10)}
+        paging = {"offset": args.get("offset", 0), "limit": args.get("limit", 3)}
         done, failed = await self.each({
             name: {"kind": "calendars", "account": name, **paging} for name in names
         })
@@ -626,7 +632,7 @@ class _Scope:
     async def prepare(self, args, values):
         action = args["action"]
         if action == "send":
-            target = {"account": self.proposer(args, "mail", "mail_send")}
+            target = {"account": self.proposer(args, "mail", "mail_read", "mail_send")}
         elif action == "reply":
             target = {"account": self.owner("mail", args["message"])[0]}
         elif action.endswith("_task"):
@@ -657,11 +663,9 @@ class _Scope:
                 names = [args["account"]]
             else:
                 # The review shows the calendar by name, so a proposal needs the listing as well.
-                listed = self.aliases("calendars", "calendar_list", propose=True)
-                names = [
-                    alias for alias in self.aliases("calendars", "calendar_write", propose=True)
-                    if alias in listed
-                ]
+                names = self.aliases(
+                    "calendars", "calendar_list", "calendar_read", "calendar_write", propose=True,
+                )
                 if not names:
                     raise Problem("no_access")
             alias, calendar = await self.calendar_for(names)
@@ -735,7 +739,8 @@ class _Scope:
         lists, failed, more = await self.all_lists(sources)
         default = self.settings.accounts[self.name(names[0])].default_task_list
         chosen = [key for key in lists if self.owner("list", key)[1].list_id == default]
-        if len(chosen) == 1 or len(lists) == 1 and not (failed or more):
+        # Another list never replaces a default that is gone.
+        if len(chosen) == 1 or len(lists) == 1 and not (default or failed or more):
             return self.task_target((chosen or list(lists))[0])
         if not lists:
             raise Problem("unavailable")

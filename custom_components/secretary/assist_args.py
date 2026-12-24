@@ -7,6 +7,7 @@ import re
 from unicodedata import normalize
 
 from . import meeting_api
+from .mail_model import mailbox
 from .planner import Problem, window
 from .task_data import day
 
@@ -148,13 +149,18 @@ def normalize_arguments(tool, args, tz, today):
         fields[name] = value
     zone = args.get("time_zone")
     zone = zone.strip() if type(zone) is str else zone
+    local = 0
     for name in ("start", "end"):
         if type(value := fields.get(name)) is str and name in allowed:
             fields[name] = _localized(value, zone or None, tz, name)
+            local += not re.search(r"(?:Z|[+-][0-9]{2}:[0-9]{2})$", value)
     if fields.get("start") == fields.get("end") and re.fullmatch(_DATE, str(args.get("end"))):
         # One plain day given as both ends means that whole day.
         end = datetime.fromisoformat(fields["end"]).replace(tzinfo=None) + timedelta(days=1)
         fields["end"] = _localized(end.isoformat(), zone or None, tz, "end")
+    if tool == "availability" and local == 2 and not zone:
+        # Working hours follow the local clock even if it changes within the range.
+        fields["time_zone"] = str(tz)
     if variant == "tasks" and fields.get("view") in ("due", "overdue"):
         fields.setdefault("on", today.isoformat())
     return fields
@@ -212,11 +218,22 @@ def _value(name, value, variant):
         _require(type(value) is list and minimum <= len(value) <= maximum)
         for item in value:
             _string(name, item)
+            if name not in HANDLE_LISTS:
+                _mailbox(name, item)
         _require(len(set(value)) == len(value))
         return tuple(value)
     else:
         _string(name, value)
+        if name == "recipient":
+            _mailbox(name, value)
     return value
+
+
+def _mailbox(name, value):
+    try:
+        mailbox(value)
+    except Problem as err:
+        raise _hinted(str(err), f"Invalid value: {name}") from None
 
 
 def _timestamp(value, zone, field):

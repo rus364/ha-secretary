@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 from . import accounts, calendar_api
 from .bounded import read_json
-from .calendar_api import CalendarInfo, CalendarRef
+from .calendar_api import CalendarInfo, CalendarRef, LostCalendar
 from .planner import Problem, free, instant, literal_address, local, merge, window
 
 FRESH = timedelta(seconds=60)
@@ -240,13 +240,19 @@ class _Reader:
         if old:
             self.runtime.invalidate_calendar(calendar)
 
-    def denied(self):
+    def denied(self, err=None):
         """An API denial invalidates past reads, never a person's busy lookup."""
         if self.operation == "free_busy":
             return
         self.check()
         if not self.google:
-            if self.operation == "calendar_read":
+            if self.operation != "calendar_read":
+                return
+            if isinstance(err, LostCalendar):
+                # Yandex has no roles. A new object only marks earlier reads as outdated.
+                self.runtime.calendar_roles[self.calendar] = _Projection("lost")
+                self.runtime.invalidate_calendar(self.calendar)
+            else:
                 self.runtime.reset_calendars()
             return
         roles = self.runtime.calendar_roles
@@ -354,7 +360,7 @@ class _Reader:
                 result = await action(request, self.google, *args)
             except Problem as err:
                 if self.event_role is None and str(err) == "denied":
-                    self.denied()
+                    self.denied(err)
                 if str(err) == "rate_limited":
                     rate_limited(self.runtime)
                 if str(err) in ("missing_time", "bad_interval"):

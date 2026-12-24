@@ -21,7 +21,7 @@ from icalendar import Calendar, Event, vCalAddress
 from recurring_ical_events import of
 
 from .bounded import read_bytes
-from .calendar_api import YANDEX
+from .calendar_api import YANDEX, LostCalendar
 from .planner import Problem, address, instant, provider_datetime
 from .providers import yandex_mailbox as _mailbox
 
@@ -200,7 +200,7 @@ class CalDAV:
             xml = await self._xml(method, path, body, DAV + "multistatus", depth=depth)
         except Problem as err:
             # A missing collection is a lost calendar, not a cancelled event.
-            raise Problem("denied" if str(err) == "missing_event" else str(err)) from None
+            raise (LostCalendar("denied") if str(err) == "missing_event" else err) from None
         for item in xml.findall(DAV + "response"):
             if item.find(DAV + "status") is not None:
                 raise Problem("partial")

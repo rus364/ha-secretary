@@ -11,7 +11,7 @@ from zoneinfo import ZoneInfo
 
 from custom_components.secretary import (
     accounts, assist, assist_args, assist_scope, calendar_api, calendars, mail, mail_access, people,
-    tasks,
+    planner, tasks,
 )
 from custom_components.secretary.planner import Problem
 from custom_components.secretary.providers import scopes
@@ -383,6 +383,14 @@ class Scheduling(base.Calls):
         entry.data["operations"] = [
             op for op in entry.data["operations"] if op != "calendar_list"
         ]
+        pending = await self.call(
+            "prepare", action="create", title="Dentist", start=START, minutes=30,
+        )
+        self.assertEqual(pending["status"], "pending")
+
+    async def test_an_account_that_the_caller_cannot_read_is_no_target(self):
+        self.f.service.options["accounts"]["green"]["feature_read"]["calendars"].remove(self.user.id)
+        await self.f.restart()
         pending = await self.call(
             "prepare", action="create", title="Dentist", start=START, minutes=30,
         )
@@ -881,6 +889,16 @@ class TaskCalls(base.Calls):
         await self.f.restart()
         chosen = await self.call("prepare", **fields, account="one")
         self.assertEqual(chosen["status"], "pending")
+        await self.f.tap("Reject")
+        # Another list never replaces a default that is gone.
+        original = tasks.async_lists
+
+        async def one_left(*args, **kwargs):
+            return [x for x in await original(*args, **kwargs) if x.list_id != value.list_id]
+
+        with patch.object(tasks, "async_lists", side_effect=one_left):
+            choice = await self.call("prepare", **fields, account="one")
+        self.assertEqual((choice["status"], len(choice["choices"])), ("choose_list", 1))
 
 
 class MailCalls(base.Calls):
@@ -976,6 +994,14 @@ class MailCalls(base.Calls):
         self.assertEqual(pending["status"], "pending")
         self.assertFalse(self.f.google.posts)
 
+    async def test_an_account_without_mail_reading_is_no_sender(self):
+        _, entry = accounts.connection(self.hass, "red")
+        entry.data["operations"] = [op for op in entry.data["operations"] if op != "mail_read"]
+        pending = await self.call(
+            "prepare", action="send", to=[inbox.BILLING], subject="Hi", body="Hello",
+        )
+        self.assertEqual(pending["status"], "pending")
+
 
 class Arguments(unittest.TestCase):
     ZONE = ZoneInfo("Europe/Berlin")
@@ -1023,6 +1049,30 @@ class Arguments(unittest.TestCase):
             "search", kind="agenda", start="2027-03-15T09:00", end="2027-03-15T10:00", time_zone=" ",
         )
         self.assertEqual(found["start"], "2027-03-15T09:00:00+01:00")
+
+    def test_working_hours_follow_the_local_clock(self):
+        span = {"start": "2027-03-27", "end": "2027-03-29", "minutes": 60}
+        found = self.normal("availability", **span, first_hour=9, last_hour=17)
+        self.assertEqual(found["time_zone"], "Europe/Berlin")
+        values = assist._arguments("availability", found)
+        slots = planner.free(values["start"], values["end"], [], 60, (9, 17))
+        self.assertEqual(
+            tuple(slots[-1]),
+            ("2027-03-28T09:00:00+02:00", "2027-03-28T17:00:00+02:00"),
+        )
+        self.assertEqual(self.normal("availability", **span, time_zone="UTC")["time_zone"], "UTC")
+        for end in ("2027-03-29T10:00Z", "2027-03-29 10:00+05:00"):
+            self.assertNotIn("time_zone", self.normal("availability", **{**span, "end": end}))
+
+    def test_a_wrong_address_names_its_field(self):
+        fields = {
+            "action": "reply", "message": "0" * 32, "recipient": "pat@example.com", "body": "Hi",
+        }
+        for name in ("cc", "bcc", "recipient"):
+            bad = "secret@@example.com"
+            with self.subTest(name=name), self.assertRaisesRegex(Problem, "invalid_email") as caught:
+                assist_args.validate("prepare", {**fields, name: bad if name == "recipient" else [bad]})
+            self.assertEqual(caught.exception.hint, f"Invalid value: {name}")
 
     def test_a_skipped_local_time_is_refused(self):
         with self.assertRaisesRegex(Problem, "bad_interval") as caught:
