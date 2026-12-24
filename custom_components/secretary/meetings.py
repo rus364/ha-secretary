@@ -283,7 +283,7 @@ class MeetingAdapter:
             self.refresh, self.execute, self.reconcile, self.browse,
             self.menu_names, self.refresh_menu_names,
         )
-        self._name_refresh: asyncio.Task | None = None
+        self._name_refresh: tuple[str, asyncio.Task] | None = None
         self.unregister = register_builtin(
             hass, self.name, "calendars", self.handler, profile=self.profile
         )
@@ -795,18 +795,19 @@ class MeetingAdapter:
             return None
 
     def _clear_name_refresh(self, task):
-        if self._name_refresh is task:
+        if self._name_refresh is not None and self._name_refresh[1] is task:
             self._name_refresh = None
         if not task.cancelled():
             task.exception()
 
     def _start_name_refresh(self, via):
-        task = self._name_refresh
-        if task is None or task.done():
+        current = self._name_refresh
+        if current is None or current[1].done():
             task = asyncio.create_task(self._run_name_refresh(via))
-            self._name_refresh = task
+            current = (via.calendar, task)
+            self._name_refresh = current
             task.add_done_callback(self._clear_name_refresh)
-        return task
+        return current
 
     async def place(self, via):
         """Use the inventory for display names. The agenda verifies event access."""
@@ -815,11 +816,11 @@ class MeetingAdapter:
         if fresh and via.calendar in names:
             name = self.menu_name(via.calendar, names[via.calendar])
         else:
-            task = self._start_name_refresh(via)
+            target, task = self._start_name_refresh(via)
             await asyncio.wait({task}, timeout=_NAME_SECONDS)
             names = self.runtime.calendar_names
             info = task.result() if task.done() and not task.cancelled() else None
-            if info is not None and info.id == via.calendar:
+            if info is not None and (target == via.calendar or info.id == via.calendar):
                 name = self.menu_name(info.id, info.name)
             elif via.calendar in names:
                 name = self.menu_name(via.calendar, names[via.calendar])
@@ -851,7 +852,7 @@ class MeetingAdapter:
         ):
             for cid in self.profile.calendars:
                 if self.settings.can_read(self.name, self.owner, "calendars", calendar=cid):
-                    task = self._start_name_refresh(CalendarRef(self.name, cid))
+                    _, task = self._start_name_refresh(CalendarRef(self.name, cid))
                     await asyncio.shield(task)
                     break
 
