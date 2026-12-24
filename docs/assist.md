@@ -25,7 +25,7 @@ While the Secretary service is loaded, any conversation agent using the built-in
 This synthetic example uses the Google profile `demo` and an allowed primary calendar labeled “Planning”. The tool examples below follow the same choices. They name every field. Most of them can be [left out](#what-the-agent-can-leave-out).
 
 1. **You** — “On demo's Planning calendar, find 45 minutes with Review Desk on March 15, 2027, between 9 and noon UTC.”
-2. **Assist** selects the profile and calendar with your confirmation, looks up the exact contact and checks availability. “I found desk@example.invalid. You're both free from 10 to 11 UTC.” If the name is ambiguous, stop and ask for the exact address and separate confirmation.
+2. **Assist** confirms the profile and calendar, looks up the contact and checks availability. “I found desk@example.invalid. You're both free from 10 to 11 UTC.” If lookup returns a choice of names or addresses, offer those first. Ask for a literal email and separate confirmation only if none fits.
 3. **You** — “Use that address. Invite Review Desk to Project review at 10 UTC for 45 minutes in Room A. Notify all guests.”
 4. **Assist** calls `secretary__prepare`. “The invitation is pending private review.” Keep the returned `request` key privately. No invitation has gone out.
 5. **Owner in Telegram** opens `/secretary` → **Pending requests**, checks the account, guest, time, location and notifications, then taps **Approve**. Secretary rechecks the details before writing. A changed review needs a new decision.
@@ -140,9 +140,11 @@ Agenda refreshes the selected calendars. Each item names its `accounts`. `query`
 
 Search with the name the user gave, including a first name, nickname or diminutive (up to 254 characters). Without `source`, Secretary searches every readable address book, including personal contacts (`contacts`) and a separately authorized Google Workspace lookup (`directory`). With `directory`, Yandex uses its contacts book, which includes the company directory. A `calendar` limits the lookup to its account. The person handle belongs to the returned `account` and `source`. The same address in several books, ignoring case, is one person with all copies in `matches`.
 
-`clarify_person` can include up to five redacted full names in `suggestions`, with exact matches first, plus any selectable `matches` or `choices` from other books. `unknown_person` can suggest names that share words or stems with the query. Search again with the full name the user confirms. If the only exact matches have no email address, `unknown_person` includes `no_email: true`. Offer a solo event without invitations when an address is unavailable.
+`clarify_person` can include up to five redacted full names in `suggestions`, with exact matches first. It can also include selectable `matches` or `choices` from other books. If cards offer different sets of addresses, `clarify_person` includes their address choices. Use the name on each choice to ask which person the user meant before choosing an address. Copies of a card with the same addresses, ignoring case, can still return `clarify_address`.
 
-For an exact contact with two to five distinct addresses, `clarify_address` includes `choices`. Each choice gives its `account`, `source`, `email` and `person` handle. Confirm which address the user wants and use that choice's handle. Secretary rechecks the selected address against the exact contact card before checking availability or preparing an invitation.
+`unknown_person` can suggest names that share words or stems with the query. Search again with the full name the user confirms. If the only exact matches have no email address, `unknown_person` includes `no_email: true`. Offer a solo event without invitations when an address is unavailable.
+
+For an exact contact with two to five distinct addresses, `clarify_address` includes `choices`. Each choice gives its `account`, `source`, `email`, `person` handle and redacted display name as `untrusted_name`. Confirm which address the user wants and use that choice's handle. Secretary rechecks the selected address against the exact contact card before checking availability or preparing an invitation.
 
 ```json
 {"kind":"contact","account":"demo","calendar":"aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa",
@@ -153,7 +155,7 @@ For an exact contact with two to five distinct addresses, `clarify_address` incl
 {"status":"ok","person":"bbbbbbbbbbbb4bbb8bbbbbbbbbbbbbbb","email":"desk@example.invalid"}
 ```
 
-Alternatively, ask the user for a literal address and a separate confirmation. With `source: "email"`, supply both. Preserve case before `@`. Only the domain is lowercased. A match confirms the selection without proving mailbox ownership.
+If none of the contact choices fits, ask for a literal address and separate confirmation. With `source: "email"`, supply both. Preserve case before `@`. Only the domain is lowercased. A match confirms the selection without proving mailbox ownership.
 
 ```json
 {"kind":"contact","account":"demo","calendar":"aaaaaaaaaaaa4aaa8aaaaaaaaaaaaaaa","source":"email",
@@ -231,7 +233,7 @@ A `query` of up to 200 characters searches titles and notes case-insensitively. 
 
 ## secretary__availability
 
-Supply `start`, `end` and `minutes`, with a [calendar selection](#secretary__search) only to narrow the search. The result names the checked `accounts`. A successful array query returns the checked handles in `calendars`. Optionally add `people`, `time_zone`, `first_hour`, `last_hour` and `limit`. Omit `people` for calendars alone or pass 1–5 distinct person handles from any readable account, including Contacts-only profiles. Secretary verifies each contact in its original account. For guest free/busy, it uses that account if it is among the selected accounts and supports **Check availability**. Otherwise it uses the first selected account that supports **Check availability**, when available.
+Supply `start`, `end` and `minutes`, with a [calendar selection](#secretary__search) only to narrow the search. The result names the checked `accounts`. A successful array query returns the checked handles in `calendars`. Optionally add `people`, `time_zone`, `first_hour`, `last_hour` and `limit`. Omit `people` for calendars alone or pass 1–5 distinct person handles from any readable account, including Contacts-only profiles. Secretary verifies each contact in its original account. For address-book contacts, it uses that account for guest free/busy if the caller can read its calendars and the account supports **Check availability**. Otherwise it uses the first selected account that supports **Check availability**, when available. Confirmed literal email handles prefer accounts in the calendar selection.
 
 `slots` combine calendar openings with the guest schedules Secretary can see. `people_slots` cover the people alone and are omitted if nobody's schedule is visible. If a guest lookup fails, `people_status` names the error, and `unchecked` identifies the affected guests. Supply both hour bounds or neither, with `0 ≤ first_hour < last_hour ≤ 24`.
 

@@ -396,6 +396,17 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.resolve("Lee", source="directory")).email, GUEST)
         self.assertIn("searchDirectoryPeople", self.blue.searches[-1][0])
 
+    async def test_capped_google_page_offers_unique_names_exact_first(self):
+        fuzzy = dict(CONTACT, names=[{"displayName": "Leena Pace"}], nicknames=[])
+        exact = dict(CONTACT, resourceName="people/two", names=[{"displayName": "Leon Franks"}])
+        self.blue.contacts = [fuzzy] * 27 + [CONTACT, exact, exact]
+        with self.assertRaises(people.ClarifyPerson) as caught:
+            await self.resolve("Lee")
+        self.assertEqual(caught.exception.names, ("Leslie Reed", "Leon Franks", "Leena Pace"))
+        self.blue.contacts[0] = {"resourceName": "people/broken", "names": [{"displayName": 42}]}
+        with self.assertRaisesRegex(Problem, "contact_server"):
+            await self.resolve("Lee")
+
     async def test_google_stem_query_only_supplies_suggestions_after_zero_results(self):
         request = self.blue.respond
         person = dict(CONTACT, names=[{"displayName": "Кристина Орлова"}])
@@ -427,6 +438,18 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(people.UnknownPerson) as caught:
                 await self.resolve("Кристинка")
             self.assertEqual(caught.exception.names, ())
+
+            fallback["results"] = [{}]
+            with self.assertRaises(people.UnknownPerson) as caught:
+                await self.resolve("Кристинка")
+            self.assertEqual(caught.exception.names, ())
+
+            fallback = TimeoutError()
+            with self.assertRaises(people.UnknownPerson):
+                await self.resolve("Кристинка")
+            fallback = asyncio.CancelledError()
+            with self.assertRaises(asyncio.CancelledError):
+                await self.resolve("Кристинка")
 
             data = self.providers["blue"].data
             data["operations"].append("directory_read")

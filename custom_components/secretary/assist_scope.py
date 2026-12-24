@@ -421,31 +421,37 @@ class _Scope:
             for part in self.parts(groups, chosen)
         }
         guest_keys = args.get("people", ())
-        busy_accounts = {}
-        if guest_keys:
-            for alias, keys in groups.items():
-                try:
-                    _, entry = accounts.connection(self.hass, self.name(alias))
-                except Problem:
-                    continue
-                if accounts.operation_available(entry, "free_busy", recovery=True):
-                    busy_accounts[alias] = keys[0]
-        fallback = next(iter(busy_accounts), None)
         hosts = {}
         # Keep contact sources independent even when they share a free/busy account.
         for key in guest_keys:
-            hosts.setdefault(self.owner("person", key)[0], []).append(key)
-        for host, keys in hosts.items():
-            query_account = host if host in busy_accounts else fallback or host
-            jobs["guests", host] = ("availability", {
+            host, person = self.owner("person", key)
+            prefer_source = host in groups or person.source != "email"
+            hosts.setdefault((host, prefer_source), []).append(key)
+        busy_accounts = {}
+        if hosts:
+            source_accounts = dict.fromkeys(host for host, prefer_source in hosts if prefer_source)
+            for alias in groups | source_accounts:
+                try:
+                    _, entry = accounts.connection(self.hass, self.name(alias))
+                    if alias not in groups:
+                        self.readable(alias)
+                except Problem:
+                    continue
+                if accounts.operation_available(entry, "free_busy", recovery=True):
+                    busy_accounts[alias] = groups[alias][0] if alias in groups else self.position(alias)
+        fallback = next((alias for alias in groups if alias in busy_accounts), None)
+        for route, keys in hosts.items():
+            host, prefer_source = route
+            query_account = host if prefer_source and host in busy_accounts else fallback or host
+            jobs["guests", route] = ("availability", {
                 **base, "account": query_account,
                 "calendar": busy_accounts.get(query_account) or self.position(query_account),
                 "people": keys,
             }, {"guests_only": True})
         done, failed = await self.each(jobs, partial=True)
         guest_schedules, unchecked, people_status = [], set(), None
-        for host, keys in hosts.items():
-            job = ("guests", host)
+        for route, keys in hosts.items():
+            job = ("guests", route)
             if lost := failed.pop(job, None):
                 if str(lost) not in _OUTAGES:
                     raise lost
@@ -537,12 +543,15 @@ class _Scope:
 
         found = await asyncio.gather(*map(look, jobs.values()))
         matches, choices, failed = [], [], {}
+        address_sets = set()
         exact_names, similar_names = {}, {}
         unclear, missed, no_email = None, False, False
         for (alias, source), result in zip(jobs, found, strict=True):
             if not isinstance(result, Problem):
                 if result.get("status") == "clarify_address":
-                    choices.extend({"account": alias, "source": source, **choice} for choice in result["choices"])
+                    offered = result["choices"]
+                    address_sets.add(frozenset(choice["email"].casefold() for choice in offered))
+                    choices.extend({"account": alias, "source": source, **choice} for choice in offered)
                 elif not any(m["email"] == result["email"] and m["account"] == alias for m in matches):
                     matches.append(
                         {"account": alias, "source": source, **_pick(result, "person email")}
@@ -560,7 +569,7 @@ class _Scope:
         suggestions = {"suggestions": list(names)[:people.SUGGESTIONS]} if names else {}
         # Books of one person often differ in capitals. The owner reviews the exact address.
         addresses = {match["email"].lower() for match in matches}
-        if unclear or len(addresses) > 1 or matches and choices:
+        if unclear or len(addresses) > 1 or len(address_sets) > 1 or matches and choices:
             if not (matches or choices or suggestions):
                 raise unclear
             return {
@@ -761,8 +770,7 @@ class _Scope:
 
     async def meeting(self, args, values):
         extra = {}
-        for key in args.get("people", ()):
-            self.owner("person", key)
+        guests = [self.owner("person", key)[1] for key in args.get("people", ())]
         if "event" in args:
             alias, (via, _, original, _) = self.owner("event", args["event"])
             extra["scope"] = args.get("scope", "instance" if original else "single")
@@ -775,9 +783,22 @@ class _Scope:
                 names = [args["account"]]
             else:
                 # The review shows the calendar by name, so a proposal needs the listing as well.
-                names = self.aliases(
-                    "calendars", "calendar_list", "calendar_read", "calendar_write", propose=True,
-                )
+                operations = ["calendar_list", "calendar_read", "calendar_write"]
+                if guests:
+                    operations.append("free_busy")
+                names = self.aliases("calendars", *operations, propose=True)
+                if guests:
+                    sources = {guest.via.account for guest in guests if guest.source != "email"}
+                    eligible = []
+                    for name in names:
+                        account = self.name(name)
+                        owner = self.settings.owner_for(account)
+                        if all(
+                            self.settings.can_read(source, owner, "contacts")
+                            for source in sources - {account}
+                        ):
+                            eligible.append(name)
+                    names = eligible
                 if not names:
                     raise Problem("no_access")
             alias, calendar = await self.calendar_for(names)

@@ -63,9 +63,10 @@ class ClarifyPerson(Problem):
 
 
 class ClarifyAddress(Problem):
-    def __init__(self, choices: tuple[tuple[str, str], ...]):
+    def __init__(self, choices: tuple[tuple[str, str], ...], *, name: str = ""):
         super().__init__("clarify_address")
         self.choices = choices
+        self.name = name
 
 
 def _display_name(names):
@@ -123,37 +124,55 @@ def _match(query, rows, *, selected_email=None):
     if len(matches) + len(without_email) > 1:
         names = [name for name, _, _ in matches] + without_email
         raise ClarifyPerson(tuple(dict.fromkeys(names))[:SUGGESTIONS])
-    _, values, fingerprint = matches[0]
+    name, values, fingerprint = matches[0]
     if len(values) == 1:
         return values[0], fingerprint
     if selected_email in values:
         return selected_email, fingerprint
     raise ClarifyAddress(
-        tuple((email, fingerprint) for email in values) if len(values) <= SUGGESTIONS else ()
+        tuple((email, fingerprint) for email in values) if len(values) <= SUGGESTIONS else (),
+        name=name,
     )
 
 
-def _google_rows(page, directory):
+def _google_rows(page, directory, query):
     _complete(page)
     field = "people" if directory else "results"
     items = _items(page, field) if field in page else []
     # searchContacts has a hard cap and does not prove completeness at the cap.
-    if (
+    incomplete = (
         len(items) >= 30 or page.get("nextPageToken") or page.get("has_more")
         or page.get("totalSize", len(items)) != len(items)
         or page.get("total", len(items)) != len(items)
-    ):
-        raise Problem("clarify_person")
+    )
+    exact, other = {}, {}
     for row in items:
-        person = row if directory else row["person"]
-        _complete(person)
-        names = [
-            name[k] for name in person.get("names", [])
-            for k in ("displayName", "givenName", "familyName") if k in name
-        ]
-        names.extend(n["value"] for n in person.get("nicknames", []))
-        emails = [e["value"] for e in person.get("emailAddresses", [])]
-        yield person["resourceName"], names, emails
+        try:
+            person = row if directory else row["person"]
+            _complete(person)
+            labels = person.get("names", [])
+            names = [
+                name[k] for name in labels
+                for k in ("displayName", "givenName", "familyName") if k in name
+            ]
+            names.extend(n["value"] for n in person.get("nicknames", []))
+            emails = [e["value"] for e in person.get("emailAddresses", [])]
+            key = person["resourceName"]
+        except (KeyError, TypeError):
+            raise Problem("contact_server") from None
+        if not incomplete:
+            yield key, names, emails
+            continue
+        if not isinstance(key, str) or not key.strip():
+            raise Problem("contact_server")
+        matched = folded(query) in {folded(_fold(name)) for name in names}
+        for email in emails:
+            literal_address(email)
+        if names:
+            display_names = [name["displayName"] for name in labels if "displayName" in name]
+            (exact if matched else other)[_display_name(display_names or names)] = None
+    if incomplete:
+        raise ClarifyPerson(tuple(exact | other)[:SUGGESTIONS])
 
 
 async def _google(session, access, query, directory):
@@ -254,7 +273,11 @@ async def async_resolve(
                     await _google(session, grant, "", False)
                     grant = await access()
                 page = await _google(session, grant, query, directory)
-                rows = list(_google_rows(page, directory))
+                try:
+                    rows = list(_google_rows(page, directory, query))
+                except ClarifyPerson:
+                    await current()
+                    raise
                 everyone = [names for _, names, _ in rows]
                 if not directory and not rows:
                     word = max(query.split(), key=len, default="")
@@ -263,8 +286,8 @@ async def async_resolve(
                         try:
                             stem = word[:max(4, len(word) - 3)]
                             page = await _google(session, grant, stem, False)
-                            everyone = [names for _, names, _ in _google_rows(page, False)]
-                        except Problem:
+                            everyone = [names for _, names, _ in _google_rows(page, False, stem)]
+                        except Exception:
                             pass  # Fallback results can only offer names.
             elif grant.provider == "yandex" and not directory:
                 from .yandex import contacts

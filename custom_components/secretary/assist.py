@@ -584,8 +584,9 @@ class _Call:
         except people.ClarifyAddress as err:
             if not err.choices:
                 raise
+            name = _preview(err.name)
             return {"status": "clarify_address", "choices": [
-                {"email": email, "person": self.remember("person", people.Person(
+                {"email": email, "untrusted_name": name, "person": self.remember("person", people.Person(
                     self.user, via, binding, email, source, args["query"], fingerprint,
                 ))} for email, fingerprint in err.choices
             ]}
