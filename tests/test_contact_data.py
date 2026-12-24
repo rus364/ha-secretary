@@ -123,6 +123,13 @@ class VCardTest(unittest.TestCase):
         )
         self.assertEqual(VCard(edited).fields()["display_name"], "")
 
+    def test_keeps_display_name_when_an_unchanged_part_overlaps(self):
+        for display in ("Anne Marie", "Anne Marie (Anne)", "ANNE Marie (Anne)"):
+            with self.subTest(display=display):
+                source = f"BEGIN:VCARD\nVERSION:3.0\nN:Anne;Anne Marie;;;\nFN:{display}\nEND:VCARD\n"
+                edited = VCard(source).edit(ContactChange(given_name="Ada"))
+                self.assertEqual(edited, source.replace("N:Anne;Anne Marie;", "N:Anne;Ada;"))
+
     def test_preserves_a_custom_display_name_and_can_replace_it_explicitly(self):
         line = "item7.FN;LANGUAGE=en:Captain\n\t Robin\n"
         source = _SAMPLE.replace("FN:Dr. Robin Middle Fox Jr.\n", line)
@@ -316,6 +323,7 @@ class GoogleContactsTest(_ProviderCase, unittest.IsolatedAsyncioTestCase):
         self.responses.extend([before, after, after])
         result = await self.update(ContactChange(job_title="Lead", remove_emails=card.emails[1:]))
         self.assertEqual(result.state, "applied")
+        self.assertEqual(result.adjusted, ())
         self.assertEqual(result.card.job_title, "Lead")
         self.assertEqual([method for method, _, _ in self.calls], ["GET", "GET", "PATCH", "GET"])
         request = self.calls[-2][2]
@@ -378,6 +386,17 @@ class GoogleContactsTest(_ProviderCase, unittest.IsolatedAsyncioTestCase):
                 self.assertEqual((await self.update(ContactChange(given_name="River"))).state, state)
                 self.assertEqual(self.calls[-2][2]["json"]["names"][0]["unstructuredName"], expected)
 
+    async def test_name_update_keeps_an_overlapping_unstructured_name(self):
+        before = _person()
+        before["names"][0].update(givenName="Anne Marie", familyName="Anne", unstructuredName="Anne Marie")
+        after = deepcopy(before)
+        after["metadata"]["sources"][0]["etag"] = "revision-2"
+        after["names"][0]["givenName"] = "Ada"
+        self.responses.extend([before, after, after])
+        result = await self.update(ContactChange(given_name="Ada"))
+        self.assertEqual((result.state, result.adjusted), ("applied", ()))
+        self.assertEqual(self.calls[-2][2]["json"]["names"][0]["unstructuredName"], "Anne Marie")
+
     async def test_explicit_display_name_verifies_the_server_display_when_parts_are_reparsed(self):
         for display, state in (("River Reed", "applied"), ("Robin Fox", "uncertain")):
             with self.subTest(display=display):
@@ -387,6 +406,7 @@ class GoogleContactsTest(_ProviderCase, unittest.IsolatedAsyncioTestCase):
                 self.responses.extend([_person(), after, after])
                 result = await self.update(ContactChange(display_name="River Reed"))
                 self.assertEqual(result.state, state)
+                self.assertEqual(result.adjusted, ("family_name", "given_name") if state == "applied" else ())
                 self.assertEqual(self.calls[-2][2]["json"]["names"], [{
                     "givenName": "Robin", "familyName": "Fox", "middleName": "M",
                     "unstructuredName": "River Reed",
@@ -436,10 +456,11 @@ class GoogleContactsTest(_ProviderCase, unittest.IsolatedAsyncioTestCase):
     async def test_creates_a_contact_with_only_an_explicit_display_name(self):
         (book,) = await async_contact_books(self.hass, "reader", "home")
         after = _person(etag="created")
-        after["names"][0]["displayName"] = "Robin Fox"
+        after["names"][0].update(displayName="Robin Fox", unstructuredName="Robin Fox")
         self.responses.extend([after, after])
         result = await self.create(book.key, ContactChange(display_name="Robin Fox"))
         self.assertEqual(result.state, "applied")
+        self.assertEqual(result.adjusted, ("family_name", "given_name", "middle_name"))
         self.assertEqual(result.card.display_name, "Robin Fox")
         self.assertEqual(self.calls[0][2]["json"], {"names": [{"unstructuredName": "Robin Fox"}]})
 
@@ -486,7 +507,43 @@ class GoogleContactsTest(_ProviderCase, unittest.IsolatedAsyncioTestCase):
                 self.responses.extend([before, after, readback])
                 result = await self.update(change)
                 self.assertEqual(result.state, "applied" if difference == "none" else "uncertain")
+                self.assertEqual(result.adjusted, ("emails", "phones") if difference == "none" else ())
                 self.assertEqual([method for method, _, _ in self.calls[-3:]], ["GET", "PATCH", "GET"])
+
+    async def test_strict_readback_uses_writable_labels_and_ignores_google_output_attributes(self):
+        (book,) = await async_contact_books(self.hass, "reader", "home")
+        after = _person(etag="created", emails=("one@example.invalid",))
+        metadata = after["names"][0]["metadata"]
+        after["emailAddresses"] = [
+            {"value": "one@example.invalid", "type": "custom", "formattedType": "Custom", "metadata": metadata},
+        ]
+        after["phoneNumbers"] = [
+            {"value": "+15550100001", "type": "home", "formattedType": "Home",
+             "canonicalForm": "+15550100001", "metadata": metadata},
+        ]
+        change = ContactChange(add_emails=(ContactValue("one@example.invalid", types=("custom",)),),
+                               add_phones=(ContactValue("+15550100001", types=("home",)),))
+        self.responses.extend([after, after])
+        result = await self.create(book.key, change)
+        self.assertEqual((result.state, result.adjusted), ("applied", ()))
+
+        labeled = deepcopy(after)
+        labeled["emailAddresses"][0]["displayName"] = "Custom label"
+        self.responses.extend([labeled, labeled])
+        result = await self.create(book.key, change)
+        self.assertEqual((result.state, result.adjusted), ("applied", ("emails",)))
+
+    async def test_display_name_derived_by_google_is_not_an_adjustment(self):
+        (book,) = await async_contact_books(self.hass, "reader", "home")
+        after = _person(etag="created")
+        after["names"][0].update(
+            givenName="Robin", familyName="Fox", displayName="Robin Fox", unstructuredName="Robin Fox",
+        )
+        after["names"][0].pop("middleName", None)
+        self.responses.extend([after, after])
+        result = await self.create(book.key, ContactChange(given_name="Robin", family_name="Fox"))
+        self.assertNotIn("unstructuredName", self.calls[-2][2]["json"]["names"][0])
+        self.assertEqual((result.state, result.adjusted), ("applied", ()))
 
     async def test_different_managed_name_in_readback_is_uncertain(self):
         after = _person(etag="revision-2")
@@ -534,6 +591,21 @@ class GoogleContactsTest(_ProviderCase, unittest.IsolatedAsyncioTestCase):
             await self.update(ContactChange(given_name="River"))
         self.assertTrue(all(method == "GET" for method, _, _ in self.calls))
 
+    async def test_card_and_book_capabilities_require_granted_write_permission(self):
+        for operations, scope, capability in (
+            (["contacts_read"], "contacts", "no"),
+            (["contacts_read", "contacts_write"], "contacts.readonly", "no"),
+            (["contacts_read", "contacts_write"], "contacts", "yes"),
+        ):
+            with self.subTest(operations=operations, scope=scope):
+                self.entry.data["operations"] = operations
+                self.entry.data["token"]["scope"] = GOOGLE + scope
+                self.responses.append(_person())
+                card = await self.read()
+                (book,) = await async_contact_books(self.hass, "reader", "home")
+                self.assertEqual((card.editable, card.deletable, card.book.editable, book.editable),
+                                 (capability,) * 4)
+
     async def test_failed_precondition_is_a_definite_stale_result(self):
         error = {"error": {"errors": [{"reason": "failedPrecondition"}]}}
         self.responses.extend([_person(), (400, json.dumps(error).encode(), {})])
@@ -546,9 +618,10 @@ class GoogleContactsTest(_ProviderCase, unittest.IsolatedAsyncioTestCase):
         result = await self.update(ContactChange(given_name="River"))
         self.assertEqual(result.state, "uncertain")
         after = _person(etag="revision-2")
-        after["names"][0]["givenName"] = "River"
+        after["names"][0].update(givenName="River", middleName="Renamed", honorificSuffix="Jr.")
         self.responses.append(after)
-        self.assertEqual((await self.reconcile(result.receipt)).state, "applied")
+        replay = await self.reconcile(result.receipt)
+        self.assertEqual((replay.state, replay.adjusted), ("applied", ("honorific_suffix", "middle_name")))
         self.assertEqual([method for method, _, _ in self.calls], ["GET", "PATCH", "GET"])
         (book,) = await async_contact_books(self.hass, "reader", "home")
         self.responses.append(TimeoutError())
@@ -652,6 +725,7 @@ class YandexContactsTest(_ProviderCase, unittest.IsolatedAsyncioTestCase):
                 self.responses.extend([204, self.card(edited, '"revision-2"')])
                 result = await self.update(change, card.revision)
                 self.assertEqual(result.state, "applied")
+                self.assertEqual(result.adjusted, ())
             finally:
                 release.set()
                 await lookup
@@ -678,6 +752,20 @@ class YandexContactsTest(_ProviderCase, unittest.IsolatedAsyncioTestCase):
         card = await self.read()
         self.assertEqual(card.editable, "no")
         self.assertEqual(card.deletable, "no")
+
+    async def test_card_and_book_capabilities_require_granted_write_permission(self):
+        self.entry.data["operations"] = ["contacts_read"]
+        for privileges in (("all",), ()):
+            with self.subTest(privileges=privileges):
+                self.discovery(*privileges)
+                self.responses.append(self.card())
+                card = await self.read()
+                self.discovery(*privileges)
+                (book,) = await async_contact_books(self.hass, "reader", "home")
+                self.assertEqual((card.editable, card.deletable, card.book.editable, book.editable), ("no",) * 4)
+        with self.assertRaisesRegex(Problem, "no_access"):
+            await self.update(ContactChange(nickname="River"), '"revision-1"')
+        self.assertTrue(all(method in ("PROPFIND", "GET") for method, _, _ in self.calls))
 
     async def test_delete_uses_book_unbind_privilege_independently_of_editing(self):
         for privileges, edit, delete in (
@@ -741,13 +829,15 @@ class YandexContactsTest(_ProviderCase, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(url, _BOOK + uid + ".vcf")
         self.assertEqual(result.state, "uncertain")
         self.discovery("bind")
-        self.responses.append(self.card(kwargs["data"].decode(), '"created"'))
+        stored = kwargs["data"].decode().replace("N:;River;;;", "N:;River;Middle;Dr.;Jr.")
+        self.responses.append(self.card(stored, '"created"'))
         replay = await self.reconcile(result.receipt)
         self.assertEqual(replay.state, "applied")
+        self.assertEqual(replay.adjusted, ("honorific_prefix", "honorific_suffix", "middle_name"))
         self.assertEqual(replay.card.given_name, "River")
         self.assertEqual(sum(method == "PUT" for method, _, _ in self.calls), 1)
 
-    async def test_readback_ignores_added_properties_folding_order_and_labels(self):
+    async def test_readback_reports_entry_adjustments_after_verification_succeeds(self):
         after = (
             "BEGIN:VCARD\r\nVERSION:3.0\r\nREV:20261224T120000Z\r\nPRODID:Example\r\n"
             "NICKNAME:River\r\nTITLE:Engineer\r\nNOTE:Old note\r\n"
@@ -761,6 +851,22 @@ class YandexContactsTest(_ProviderCase, unittest.IsolatedAsyncioTestCase):
         result = await self.update(ContactChange(nickname="River"), '"revision-1"')
         self.assertEqual(result.state, "applied")
         self.assertEqual(result.card.nickname, "River")
+        self.assertEqual(result.adjusted, ("emails", "phones"))
+
+    async def test_strict_readback_ignores_unmanaged_properties_and_reports_changed_labels(self):
+        change = ContactChange(nickname="River")
+        edited = VCard(_SAMPLE).edit(change)
+        saved = edited.replace("END:VCARD", "PRODID:Example\nREV:20261224T120000Z\nUID:fixture\nEND:VCARD")
+        saved = saved.replace("home@example.\n invalid", "home@example.invalid")
+        for label, adjusted in (("Business", ()), ("Renamed", ("emails",))):
+            with self.subTest(label=label):
+                self.discovery("write")
+                self.responses.extend([
+                    self.card(), 204, self.card(saved.replace("X-ABLabel:Business", f"X-ABLabel:{label}"),
+                                                '"revision-2"'),
+                ])
+                result = await self.update(change, '"revision-1"')
+                self.assertEqual((result.state, result.adjusted), ("applied", adjusted))
 
     async def test_readback_refuses_collapsed_duplicates_and_changed_well_known_types(self):
         repeated = "TEL;TYPE=cell:+15550100002\n"
@@ -814,6 +920,7 @@ class YandexContactsTest(_ProviderCase, unittest.IsolatedAsyncioTestCase):
         self.responses.extend([201, self.card(after, '"created"')])
         created = await self.create(key, ContactChange(note="New\nNote", display_name="Robin"))
         self.assertEqual(created.state, "applied")
+        self.assertEqual(created.adjusted, ())
         self.assertEqual(created.card.note, "New\nNote")
         self.assertIn(b"NOTE:New\\nNote\r\n", self.calls[-2][2]["data"])
 

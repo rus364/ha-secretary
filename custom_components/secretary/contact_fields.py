@@ -2,11 +2,13 @@
 
 from dataclasses import dataclass, fields
 from itertools import groupby, pairwise
+import json
 import re
 from typing import Literal
 from unicodedata import category
 
 from .planner import Problem, folded, literal_address
+from .providers import digest
 
 Editable = Literal["yes", "no", "unknown"]
 SINGLE = (
@@ -16,6 +18,7 @@ MULTIPLE = ("emails", "phones")
 MAX_ENTRIES = 100
 
 # Positions in vCard N: family, given, additional, prefix, suffix.
+NAME_PARTS = ("family_name", "given_name", "middle_name", "honorific_prefix", "honorific_suffix")
 _GIVEN_FIRST = (3, 1, 2, 0, 4)
 _NAME_ORDERS = (_GIVEN_FIRST, (3, 0, 1, 2, 4), (3, 0, 2, 1, 4))
 _ENTRY_TYPES = {"home": "home", "work": "work", "cell": "mobile", "mobile": "mobile", "fax": "fax"}
@@ -45,12 +48,11 @@ def _name_tokens(value):
             start += len(token)
 
 
-def _name_span(display, part):
+def _name_spans(display, part):
     tokens = list(_name_tokens(display))
     keys = [folded(token) for token, _ in tokens]
     wanted = [folded(token) for token, _ in _name_tokens(part)]
     count = len(wanted)
-    exact, equivalent = [], []
     for index in range(len(tokens) - count + 1):
         if keys[index:index + count] != wanted:
             continue
@@ -61,9 +63,12 @@ def _name_span(display, part):
             end < len(display) and _token_kind(display[end]) == "word"
         ):
             continue
-        matches = exact if display[start:end] == part else equivalent
-        matches.append((start, end))
-    matches = exact or equivalent
+        yield start, end
+
+
+def _name_span(display, part):
+    spans = list(_name_spans(display, part))
+    matches = [(start, end) for start, end in spans if display[start:end] == part] or spans
     return matches[0] if len(matches) == 1 else None
 
 
@@ -79,6 +84,13 @@ def update_display_name(display, parts, replacements):
     }
     edits = sorted((*span, replacements[index]) for index, span in matches.items())
     if any(left[1] > right[0] for left, right in pairwise(edits)):
+        return display
+    if edits and any(
+        start < kept_end and kept_start < end
+        for index, part in enumerate(parts) if part and index not in replacements
+        for kept_start, kept_end in _name_spans(display, part)
+        for start, end, _ in edits
+    ):
         return display
     if None not in parts and any(parts[index] == "" for index in replacements):
         for order in _NAME_ORDERS:
@@ -107,6 +119,11 @@ def entry_fingerprint(entries):
         (value, sorted({_ENTRY_TYPES[kind] for kind in map(str.lower, types) if kind in _ENTRY_TYPES}))
         for value, types in entries
     )
+
+
+def field_fingerprints(values):
+    """Hash each field separately, preserving list order and duplicates."""
+    return tuple((key, digest(json.dumps(value, sort_keys=True))) for key, value in sorted(values.items()))
 
 
 def text(value, limit=512, *, multiline=False):

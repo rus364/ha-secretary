@@ -4,7 +4,9 @@ import json
 import re
 
 from .bounded import read_json, single_attempt
-from .contact_fields import MAX_ENTRIES, ContactValue, note_text, text, update_display_name
+from .contact_fields import (
+    MAX_ENTRIES, NAME_PARTS, ContactValue, field_fingerprints, note_text, text, update_display_name,
+)
 from .planner import Problem
 from .providers import digest
 
@@ -158,6 +160,33 @@ def fingerprints(fields, change):
     return tuple(expected)
 
 
+def _strict_values(field, rows):
+    keys = _FIELDS[field]
+    if field in ("emailAddresses", "phoneNumbers"):
+        attributes = ("value", "type", "displayName") if field == "emailAddresses" else ("value", "type")
+        return {next(iter(keys)): [tuple(row.get(key) or "" for key in attributes) for row in rows]}
+    if field == "names":
+        keys = {**keys, **dict(zip(NAME_PARTS, _NAME_PARTS, strict=True))}
+    values = {}
+    for key, attribute in keys.items():
+        stored = [row.get(attribute) or "" for row in rows]
+        if field == "biographies":
+            stored = [note_text(value) for value in stored]
+        values[key] = stored if any(stored) else []
+    return values
+
+
+def strict_fingerprints(fields):
+    """Record the managed values in the field groups sent to Google."""
+    values = {}
+    for field, rows in fields.items():
+        values.update(_strict_values(field, rows))
+    if not values.get("display_name"):
+        # Google derives a missing display name from the name parts.
+        values.pop("display_name", None)
+    return field_fingerprints(values)
+
+
 class GoogleContact:
     def __init__(self, person):
         self.person = person
@@ -305,3 +334,12 @@ class GoogleContact:
         return self.source is not None and all(
             self._read_fingerprint(field) == value for field, value in expected
         )
+
+    def strict_fingerprints(self):
+        values = {}
+        for field in _FIELDS:
+            try:
+                values.update(_strict_values(field, self._values(field)))
+            except Problem:
+                continue
+        return field_fingerprints(values)

@@ -26,7 +26,7 @@ _GOOGLE_BOOK = "google-contacts"
 
 @dataclass(frozen=True, repr=False)
 class ContactReceipt:
-    """Private verification evidence for a single attempt."""
+    """Private verification evidence and bounded digests of the sent managed fields."""
 
     key: ContactKey
     provider: str
@@ -34,19 +34,31 @@ class ContactReceipt:
     revision: str = ""
     fingerprint: str | tuple[tuple[str, str], ...] = ""
     source_id: str = ""
+    sent_fields: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True, repr=False)
 class ContactResult:
+    """A write outcome and the names of any managed fields adjusted after it applied."""
+
     state: Literal["applied", "unchanged", "uncertain"]
     card: ContactCard | None = None
     receipt: ContactReceipt | None = None
+    adjusted: tuple[str, ...] = ()
 
 
 @dataclass(repr=False)
 class _Snapshot:
     card: ContactCard
     data: object
+
+
+def _applied(receipt, snapshot):
+    if snapshot is None:
+        return ContactResult("applied")
+    stored = dict(snapshot.data.strict_fingerprints()) if receipt.sent_fields else {}
+    adjusted = tuple(key for key, value in receipt.sent_fields if stored.get(key) != value)
+    return ContactResult("applied", snapshot.card, adjusted=adjusted)
 
 
 def _card_path(book_url, key):
@@ -99,7 +111,7 @@ class _ContactAccess:
             raise Problem("no_access")
         if self.access is not None and not accounts.operation_available(entry, "contacts_read"):
             raise Problem("no_access")
-        if write and not accounts.operation_available(entry, "contacts_write"):
+        if write and not self._can_write():
             raise Problem("no_access")
 
     async def start(self, *, write=False):
@@ -111,16 +123,19 @@ class _ContactAccess:
         if self.access.provider != self.provider:
             raise Problem("no_access")
 
+    def _can_write(self):
+        return accounts.operation_available(self.entry, "contacts_write")
+
     def _google_book(self):
-        editable = "yes" if accounts.operation_available(self.entry, "contacts_write") else "no"
-        return ContactBook(self.key(_GOOGLE_BOOK), "", editable)
+        return ContactBook(self.key(_GOOGLE_BOOK), "", "yes" if self._can_write() else "no")
 
     def _yandex_book(self, book):
         try:
             name = text(book.name)
         except Problem:
             name = ""
-        return ContactBook(self.key(book.url), name, book.editable("create"))
+        editable = book.editable("create") if self._can_write() else "no"
+        return ContactBook(self.key(book.url), name, editable)
 
     async def books(self):
         from .yandex import address_books
@@ -165,9 +180,10 @@ class _ContactAccess:
             if contact_google.returned_key(payload) != key.resource:
                 raise Problem("stale_contact")
             saved = contact_google.GoogleContact(payload)
-            editable = "yes" if saved.source is not None else "no"
+            book = self._google_book()
+            editable = book.editable if saved.source is not None else "no"
             card = ContactCard(
-                key, saved.revision, self._google_book(), editable, deletable=editable, **saved.fields(),
+                key, saved.revision, book, editable, deletable=editable, **saved.fields(),
             )
             return _Snapshot(card, saved)
 
@@ -183,10 +199,11 @@ class _ContactAccess:
         saved = VCard(source)
         conditional = strong_etag(etag)
         revision = etag if conditional else digest(source)
+        writable = conditional and self._can_write()
         card = ContactCard(
             key, revision, self._yandex_book(book),
-            book.editable() if conditional else "no",
-            deletable=book.editable("delete") if conditional else "no",
+            book.editable() if writable else "no",
+            deletable=book.editable("delete") if writable else "no",
             **saved.fields(),
         )
         return _Snapshot(card, saved)
@@ -256,7 +273,7 @@ class _ContactAccess:
         self.cache(receipt.key, book, snapshot if applied else None)
         if not applied:
             return ContactResult("uncertain", receipt=receipt)
-        return ContactResult("applied", snapshot.card if snapshot else None)
+        return _applied(receipt, snapshot)
 
 
 async def async_contact_books(hass, user_id: str, account: str) -> tuple[ContactBook, ...]:
@@ -301,6 +318,7 @@ async def async_create_contact(
             receipt = ContactReceipt(
                 access.key(_GOOGLE_BOOK), access.provider, "create",
                 fingerprint=contact_google.fingerprints(body, change),
+                sent_fields=contact_google.strict_fingerprints(body),
             )
         else:
             if destination.editable("create") == "no":
@@ -313,8 +331,10 @@ async def async_create_contact(
             body = _vcard_payload(edited)
             key = access.key(destination.url.rstrip("/") + "/" + uid + ".vcf")
             _card_path(destination.url, key.resource)
+            sent = VCard(edited)
             receipt = ContactReceipt(
-                key, access.provider, "create", fingerprint=VCard(edited).fingerprint(),
+                key, access.provider, "create",
+                fingerprint=sent.fingerprint(), sent_fields=sent.strict_fingerprints(),
             )
         return await access.send(receipt, destination, body, None, authorize)
 
@@ -341,7 +361,7 @@ async def _change_contact(hass, user_id, account, key, revision, change, authori
         capability = before.card.deletable if change is None else before.card.editable
         if capability == "no":
             raise Problem("contact_read_only")
-        body, source, fingerprint, source_id = None, None, "", ""
+        body, source, fingerprint, source_id, sent_fields = None, None, "", "", ()
         if change is None:
             action = "delete"
         else:
@@ -353,13 +373,18 @@ async def _change_contact(hass, user_id, account, key, revision, change, authori
                 source = before.data.source
                 source_id = source["id"]
                 fingerprint = contact_google.fingerprints(body, change)
+                sent_fields = contact_google.strict_fingerprints(body)
             else:
                 edited = before.data.edit(change)
                 if before.data.source == edited:
                     return ContactResult("unchanged", before.card)
                 body = _vcard_payload(edited)
-                fingerprint = VCard(edited).fingerprint()
-        receipt = ContactReceipt(key, access.provider, action, revision, fingerprint, source_id)
+                sent = VCard(edited)
+                fingerprint = sent.fingerprint()
+                sent_fields = sent.strict_fingerprints()
+        receipt = ContactReceipt(
+            key, access.provider, action, revision, fingerprint, source_id, sent_fields=sent_fields,
+        )
         return await access.send(receipt, book, body, source, authorize)
 
 
@@ -403,4 +428,4 @@ async def async_reconcile_contact(
         if not applied:
             return ContactResult("uncertain", receipt=receipt)
         access.cache(receipt.key, book, snapshot)
-        return ContactResult("applied", snapshot.card if snapshot else None)
+        return _applied(receipt, snapshot)

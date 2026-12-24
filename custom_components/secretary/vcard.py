@@ -5,7 +5,8 @@ import json
 import re
 
 from .contact_fields import (
-    MAX_ENTRIES, ContactValue, entry_fingerprint, format_name, note_text, text, update_display_name,
+    MAX_ENTRIES, NAME_PARTS, ContactValue, entry_fingerprint, field_fingerprints, format_name,
+    note_text, text, update_display_name,
 )
 from .planner import Problem, folded
 from .providers import digest
@@ -154,6 +155,25 @@ class VCard:
                 fields[key] = entry_fingerprint((entry.value, entry.types) for entry in fields[key])
         fields["unreadable"] = sorted(fields["unreadable"])
         return digest(json.dumps(fields, sort_keys=True))
+
+    def strict_fingerprints(self):
+        """Record managed values without the verification normalization of entries."""
+        values = self.fields()
+        values.pop("unreadable")
+        for key in _MULTIPLE.values():
+            if key in values:
+                values[key] = [(entry.value, entry.types, entry.label) for entry in values[key]]
+        try:
+            _, _, names = self._names()
+        except Problem:
+            pass
+        else:
+            for key, part in zip(NAME_PARTS, names, strict=True):
+                try:
+                    values[key] = tuple(map(_decode, _parts(part, ",")))
+                except Problem:
+                    values[key] = part
+        return field_fingerprints(values)
 
     def _one(self, field):
         indices = self.properties.get(field, [])
