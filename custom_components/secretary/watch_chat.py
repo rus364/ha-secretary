@@ -114,28 +114,41 @@ class WatchChat:
             if caller not in self.runner.config(owner).managers:
                 raise Problem("no_access")
             await accounts.active_user(self.runner.hass, caller)
+        try:
+            await self.runner.runtime.notebook(owner).async_read(caller=owner)
+        except OSError:
+            raise Problem("unavailable") from None
 
-        attempted = False
+        seed = {"untrusted_handoff": text, "secretary": "", "tainted": True}
+        evicted = None
 
         def guard():
-            nonlocal attempted
+            nonlocal evicted
             if caller != owner and caller not in self.runner.config(owner).managers:
                 raise Problem("no_access")
             # The selected channel can route text replies only with an active review queue.
             if get_reviews(self.runner.hass, owner_id=owner) is None:
                 raise Problem("unavailable")
-            attempted = True
+            history = self.turns.setdefault(owner, deque(maxlen=4))
+            evicted = history[0] if len(history) == history.maxlen else None
+            history.append(seed)
 
         preview = _preview(text, MESSAGE_LIMIT - 128, collapse=False)
         message = f"{self.label('watch_handoff_header')}\n{preview}"
         try:
             sent = await self._send(owner, message, guard=guard, raise_rejected=True)
         except MessageRejected:
+            history = self.turns.get(owner)
+            if history is not None:
+                for index, item in enumerate(history):
+                    if item is seed:
+                        del history[index]
+                        if evicted is not None and len(history) < history.maxlen:
+                            history.appendleft(evicted)
+                        if not history:
+                            self.turns.pop(owner, None)
+                        break
             raise Problem("unavailable") from None
-        if attempted:
-            self.turns.setdefault(owner, deque(maxlen=4)).append({
-                "untrusted_handoff": text, "secretary": "", "tainted": True,
-            })
         if sent is None:
             raise Problem("unavailable")
 

@@ -384,22 +384,55 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.f.sent)
         self.assertNotIn(self.owner, self.runner.chat.turns)
 
-    async def test_handoff_without_ack_seeds_conversation(self):
-        text = "Enter an email."
-        send = tg.api.async_send_message
-
-        async def deliver_without_ack(*args, **kwargs):
-            await send(*args, **kwargs)
-            return None
-
-        with patch.object(tg.api, "async_send_message", side_effect=deliver_without_ack):
-            result = await self.assist_turn(self.owner)("watch", operation="handoff", text=text)
+    async def test_handoff_requires_readable_notebook(self):
+        book = self.runner.runtime.notebook(self.owner)
+        with patch.object(book, "async_read", side_effect=OSError("disk error")):
+            result = await self.assist_turn(self.owner)("watch", operation="handoff", text="Enter an email.")
         self.assertTrue(result.error)
         self.assertEqual(result.data["status"], "unavailable")
-        self.assertEqual(self.f.text, "Continue in Telegram:\n" + text)
-        self.assertEqual(list(self.runner.chat.turns[self.owner]), [{
-            "untrusted_handoff": text, "secretary": "", "tainted": True,
-        }])
+        self.assertFalse(self.f.sent)
+        self.assertNotIn(self.owner, self.runner.chat.turns)
+
+    async def test_handoff_without_ack_seeds_conversation_before_send_returns(self):
+        text = "Enter an email."
+        send = tg.api.async_send_message
+        delivered = asyncio.Event()
+        release = asyncio.Event()
+
+        async def deliver_slowly(*args, **kwargs):
+            sent = await send(*args, **kwargs)
+            if not delivered.is_set():
+                delivered.set()
+                await release.wait()
+                return None
+            return sent
+
+        async def respond(task, chat_log):
+            payload = json.loads(task.instructions.splitlines()[-1])
+            self.assertEqual(payload["untrusted_earlier_turns"], [{
+                "untrusted_handoff": text, "secretary": "",
+            }])
+            edit = await chat_log.llm_api.async_call_tool(llm.ToolInput("secretary__watch", {
+                "operation": "set_wishes", "wishes": "Quiet nights.",
+            }))
+            self.assertFalse(edit.error)
+            self.assertEqual(edit.data["status"], "pending_confirmation")
+            return ""
+
+        self.entity.respond.side_effect = respond
+        with patch.object(tg.api, "async_send_message", side_effect=deliver_slowly):
+            pending_handoff = asyncio.create_task(
+                self.assist_turn(self.owner)("watch", operation="handoff", text=text)
+            )
+            await delivered.wait()
+            await self.f.emit(self.f.message("sample@example.invalid"))
+            await self.drain()
+            release.set()
+            result = await pending_handoff
+        self.assertTrue(result.error)
+        self.assertEqual(result.data["status"], "unavailable")
+        self.assertEqual(self.f.sent[1]["text"], "Continue in Telegram:\n" + text)
+        self.assertTrue(any("Save" in self.f.buttons(mid) for mid in self.f.sent))
 
     async def test_handoff_continuation_keeps_account_approval(self):
         provider = inbox.MailTest()
