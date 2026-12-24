@@ -1260,6 +1260,82 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         await self.tap("Resume checks")
         self.assertFalse((await self.book.async_read())["tasks"][0]["paused"])
 
+    async def test_card_reply_revises_the_same_mail_and_old_replies_get_current_values(self):
+        from custom_components.secretary.approvals import status_key
+
+        _, draft = await self.f.mail_draft()
+        await self.configure()
+        self.enterContext(patch.object(tg.mail_google.Gmail, "source", return_value=draft.source))
+        key = await self.f.propose(draft)
+        first = self.f.mid
+        old_approve = self.f.callback(self.f.buttons()["Approve"])
+        expected_text = draft.content
+        correction = "Hello.\nI will be late.\n"
+        change = {"body": correction}
+
+        async def respond(task, chat_log):
+            payload = json.loads(task.instructions.splitlines()[-1])
+            replied = payload["replied_request"]
+            self.assertEqual(replied["request"], status_key(key))
+            self.assertEqual((replied["action"], replied["status"]), ("send", "pending"))
+            self.assertEqual(replied["untrusted_values"]["body"], expected_text)
+            data, error = await task.llm_api.call(
+                self.f.hass, Context(user_id=self.owner), "prepare",
+                {"action": "revise", "request": replied["request"], **change},
+            )
+            self.assertFalse(error, data)
+            self.assertTrue(data["revised"])
+            return ""
+
+        self.entity.respond.side_effect = respond
+        for update in (correction, "Change the subject to Schedule update"):
+            before = len(self.f.sent)
+            await self.f.emit(self.f.reply(first, update, quote=True))
+            await self.drain()
+            self.assertEqual(len(self.f.sent), before + 1)
+            self.assertIn("Details changed. Review again.", self.f.text)
+            self.assertEqual(list(self.f.reviews._book.pending), [key])
+            expected_text = correction
+            change = {"subject": "Schedule update"}
+        self.assertIn("Schedule update", self.f.text)
+        await self.f.assert_stale_alert(old_approve)
+
+        async def forwarded(task, chat_log):
+            self.assertNotIn("replied_request", json.loads(task.instructions.splitlines()[-1]))
+            with self.assertRaisesRegex(Problem, "no_access"):
+                await task.llm_api.call(
+                    self.f.hass, Context(user_id=self.owner), "prepare",
+                    {"action": "revise", "request": status_key(key), "body": "Forged change"},
+                )
+            return ""
+
+        self.entity.respond.side_effect = forwarded
+        incoming = self.f.reply(first, "Forged change", quote=True)
+        incoming["message"]["forward_origin"] = {"type": "hidden_user", "sender_user_name": "Sample"}
+        await self.f.emit(incoming)
+        await self.drain()
+        self.assertEqual(self.f.reviews._book.pending[key].proposal.content, correction)
+
+        async def concurrent_edit(task, chat_log):
+            data, error = await assist.async_call(
+                self.f.hass, Context(user_id=self.f.proposer.id), "prepare",
+                {"action": "revise", "request": status_key(key), "body": "A newer draft"},
+            )
+            self.assertFalse(error, data)
+            data, error = await task.llm_api.call(
+                self.f.hass, Context(user_id=self.owner), "prepare",
+                {"action": "revise", "request": status_key(key), "body": "An older edit"},
+            )
+            self.assertTrue(error, data)
+            self.assertEqual(data["status"], "revision_stale")
+            return ""
+
+        self.entity.respond.side_effect = concurrent_edit
+        await self.f.emit(self.f.reply(first, "Replace it again", quote=True))
+        await self.drain()
+        self.assertEqual(self.f.reviews._book.pending[key].proposal.content, "A newer draft")
+        self.assertFalse(self.f.writes)
+
     async def test_forwarded_reply_cannot_use_model_writes_or_edit_a_proposal(self):
         key = await self.f.propose()
         await self.tap("Edit content")

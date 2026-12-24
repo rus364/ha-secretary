@@ -11,12 +11,13 @@ import secrets
 import time
 from typing import TYPE_CHECKING, Never
 
-from . import accounts, task_data, watch
+from . import accounts, calendar_api, task_data, watch
 from .approvals import (
     LIFETIME,
     MAX_PENDING,
     SECTIONS,
     Book,
+    BUILTIN_ACTIONS,
     Handler,
     Outcome,
     Proposal,
@@ -25,7 +26,7 @@ from .approvals import (
     decision_key,
     status_key,
 )
-from .mail_model import MAIL_SEND, body, subject
+from .mail_model import MAIL_REPLY, MAIL_SEND, body, draft_values, subject
 from .messages import ENGLISH, RUSSIAN
 from .planner import Problem
 from .providers import digest
@@ -48,6 +49,16 @@ _PROMPT_TEXTS = {
         *(field + "_prompt" for field in _FIELD_PROMPTS),
     )
 }
+
+
+def request_action(p: Proposal) -> str:
+    if p.builtin:
+        if p.feature == "tasks":
+            return p.action + "_task" if p.action in BUILTIN_ACTIONS["tasks"] else "custom"
+        if p.feature == "mail":
+            return "reply" if p.action == MAIL_REPLY else "send"
+        return p.action
+    return "custom"
 
 
 def _edit_fields(p: Proposal) -> tuple[str, ...]:
@@ -147,6 +158,7 @@ class Reviews:
         self._screens: dict[int, dict[str, str]] = {}
         self._inflight: frozenset[str] = frozenset()
         self._cards: dict[str, Card] = {}
+        self._delivered_cards: dict[int, str] = {}
         self._pages = Pages(channel, self._send, self._retire_buttons, self._menu_action)
         self._text_prompt: Prompt | None = None
         self._prompt_messages: deque[int] = deque(maxlen=32)
@@ -220,28 +232,144 @@ class Reviews:
                 )
             ):
                 raise Problem("no_access")
-            hass = self._channel.hass
-            service, entry = accounts.connection(hass, account)
-            if (
-                service.runtime_data is not self._settings
-                or self._settings != Settings.from_options(service.options)
-            ):
-                raise Problem("no_access")
-            if feature == "calendars":
-                allowed = accounts.calendar_review_available(
-                    hass, self._settings, account, recovery=status == "uncertain"
-                )
-            elif feature == "tasks":
-                adapter = entry.runtime_data.tasks
-                allowed = adapter and source in adapter.sources and (
-                    (source == "local" and entry.runtime_data.status in ("unchecked", "ready", "partial"))
-                    or (source == "google" and accounts.operation_available(entry, "tasks_read"))
-                )
-            else:
-                allowed = feature == "mail" and accounts.operation_available(entry, "mail_read")
-            if not allowed:
+            if not self._provider_available(record, source, recovery=status == "uncertain"):
                 raise Problem("no_access")
             return status, feature
+
+    def _provider_available(self, record, source, *, recovery=False) -> bool:
+        hass = self._channel.hass
+        account, feature = record.account, record.feature
+        service, entry = accounts.connection(hass, account)
+        if (
+            service.runtime_data is not self._settings
+            or self._settings != Settings.from_options(service.options)
+        ):
+            return False
+        if feature == "calendars":
+            return accounts.calendar_review_available(hass, self._settings, account, recovery=recovery)
+        if feature == "tasks":
+            adapter = entry.runtime_data.tasks
+            return adapter and source in adapter.sources and (
+                (source == "local" and entry.runtime_data.status in ("unchecked", "ready", "partial"))
+                or (source == "google" and accounts.operation_available(entry, "tasks_read"))
+            )
+        return feature == "mail" and accounts.operation_available(entry, "mail_read")
+
+    def _tool_visible(self, request, caller, users, *, recovery=False):
+        p = request.proposal
+        if (
+            caller not in users or caller not in (self._owner, request.proposer)
+            or request.expires <= _now() and not request.uncertain
+            or not self._visible(request, users, recovery=recovery)
+            or (caller != self._owner and (
+                not self._allowed(request, users)
+                or (p.feature != "mail" or p.action != MAIL_SEND)
+                and not p.readable(self._settings, caller)
+            ))
+        ):
+            return False
+        if not p.builtin:
+            return True
+        try:
+            if self._registration(p) is None or not self._provider_available(p, p.source, recovery=recovery):
+                return False
+            if not recovery and not request.uncertain:
+                hass = self._channel.hass
+                _, entry = accounts.connection(hass, p.account)
+                if p.meeting:
+                    operations = {"calendar_list", "calendar_write"}
+                    if p.attendees and p.action in ("create", "reschedule"):
+                        operations.add("free_busy")
+                    role = entry.runtime_data.calendar_roles.get(p.destination)
+                    if p.provider == "google" and role and role.role not in calendar_api.GOOGLE_WRITERS:
+                        return False
+                elif p.feature == "mail":
+                    operations = {"mail_send"}
+                else:
+                    operations = {"tasks_write"} if p.source == "google" else set()
+                if not all(accounts.operation_available(entry, op) for op in operations):
+                    return False
+                if p.meeting:
+                    for account, operations in p.meeting.contact_proof_accounts(p.account).items():
+                        _, contact_entry = accounts.connection(hass, account)
+                        if not all(accounts.operation_available(contact_entry, op) for op in operations):
+                            return False
+        except Problem:
+            return False
+        return True
+
+    async def pending_for(self, caller) -> tuple[Request, ...]:
+        async with self._lock:
+            users = await self._channel.users(self._owner)
+            return tuple(
+                request for request in reversed(self._book.pending.values())
+                if not request.uncertain and self._tool_visible(request, caller, users)
+            )
+
+    async def replied_request(self, caller, message_id) -> tuple[str, Request | None] | None:
+        async with self._lock:
+            if key := self._delivered_cards.get(message_id):
+                users = await self._channel.users(self._owner)
+                request = self._book.pending.get(key)
+                if request and self._tool_visible(request, caller, users):
+                    return ("uncertain" if request.uncertain else "pending"), request
+                return "revision_stale", None
+        return None
+
+    async def find_pending(self, caller, key, *, recovery=False):
+        request_id = next((
+            r.id for r in self._book.pending.values()
+            if caller in (self._owner, r.proposer) and status_key(r.id) == key
+        ), None)
+        if request_id is None:
+            return None
+        async with self._lock:
+            request = self._book.pending.get(request_id)
+            if request is None:
+                raise Problem("revision_stale")
+            users = await self._channel.users(self._owner)
+            if request.expires <= _now() and not request.uncertain:
+                raise Problem("revision_stale")
+            if not self._tool_visible(request, caller, users, recovery=recovery):
+                raise Problem("no_access")
+            if request.uncertain:
+                raise Problem("uncertain")
+            return request, self._registration(request.proposal)
+
+    async def check_current_pending(self, caller, request, registration):
+        async with self._lock:
+            await self._current_pending(caller, request, registration)
+
+    async def _current_pending(self, caller, request, registration, *, recovery=False):
+        users = await self._channel.users(self._owner)
+        if (
+            self._book.pending.get(request.id) is not request or request.uncertain
+            or request.expires <= _now() or self._registration(request.proposal) is not registration
+        ):
+            raise Problem("revision_stale")
+        if not self._tool_visible(request, caller, users, recovery=recovery):
+            raise Problem("no_access")
+
+    async def revise(self, caller, request, registration, draft):
+        async with self._lock:
+            await self._current_pending(caller, request, registration)
+            if not registration:
+                raise Problem("no_access")
+            edited = replace(request, proposal=draft)
+            if self._duplicate(request, draft):
+                raise Problem("unavailable")
+            refreshed = await self._refresh(registration, edited, report_errors=True)
+            await self._current_pending(caller, request, registration)
+            if refreshed is None or not await self._can_proceed(edited, registration, refreshed):
+                raise Problem("unavailable")
+            if request.expires <= _now():
+                raise Problem("revision_stale")
+            await self._revise(request, refreshed, report_error=True, editor=caller)
+
+    async def withdraw(self, caller, request, registration):
+        async with self._lock:
+            await self._current_pending(caller, request, registration, recovery=True)
+            await self._reject(request)
 
     async def close(self) -> None:
         async with self._lock:
@@ -249,6 +377,7 @@ class Reviews:
             self._channel.closed = True
             self._screens.clear()
             self._cards.clear()
+            self._delivered_cards.clear()
             self._pages.retire()
             self._text_prompt = None
 
@@ -377,7 +506,7 @@ class Reviews:
         return dispatch.proposer, check
 
     async def _refresh(
-        self, registration: Registration, request: Request, *, editing=False
+        self, registration: Registration, request: Request, *, editing=False, report_errors=False,
     ) -> Refreshed | None:
         """Require an authoritative snapshot with verified conflicts and revision."""
         proposal = request.proposal
@@ -386,7 +515,7 @@ class Reviews:
         try:
             current = await registration.handler.refresh(proposal)
         except Problem as err:
-            if editing and proposal.meeting and str(err) == "meeting_conflict":
+            if report_errors or editing and proposal.meeting and str(err) == "meeting_conflict":
                 raise
             return None
         except Exception:
@@ -641,6 +770,8 @@ class Reviews:
                 return prior.id
             if len(self._book.pending) + len(self._book.unresolved) >= MAX_PENDING:
                 raise Problem("unavailable")
+            if current.builtin and current.feature == "mail":
+                request.requester_mail_fields = tuple(draft_values(current))
             self._book.pending[request.id] = request
             await self._channel.save(self._book)
             await self._show(request, refreshed=refreshed)
@@ -676,6 +807,8 @@ class Reviews:
                 # Retire the original keyboard on fallback and renew an edited screen's place.
                 if target is not None:
                     self._screens.pop(target, None)
+                    if sent == target:
+                        self._delivered_cards.pop(target, None)
                 self._screens[sent] = mapping
                 if len(self._screens) > 128:
                     del self._screens[next(iter(self._screens))]
@@ -752,6 +885,10 @@ class Reviews:
         ]
         if message_id := await self._send(screen):
             self._cards[request.id] = Card(message_id, buttons, registration)
+            self._delivered_cards.pop(message_id, None)
+            self._delivered_cards[message_id] = request.id
+            if len(self._delivered_cards) > 128:
+                del self._delivered_cards[next(iter(self._delivered_cards))]
 
     async def _pending(self, notice: str = "") -> None:
         users = await self._channel.users(self._owner)
@@ -1004,9 +1141,7 @@ class Reviews:
             if verb == "defer":
                 await self._pending()
             elif verb == "reject":
-                self._book.finish(request, "rejected", _now())
-                await self._channel.save(self._book)
-                await self._pending("rejected")
+                await self._reject(request)
             elif verb == "edit":
                 await self._prompt(request)
             elif verb == "edit_fields":
@@ -1022,6 +1157,12 @@ class Reviews:
             return
         if incoming.callback_id:
             await self._channel.answer(incoming.callback_id, stale=True)
+
+    async def _reject(self, request):
+        self._retire_card(request.id)
+        self._book.finish(request, "rejected", _now())
+        await self._channel.save(self._book)
+        await self._pending("rejected")
 
     async def _pick_field(self, request: Request) -> None:
         p = request.proposal
@@ -1196,7 +1337,9 @@ class Reviews:
             )
         )
 
-    async def _revise(self, request: Request, refreshed: Refreshed, *, from_edit=False) -> None:
+    async def _revise(
+        self, request: Request, refreshed: Refreshed, *, from_edit=False, report_error=False, editor=None,
+    ) -> None:
         current = refreshed.proposal
         revised = replace(request, proposal=current)
         if self._duplicate(request, current):
@@ -1204,10 +1347,24 @@ class Reviews:
         elif not self._channel.menu.can_display(revised):
             notice = "too_long"
         else:
+            if current.builtin and current.feature == "mail":
+                previous = draft_values(request.proposal)
+                known = request.requester_mail_fields or ()
+                author = self._owner if from_edit else editor
+                revised.requester_mail_fields = tuple(
+                    name for name, value in draft_values(current).items()
+                    if (name in known if previous[name] == value else author == request.proposer)
+                )
             self._book.pending[request.id] = revised
-            await self._channel.save(self._book)
+            try:
+                await self._channel.save(self._book)
+            except BaseException:
+                self._book.pending[request.id] = request
+                raise
             await self._show(revised, "changed", refreshed=refreshed)
             return
+        if report_error:
+            raise Problem(notice)
         if from_edit:
             await self._edit_error(request, notice)
         else:
@@ -1266,7 +1423,7 @@ class Reviews:
 
     async def _release(self, request: Request, notice: str) -> None:
         """Persist a stopped attempt before offering a fresh manual decision."""
-        request.uncertain = False
+        self._book.pending[request.id] = replace(request, uncertain=False)
         await self._channel.save(self._book)
         await self._expire()
         await self._pending(notice)
@@ -1296,7 +1453,7 @@ class Reviews:
             await self._pending("meeting_applied" if request.proposal.meeting else "applied")
         elif checked_users is not None and result is Outcome.NOT_APPLIED:
             if self._allowed(request, checked_users):
-                request.uncertain = False
+                self._book.pending[request.id] = replace(request, uncertain=False)
             else:
                 self._book.finish(request, "not_applied", _now())
             await self._channel.save(self._book)

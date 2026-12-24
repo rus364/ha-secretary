@@ -515,6 +515,9 @@ class WatchChat:
             await asyncio.sleep(max(0, due - loop.time()))
 
     async def _turn(self, owner, incoming):
+        from homeassistant.core import Context
+
+        from .assist_scope import replied_review
         from .watch_model import SecretaryWatchAPI, generate
 
         evidence = watch_reads.Evidence()
@@ -541,7 +544,14 @@ class WatchChat:
                 **({"quoted_message": incoming.reply_text[:4096]} if incoming.reply_text is not None else {}),
                 kind: request,
             }
-            api = SecretaryWatchAPI(self.runner, owner, mode, evidence, payload, history=history)
+            snapshot = None
+            if not incoming.forwarded and incoming.reply_to is not None:
+                linked, snapshot = await replied_review(self.runner.hass, Context(user_id=owner), incoming.reply_to)
+                if linked is not None:
+                    payload["replied_request"] = linked
+            api = SecretaryWatchAPI(
+                self.runner, owner, mode, evidence, payload, history=history, replied_request=snapshot,
+            )
             typing = asyncio.create_task(self._typing(owner), name="Secretary Watch typing")
             try:
                 result = await generate(self.runner, owner, mode, payload, evidence, api=api)

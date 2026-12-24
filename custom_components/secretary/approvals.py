@@ -505,6 +505,8 @@ class Request:
     expires: int
     id: str = field(default_factory=lambda: uuid4().hex)
     uncertain: bool = False
+    # Older drafts have no proof of which fields the requester wrote.
+    requester_mail_fields: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -551,7 +553,17 @@ class Book:
     def load(cls, data: dict[str, Any]) -> Book:
         book = cls()
         for row in data["pending"]:
-            request = Request(**{**row, "proposal": Proposal.load(row["proposal"])})
+            fields = row.get("requester_mail_fields")
+            if fields is not None and (
+                not isinstance(fields, (tuple, list)) or not all(
+                    name in ("to", "cc", "bcc", "subject", "body", "recipient") for name in fields
+                )
+            ):
+                raise ValueError("Invalid draft field authorship")
+            request = Request(**{
+                **row, "proposal": Proposal.load(row["proposal"]),
+                "requester_mail_fields": tuple(fields) if fields is not None else None,
+            })
             book.pending[request.id] = request
         book.history = [Decision(**d) for d in data["history"][:MAX_HISTORY]]
         book.unresolved = {
@@ -599,7 +611,11 @@ class Book:
 
     def dump(self) -> dict[str, Any]:
         return {
-            "pending": [asdict(r) for r in self.pending.values()],
+            "pending": [
+                {key: value for key, value in asdict(r).items()
+                 if key != "requester_mail_fields" or value is not None}
+                for r in self.pending.values()
+            ],
             "history": [asdict(d) for d in self.history],
             "unresolved": {key: asdict(p) for key, p in self.unresolved.items()},
             **(

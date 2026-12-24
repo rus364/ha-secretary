@@ -248,33 +248,13 @@ async def async_prepare(
     reviews = get_reviews(hass, account=via.account)
     if not reviews or not p.permitted(adapter.settings, user_id, adapter.owner):
         raise Problem("no_access")
-    contact_grants = adapter._contact_grants(p)
-    await accounts.async_check_proposal(
-        hass, via.account, "calendar_write", user_id, calendar=via.calendar
-    )
-    adapter.current()
-    p = adapter.bind_organizer(p)
-    async with _deadline():
-        info, verified = await adapter.verify_selection(user_id, p, contact_grants)
-    p = replace(p, meeting=replace(p.meeting, calendar_name=_calendar_name(info)))
+    p, info, verified, contact_grants = await adapter.prepare_snapshot(user_id, p)
     if reviews is not get_reviews(hass, account=via.account):
         raise Problem("unavailable")
     registration = await reviews.check_meeting(user_id, p, adapter.handler)
-    async with _deadline():
-        before = await adapter.snapshot(user_id, p, info)
-        result = await adapter.availability(user_id, p, before, verified)
-        adapter._check_contact_grants(p, contact_grants)
-        if result is not None and not result.slots:
-            if action not in ("create", "reschedule"):
-                return Preparation("meeting_conflict")
-            alternatives = await adapter.availability(
-                user_id, p, before, verified, alternatives=True
-            )
-            adapter._check_contact_grants(p, contact_grants)
-            return Preparation(
-                "meeting_conflict", alternatives=alternatives.slots[:3],
-                unchecked=alternatives.unchecked,
-            )
+    conflict = await adapter.prepare_availability(user_id, p, info, verified, contact_grants)
+    if conflict is not None:
+        return conflict
     adapter.current()
     if reviews is not get_reviews(hass, account=via.account):
         raise Problem("unavailable")
@@ -437,6 +417,51 @@ class MeetingAdapter:
                 or not all(accounts.operation_available(entry, op) for op in operations)
             ):
                 raise Problem("no_access")
+
+    def revision_draft(self, p, via, *, start, minutes, time_zone, notification, title, location, proofs):
+        """Keep the selected event and its provider revision bound to a reschedule."""
+        self.current()
+        self._check_organizer(p)
+        if p.action == "create":
+            return _proposal(
+                self, via, p.action, None, notification=notification, start=start, minutes=minutes,
+                time_zone=time_zone, title=title, location=location, proofs=proofs,
+            )
+        start, end = _interval(start, minutes, time_zone)
+        api.times(self.google, start, end, time_zone)
+        return replace(
+            p, start=start.isoformat(), end=end.isoformat(), time_zone=time_zone,
+            meeting=replace(p.meeting, notification=notification, unchecked=()),
+        )
+
+    async def prepare_snapshot(self, user, p):
+        """Check the requester's provider grants and resolve the exact guest proofs."""
+        contact_grants = self._contact_grants(p)
+        await accounts.async_check_proposal(
+            self.hass, self.name, "calendar_write", user, calendar=p.destination,
+        )
+        self.current()
+        p = self.bind_organizer(p)
+        async with _deadline():
+            info, verified = await self.verify_selection(user, p, contact_grants)
+        p = replace(p, meeting=replace(p.meeting, calendar_name=_calendar_name(info)))
+        return p, info, verified, contact_grants
+
+    async def prepare_availability(self, user, p, info, verified, contact_grants):
+        async with _deadline():
+            before = await self.snapshot(user, p, info)
+            result = await self.availability(user, p, before, verified)
+            self._check_contact_grants(p, contact_grants)
+            if result is None or result.slots:
+                return None
+            if p.action not in ("create", "reschedule"):
+                return Preparation("meeting_conflict")
+            alternatives = await self.availability(user, p, before, verified, alternatives=True)
+            self._check_contact_grants(p, contact_grants)
+            return Preparation(
+                "meeting_conflict", alternatives=alternatives.slots[:3],
+                unchecked=alternatives.unchecked,
+            )
 
     def edit_draft(self, p: Proposal, field: str, text: str) -> Proposal:
         """Rebuild a new-event draft using the ordinary proposal rules."""
@@ -641,10 +666,6 @@ class MeetingAdapter:
                 return replace(p, meeting=replace(
                     p.meeting, unchecked=unchecked or p.meeting.unchecked, calendar_name=name,
                 ))
-        except Problem as err:
-            if str(err) == "meeting_conflict":
-                raise
-            return None
         except TimeoutError:
             return None
 
