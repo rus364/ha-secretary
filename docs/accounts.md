@@ -69,6 +69,8 @@ Every connection requests `login:info`. Secretary checks the returned provider I
 
 Yandex can omit `scope` from a successful [device token response](https://yandex.ru/dev/id/doc/ru/codes/screen-code-oauth) when it grants all mandatory scopes. In that case Secretary uses exactly the scopes sent for that device code. An explicit empty or invalid value grants no OAuth operations. A partial list grants only the listed permissions. CardDAV still requires its own app password, and Home Assistant user access is configured separately.
 
+In **Reconfigure**, choose **Keep the current sign-in** when the saved token covers the selected OAuth scopes, or choose **Sign in again** for a new device code. Secretary verifies a kept token with Yandex before continuing to the app password steps and consent review.
+
 | Operation | Additional permission or setup |
 | --- | --- |
 | List calendars, read events, availability, change events | CalDAV with a dedicated [Calendar app password](https://id.yandex.ru/security/app-passwords) |

@@ -92,6 +92,14 @@
           "yandex": "Your own Yandex app"
         }
       },
+      "yandex_renewal": {
+        "title": "Yandex sign-in",
+        "description": "Your saved Yandex sign-in already covers the selected operations. Keep it to continue without a new code.",
+        "menu_options": {
+          "keep_yandex_sign_in": "Keep the current sign-in",
+          "yandex": "Sign in again"
+        }
+      },
       "yandex_passwords": {
         "title": "Yandex with app passwords",
         "description": "Enter the address of the account. The next steps ask for a separate app password for each feature you selected. You can skip any feature, but at least one password has to work before the account can be saved. Your main password is never needed. [Step-by-step guide]({guide})",
@@ -222,6 +230,7 @@
       "calendar_requires_read": "“Change calendar events” requires both “List calendars” and “Read calendar events”.",
       "pending": "Authorization pending. Wait before checking again.",
       "temporary": "No refresh token was issued. Reconnect when this session expires.",
+      "saved_sign_in_rejected": "Your saved Yandex sign-in expired or Yandex rejected it. Sign in again to continue.",
       "contact_server": "Could not reach Yandex contacts. Try again later. If you leave the field blank, Secretary keeps the password saved earlier or, if there is none, skips this feature. Without an app, at least one password has to work.",
       "invalid_app_password": "Yandex rejected this password. Check that you chose Contacts. A new password can take up to three hours to start working. After several failures Yandex refuses even a correct password for a while, so wait before you try again. If you leave the field blank, Secretary keeps the password saved earlier or, if there is none, skips this feature. Without an app, at least one password has to work.",
       "invalid_name": "Enter an account nickname with 1–128 printable characters.",

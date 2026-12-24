@@ -19,7 +19,9 @@ from custom_components.secretary.accounts import (
 from custom_components.secretary.calendars import _discover_token
 from custom_components.secretary.flow_helpers import provider_operations
 from custom_components.secretary.planner import DOMAIN, Problem
-from custom_components.secretary.providers import GOOGLE, VERIFY, digest, token_data, uses_caldav
+from custom_components.secretary.providers import (
+    GOOGLE, VERIFY, DeviceChallenge, digest, token_data, uses_caldav,
+)
 from custom_components.secretary.settings import Settings
 
 HAS_HA = find_spec("homeassistant") is not None
@@ -728,6 +730,173 @@ class SignInTest(unittest.IsolatedAsyncioTestCase):
             "default_email": uuid4().hex + "@example.invalid",
         }
         return app, device, info
+
+    def yandex_renewal_account(self):
+        app, device, info = self.yandex()
+        self.uid = "yandex:" + digest(info["id"])
+        self.service.options["accounts"]["blue"].update(
+            features=["contacts", "calendars", "mail"],
+            calendars=["team"], owner_id=self.user.id,
+            feature_read={feature: [self.user.id] for feature in ("contacts", "calendars", "mail")},
+            feature_propose={"calendars": [self.user.id]},
+        )
+        entry = self.account()
+        challenge = DeviceChallenge.start(device, requested_scope="login:email login:info")
+        entry.data.update(
+            provider="yandex", application_id=app.application_id, calendar_route="caldav",
+            operations=["calendar_list", "calendar_read", "contacts_read"],
+            token=challenge.token({key: value for key, value in self.token.items() if key != "scope"}),
+            contacts_password="c" * 16, contacts_user=digest(info["default_email"]),
+            calendar_password="k" * 16, calendar_user=digest(info["default_email"]),
+        )
+        app._request = AsyncMock(return_value=info)
+        return entry, app, device, info
+
+    async def yandex_renewal(self, entry, *, source="reconfigure", extra=()):
+        flow = self.flow()
+        flow.context["source"] = source
+        with patch.object(flow, f"_get_{source}_entry", return_value=entry):
+            await getattr(flow, f"async_step_{source}")(entry.data)
+        operations = [*entry.data["operations"], "contacts_write", *extra]
+        return flow, await flow.async_step_permissions({"operations": operations})
+
+    async def test_yandex_reconfigure_keeps_sign_in_and_saved_account_settings(self):
+        entry, app, _, _ = self.yandex_renewal_account()
+        existing = deepcopy(entry.data)
+        options = deepcopy(self.service.options)
+        flow, menu = await self.yandex_renewal(entry)
+        self.assertEqual(menu["type"], FlowResultType.MENU)
+        self.assertEqual(menu["menu_options"], ["keep_yandex_sign_in", "yandex"])
+        app._request.assert_not_awaited()
+        self.assertEqual((await flow.async_step_keep_yandex_sign_in())["step_id"], "contacts")
+        self.assertEqual((await flow.async_step_contacts({}))["step_id"], "calendar_password")
+        review = await flow.async_step_calendar_password({})
+        self.assertEqual(review["step_id"], "confirm")
+        self.assertEqual(review["description_placeholders"], {
+            "granted": "CalDAV, CardDAV", "missing": "—",
+        })
+        flow.async_update_reload_and_abort = Mock()
+        await flow.async_step_confirm({})
+        updated = flow.async_update_reload_and_abort.call_args.kwargs["data"]
+        self.assertEqual(updated, {
+            **existing, "operations": [*existing["operations"], "contacts_write"],
+        })
+        self.assertEqual(updated["token"]["scope"], "login:email login:info")
+        self.assertEqual(self.service.options, options)
+        self.discover.assert_not_awaited()
+        app._request.assert_awaited_once_with(
+            "GET", credentials.IDENTITY["yandex"],
+            headers={"Authorization": f"OAuth {existing['token']['access_token']}"},
+        )
+
+    async def test_yandex_reconfigure_can_sign_in_again_and_choose_the_application(self):
+        entry, app, device, _ = self.yandex_renewal_account()
+        flow, menu = await self.yandex_renewal(entry)
+        self.assertIn("yandex", menu["menu_options"])
+        chooser = await flow.async_step_yandex()
+        self.assertEqual(chooser["step_id"], "yandex")
+        options = chooser["data_schema"].schema["application"].config["options"]
+        self.assertEqual([option["value"] for option in options], ["test", "other"])
+        app._request.assert_not_awaited()
+        app._request.return_value = device
+        form = await flow.async_step_yandex({"application": "test"})
+        self.assertEqual(form["step_id"], "device")
+        self.assertEqual(form["description_placeholders"]["code"], device["user_code"])
+        app._request.assert_awaited_once()
+
+    async def test_yandex_renewal_requires_sign_in_for_missing_scope_or_reauth(self):
+        entry, app, _, _ = self.yandex_renewal_account()
+        for source, extra in (("reconfigure", ("mail_read",)), ("reauth", ())):
+            with self.subTest(source=source):
+                _, form = await self.yandex_renewal(entry, source=source, extra=extra)
+                self.assertEqual(form["step_id"], "yandex")
+                self.assertEqual(form["type"], FlowResultType.FORM)
+        del entry.data["token"]["scope"]
+        _, form = await self.yandex_renewal(entry)
+        self.assertEqual(form["step_id"], "yandex")
+        app._request.assert_not_awaited()
+
+    async def test_yandex_reconfigure_signs_in_again_when_saved_token_is_rejected_or_expired(self):
+        entry, app, _, _ = self.yandex_renewal_account()
+        data = entry.data
+        for problem in ("reauth_required", "app_blocked", "expired"):
+            with self.subTest(problem=problem):
+                app._request.reset_mock(side_effect=True)
+                if problem == "expired":
+                    data["token"]["expires_at"] = time.time() - 1
+                else:
+                    app._request.side_effect = Problem(problem)
+                flow, _ = await self.yandex_renewal(entry)
+                flow.async_update_reload_and_abort = Mock()
+                form = await flow.async_step_keep_yandex_sign_in()
+                self.assertEqual(form["step_id"], "yandex")
+                self.assertEqual(form["errors"], {"base": "saved_sign_in_rejected"})
+                if problem == "expired":
+                    app._request.assert_not_awaited()
+                else:
+                    app._request.assert_awaited_once()
+                self.assertIs(entry.data, data)
+                flow.async_update_reload_and_abort.assert_not_called()
+
+    async def test_yandex_reconfigure_checks_token_expiry_again_before_saving(self):
+        entry, app, _, _ = self.yandex_renewal_account()
+        flow, _ = await self.yandex_renewal(entry)
+        await flow.async_step_keep_yandex_sign_in()
+        await flow.async_step_contacts({})
+        await flow.async_step_calendar_password({})
+        flow.async_update_reload_and_abort = Mock()
+        with patch(
+            "custom_components.secretary.sign_in.time.time",
+            return_value=entry.data["token"]["expires_at"] + 1,
+        ):
+            form = await flow.async_step_confirm({})
+        self.assertEqual(form["step_id"], "yandex")
+        self.assertEqual(form["errors"], {"base": "saved_sign_in_rejected"})
+        app._request.assert_awaited_once()
+        flow.async_update_reload_and_abort.assert_not_called()
+
+    async def test_yandex_reconfigure_aborts_when_settings_or_token_change_during_check(self):
+        for change in ("options", "token"):
+            with self.subTest(change=change):
+                entry, app, _, info = self.yandex_renewal_account()
+                flow, _ = await self.yandex_renewal(entry)
+                flow.async_update_reload_and_abort = Mock()
+
+                def update(*args, **kwargs):
+                    if change == "options":
+                        self.service.options = deepcopy(self.service.options)
+                        return info
+                    entry.data = {
+                        **entry.data,
+                        "token": {**entry.data["token"], "access_token": uuid4().hex},
+                    }
+                    raise Problem("reauth_required")
+
+                app._request.side_effect = update
+                result = await flow.async_step_keep_yandex_sign_in()
+                self.assertEqual(result["reason"], "options_changed")
+                app._request.assert_awaited_once()
+                flow.async_update_reload_and_abort.assert_not_called()
+
+    async def test_yandex_reconfigure_aborts_on_temporary_token_check_failure(self):
+        entry, app, _, _ = self.yandex_renewal_account()
+        flow, _ = await self.yandex_renewal(entry)
+        flow.async_update_reload_and_abort = Mock()
+        app._request.side_effect = Problem("unavailable")
+        result = await flow.async_step_keep_yandex_sign_in()
+        self.assertEqual(result["reason"], "unavailable")
+        app._request.assert_awaited_once()
+        flow.async_update_reload_and_abort.assert_not_called()
+
+    async def test_yandex_reconfigure_rejects_a_saved_token_for_another_identity(self):
+        entry, app, _, info = self.yandex_renewal_account()
+        flow, _ = await self.yandex_renewal(entry)
+        flow.async_update_reload_and_abort = Mock()
+        app._request.return_value = {**info, "id": uuid4().hex}
+        result = await flow.async_step_keep_yandex_sign_in()
+        self.assertEqual(result["reason"], "mismatch")
+        app._request.assert_awaited_once()
+        flow.async_update_reload_and_abort.assert_not_called()
 
     async def new_yandex_contacts(self, operations, scopes):
         app, device, info = self.yandex()

@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import re
 import time
+from collections.abc import Mapping
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import voluptuous as vol
 from homeassistant.components.http import KEY_HASS_USER, current_request
-from homeassistant.config_entries import OptionsFlow
+from homeassistant.config_entries import SOURCE_RECONFIGURE, OptionsFlow
 from homeassistant.helpers import selector
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
@@ -91,6 +92,13 @@ def _result(data, granted):
     return report
 
 
+def _validate_kept_token(token):
+    validate_session(token)
+    # Keeping the saved token cannot refresh its access token.
+    if token["expires_at"] <= time.time():
+        raise Problem("expired")
+
+
 class AccountStatusFlow(OptionsFlow):
     """Configure on a connected entry performs a live, account-local check."""
 
@@ -123,6 +131,7 @@ class SignIn:
     _creating = False
     _caldav = False
     _blocked = False
+    _keeping_sign_in = False
 
     def _snapshot(self):
         self._service = service_entry(self.hass)
@@ -288,6 +297,11 @@ class SignIn:
                 self._selected = selected
                 if self._target and uses_passwords(self._previous):
                     return await self._start_passwords(self._previous["login"])
+                if self.source == SOURCE_RECONFIGURE and self._target and self._provider == "yandex":
+                    token = self._previous.get("token")
+                    scope = token.get("scope") if isinstance(token, Mapping) else None
+                    if isinstance(scope, str) and set(self._scopes).issubset(scope.split()):
+                        return await self.async_step_yandex_renewal()
                 if selected and self._caldav and not self._target:
                     return await self.async_step_method()
                 return await self._application()
@@ -332,6 +346,34 @@ class SignIn:
 
     async def async_step_method(self, user_input=None):
         return self.async_show_menu(step_id="method", menu_options=["yandex_passwords", "yandex"])
+
+    async def async_step_yandex_renewal(self, user_input=None):
+        if not self._current():
+            return self.async_abort(reason="options_changed")
+        return self.async_show_menu(
+            step_id="yandex_renewal", menu_options=["keep_yandex_sign_in", "yandex"],
+        )
+
+    async def async_step_keep_yandex_sign_in(self, user_input=None):
+        if not self._current():
+            return self.async_abort(reason="options_changed")
+        token = self._previous["token"]
+        try:
+            _validate_kept_token(token)
+            app = await resolve(self.hass, self._previous)
+            if not self._current():
+                return self.async_abort(reason="options_changed")
+            self._data = self._application_data(
+                self._previous["auth_implementation"], app.application_id
+            )
+            self._keeping_sign_in = True
+            return await self._identify(app, token)
+        except Problem as err:
+            if not self._current():
+                return self.async_abort(reason="options_changed")
+            if str(err) in ("expired", "reauth_required", "app_blocked"):
+                return await self._application(error="saved_sign_in_rejected")
+            return self.async_abort(reason=str(err))
 
     async def async_step_yandex_passwords(self, user_input=None):
         """Sign in without an app. Organizations often forbid external apps."""
@@ -384,16 +426,16 @@ class SignIn:
             info["scopes"] = "\n".join(self._scopes)
         return info
 
-    async def _application(self, user_input=None):
+    async def _application(self, user_input=None, *, error=None):
         """Pick a saved app. Without one, ask for its ID and secret instead."""
         try:
             apps = await applications(self.hass, self._provider)
         except Problem as err:
-            return self.async_abort(reason=str(err))
+            return self.async_abort(reason=str(err) if self._current() else "options_changed")
         if not self._current():
             return self.async_abort(reason="options_changed")
         if not apps:
-            return await self._register()
+            return await self._register(error=error)
         if not user_input or "application" not in user_input:
             try:
                 info = self._app_info()
@@ -409,6 +451,7 @@ class SignIn:
                 )
             return self.async_show_form(
                 step_id=self._provider, data_schema=schema, description_placeholders=info,
+                errors={"base": error} if error else None,
             )
         key = user_input["application"]
         if key == OTHER_APP:
@@ -418,10 +461,10 @@ class SignIn:
             return self.async_abort(reason="app_missing")
         return await self._authorize(key, app)
 
-    async def _register(self, user_input=None):
+    async def _register(self, user_input=None, *, error=None):
         if not self._current():
             return self.async_abort(reason="options_changed")
-        errors = {}
+        errors = {"base": error} if error else {}
         client_id = ""
         if user_input is not None:
             client_id = user_input["client_id"].strip()
@@ -468,17 +511,22 @@ class SignIn:
             errors=errors,
         )
 
-    async def _authorize(self, key, app):
-        self._data = {
+    def _application_data(self, key, application_id):
+        data = {
             "profile": self._name,
             "provider": self._provider,
             "service_id": self._service.entry_id,
             "auth_implementation": key,
-            "application_id": app.application_id,
+            "application_id": application_id,
             "operations": self._selected,
         }
         if self._caldav:
-            self._data["calendar_route"] = "caldav"
+            data["calendar_route"] = "caldav"
+        return data
+
+    async def _authorize(self, key, app):
+        self._keeping_sign_in = False
+        self._data = self._application_data(key, app.application_id)
         try:
             if self._provider == "google":
                 self._url, self._redirect = await app.google_url(self.flow_id, self._scopes)
@@ -675,18 +723,22 @@ class SignIn:
             )
         try:
             await self._check_session()
+            if not self._current():
+                return self.async_abort(reason="options_changed")
+            if self._target:
+                runtime = getattr(self._target, "runtime_data", None)
+                if isinstance(runtime, Connection):
+                    async with runtime.task_lock, runtime.meeting_lock, runtime.contact_lock, runtime.lock:
+                        if getattr(self._target, "runtime_data", None) is not runtime:
+                            return self.async_abort(reason="options_changed")
+                        return self._replace()
+                return self._replace()
         except Problem as err:
+            if not self._current():
+                return self.async_abort(reason="options_changed")
+            if self._keeping_sign_in and str(err) == "expired":
+                return await self._application(error="saved_sign_in_rejected")
             return self.async_abort(reason=str(err))
-        if self._target:
-            runtime = getattr(self._target, "runtime_data", None)
-            if isinstance(runtime, Connection):
-                async with runtime.task_lock, runtime.meeting_lock, runtime.contact_lock, runtime.lock:
-                    if getattr(self._target, "runtime_data", None) is not runtime:
-                        return self.async_abort(reason="options_changed")
-                    return self._replace()
-            return self._replace()
-        if not self._current():
-            return self.async_abort(reason="options_changed")
         self._abort_if_unique_id_configured()
         self._grant_features = list(self._features)
         self._calendar_note = ""
@@ -816,6 +868,8 @@ class SignIn:
     def _replace(self):
         if not self._current():
             return self.async_abort(reason="options_changed")
+        if self._keeping_sign_in:
+            _validate_kept_token(self._data["token"])
         runtime = getattr(self._target, "runtime_data", None)
         if isinstance(runtime, Connection):
             runtime.detach_adapters()

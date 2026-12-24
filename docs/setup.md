@@ -203,7 +203,7 @@ Do this when you want an account to do more than before, for example edit contac
 
    ![Google asks for access to contacts](images/setup/google-contacts.png)
 
-   **Yandex.** Editing contacts uses the same **Contacts** app password as reading them, so leave the password fields blank to keep the saved ones. If the account uses your own Yandex app, the wizard first asks you to confirm a code, as in the [first sign-in](#4-confirm-the-code).
+   **Yandex.** Editing contacts uses the same **Contacts** app password as reading them, so leave the password fields blank to keep the saved ones. If you use your own Yandex app and the saved sign-in already covers the selected operations, choose **Keep the current sign-in** to skip the code. Choose **Sign in again** if you want a new code, or follow the [first sign-in steps](#4-confirm-the-code) if a new permission requires one.
 
 4. Check the list of granted permissions and submit. The wizard ends with **Account reconnected**.
 
