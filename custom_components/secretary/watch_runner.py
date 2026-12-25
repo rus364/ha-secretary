@@ -257,14 +257,14 @@ class WatchRunner:
     async def _builtin_next_run(self, owner, now):
         try:
             data = await self.runtime.notebook(owner).async_read(caller=owner, create=False)
+            task = next((item for item in data["tasks"] if item["id"] == BUILTIN_TASK), None) if data else None
+            if task is None or task["paused"] or not task["next_run"]:
+                return None
+            due = datetime.fromisoformat(task["next_run"])
+            # Outside active hours the check waits, so its stored time promises nothing.
+            return due if due > now and self._active_hours(owner, due) else None
         except (Problem, OSError):
             return None
-        task = next((item for item in data["tasks"] if item["id"] == BUILTIN_TASK), None) if data else None
-        if task is None or task["paused"] or not task["next_run"]:
-            return None
-        due = datetime.fromisoformat(task["next_run"])
-        # An overdue check waits for active hours, so its stored time promises nothing.
-        return due if due > now else None
 
     async def _run_owner(self, owner, clock, *, manual):
         def note(run, outcome):

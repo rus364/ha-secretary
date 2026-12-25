@@ -135,13 +135,9 @@ class WatchChat:
         except Problem:
             return
         if outcome == OUTCOME_CALL_LIMIT:
-            text = self.label("watch_check_call_limit").format(
-                count=config.calls, limit=config.calls,
-            )
+            text = self.label("watch_check_call_limit").format(limit=config.calls)
         elif outcome == OUTCOME_MESSAGE_LIMIT:
-            text = self.label("watch_check_message_limit").format(
-                count=config.messages, limit=config.messages,
-            )
+            text = self.label("watch_check_message_limit").format(limit=config.messages)
         elif outcome == OUTCOME_NOTHING_NEW:
             text = self.label("watch_check_nothing_new")
         elif outcome == OUTCOME_NOTHING_TO_REPORT:
@@ -750,9 +746,10 @@ class WatchChat:
                 )
                 answer = reply
             elif not reply and not api.edits.pending_sent and not api.changed:
-                if api.saved_message:
-                    # The request is saved, but this chat did not get its card.
-                    await self._send(owner, escape(api.saved_message, quote=False))
+                if api.without_card:
+                    # These requests are saved, but this chat did not get their cards.
+                    text = "\n".join(dict.fromkeys(api.without_card.values()))
+                    await self._send(owner, escape(text, quote=False))
                 elif not api.prepared_reviews:
                     await self.send_notice(owner, "watch_answer_failed")
         except Exception:

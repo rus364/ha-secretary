@@ -213,7 +213,8 @@ class Notebook:
             return
         valid = (
             isinstance(last, dict) and set(last) == {"at", "outcome"}
-            and last["outcome"] in LAST_CHECK_OUTCOMES and isinstance(last["at"], str)
+            and isinstance(last["at"], str)
+            and isinstance(last["outcome"], str) and last["outcome"] in LAST_CHECK_OUTCOMES
         )
         if valid:
             try:

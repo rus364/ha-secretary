@@ -77,6 +77,8 @@ class ScheduleTest(unittest.TestCase):
             "every 1d": "каждый день",
             "every 2d": "каждые 2 дня",
             "every 5d": "каждые 5 дней",
+            "every 21m": "раз в 21 минуту",
+            "every 31d": "раз в 31 день",
             "2027-03-15T18:00": "15 марта 2027, 18:00",
             "30 8 * * *": "каждый день в 8:30",
             "0 9 * * 1-5": "по будням в 9:00",
@@ -404,10 +406,11 @@ class NotebookTest(unittest.IsolatedAsyncioTestCase):
             (await self.book.async_read())["state"]["last_check"],
             {"at": "2027-03-12T08:00:00+00:00", "outcome": "nothing_new"},
         )
-        data["state"]["last_check"] = {"at": "2027-03-12T08:00:00+00:00", "outcome": "unknown"}
-        path.write_text(json.dumps(data))
-        await self.restart()
-        self.assertNotIn("last_check", (await self.book.async_read())["state"])
+        for outcome in ("unknown", ["failed"]):
+            data["state"]["last_check"] = {"at": "2027-03-12T08:00:00+00:00", "outcome": outcome}
+            path.write_text(json.dumps(data))
+            await self.restart()
+            self.assertNotIn("last_check", (await self.book.async_read())["state"])
         del data["state"]["last_check"]
         data["wishes"] = "Old wishes"
         path.write_text(json.dumps(data))

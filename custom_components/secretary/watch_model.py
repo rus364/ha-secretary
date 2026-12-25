@@ -122,7 +122,7 @@ class SecretaryWatchAPI(llm.API):
         self.replied_request = replied_request
         self.linked_review = payload.get("replied_request", {}).get("request")
         self.prepared_reviews = set()
-        self.saved_message = None
+        self.without_card = {}
         self.save_contact = None
         self.changed = False
         self.review_keys = {self.linked_review} if self.linked_review else set()
@@ -166,7 +166,10 @@ class SecretaryWatchAPI(llm.API):
 
                 reviews = get_reviews(hass, owner_id=self.owner)
                 shown = reviews is not None and reviews.has_card(key)
-                self.saved_message = None if shown else data["message"]
+                if shown:
+                    self.without_card.pop(key, None)
+                else:
+                    self.without_card[key] = data["message"]
                 self.save_contact = data.get("save_contact", self.save_contact)
         if not error and operation == "status":
             self.review_keys.update(item["request"] for item in data.get("items", ()))

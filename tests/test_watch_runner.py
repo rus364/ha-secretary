@@ -4204,7 +4204,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         with self.fixed_clock(NOW):
             await self.check_from_chat(NOW)
         self.assertEqual(
-            self.f.text, "The limit for today is reached: 2 of 2 model calls."
+            self.f.text, "The limit for today is reached: 2 model calls."
         )
         self.generate.assert_not_awaited()
         # A refused press is not a finished check.
@@ -4217,7 +4217,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         with self.fixed_clock(NOW):
             await self.check_from_chat(NOW)
         self.assertEqual(
-            self.f.text, "The limit for today is reached: 2 of 2 check messages."
+            self.f.text, "The limit for today is reached: 2 check messages."
         )
         self.generate.assert_not_awaited()
         state = await self.state()
@@ -4240,7 +4240,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         with self.fixed_clock(NOW):
             await self.check_from_chat(NOW)
         self.assertEqual(
-            self.f.text, "The limit for today is reached: 1 of 1 check messages."
+            self.f.text, "The limit for today is reached: 1 check messages."
         )
         state = await self.state()
         self.assertNotIn("reports", state)
@@ -4458,6 +4458,9 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.entity.respond.side_effect = respond
         with patch.object(self.runner, "_now", side_effect=lambda: current):
             await self.runner.run_owner(self.owner)
+        due = NOW.replace(hour=19, minute=15)
+        await self.due(when=due)
+        self.assertIsNone(await self.runner._builtin_next_run(self.owner, current))
         waiting = "An earlier report is still waiting to be sent. New checks continue after that."
         with self.fixed_clock(current):
             await self.check_from_chat(current)
@@ -4766,7 +4769,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
             report = self.f.mid
             await self.tap("Not interesting", report)
         self.assertEqual(
-            self.f.text, "The limit for today is reached: 1 of 1 model calls."
+            self.f.text, "The limit for today is reached: 1 model calls."
         )
         self.assertEqual(self.generate.await_count, 1)
         self.assertNotIn("feedback_drafts", await self.state())
@@ -4889,13 +4892,19 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
                 }))
             self.assertFalse(result.error, result.data)
             self.assertIs(result.data["card_delivered"], False)
+            # A second request that shows its card must not hide the first result.
+            second = await chat_log.llm_api.async_call_tool(llm.ToolInput("secretary__prepare", {
+                "action": "create", "title": "Second review",
+                "start": (schedule.START + timedelta(hours=3)).isoformat(), "minutes": 30,
+            }))
+            self.assertEqual(second.data["status"], "pending")
             return ""
 
         self.entity.respond.side_effect = revise
         before = len(self.f.sent)
         await self.f.emit(self.f.message("Rename the sample review."))
         await self.drain()
-        self.assertEqual(len(self.f.sent), before + 1)
+        self.assertEqual(len(self.f.sent), before + 2)
         self.assertIn("The change was saved. Telegram did not confirm delivery", self.f.text)
 
     async def test_check_now_shows_typing_and_keeps_the_menu_usable(self):
@@ -4957,7 +4966,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         with self.fixed_clock(NOW):
             await self.tap("Проверить сейчас", watch_mid)
         self.assertEqual(
-            self.f.text, "Достигнут лимит на сегодня: 60 из 60 вызовов модели."
+            self.f.text, "Достигнут лимит на сегодня: 60 вызовов модели."
         )
 
         await self.book.async_update_checks(lambda state, tasks: state.update(counts={
@@ -4966,7 +4975,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         with self.fixed_clock(NOW):
             await self.tap("Проверить сейчас", watch_mid)
         self.assertEqual(
-            self.f.text, "Достигнут лимит на сегодня: 4 из 4 сообщений о проверке."
+            self.f.text, "Достигнут лимит на сегодня: 4 сообщений о проверке."
         )
 
         await self.book.async_update_checks(lambda state, tasks: state.update(counts={
