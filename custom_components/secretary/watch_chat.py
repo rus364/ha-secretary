@@ -820,8 +820,9 @@ class WatchChat:
                 answer = reply
             if api.without_card:
                 # These requests are saved, but this chat did not get their cards.
-                text = "\n".join(dict.fromkeys(api.without_card.values()))
-                await self._send(owner, escape(text, quote=False))
+                waiting = [text for text in dict.fromkeys(api.without_card.values()) if text not in answer]
+                if waiting:
+                    await self._send(owner, escape("\n".join(waiting), quote=False))
             elif not reply and not (api.edits.pending_sent or api.changed or api.prepared_reviews):
                 await self.send_notice(owner, "watch_answer_failed")
         except Exception as err:

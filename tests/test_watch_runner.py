@@ -5300,16 +5300,25 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.assertIn("The change was saved. Telegram did not confirm delivery", self.f.text)
 
         # A normal answer to another question does not hide it either.
+        notice = self.f.text
+        reply = "It is sunny."
+
         async def answer(task, chat_log):
             await revise(task, chat_log)
-            return "It is sunny."
+            return reply
 
         self.entity.respond.side_effect = answer
         await self.f.emit(self.f.message("Rename it again. How is the weather?"))
         await self.drain()
         texts = [message["text"] for message in self.f.sent.values()]
-        self.assertIn("It is sunny.", texts)
-        self.assertTrue(texts[-1].startswith("The change was saved. Telegram did not confirm delivery"))
+        self.assertEqual(texts[-2:], ["It is sunny.", notice])
+
+        # The assistant may repeat the notice itself.
+        reply = notice
+        await self.f.emit(self.f.message("And once more."))
+        await self.drain()
+        texts = [message["text"] for message in self.f.sent.values()]
+        self.assertEqual(texts.count(notice), 3)
 
     async def test_check_now_shows_typing_and_keeps_the_menu_usable(self):
         watch_mid = await self.open_watch()
