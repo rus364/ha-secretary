@@ -1671,6 +1671,20 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(payload["untrusted_files"][2]["unsupported"])
         self.assertEqual(len(self.seen[0]), 2)
 
+    async def test_mixed_album_reply_keeps_the_request(self):
+        from custom_components.secretary.approvals import status_key
+
+        key = await self.f.propose()
+        card = self.f.mid
+        video = self.file_update(group="album", caption="Use this address", reply_to=card)
+        video["message"]["video"] = video["message"].pop("photo")[0]
+        with self.telegram_files():
+            await self.f.emit(video)
+            await self.f.emit(self.file_update("photo1", group="album", mid=101, reply_to=card))
+            await self.drain()
+        self.assertEqual(self.payload()["replied_request"]["request"], status_key(key))
+        self.assertEqual(self.payload()["quoted_message"], self.f.sent[card]["text"])
+
     async def test_pdf_reaches_the_model(self):
         self.entity.respond.return_value = "A plan."
         with self.telegram_files(plan=b"%PDF-1.7 sample"):

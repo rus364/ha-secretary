@@ -217,6 +217,11 @@ class DocumentText(unittest.TestCase):
         self.unreadable("eml", b"no headers here")
         for kind in ('multipart/encrypted; boundary="b"', "application/pkcs7-mime; smime-type=enveloped-data"):
             self.unreadable("eml", f"From: a@example.invalid\nSubject: Plan\nContent-Type: {kind}\n\nsecret".encode())
+        message = EmailMessage()
+        message["Subject"] = "Plan"
+        message.set_content("Readable body")
+        message.add_attachment(b"1", maintype="application", subtype="pkcs7-mime", filename="old.p7m")
+        self.assertEqual(self.text("eml", bytes(message)), "Subject: Plan\nAttachment: old.p7m\n\nReadable body")
         self.assertEqual(self.text("html", b"<title>x</title><script>1</script><p>One</p><p>Two</p>"), "x\nOne\nTwo")
 
     def test_long_text_is_cut_without_reading_the_rest(self):

@@ -355,6 +355,23 @@ def _forwarded(message: dict) -> bool:
     )
 
 
+def _reply_fields(message: dict, bot_id: int | None, *, files: bool) -> dict:
+    """Describe the quoted message of a reply."""
+    reply = message.get("reply_to_message")
+    if not isinstance(reply, dict) or not _positive(reply.get("message_id")):
+        return {}
+    quoted, author = reply.get("text", reply.get("caption")), reply.get("from")
+    return {
+        "reply_to": reply["message_id"],
+        "reply_text": quoted if isinstance(quoted, str) else None,
+        "reply_from_bot": (
+            isinstance(author, dict) and author.get("is_bot") is True
+            and _positive(author.get("id")) and author["id"] == bot_id
+        ),
+        "reply_files": File.parse(reply) if files else (),
+    }
+
+
 def parse_update(update: dict, *, allow_text: bool = False, bot_id: int | None = None) -> Incoming | None:
     """Recognize the same private commands, edits and callbacks for replay and delivery."""
     chat = update_chat(update)
@@ -392,24 +409,11 @@ def parse_update(update: dict, *, allow_text: bool = False, bot_id: int | None =
                 value.strip() == COMMAND or _MENU_COMMAND.fullmatch(value.strip())
             ):
                 return Incoming(chat, COMMAND, date=date)
-            reply = message.get("reply_to_message")
-            if isinstance(reply, dict) and _positive(reply.get("message_id")):
-                quoted = reply.get("text", reply.get("caption"))
-                author = reply.get("from")
+            if reply := _reply_fields(message, bot_id, files=allow_text):
                 return Incoming(
                     chat, value, message_id=message["message_id"] if voice or files else None,
-                    reply_to=reply["message_id"],
-                    reply_text=quoted if isinstance(quoted, str) else None,
-                    forwarded=forwarded,
-                    reply_from_bot=(
-                        isinstance(author, dict) and author.get("is_bot") is True
-                        and _positive(author.get("id")) and author["id"] == bot_id
-                    ),
-                    voice=voice,
-                    date=date,
-                    media_group_id=group if files else None,
-                    files=files,
-                    reply_files=File.parse(reply) if allow_text else (),
+                    forwarded=forwarded, voice=voice, date=date,
+                    media_group_id=group if files else None, files=files, **reply,
                 )
             if voice or files:
                 return Incoming(
@@ -437,6 +441,7 @@ def parse_update(update: dict, *, allow_text: bool = False, bot_id: int | None =
             chat, caption if group and isinstance(caption, str) else "",
             message_id=message["message_id"] if group else None, unsupported=True, media_group_id=group,
             forwarded=bool(group) and _forwarded(message),
+            **(_reply_fields(message, bot_id, files=True) if group else {}),
             date=stamp if _positive(stamp) else None,
         )
     return None
