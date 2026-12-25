@@ -1436,6 +1436,49 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
             await self.configure(enabled=False)
             timer.return_value.assert_called_once_with()
 
+    async def test_watch_screen_returns_to_menu(self):
+        await self.f.emit(self.f.message(tg.COMMAND))
+        await self.tap("Watch")
+        menu = self.f.buttons()["Secretary"]
+        self.assertTrue(menu.startswith("sec:nshome."))
+        self.assertLessEqual(len(menu.encode()), 64)
+        mid, before = self.f.mid, len(self.f.sent)
+        await self.f.tap("Secretary")
+        self.assertEqual(self.f.mid, mid)
+        self.assertEqual(len(self.f.sent), before)
+        self.assertTrue(self.f.text.startswith("<b>🗓 Secretary</b>\n"))
+        self.assertIn("Pending requests", self.f.buttons())
+
+    async def test_unsupported_media_gets_one_answer_only_while_chat_is_enabled(self):
+        def photo(message_id, group):
+            return {"message": {
+                "chat": {"id": self.f.chat, "type": "private"},
+                "from": {"id": self.f.chat}, "message_id": message_id,
+                "date": 1800000000, "photo": [{"file_id": "private"}],
+                "caption": "private caption", "media_group_id": group,
+            }}
+
+        before = len(self.f.sent)
+        await self.f.emit(photo(100, "album-1"))
+        await self.f.emit(photo(101, "album-1"))
+        self.assertEqual(len(self.f.sent), before + 1)
+        self.assertEqual(self.f.text, "I can read text and voice messages")
+        self.assertNotIn("private", json.dumps(self.f.sent[self.f.mid]))
+        pinned = {"message": {
+            "chat": {"id": self.f.chat, "type": "private"},
+            "from": {"id": self.f.chat}, "message_id": 102,
+            "date": 1800000000, "pinned_message": {"message_id": 1},
+        }}
+        await self.f.emit(pinned)
+        self.assertEqual(len(self.f.sent), before + 1)
+        other = photo(103, "album-2")
+        other["message"]["chat"]["id"] = other["message"]["from"]["id"] = self.f.other
+        await self.f.emit(other)
+        self.assertEqual(len(self.f.sent), before + 1)
+        await self.configure(enabled=False)
+        await self.f.emit(photo(104, "album-3"))
+        self.assertEqual(len(self.f.sent), before + 1)
+
     async def test_disabled_plain_text_is_ignored_and_watch_screen_pauses(self):
         await self.configure(enabled=False)
         await self.f.emit(self.f.message("Please check the samples."))
@@ -1681,7 +1724,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
             expected_text = correction
             change = {"subject": "Schedule update"}
         self.assertIn("Schedule update", self.f.text)
-        await self.f.assert_stale_alert(old_approve)
+        await self.f.assert_card_redrawn(old_approve, "Approve")
 
         async def forwarded(task, chat_log):
             self.assertNotIn("replied_request", json.loads(task.instructions.splitlines()[-1]))
@@ -1868,7 +1911,8 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.f.text.startswith("Time is busy. Choose another opening."), self.f.text)
         self.assertTrue(self.f.text.endswith("To correct it, reply to this message by text or voice."))
         self.assertEqual(set(self.f.buttons()), {"Reject", "Decide later", "Pending requests", "Secretary"})
-        await self.f.assert_stale_alert(old)
+        await self.f.assert_card_redrawn(old, "Reject")
+        self.assertNotIn("Approve", self.f.buttons())
         await self.tap("Reject")
         self.assertFalse(backend.writes)
 

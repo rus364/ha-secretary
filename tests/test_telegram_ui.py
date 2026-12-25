@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 
 from custom_components.secretary import telegram_ui
 from custom_components.secretary.approvals import Decision, Meeting, Proposal, Request
+from custom_components.secretary.contact_review import ContactReview
 from custom_components.secretary.messages import ENGLISH, RUSSIAN
 from custom_components.secretary.settings import Settings
 from custom_components.secretary.telegram_ui import (
@@ -143,7 +144,10 @@ class TelegramScreenTest(unittest.TestCase):
         for language in ("en", "ru"):
             menu = self.menu(language)
             with self.subTest(language=language):
-                self.assertRegex(shown(menu.pending([self.request(**mail)])), r"1\. .* · Home\nLunch\n")
+                self.assertIn(
+                    f"1. {menu.action(self.request(**mail).proposal)} · Lunch · Home\n",
+                    shown(menu.pending([self.request(**mail)])),
+                )
                 self.assertNotIn("<code>", menu.recent([done]).text)
         custom = shown(self.menu().pending([self.request(**mail, builtin=False)]))
         self.assertIn('<code>"Send email"</code>', custom)
@@ -322,15 +326,135 @@ class TelegramScreenTest(unittest.TestCase):
                         self.assertEqual(compact.text, f"{conflict}\n{error}")
                         self.assertEqual(menu.detail(draft, "meeting_conflict", conflict=True).text, conflict)
 
+    def test_long_deletion_cards_shorten_the_address_book_and_name(self):
+        for language in ("en", "ru"):
+            menu = self.menu(language)
+            hidden_name = "\U000e0100" * 512
+            hidden_book = "\U000e0100" * 512
+            for provider, book in (("google", ""), ("yandex", hidden_book)):
+                with self.subTest(language=language, provider=provider):
+                    proposal = Proposal(
+                        action="delete", account="Home", provider=provider,
+                        feature="contacts", source=provider, destination="book",
+                        resource="people/p1", content="", revision="v1", conflicts=(),
+                        contact=ContactReview(name=hidden_name, book=book),
+                        builtin=True,
+                    )
+                    request = Request("proposer", proposal, int(at(1, 9).timestamp()))
+                    screen = menu.detail(request)
+                    self.assertTrue(screen.fits())
+                    self.assertIn(f"{menu.label('account')}: <code>Home</code>", screen.text)
+                    self.assertIn("…", screen.text)
+                    self.assertNotIn(hidden_name, screen.text)
+                    if book:
+                        self.assertIn(f"{menu.label('contact_book')}:", screen.text)
+                    else:
+                        self.assertNotIn(menu.label("contact_book"), screen.text)
+
     def test_pending_requests_show_their_time_and_hide_unknown_ones(self):
         text = shown(self.menu().pending([self.request()]))
-        self.assertIn("Bread\nExpires: tomorrow, 31 December, 09:00", text)
+        self.assertIn("1. Create task · Bread · Home\nExpires: tomorrow, 31 December, 09:00", text)
         text = shown(self.menu().pending([self.request(builtin=None)]))
         self.assertNotIn("Bread", text)
         self.assertIn("Expires: tomorrow", text)
 
         text = shown(self.menu().pending([replace(self.request(), uncertain=True)]))
         self.assertIn("1. Create task · Check result", text)
+        self.assertNotIn("Bread", text)
+        self.assertNotIn("Home", text)
+
+    def test_pending_list_names_builtin_requests_and_labels_buttons_by_action(self):
+        meeting = Meeting(
+            scope="single", original="", notification="all",
+            organizer="owner@example.invalid",
+        )
+        proposals = (
+            Proposal(
+                action="create", account="Personal <b>", provider="google", feature="tasks",
+                source="google", destination="list", revision="1", content="", conflicts=(),
+                title="<b>Bread</b>", builtin=True, list_title="Shop",
+            ),
+            Proposal(
+                action="Send email", account="Work", provider="google", feature="mail",
+                source="owner@example.invalid",
+                destination="To: you@example.invalid | Cc: - | Bcc: -",
+                revision="1", content="", conflicts=(), title="Lunch", builtin=True,
+            ),
+            Proposal(
+                action="create", account="Work", provider="google", feature="calendars",
+                source="owner@example.invalid", destination="team", revision="1",
+                content="", conflicts=(), title="Planning", builtin=True, meeting=meeting,
+                start="2026-12-26T09:00:00+00:00", end="2026-12-26T10:00:00+00:00",
+                time_zone="UTC",
+            ),
+            Proposal(
+                action="delete", account="Personal", provider="google", feature="contacts",
+                source="google", destination="books", resource="people/p1", revision="1",
+                content="", conflicts=(), builtin=True,
+                contact=ContactReview(name="<i>Alex</i>", book="Friends"),
+            ),
+        )
+        for language in ("en", "ru"):
+            menu = self.menu(language)
+            requests = [self.request_with(proposal) for proposal in proposals]
+            screen = menu.pending(requests)
+            text = shown(screen)
+            for position, proposal in enumerate(proposals, 1):
+                action = menu.action(proposal)
+                self.assertIn(f"{position}. {action} · ", text)
+                self.assertTrue(screen.rows[position - 1].startswith(f"{position}. {action}:"))
+            self.assertIn("Bread", text)
+            self.assertNotIn("<b>Bread</b>", text)
+            self.assertIn("&lt;b&gt;Bread&lt;/b&gt;", text)
+            self.assertIn("Alex", text)
+            self.assertNotIn("<i>Alex</i>", text)
+            self.assertIn("Personal &lt;b&gt;", text)
+            self.assertIn("· Work", text)
+            self.assertIn(menu.moment(proposals[2].start, proposals[2].time_zone), text)
+
+    def test_pending_list_hides_uncertain_and_unknown_handler_details(self):
+        meeting = Meeting(
+            scope="single", original="", notification="all",
+            organizer="owner@example.invalid",
+        )
+        hidden = (
+            Proposal(
+                action="create", account="Home", provider="google", feature="calendars",
+                source="owner@example.invalid", destination="team", revision="1",
+                content="", conflicts=(), title="Private meeting", builtin=True,
+                meeting=meeting, start="2026-12-26T09:00:00+00:00",
+                end="2026-12-26T10:00:00+00:00", time_zone="UTC",
+            ),
+            Proposal(
+                action="delete", account="Home", provider="google", feature="contacts",
+                source="google", destination="books", resource="people/p1", revision="1",
+                content="", conflicts=(), builtin=True,
+                contact=ContactReview(name="Private Name", book="Friends"),
+            ),
+        )
+        for language in ("en", "ru"):
+            menu = self.menu(language)
+            screen = menu.pending([self.request_with(p, uncertain=True) for p in hidden])
+            text = shown(screen)
+            for proposal in hidden:
+                self.assertIn(f"{menu.action(proposal)} · {menu.label('check')}", text)
+            for detail in ("Private meeting", "Private Name", "Home", "Friends", "Saturday"):
+                self.assertNotIn(detail, text)
+            self.assertEqual(
+                [row.split(":", 1)[0] for row in screen.rows[:2]],
+                [f"1. {menu.label('check')}", f"2. {menu.label('check')}"],
+            )
+
+            unknown = self.request(builtin=False, title="Hidden title")
+            unknown_screen = menu.pending([unknown], summary="TOP")
+            text = shown(unknown_screen)
+            self.assertIn("TOP\n", text)
+            self.assertIn(menu.label("tasks") + ' · <code>"Home"</code> · <code>"create"</code>', text)
+            self.assertNotIn("Hidden title", text)
+            self.assertTrue(unknown_screen.rows[0].startswith(f"1. {menu.label('tasks')}:"))
+
+    def request_with(self, proposal, *, uncertain=False):
+        return Request("proposer", proposal, int(at(1, 9).timestamp()), uncertain=uncertain)
 
     def test_a_renamed_task_shows_its_current_name(self):
         edit = self.request(action="edit", title="Book appointment", previous_title="Book vet")

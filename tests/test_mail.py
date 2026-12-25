@@ -1280,10 +1280,10 @@ class MailTest(unittest.IsolatedAsyncioTestCase):
         t.check.assert_awaited_once_with(key, Proposal.load(row["proposal"]))
         check = t.callback(t.buttons()["Проверить результат"])
         await t.reload(accounts={"blue": {**t.profile, "feature_read": {}}})
-        await t.assert_stale_alert(check)
+        await t.assert_decided_alert(check)
         await t.open_pending()
         self.assertNotIn(VIEW + key, t.actions())
-        await t.assert_stale_alert(t.callback(VIEW + key))
+        await t.assert_used(t.callback(VIEW + key))
         self.assertEqual(t.check.await_count, 1)
         self.assertTrue(t.store.data["pending"][0]["uncertain"])
 

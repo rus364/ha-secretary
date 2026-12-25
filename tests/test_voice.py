@@ -60,7 +60,7 @@ class VoiceParsing(unittest.TestCase):
         self.assertIsNone(self.parse(chat={"id": 1, "type": "group"}))
         self.assertIsNone(self.parse(**{"from": {"id": 3}}))
 
-    def test_malformed_voice_and_other_media_are_ignored(self):
+    def test_malformed_voice_and_other_media_are_unsupported(self):
         data = self.message["voice"]
         rows = [None, [], {}, *(
             {**data, key: invalid} for key, invalid in (
@@ -70,10 +70,13 @@ class VoiceParsing(unittest.TestCase):
         )]
         for row in rows:
             with self.subTest(row=row):
-                self.assertIsNone(self.parse(voice=row))
+                self.assertEqual(
+                    self.parse(voice=row), api.Incoming(1, "", unsupported=True),
+                )
         self.assertIsNone(self.parse(message_id=True))
         del self.message["voice"]
-        self.assertIsNone(self.parse(audio=data))
+        self.assertEqual(self.parse(audio=data), api.Incoming(1, "", unsupported=True))
+        self.assertIsNone(api.parse_update({"message": {**self.message, "audio": data}}))
 
     def test_voice_settings_keep_older_options_and_validate_named_entities(self):
         self.assertEqual(WatchConfig.from_options({}).voice, "automatic")

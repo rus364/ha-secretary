@@ -556,7 +556,7 @@ class Scheduling(Calls):
         self.assertEqual((moved["id"], moved["expires"]), (original["id"], original["expires"]))
         self.assertEqual(moved["proposal"]["meeting"]["proofs"][0][4:], ["blue"])
         self.assertEqual(moved["proposal"]["meeting"]["notification"], "provider")
-        await self.f.assert_stale_alert(*old_button)
+        await self.f.assert_card_redrawn(*old_button, "Approve")
         self.assertFalse(self.f.blue.writes + self.f.green.writes)
         for ref in (self.f.blue.ref, self.f.green.ref):
             self.assertEqual(await schedule.meetings.async_status(
@@ -2116,7 +2116,9 @@ class MailCalls(Calls):
                 self.assertIs(result["card_delivered"], False)
                 self.assertIn(saved, result["message"])
                 self.assertIn(f"/secretary → {menu}", result["message"])
-                await self.t.assert_stale_alert(approve)
+                await self.t.assert_card_redrawn(
+                    approve, self.t.entry.runtime_data.message("approve", "en"),
+                )
                 after, = self.t.store.data["pending"]
                 self.assertEqual((after["id"], after["expires"]), (original["id"], original["expires"]))
                 await self.t.open_request(after["id"])
@@ -2149,7 +2151,7 @@ class MailCalls(Calls):
                 send.assert_awaited_once()
                 self.assertEqual((result["status"], result["request"], result["revised"]), ("pending", key, True))
                 self.assertIs(result["card_delivered"], False)
-                await self.t.assert_stale_alert(approve)
+                await self.t.assert_card_redrawn(approve, "Approve")
                 saved, = self.t.store.data["pending"]
                 self.assertEqual((saved["id"], saved["expires"]), (original["id"], original["expires"]))
                 await self.call("prepare", action="withdraw", request=key)
@@ -2170,7 +2172,7 @@ class MailCalls(Calls):
             "prepare", action="revise", request=key, to=[inbox.COPY], cc=[], bcc=[inbox.BLIND],
             subject="Updated", body=corrected, user=self.t.owner.id,
         ))["revised"])
-        await self.t.assert_stale_alert(approve)
+        await self.t.assert_card_redrawn(approve, "Approve")
         listed, = (await self.call("status", user=self.t.owner.id))["items"]
         self.assertEqual(listed["untrusted_values"], {
             "to": [inbox.COPY], "cc": [], "bcc": [inbox.BLIND], "subject": "Updated", "body": corrected,

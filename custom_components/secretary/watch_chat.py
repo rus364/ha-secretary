@@ -11,7 +11,9 @@ from uuid import uuid4
 from . import accounts, schedule, voice, watch_reads
 from .planner import Problem
 from .telegram_bot_api import MessageRejected
-from .telegram_ui import MESSAGE_LIMIT, WATCH_CALLBACK, Screen, block, exact, is_bot_command
+from .telegram_ui import (
+    MESSAGE_LIMIT, NAV, WATCH_CALLBACK, Screen, block, callback_token, exact, is_bot_command,
+)
 from .watch import BUILTIN_TASK, REPORT_LIMIT, append_wish
 from .watch_runner import counts, output_text, utcnow
 
@@ -336,6 +338,11 @@ class WatchChat:
                 lines.extend(("", self.label("watch_pending_change"), notice["text"]))
                 rows.append(self.button("watch_undo_button", "u", change))
                 break
+        channel = self.runner.channel(owner)
+        if channel is not None:
+            rows.append(
+                f"{channel.menu.titled('secretary')}:{callback_token(NAV, 'shome')}"
+            )
         await self._send(owner, "\n".join(lines), rows)
 
     async def callback(self, owner, incoming):

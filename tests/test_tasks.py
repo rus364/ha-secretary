@@ -240,6 +240,45 @@ class ProviderChat:
         )
         self.assertEqual(len(self.sent), before)
 
+    async def assert_decided_alert(self, value, mid=None):
+        before = len(self.sent)
+        self.answer_callback.reset_mock()
+        await self.click(value, mid)
+        self.answer_callback.assert_awaited_once()
+        self.assertTrue(self.answer_callback.await_args.kwargs["show_alert"])
+        self.assertEqual(
+            self.answer_callback.await_args.args[-1],
+            self.service.runtime_data.message("telegram_decided", self.hass.config.language),
+        )
+        self.assertEqual(len(self.sent), before)
+
+    async def assert_card_redrawn(self, value, mid, *buttons):
+        before = len(self.sent)
+        self.answer_callback.reset_mock()
+        await self.click(value, mid)
+        self.answer_callback.assert_awaited_once()
+        self.assertFalse(self.answer_callback.await_args.kwargs["show_alert"])
+        self.assertEqual(len(self.sent), before + 1)
+        self.assertEqual(self.sent[-1]["message_id"], mid)
+        self.assertIn(
+            self.service.runtime_data.message("telegram_outdated", self.hass.config.language),
+            self.sent[-1]["message"],
+        )
+        for button in buttons:
+            self.assertIn(button, self.buttons())
+
+    async def assert_used(self, value, mid=None):
+        before = len(self.sent)
+        self.answer_callback.reset_mock()
+        await self.click(value, mid)
+        self.answer_callback.assert_awaited_once()
+        self.assertFalse(self.answer_callback.await_args.kwargs["show_alert"])
+        self.assertEqual(
+            self.answer_callback.await_args.args[-1],
+            self.service.runtime_data.message("telegram_used", self.hass.config.language),
+        )
+        self.assertEqual(len(self.sent), before)
+
     async def open_menu(self):
         before = len(self.sent)
         await self.hass.data[telegram._SERVICE].receive(message(self.chat, COMMAND))
@@ -374,6 +413,23 @@ class TaskTest(ProviderChat, unittest.IsolatedAsyncioTestCase):
         await self.tap("Tasks")
         if account != "one":
             await self.tap(account)
+
+    async def test_pending_and_result_lines_name_tasks_by_action(self):
+        _, target = await self.lists()
+        await self.propose(target, action="create", title="Pending only")
+        await self.open_menu()
+        await self.tap("Pending requests")
+        self.assertIn("1. Create task · Pending only · one", self.sent[-1]["message"])
+        self.assertIn("1. Create task", self.buttons())
+        await self.tap("1. Create task")
+        await self.tap("Reject")
+        self.assertIn("Rejected\n", self.sent[-1]["message"])
+        self.assertIn("Create task · Pending only · one\n", self.sent[-1]["message"])
+
+        await self.propose(target, action="create", title="Approved task")
+        await self.tap("Approve")
+        self.assertIn("Completed\n", self.sent[-1]["message"])
+        self.assertIn("Create task · Approved task · one\n", self.sent[-1]["message"])
 
     async def test_menu_add_rename_postpone_finish_and_delete_on_each_source(self):
         for profile in self.service.options["accounts"].values():
@@ -768,7 +824,7 @@ class TaskTest(ProviderChat, unittest.IsolatedAsyncioTestCase):
         self.assertIn("Open", self.sent[-1]["message"])
         self.assertNotIn("Pending only", self.sent[-1]["message"])
         await self.tap("Pending requests")
-        await self.tap("1. Tasks")
+        await self.tap("1. Create task")
         await self.tap("Reject")
         hit, = await self.search(target)
         await self.propose(
@@ -869,7 +925,13 @@ class TaskTest(ProviderChat, unittest.IsolatedAsyncioTestCase):
         draft = current["proposal"]
         self.assertEqual((draft["title"], draft["content"]), ("Revised title", "Revised notes"))
         self.assertEqual((draft["previous_title"], draft["previous_content"]), (task.title, "Window"))
-        await self.assert_stale_alert(*approve)
+        before = len(self.sent)
+        await self.click(*approve)
+        self.assertFalse(self.answer_callback.await_args.kwargs["show_alert"])
+        self.assertEqual(len(self.sent), before + 1)
+        self.assertEqual(self.sent[-1]["message_id"], approve[1])
+        self.assertIn("These buttons were out of date", self.sent[-1]["message"])
+        self.assertIn("Approve", self.buttons())
 
         await self.tap("Edit")
         await self.tap("Title")
@@ -1092,7 +1154,7 @@ class TaskTest(ProviderChat, unittest.IsolatedAsyncioTestCase):
         self.assertIn(key, self.book.data["unresolved"])
         await self.open_pending()
         self.assertNotIn(VIEW + key, self.actions())
-        await self.assert_stale_alert(VIEW + key)
+        await self.assert_used(VIEW + key)
         with self.assertRaisesRegex(Problem, "uncertain"):
             await self.propose(
                 replace(target, binding=replacement.data["binding"]),
