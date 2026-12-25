@@ -25,6 +25,25 @@ _OFFSET_TTL = 5 * 24 * 60 * 60
 _MAX_BUFFERED = _UPDATE_LIMIT * _PROBE_PAGES
 _USERNAME = re.compile(r"[a-zA-Z0-9_]+")
 _FILE_PATH = re.compile(r"[a-zA-Z0-9_-][a-zA-Z0-9_.-]*(?:/[a-zA-Z0-9_-][a-zA-Z0-9_.-]*)*")
+_MENU_COMMAND = re.compile(r"/(?:start|help)(?:@[A-Za-z0-9_]+)?")
+_SERVICE_MESSAGES = frozenset((
+    "pinned_message", "new_chat_members", "left_chat_member", "new_chat_title",
+    "new_chat_photo", "delete_chat_photo", "group_chat_created",
+    "supergroup_chat_created", "channel_chat_created", "migrate_to_chat_id",
+    "migrate_from_chat_id", "message_auto_delete_timer_changed",
+    "video_chat_scheduled", "video_chat_started", "video_chat_ended",
+    "video_chat_participants_invited", "forum_topic_created", "forum_topic_edited",
+    "forum_topic_closed", "forum_topic_reopened", "general_forum_topic_hidden",
+    "general_forum_topic_unhidden", "proximity_alert_triggered", "boost_added",
+    "chat_background_set", "giveaway_created", "giveaway_completed",
+))
+_MEDIA_MESSAGES = frozenset((
+    "photo", "document", "sticker", "video", "video_note", "animation", "audio",
+    "location", "venue", "contact", "poll", "dice", "game", "invoice",
+    "successful_payment", "refunded_payment", "story", "passport_data", "web_app_data",
+    "paid_media", "giveaway", "giveaway_winners", "users_shared", "chat_shared",
+    "connected_website", "write_access_allowed",
+))
 VOICE_BYTE_LIMIT = 20 * 1024 * 1024
 _VOICE_DOWNLOAD_TIMEOUT = 30
 
@@ -233,6 +252,8 @@ class Incoming:
     reply_from_bot: bool = False
     voice: Voice | None = None
     date: int | None = None
+    unsupported: bool = False
+    media_group_id: str | None = None
 
 
 @dataclass(frozen=True, repr=False)
@@ -315,14 +336,15 @@ def parse_update(update: dict, *, allow_text: bool = False, bot_id: int | None =
             if not allow_text or not _positive(message.get("message_id")):
                 return None
             voice = Voice.parse(message["voice"])
-            if voice is None:
-                return None
-            value = ""
+            if voice is not None:
+                value = ""
         if isinstance(value, str):
             stamp = message.get("date")
             date = stamp if _positive(stamp) else None
             forwarded = _forwarded(message)
-            if not forwarded and value.strip() == COMMAND:
+            if not forwarded and (
+                value.strip() == COMMAND or _MENU_COMMAND.fullmatch(value.strip())
+            ):
                 return Incoming(chat, COMMAND, date=date)
             reply = message.get("reply_to_message")
             if isinstance(reply, dict) and _positive(reply.get("message_id")):
@@ -348,6 +370,23 @@ def parse_update(update: dict, *, allow_text: bool = False, bot_id: int | None =
                 forwarded or (not is_bot_command(value) and not value.lstrip().startswith("sec-code "))
             ):
                 return Incoming(chat, value, forwarded=forwarded, date=date)
+            return None
+        if not allow_text or not _positive(message.get("message_id")):
+            return None
+        if any(field in message for field in _SERVICE_MESSAGES):
+            return None
+        if not (
+            "voice" in message or any(field in message for field in _MEDIA_MESSAGES)
+            or "caption" in message or "media_group_id" in message
+        ):
+            return None
+        stamp = message.get("date")
+        group = message.get("media_group_id")
+        return Incoming(
+            chat, "", unsupported=True,
+            media_group_id=group if isinstance(group, str) and 0 < len(group) <= 128 else None,
+            date=stamp if _positive(stamp) else None,
+        )
     return None
 
 

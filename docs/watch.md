@@ -5,7 +5,7 @@
 1. [Pair a private Telegram chat](telegram-approvals.md#set-up-and-review) for the active Home Assistant owner. Grant the owner access to the accounts and features to check. Grant **Read message text** separately for inbox text previews. [Message text grants and limits](mail.md#read-a-selected-message)
 2. Add an AI Task provider that supports generated data, structured results and tools. In **Secretary → Configure → Scheduled checks → Check settings**, select that entity or the Home Assistant preferred entity. Select a model and provider you trust with the account data involved.
 3. Enable scheduled checks, choose active hours and daily limits, and select **Save & close**. Reopen **Scheduled checks** to edit wishes and standing tasks. For example, add “Tell me the first event on tomorrow's agenda” with `0 18 * * *`.
-4. In Telegram, send `/secretary` and open **Watch**. Check the wishes preview, task schedules, next runs and today's model and message counts. **Pause checks** pauses the built-in account check. **Check now** requests a general check even outside active hours or while paused. Daily limits still apply.
+4. In Telegram, send `/secretary` and open **Watch**. Check the wishes preview, task schedules, next runs and today's model and message counts. **Pause checks** pauses the built-in account check. **Check now** requests a general check even outside active hours or while paused. Daily limits still apply. **Secretary** returns to the main menu.
 
 ## What runs and when
 

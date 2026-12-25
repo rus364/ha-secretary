@@ -361,7 +361,7 @@ class ContactApprovalsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCas
                 self.assertNotIn("Check result", self.buttons())
                 self.assertFalse(self.reviews._book.pending[key].uncertain)
                 self.assertFalse(Book.load(self.book.data).pending[key].uncertain)
-                await self.assert_stale_alert(*approve)
+                await self.assert_used(*approve)
                 await self.open_request(key)
                 self.assertIn("Approve", self.buttons())
         self.assertEqual([call.args[0] for call in self.people.request.call_args_list], ["PUT", "PUT"])
@@ -395,7 +395,7 @@ class ContactApprovalsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCas
         self.assertEqual(self.people.writes, [])
         approve = self.decision("Approve")
         await self.click(*approve)
-        await self.assert_stale_alert(*approve)
+        await self.assert_decided_alert(*approve)
         self.assertEqual((await self.reviews.status(self.writer.id, status_key(key)))[0], "applied")
 
         await self.propose("edit", ContactChange(add_emails=(ContactValue("r@example.invalid"),)))
@@ -412,6 +412,25 @@ class ContactApprovalsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCas
         await self.tap("Approve")
         self.assertEqual([verb for verb, _ in self.people.writes], ["POST", "PATCH", "DELETE"])
         self.assertIsNone(self.people.card)
+
+    async def test_result_lines_name_approved_rejected_and_withdrawn_contacts(self):
+        await self.propose("edit", ContactChange(given_name="Alex", family_name="Example"))
+        await self.tap("Approve")
+        menu = self.reviews._channel.menu
+        self.assertIn(f"{menu.label('applied')}\n", self.sent[-1]["message"])
+        self.assertIn("Edit contact · Robin Fox · home\n", self.sent[-1]["message"])
+
+        await self.propose("delete")
+        await self.tap("Reject")
+        self.assertIn(f"{menu.label('rejected')}\n", self.sent[-1]["message"])
+        self.assertIn("Delete contact · Alex Example · home\n", self.sent[-1]["message"])
+
+        key = await self.propose("edit", ContactChange(note="Withdraw me"))
+        request = self.reviews._book.pending[key]
+        registration = self.reviews._channel.registration("home", "contacts")
+        await self.reviews.withdraw(self.writer.id, request, registration)
+        self.assertIn(f"{menu.label('withdrawn')}\n", self.sent[-1]["message"])
+        self.assertIn("Edit contact · Alex Example · home\n", self.sent[-1]["message"])
 
     async def test_russian_field_menu_and_assist_revision_preserve_authorship(self):
         self.service.options = {**self.service.options, "language": "ru"}
@@ -577,7 +596,8 @@ class ContactApprovalsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCas
         first = self.decision(approve)
         await self.click(*first)
         self.assertEqual(self.people.writes, [])
-        await self.assert_stale_alert(*first)
+        await self.assert_used(*first)
+        self.assertIn(self.reviews._channel.menu.label("changed"), self.sent[-1]["message"])
         await self.tap(approve)
         self.assertEqual(self.people.writes, [("DELETE", None)])
 
@@ -692,6 +712,7 @@ class ContactApprovalsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCas
         await self.propose("edit", ContactChange(display_name="Reviewed spelling"))
         await self.tap("Approve")
         self.assertIn("stored these fields differently", self.sent[-1]["message"])
+        self.assertIn("Edit contact · Robin Fox · home\n", self.sent[-1]["message"])
         self.assertIn("Display name", self.sent[-1]["message"])
         self.assertIn("Provider spelling", self.sent[-1]["message"])
 

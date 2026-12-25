@@ -7,7 +7,6 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from functools import partial
-import secrets
 import time
 from typing import TYPE_CHECKING, Never
 
@@ -37,7 +36,8 @@ from .providers import digest
 from .settings import Settings
 from .telegram_menu import Page, Pages, Submission
 from .telegram_ui import (
-    COMMAND, DECIDE, NAV, PAGE, PREFIX, VIEW, WATCH_CALLBACK, MenuAction, Screen, is_bot_command, split_button,
+    COMMAND, DECIDE, NAV, PAGE, PREFIX, VIEW, WATCH_CALLBACK, MenuAction, Screen,
+    callback_token, is_bot_command, parse_callback_token, split_button,
 )
 
 if TYPE_CHECKING:
@@ -152,6 +152,7 @@ class Prompt:
     request: Request | None = None
     action: MenuAction | None = None
     field: str = ""
+    button: str = ""
 
 
 class _Dispatch:
@@ -186,6 +187,9 @@ class Reviews:
         self._inflight: frozenset[str] = frozenset()
         self._cards: dict[str, Card] = {}
         self._delivered_cards: dict[int, tuple[str, str | None]] = {}
+        # Messages Telegram refused to edit and the ones sent instead.
+        self._replaced: dict[int, int] = {}
+        self._seen_media: dict[str, None] = {}
         self._pages = Pages(channel, self._send, self._retire_buttons, self._menu_action)
         self._text_prompt: Prompt | None = None
         self._prompt_messages: deque[int] = deque(maxlen=32)
@@ -447,7 +451,7 @@ class Reviews:
     async def withdraw(self, caller, request, registration):
         async with self._lock:
             await self._current_pending(caller, request, registration, withdrawing=True)
-            await self._reject(request)
+            await self._reject(request, notice="withdrawn")
 
     async def close(self) -> None:
         async with self._lock:
@@ -875,6 +879,22 @@ class Reviews:
             await self._show(request, refreshed=refreshed)
             return request.id
 
+    def _button_token(self, action: str) -> str:
+        """Keep the in-memory action map while adding a non-secret route hint."""
+        if action.startswith((DECIDE, PAGE)):
+            return action
+        if action.startswith(VIEW):
+            return callback_token(NAV, "v" + status_key(action[len(VIEW):])[:16])
+        if action == COMMAND:
+            section = "home"
+        elif action.startswith(PREFIX):
+            section = action[len(PREFIX):]
+            if section not in (*SECTIONS, "pending", "recent", "watch_title"):
+                section = "home"
+        else:
+            section = "home"
+        return callback_token(NAV, "s" + section)
+
     async def _send(self, screen: Screen) -> int | None:
         """Only a callback under the queue lock can replace a delivered screen."""
         target = None if screen.force_reply else self._reply_to
@@ -892,7 +912,7 @@ class Reviews:
             buttons = []
             for button in (row,) if isinstance(row, str) else row:
                 label, action = split_button(button)
-                token = action if action.startswith((DECIDE, PAGE)) else NAV + secrets.token_urlsafe(12)
+                token = self._button_token(action)
                 mapping[token] = action
                 buttons.append(f"{label}:{token}")
             rows.append(buttons[0] if isinstance(row, str) else tuple(buttons))
@@ -905,8 +925,13 @@ class Reviews:
                 # Retire the original keyboard on fallback and renew an edited screen's place.
                 if target is not None:
                     self._screens.pop(target, None)
+                    self._replaced.pop(target, None)
                     if sent == target:
                         self._delivered_cards.pop(target, None)
+                    else:
+                        self._replaced[target] = sent
+                        if len(self._replaced) > 128:
+                            del self._replaced[next(iter(self._replaced))]
                 self._screens[sent] = mapping
                 if len(self._screens) > 128:
                     del self._screens[next(iter(self._screens))]
@@ -966,6 +991,9 @@ class Reviews:
             menu.detail(request, notice, conflict=conflict) if verified
             else menu.back(menu.label("unavailable"))
         )
+        if verified and notice == "telegram_outdated" and not screen.fits():
+            # The request and its buttons matter more than this notice.
+            screen = menu.detail(request, conflict=conflict)
         verbs = ("reject", "defer")
         if request.uncertain:
             # A retained attempt needs a read-only way out even if labels grew.
@@ -1002,7 +1030,8 @@ class Reviews:
         return await self._send_card(request, registration, screen, verbs)
 
     async def _send_card(self, request, registration, screen, verbs) -> bool:
-        buttons = {DECIDE + secrets.token_urlsafe(18): verb for verb in verbs}
+        hint = status_key(request.id)[:16]
+        buttons = {callback_token(DECIDE, hint, size=18): verb for verb in verbs}
         screen.rows[:0] = [
             self._channel.menu.card_button(verb, data) for data, verb in buttons.items()
         ]
@@ -1018,13 +1047,19 @@ class Reviews:
         if len(self._delivered_cards) > 128:
             del self._delivered_cards[next(iter(self._delivered_cards))]
 
-    async def _pending(self, notice: str = "") -> None:
+    async def _pending(self, notice: str = "", *, result: Request | None = None) -> None:
         users = await self._channel.users(self._owner)
         if users:
             visible = [
                 r for r in self._book.pending.values() if self._visible(r, users)
             ]
-            await self._send(self._channel.menu.pending(visible, notice))
+            summary = ""
+            if (
+                result is not None and self._visible(result, users)
+                and not (result.uncertain and (result.proposal.meeting or result.proposal.contact))
+            ):
+                summary = self._channel.menu.request_summary(result, uncertain=False)
+            await self._send(self._channel.menu.pending(visible, notice, summary))
 
     async def _edit_error(self, request: Request, notice: str) -> None:
         if (
@@ -1050,18 +1085,91 @@ class Reviews:
         feature = SECTIONS.get(value[len(PREFIX):])
         return not feature or not any(self._pages.targets(feature))
 
-    def _stale_request(self, key: str, card: Card | None = None) -> bool:
-        request = self._book.pending.get(key)
-        if request is None or (not request.uncertain and request.expires <= _now()):
-            return True
-        p = request.proposal
-        return (
-            card is not None
-            and card.registration is not self._channel.registration(p.account, p.feature)
-        )
+    @staticmethod
+    def _valid_hint(hint: str) -> bool:
+        return len(hint) == 16 and all(char in "0123456789abcdef" for char in hint)
+
+    def _request_by_hint(self, hint: str) -> Request | None:
+        if not self._valid_hint(hint):
+            return None
+        matches = [
+            request for request in self._book.pending.values()
+            if status_key(request.id)[:16] == hint
+        ]
+        return matches[0] if len(matches) == 1 else None
+
+    @staticmethod
+    def _section_action(section: str) -> str | None:
+        if section == "home":
+            return COMMAND
+        if section in (*SECTIONS, "pending", "recent", "watch_title"):
+            return PREFIX + section
+        return None
+
+    async def _show_home(self, *, retire: bool = True):
+        if retire:
+            self._pages.retire()
+        sections = [
+            key for key, feature in SECTIONS.items()
+            if any(self._pages.targets(feature))
+        ]
+        runner = self._watch_runner()
+        if runner and runner.chat.enabled(self._owner):
+            sections.append("watch_title")
+        await self._send(self._channel.menu.home(sections))
+        return runner
+
+    def _superseded(self, message_id: int | None) -> bool:
+        """Telegram refused to edit this message, and the one sent instead still works."""
+        return self._replaced.get(message_id) in self._screens
+
+    def _immediate_kind(self, incoming: Incoming) -> str | None:
+        """Return the answer for a stale press that needs no lock or screen."""
+        if self._channel.closed:
+            return "closed" if self._channel.active_snapshot(self._owner) else None
+        if not self._channel.selected(self._owner) or incoming.value in self._inflight:
+            return None
+        if incoming.value.startswith(WATCH_CALLBACK):
+            return None
+        message_id = incoming.message_id
+        screens = self._screens.get(message_id) if message_id is not None else None
+        value = incoming.value
+        if screens is not None and value in screens:
+            parsed = parse_callback_token(screens[value])
+            if parsed and parsed[0] == DECIDE and parsed[1] and self._valid_hint(parsed[1]):
+                request = self._request_by_hint(parsed[1])
+                if request is None or (not request.uncertain and request.expires <= _now()):
+                    return "decided"
+            return None
+        parsed = parse_callback_token(value)
+        if screens is None:
+            if parsed and parsed[0] == DECIDE and parsed[1] and self._valid_hint(parsed[1]):
+                request = self._request_by_hint(parsed[1])
+                if request is None or (not request.uncertain and request.expires <= _now()):
+                    return "decided"
+            return "used" if self._superseded(message_id) else None
+        if value.startswith(PAGE):
+            current = self._pages.current
+            return "used" if current is not None and current.message_id == message_id else None
+        if parsed is not None and parsed[0] == DECIDE:
+            hint = parsed[1]
+            if not hint or not self._valid_hint(hint):
+                return "used"
+            request = self._request_by_hint(hint)
+            if request is None or (not request.uncertain and request.expires <= _now()):
+                return "decided"
+            card = self._cards.get(request.id)
+            if card is not None and card.message_id == message_id:
+                return "used"
+            if message_id not in self._delivered_cards:
+                return "used"
+            if card is None and request.uncertain and self._lock.locked():
+                return "used"
+            return None
+        return "used"
 
     def is_known_stale(self, incoming: Incoming) -> bool:
-        """Only bypass the queue when this token cannot belong to a live screen."""
+        """Only bypass the queue when this token needs no screen."""
         if incoming.callback_id is None or incoming.chat_id != self._channel.chat_id:
             return False
         if self._channel.closed:
@@ -1070,19 +1178,7 @@ class Reviews:
             return False
         if incoming.value.startswith(WATCH_CALLBACK):
             return False
-        logical = self._screens.get(incoming.message_id, {}).get(incoming.value)
-        if logical is None:
-            return True
-        if logical.startswith(DECIDE):
-            for key, card in self._cards.items():
-                if card.message_id == incoming.message_id and logical in card.buttons:
-                    return self._stale_request(key, card)
-            return True
-        if logical.startswith(PAGE):
-            return self._pages.stale(incoming.message_id, logical)
-        if logical.startswith(VIEW):
-            return self._stale_request(logical[len(VIEW):])
-        return self._stale_section(logical)
+        return self._immediate_kind(incoming) is not None
 
     async def answer_stale(self, incoming: Incoming) -> bool:
         if not self._channel.active_snapshot(self._owner):
@@ -1092,10 +1188,103 @@ class Reviews:
         users = await self._channel.users(self._owner, allow_closed=self._channel.closed)
         if not users:
             return self._channel.active_snapshot(self._owner)
-        await self._channel.answer(
-            incoming.callback_id, stale=True, allow_closed=self._channel.closed,
-        )
+        kind = "closed" if self._channel.closed else self._immediate_kind(incoming)
+        if kind == "used":
+            await self._channel.answer(incoming.callback_id, label="telegram_used")
+        elif kind == "decided":
+            await self._channel.answer(incoming.callback_id, stale=True, label="telegram_decided")
+        else:
+            await self._channel.answer(
+                incoming.callback_id, stale=True, allow_closed=self._channel.closed,
+            )
         return True
+
+    async def _answer_callback(
+        self, incoming: Incoming, *, alert: str | None = None, label: str | None = None
+    ) -> None:
+        if incoming.callback_id is None:
+            return
+        try:
+            if alert is not None:
+                await self._channel.answer(incoming.callback_id, stale=True, label=alert)
+            else:
+                await self._channel.answer(incoming.callback_id, label=label)
+        except (Problem, TimeoutError):
+            pass
+
+    async def _stale_decision(self, incoming: Incoming, hint: str, users: set[str]) -> None:
+        request = self._request_by_hint(hint)
+        if request is None:
+            await self._answer_callback(incoming, alert="telegram_decided")
+            return
+        users = await self._channel.users(self._owner)
+        if not self._visible(request, users):
+            await self._answer_callback(incoming, alert="telegram_decided")
+            return
+        message_id = incoming.message_id
+        card = self._cards.get(request.id)
+        if (
+            card is not None and card.message_id == message_id
+            or message_id in self._screens and message_id not in self._delivered_cards
+        ):
+            await self._answer_callback(incoming, label="telegram_used")
+            return
+        await self._answer_callback(incoming)
+        if not await self._show(request, notice="telegram_outdated"):
+            await self._pending("telegram_decided")
+
+    async def _stale_callback(self, incoming: Incoming, users: set[str]) -> None:
+        value, message_id = incoming.value, incoming.message_id
+        if value.startswith(PAGE):
+            if message_id in self._screens:
+                current = self._pages.current
+                if current is not None and current.message_id == message_id:
+                    await self._answer_callback(incoming, label="telegram_used")
+                    return
+            await self._answer_callback(incoming)
+            await self._show_home(retire=False)
+            return
+        parsed = parse_callback_token(value)
+        if parsed is not None and parsed[0] == DECIDE:
+            hint = parsed[1]
+            if hint and self._valid_hint(hint):
+                await self._stale_decision(incoming, hint, users)
+                return
+        elif (
+            message_id not in self._screens and parsed is not None
+            and parsed[0] == NAV and parsed[1]
+        ):
+            hint = parsed[1]
+            if hint.startswith("s"):
+                logical = self._section_action(hint[1:])
+                if logical == COMMAND:
+                    await self._answer_callback(incoming)
+                    await self._show_home(retire=False)
+                    return
+                if logical is not None and not self._stale_section(logical):
+                    await self._answer_callback(incoming)
+                    await self._handle(replace(incoming, value=logical, callback_id=None), users)
+                    return
+                await self._answer_callback(incoming)
+                await self._show_home(retire=False)
+                return
+            if hint.startswith("v") and self._valid_hint(hint[1:]):
+                request = self._request_by_hint(hint[1:])
+                if request is not None:
+                    fresh = await self._channel.users(self._owner)
+                    if self._visible(request, fresh):
+                        await self._answer_callback(incoming)
+                        if not await self._show(request):
+                            await self._pending("telegram_decided")
+                        return
+                await self._answer_callback(incoming)
+                await self._pending("telegram_decided")
+                return
+        if message_id in self._screens:
+            await self._answer_callback(incoming, label="telegram_used")
+            return
+        await self._answer_callback(incoming)
+        await self._show_home(retire=False)
 
     def _watch_runner(self):
         runtime = watch.get_runtime(self._channel.hass)
@@ -1103,11 +1292,44 @@ class Reviews:
             return runtime.runner
         return None
 
+    async def _unsupported(self, incoming: Incoming) -> bool:
+        async with self._lock:
+            if not self._channel.selected(self._owner):
+                return self._channel.closed
+            if incoming.chat_id != self._channel.chat_id:
+                return True
+            runner = self._watch_runner()
+            if not runner or not runner.chat.enabled(self._owner):
+                return True
+            group = incoming.media_group_id
+            if group is not None and group in self._seen_media:
+                return True
+            if not await self._channel.users(self._owner):
+                return self._channel.closed or self._channel.selected(self._owner)
+            if group is not None:
+                self._seen_media[group] = None
+                if len(self._seen_media) > 128:
+                    del self._seen_media[next(iter(self._seen_media))]
+            self._reply_to = None
+            try:
+                await self._send(Screen(self._channel.menu.label("telegram_unsupported")))
+            finally:
+                self._reply_to = None
+            return True
+
     async def receive(self, incoming: Incoming) -> bool:
         """Only a superseded registry can retry. A failed owner Store is terminal."""
         if self.is_known_stale(incoming):
             return await self.answer_stale(incoming)
         runner = self._watch_runner()
+        if incoming.unsupported:
+            if not self._channel.selected(self._owner):
+                return self._channel.closed
+            if incoming.chat_id != self._channel.chat_id:
+                return True
+            if not runner or not runner.chat.enabled(self._owner):
+                return True
+            return await self._unsupported(incoming)
         if incoming.callback_id and incoming.value.startswith(WATCH_CALLBACK):
             if not self._channel.selected(self._owner):
                 return await self.answer_stale(incoming)
@@ -1156,11 +1378,42 @@ class Reviews:
             if incoming.chat_id != self._channel.chat_id:
                 return True
             if incoming.callback_id is not None:
+                if self._text_prompt is not None and incoming.value == self._text_prompt.button:
+                    # A double tap must not cancel the prompt that the first tap opened.
+                    if not await self._channel.users(self._owner):
+                        return self._channel.closed or self._channel.selected(self._owner)
+                    await self._answer_callback(incoming, label="telegram_used")
+                    return True
                 logical = self._screens.get(incoming.message_id, {}).get(incoming.value)
-                if logical is None or self.is_known_stale(incoming):
+                if logical is not None:
+                    incoming = replace(incoming, value=logical)
+                else:
+                    try:
+                        await self._expire()
+                    except RuntimeError:
+                        return await self.answer_stale(incoming)
+                    if not self._channel.selected(self._owner):
+                        return await self.answer_stale(incoming)
+                    users = await self._channel.users(self._owner)
+                    if not users:
+                        return self._channel.closed or self._channel.selected(self._owner)
+                    if self._superseded(incoming.message_id):
+                        # An earlier tap sent another message while this one waited for the lock.
+                        await self._answer_callback(incoming, label="telegram_used")
+                        return True
+                    self._reply_to = None if queued else incoming.message_id
+                    self._text_prompt = None
+                    try:
+                        await self._stale_callback(incoming, users)
+                    finally:
+                        self._reply_to = None
+                    return True
+            try:
+                await self._expire()
+            except RuntimeError:
+                if incoming.callback_id is not None:
                     return await self.answer_stale(incoming)
-                incoming = replace(incoming, value=logical)
-            await self._expire()
+                return self._channel.closed
             if not self._channel.selected(self._owner):
                 return self._channel.closed
             users = await self._channel.users(self._owner)
@@ -1204,34 +1457,42 @@ class Reviews:
         value = incoming.value
         if value.startswith(DECIDE):
             await self._consume(incoming, users)
-            return
+            return None
 
         menu = self._channel.menu
-        request = None
-        stale = False
         if value.startswith(VIEW):
             request = self._book.pending.get(value[len(VIEW):])
-            stale = not request or not self._visible(request, users)
-        elif value.startswith(PAGE):
-            stale = self._pages.stale(incoming.message_id, value)
-        else:
-            stale = self._stale_section(value)
-
-        if incoming.callback_id:
-            await self._channel.answer(incoming.callback_id, stale=stale)
-            if stale or not await self._channel.users(self._owner):
-                return
-
+            if not request or not self._visible(request, users):
+                await self._answer_callback(incoming)
+                await self._pending("telegram_decided")
+                return None
+            await self._answer_callback(incoming)
+            if not await self._channel.users(self._owner):
+                return None
+            await self._show(request)
+            return None
+        if value.startswith(PAGE):
+            if self._pages.stale(incoming.message_id, value):
+                await self._answer_callback(incoming)
+                await self._show_home()
+                return None
+            await self._answer_callback(incoming)
+            if not await self._channel.users(self._owner):
+                return None
+            try:
+                return await self._pages.open(incoming.message_id, value)
+            except (Problem, TimeoutError) as err:
+                await self._menu_error(err)
+            return None
+        if self._stale_section(value):
+            await self._answer_callback(incoming)
+            await self._show_home()
+            return None
+        await self._answer_callback(incoming)
+        if not await self._channel.users(self._owner):
+            return None
         if value == COMMAND:
-            self._pages.retire()
-            sections = [
-                key for key, feature in SECTIONS.items()
-                if any(self._pages.targets(feature))
-            ]
-            runner = self._watch_runner()
-            if runner and runner.chat.enabled(self._owner):
-                sections.append("watch_title")
-            await self._send(menu.home(sections))
+            runner = await self._show_home()
             if runner and incoming.callback_id is None:
                 runner.launch(runner.chat.flush_notices, self._owner)
         elif value == PREFIX + "watch_title":
@@ -1256,33 +1517,38 @@ class Reviews:
                 )
             ]
             await self._send(menu.recent(decisions))
-        elif request:
-            await self._show(request)
-        elif value.startswith(PAGE):
-            try:
-                return await self._pages.open(incoming.message_id, value)
-            except (Problem, TimeoutError) as err:
-                await self._menu_error(err)
         else:
             await self._pages.browse(value[len(PREFIX):])
+        return None
 
     async def _consume(self, incoming: Incoming, users: set[str]) -> None:
         value, message_id = incoming.value, incoming.message_id
-        for key, card in self._cards.items():
+        for key, card in list(self._cards.items()):
             if card.message_id != message_id or value not in card.buttons:
                 continue
             verb = card.buttons[value]
-            request = self._book.pending[key]
-            p = request.proposal
+            request = self._book.pending.get(key)
             self._retire_card(key)
+            if request is None:
+                await self._stale_callback(incoming, users)
+                return
+            p = request.proposal
             recovery = verb in ("reject", "defer", "check")
-            if (
-                not self._visible(request, users, recovery=recovery)
-                or card.registration is not self._channel.registration(p.account, p.feature)
-            ):
-                break
+            registration = self._channel.registration(p.account, p.feature)
+            if card.registration is not registration:
+                fresh = await self._channel.users(self._owner)
+                if self._visible(request, fresh, recovery=recovery):
+                    await self._answer_callback(incoming)
+                    if not await self._show(request, notice="telegram_outdated"):
+                        await self._pending("telegram_decided")
+                else:
+                    await self._answer_callback(incoming, alert="telegram_decided")
+                return
+            if not self._visible(request, users, recovery=recovery):
+                await self._answer_callback(incoming, alert="telegram_decided")
+                return
             if incoming.callback_id:
-                await self._channel.answer(incoming.callback_id)
+                await self._answer_callback(incoming)
                 users = await self._channel.users(self._owner)
                 if (
                     not self._visible(request, users, recovery=recovery)
@@ -1295,32 +1561,33 @@ class Reviews:
                 return
             if request.expires <= _now():
                 await self._expire()
+                await self._pending("telegram_decided")
                 return
             if verb == "defer":
                 await self._pending()
             elif verb == "reject":
                 await self._reject(request)
             elif verb == "edit":
-                await self._prompt(request)
+                await self._prompt(request, button=value)
             elif verb == "edit_fields":
                 await self._pick_field(request)
             elif verb == "edit_back":
                 await self._show(request)
             elif verb in _FIELD_PROMPTS:
-                await self._prompt(request, verb)
+                await self._prompt(request, verb, button=value)
             elif verb in ("edit_clear_guests", "edit_clear_location"):
                 await self._edit_field(request, verb, "")
             elif verb == "approve":
                 await self._approve(request)
             return
-        if incoming.callback_id:
-            await self._channel.answer(incoming.callback_id, stale=True)
+        if incoming.callback_id is not None:
+            await self._stale_callback(incoming, users)
 
-    async def _reject(self, request):
+    async def _reject(self, request, *, notice: str = "rejected"):
         self._retire_card(request.id)
         self._book.finish(request, "rejected", _now())
         await self._channel.save(self._book)
-        await self._pending("rejected")
+        await self._pending(notice, result=request)
 
     async def _pick_field(self, request: Request) -> None:
         p = request.proposal
@@ -1342,14 +1609,14 @@ class Reviews:
             (*_edit_fields(p), "edit_back"),
         )
 
-    async def _prompt(self, request: Request, field: str = "") -> None:
+    async def _prompt(self, request: Request, field: str = "", *, button: str = "") -> None:
         registration = self._registration(request.proposal)
         if not registration:
             return
         p = request.proposal
         await self._send_prompt(
             (field or "edit") + "_prompt", p.account, p.feature, registration,
-            request=request, field=field,
+            request=request, field=field, button=button,
         )
 
     async def _send_prompt(self, label, account, feature, registration, **details):
@@ -1681,13 +1948,16 @@ class Reviews:
             if contact and contact.adjusted:
                 target = self._reply_to
                 try:
-                    for screen in self._channel.menu.contact_result(request.proposal, contact):
+                    for screen in self._channel.menu.contact_result(request, contact):
                         await self._send(screen)
                         self._reply_to = None
                 finally:
                     self._reply_to = target
             else:
-                await self._pending("meeting_applied" if request.proposal.meeting else "applied")
+                await self._pending(
+                    "meeting_applied" if request.proposal.meeting else "applied",
+                    result=replace(request, uncertain=False),
+                )
         elif checked_users is not None and result is Outcome.NOT_APPLIED:
             if self._allowed(request, checked_users):
                 self._book.pending[request.id] = replace(request, uncertain=False)

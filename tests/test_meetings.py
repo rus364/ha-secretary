@@ -675,6 +675,10 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("Task storage", self.sent[-1]["message"])
             await asyncio.gather(self.tap("Approve"), self.tap("Approve"))
             self.assertEqual(self.book.data["history"][0]["status"], "applied")
+            self.assertIn(
+                f"Create meeting and invite · Design · {backend.ref.account}",
+                self.sent[-1]["message"],
+            )
             self.assertEqual(backend.notifications, [GUEST])
             self.assertEqual(set(backend.busy_queries), {GUEST})
             self.assertEqual(await meetings.async_status(
@@ -787,7 +791,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
                 await self.tap("Location")
                 await self.reply_edit(self.sent[-1]["message_id"])
                 self.assertIn("New office", self.sent[-1]["message"])
-                await self.assert_stale_alert(*approve)
+                await self.assert_card_redrawn(*approve, "Approve")
                 self.assertFalse(backend.writes)
                 await self.tap("Approve")
                 (_, _, _, body, _), = backend.writes
@@ -807,7 +811,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         old_title = self.decision("Title")
         self.assertEqual(set(self.buttons()), {"Title", "Time and duration", "Location", "Add guest", "Back"})
         await self.tap("Back")
-        await self.assert_stale_alert(*old_title)
+        await self.assert_used(*old_title)
         await self.tap("Edit")
         await self.tap("Title")
         self.assertTrue(self.sent[-1]["force_reply"])
@@ -832,7 +836,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
                     (expected.isoformat(), (expected + timedelta(minutes=minutes)).isoformat(),
                      "Updated <appointment>"),
                 )
-        await self.assert_stale_alert(*approve)
+        await self.assert_card_redrawn(*approve, "Approve")
         self.assertFalse(self.blue.writes)
         await self.tap("Approve")
         (_, _, _, body, _), = self.blue.writes
@@ -873,7 +877,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
                 self.assertIn("Approve", self.buttons())
                 self.assertEqual(self.book.data["pending"], [original])
                 self.assertFalse(self.blue.writes)
-        await self.assert_stale_alert(*approve)
+        await self.assert_card_redrawn(*approve, "Approve")
         self.blue.row.update(meeting_api.times(True, END, END + timedelta(minutes=30), "UTC"))
         await self.tap("Approve")
         self.assertNotIn("Approve", self.buttons())
@@ -2332,7 +2336,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         self.assertTrue(text.startswith("Time is busy. Choose another opening."), text)
         self.assertIn(GUEST, text)
         self.assertEqual(set(self.buttons()), {"Edit", "Reject", "Decide later", "Pending requests", "Secretary"})
-        await self.assert_stale_alert(*old)
+        await self.assert_card_redrawn(*old, "Edit")
         await self.tap("Edit")
         await self.tap("Time and duration")
         await self.reply(f"{START:%H:%M} 30")
@@ -2456,7 +2460,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         self.blue.busy = False
         await self.restart()
         await self.open_request(result.request_id)
-        await self.assert_stale_alert(*approve)
+        await self.assert_card_redrawn(*approve, "Approve")
         self.assertFalse(self.blue.writes)
         await self.tap("Approve")
         self.assertEqual(self.blue.notifications, [GUEST])
@@ -2516,7 +2520,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         proposal = reviews._book.pending[result.request_id].proposal
         with self.assertRaisesRegex(Problem, "unavailable"):
             await reviews.propose(self.writer.id, replace(proposal, meeting=None, builtin=False))
-        await self.assert_stale_alert(*stale)
+        await self.assert_card_redrawn(*stale, "Approve")
         await self.open_request(result.request_id)
         stale = self.decision("Approve")
         replaced = entry.runtime_data.meetings.unregister
@@ -2578,8 +2582,8 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         await self.click(*approve)
         await self.click(*check)
         for link in (VIEW + pending, VIEW + key):
-            await self.assert_stale_alert(link)
-        await self.tap("Pending requests")
+            await self.assert_used(link)
+        await self.open_pending()
         self.assertNotIn(VIEW + pending, self.actions())
         self.assertNotIn(VIEW + key, self.actions())
         for value in (pending, key, "Custom draft", "Check result"):
@@ -2613,7 +2617,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         self.custom_calendar(self.service.runtime_data.accounts["blue"], custom)
         first = len(self.sent)
         await self.click(*check)
-        await self.assert_stale_alert(VIEW + result.request_id)
+        await self.assert_used(VIEW + result.request_id)
         await self.tap("Pending requests")
         self.assertNotIn(VIEW + result.request_id, self.actions())
         self.assertNotIn(result.request_id, str(self.sent[first:]))
@@ -2663,7 +2667,11 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
             await self.stop(self.service)
             await self.start(self.service)
             self.assertIsNot(entry.runtime_data.meetings, adapter)
-            await self.assert_stale_alert(*approval)
+            await self.assert_card_redrawn(*approval)
+            self.assertIn(
+                self.service.runtime_data.message("check", self.hass.config.language),
+                self.buttons(),
+            )
             await self.open_request(result.request_id)
             entry.runtime_data._verify.reset_mock()
             await self.tap(self.service.runtime_data.message("check", "en"))
@@ -2691,7 +2699,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
                 await self.tap("Approve")
             self.assertIsNone(self.receipts[entry.entry_id].data)
             first = len(self.sent)
-            await self.assert_stale_alert(VIEW + result.request_id)
+            await self.assert_used(VIEW + result.request_id)
             await self.tap("Pending requests")
             self.assertNotIn(VIEW + result.request_id, self.actions())
             self.assertNotIn(result.request_id, str(self.sent[first:]))
@@ -2998,7 +3006,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         await self.restart()
         await self.open_pending()
         self.assertNotIn(VIEW + result.request_id, self.actions())
-        await self.assert_stale_alert(VIEW + result.request_id)
+        await self.assert_used(VIEW + result.request_id)
         with self.assertRaisesRegex(Problem, "no_access"):
             await meetings.async_status(self.hass, self.writer.id, self.blue.ref, result.request_id)
         profiles = self.service.options["accounts"]
@@ -3010,7 +3018,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         await self.restart()
         await self.open_pending()
         self.assertNotIn(VIEW + result.request_id, self.actions())
-        await self.assert_stale_alert(VIEW + result.request_id)
+        await self.assert_used(VIEW + result.request_id)
         self.assertIn(result.request_id, self.book.data["unresolved"])
         for detail in ("Lee", GUEST, "Check result", result.request_id):
             self.assertNotIn(detail, json.dumps(self.sent[first:]))
@@ -3032,7 +3040,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         await self.tap("Location")
         prompt = self.sent[-1]["message_id"]
         await self.open_pending()
-        link = self.decision("1. Calendars")
+        link = self.decision("1. Create meeting and invite")
         self.assertEqual(link[0], self.actions()[VIEW + result.request_id])
         secret = entry.data["token"]["access_token"]
         runtime._verify.side_effect = TimeoutError(secret)
@@ -3043,16 +3051,19 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         self.assert_redacted()
         reject = self.decision("Reject")
         await self.tap("Decide later")
-        await self.assert_stale_alert(*link)
-        link = self.decision("1. Calendars")
+        await self.assert_used(*link)
+        link = self.decision("1. Create meeting and invite")
         runtime._verify.assert_awaited_once()
         # Retry on separate messages so the saved list still has its original button.
         await self.open_request(result.request_id)
         self.assert_redacted()
         self.assertEqual(runtime._verify.await_count, 2)
         for screen in self.sent[first:]:
-            for detail in ("blue", "Design", HOST, GUEST, "Lee", "Room", "Approve", secret):
+            for detail in (HOST, GUEST, "Lee", "Room", secret):
                 self.assertNotIn(detail, screen["message"])
+            if "Pending requests" not in screen["message"]:
+                for detail in ("blue", "Design", "Approve"):
+                    self.assertNotIn(detail, screen["message"])
 
         runtime._verify.side_effect = None
         self.blue.search_error = (403, {})
@@ -3064,6 +3075,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         current_edit = self.decision("Edit")
         for stale in (approve, edit, reject):
             await self.click(*stale)
+        current_edit = self.decision("Edit")
         await self.reply_edit(prompt)
         self.assertNotIn("New office", self.sent[-1]["message"])
         self.assertFalse(self.blue.writes)
@@ -3071,14 +3083,18 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
 
         runtime._verify.side_effect = TimeoutError(secret)
         await self.click(*current_edit)
-        await self.assert_stale_alert(*link)
-        link = self.decision("1. Calendars")
+        await self.assert_used(*link)
+        link = self.decision("1. Create meeting and invite")
         self.assertNotIn("sec-", str(self.sent[-1]))
         await self.stop(self.service)
         await self.start(self.service)
-        await self.assert_stale_alert(*link)
+        before = len(self.sent)
+        await self.click(*link)
+        self.assertFalse(self.answer_callback.await_args.kwargs["show_alert"])
+        self.assertEqual(len(self.sent), before + 1)
+        self.assert_redacted()
         await self.open_pending()
-        link = self.decision("1. Calendars")
+        link = self.decision("1. Create meeting and invite")
         await self.open_request(result.request_id)
         self.assert_redacted()
         runtime._verify.side_effect = None
@@ -3119,7 +3135,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         result = await self.prepare(self.green)
         verify.side_effect = TimeoutError
         await self.tap("Approve")
-        self.assertEqual(self.buttons()["1. Calendars"], self.actions()[VIEW + result.request_id])
+        self.assertEqual(self.buttons()["1. Create meeting and invite"], self.actions()[VIEW + result.request_id])
         await self.restart()
         verify = entry.runtime_data._verify
         verify.side_effect = TimeoutError
@@ -3141,13 +3157,23 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         scope = token["scope"]
         token["scope"] = " ".join(scopes("yandex", ["calendar_list"]))
         first = len(self.sent)
-        await self.assert_stale_alert(*reject)
-        await self.assert_stale_alert(*link)
+        await self.assert_decided_alert(*reject)
+        before = len(self.sent)
+        await self.click(*link)
+        self.assertFalse(self.answer_callback.await_args.kwargs["show_alert"])
+        self.assertEqual(len(self.sent), before + 1)
+        self.assertIn("This request was already decided or has expired", self.sent[-1]["message"])
         await self.open_pending()
         self.assertNotIn(VIEW + result.request_id, self.actions())
         self.assertNotIn(result.request_id, str(self.sent[first:]))
         token["scope"] = scope
-        await self.assert_stale_alert(*reject)
+        before = len(self.sent)
+        await self.click(*reject)
+        self.assertFalse(self.answer_callback.await_args.kwargs["show_alert"])
+        self.assertEqual(len(self.sent), before + 1)
+        self.assertIn("Unavailable", self.sent[-1]["message"])
+        self.assertIn("Reject", self.buttons())
+        link = await self.pending_link(result.request_id)
         entry.async_start_reauth = Mock()
         verify.side_effect = Problem("identity_error")
         await self.click(*link)
@@ -3161,7 +3187,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
     async def test_malformed_identity_reply_allows_only_redacted_recovery(self):
         result = await self.prepare(self.blue, person=await self.resolve("Lee"))
         await self.tap("Pending requests")
-        link = self.decision("1. Calendars")
+        link = self.decision("1. Create meeting and invite")
         runtime = self.providers["blue"].runtime_data
         verify = runtime._verify
         verify.side_effect = Problem("invalid_response")
@@ -3169,8 +3195,8 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         await self.click(*link)
         self.assert_redacted()
         await self.tap("Decide later")
-        await self.assert_stale_alert(*link)
-        link = self.decision("1. Calendars")
+        await self.assert_used(*link)
+        link = self.decision("1. Create meeting and invite")
         with self.assertRaisesRegex(Problem, "no_access"):
             await meetings.async_status(self.hass, self.writer.id, self.blue.ref, result.request_id)
         self.assertEqual(len(self.blue.calls), calls)
@@ -3191,7 +3217,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         await self.click(*check)
         verify.assert_awaited_once()
         await self.tap("Pending requests")
-        await self.assert_stale_alert(*link)
+        await self.assert_used(*link)
         await self.tap("1. Check result")
         self.decision("Check result")
         self.assertEqual(len(self.blue.calls), calls)
@@ -3225,7 +3251,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
             start=START, minutes=60, time_zone="UTC",
         )
         await self.tap("Pending requests")
-        view = self.decision("2. Calendars")
+        view = self.decision("2. Create meeting and invite")
         self.assertEqual(view[0], self.actions()[VIEW + result.request_id])
         # Open a separate message so the original Pending link stays live.
         await self.open_request(result.request_id)
@@ -3242,7 +3268,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         searches = len(self.blue.searches)
         calls = len(self.blue.calls)
         self.decision("Check result")
-        await self.assert_stale_alert(*approve)
+        await self.assert_used(*approve)
         await self.open_menu()
         await self.tap("Recent decisions")
         self.assertIn("Recent decisions", self.sent[-1]["message"])
@@ -3251,19 +3277,23 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(Problem, "no_access"):
                 await meetings.async_status(self.hass, self.writer.id, self.blue.ref, key)
         await self.tap("Pending requests")
-        self.assertEqual(self.buttons()["1. Calendars"], self.actions()[VIEW + other.request_id])
+        self.assertEqual(self.buttons()["1. Create meeting and invite"], self.actions()[VIEW + other.request_id])
         current = self.decision("2. Check result")
         self.assertEqual(current[0], self.actions()[VIEW + result.request_id])
         self.assertNotEqual(current[0], view[0])
         self.assertNotEqual(current[1], view[1])
-        self.assertNotIn("blue", self.sent[-1]["message"])
+        pending_text = self.sent[-1]["message"]
+        self.assertIn("1. Create meeting and invite · Design · blue", pending_text)
+        self.assertIn("2. Create meeting and invite · Check result", pending_text)
+        self.assertNotIn("Planning", pending_text)
+        self.assertNotIn("Leslie Reed", pending_text)
         for link in (current, view):
             await self.click(*link)
             check = self.decision("Check result")
             self.assertEqual(check[1], link[1])
             await self.click(*check)
             self.assertNotEqual(self.decision("Check result"), check)
-            await self.assert_stale_alert(*check)
+            await self.assert_used(*check)
             self.assertEqual(await meetings.async_status(
                 self.hass, self.writer.id, self.blue.ref, result.request_id
             ), "uncertain")
@@ -3280,10 +3310,17 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
             self.hass, self.writer.id, self.blue.ref, result.request_id
         ), "applied")
         for detail in (
-            "Planning", "Studio", HOST, GUEST, person.query, person.fingerprint,
+            "Studio", HOST, GUEST, person.query, person.fingerprint,
             data["token"]["access_token"], "Approve", "Edit",
         ):
             self.assertNotIn(detail, json.dumps(self.sent[first:]))
+        uncertain_only = [
+            screen for screen in self.sent[first:]
+            if "Result unknown" in screen["message"] or "Check result" in screen["message"]
+        ]
+        self.assertTrue(uncertain_only)
+        self.assertNotIn("Planning", json.dumps(uncertain_only))
+        self.assertIn("Create meeting and invite · Planning · blue", self.sent[-1]["message"])
         self.assertEqual(len(self.blue.searches), searches)
         self.assertEqual(len(self.blue.writes), 1)
         self.assertEqual(self.blue.notifications, [GUEST])
@@ -3326,8 +3363,8 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         runtime._verify.side_effect = None
         entry.data["token"]["scope"] = " ".join(scopes("google", ["calendar_list"]))
         await self.click(*check)
-        await self.assert_stale_alert(VIEW + result.request_id)
-        await self.tap("Pending requests")
+        await self.assert_used(VIEW + result.request_id)
+        await self.open_pending()
         self.assertNotIn(VIEW + result.request_id, self.actions())
         self.assertNotIn("Check result", str(self.sent[first:]))
         self.assertNotIn(result.request_id, str(self.sent[first:]))
@@ -3352,7 +3389,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         entry.async_start_reauth.assert_called_once_with(self.hass)
         await self.tap("Pending requests")
         self.assertNotIn(VIEW + result.request_id, self.actions())
-        await self.assert_stale_alert(VIEW + result.request_id)
+        await self.assert_used(VIEW + result.request_id)
         self.assertNotIn("Check result", str(self.sent[first:]))
         self.assertNotIn(result.request_id, str(self.sent[first:]))
         self.assertTrue(self.book.data["pending"][0]["uncertain"])
@@ -3400,7 +3437,7 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
             await self.click(*old)
         self.assertTrue(self.book.data["pending"][0]["uncertain"])
         await self.restart()
-        await self.assert_stale_alert(*old)
+        await self.assert_card_redrawn(*old, "Check result")
         await self.open_request(result.request_id)
         await self.tap("Check result")
         self.assertEqual(self.book.data["history"][0]["status"], "applied")
@@ -3459,8 +3496,8 @@ class MeetingsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCase):
         self.blue.failure = None
         revised = await self.prepare(self.blue, "reschedule")
         self.assertEqual(revised.request_id, result.request_id)
-        await self.assert_stale_alert(*old)
-        await self.assert_stale_alert(*check)
+        await self.assert_card_redrawn(*old, "Approve")
+        await self.assert_used(*check)
         self.assertEqual(self.blue.notifications, [GUEST])
         await self.tap("Approve")
         self.assertEqual([w[0] for w in self.blue.writes], ["POST", "PATCH", "PATCH"])
