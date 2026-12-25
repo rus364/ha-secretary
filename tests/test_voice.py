@@ -93,6 +93,7 @@ class VoiceDownload(unittest.IsolatedAsyncioTestCase):
         self.status = 200
         self.body = OGG
         self.content_length = None
+        self.limit = api.FILE_BYTE_LIMIT
         self.post = self.enterContext(patch.object(api, "_post", return_value=self.info))
         self.get = Mock(side_effect=self.response)
         self.enterContext(patch.object(api, "_session", return_value=NS(get=self.get)))
@@ -111,7 +112,7 @@ class VoiceDownload(unittest.IsolatedAsyncioTestCase):
         yield NS(status=self.status, content_length=self.content_length, content=NS(iter_chunked=chunks))
 
     async def download(self):
-        return await api.async_download_voice(self.hass, TOKEN, NOTE)
+        return await api.async_download_file(self.hass, TOKEN, NOTE.file_id, limit=self.limit)
 
     async def test_get_file_and_download_without_redirects(self):
         self.assertEqual(await self.download(), OGG)
@@ -135,19 +136,19 @@ class VoiceDownload(unittest.IsolatedAsyncioTestCase):
         self.get.assert_not_called()
 
     async def test_advertised_and_streamed_sizes_are_bounded(self):
-        with patch.object(api, "VOICE_BYTE_LIMIT", len(OGG)):
-            self.info["file_size"] = len(OGG) + 1
-            with self.assertRaisesRegex(Problem, "^too_large$"):
-                await self.download()
-            self.get.assert_not_called()
-            del self.info["file_size"]
-            self.content_length = len(OGG) + 1
-            with self.assertRaisesRegex(Problem, "^too_large$"):
-                await self.download()
-            self.content_length = None
-            self.body += b"x"
-            with self.assertRaisesRegex(Problem, "^too_large$"):
-                await self.download()
+        self.limit = len(OGG)
+        self.info["file_size"] = len(OGG) + 1
+        with self.assertRaisesRegex(Problem, "^too_large$"):
+            await self.download()
+        self.get.assert_not_called()
+        del self.info["file_size"]
+        self.content_length = len(OGG) + 1
+        with self.assertRaisesRegex(Problem, "^too_large$"):
+            await self.download()
+        self.content_length = None
+        self.body += b"x"
+        with self.assertRaisesRegex(Problem, "^too_large$"):
+            await self.download()
 
     async def test_timeout_and_failure_hide_request_details(self):
         self.body = RuntimeError(f"{TOKEN} {self.path} {OGG!r}")
@@ -157,7 +158,7 @@ class VoiceDownload(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(caught.exception.__context__)
         self.assertIsNone(caught.exception.__cause__)
         self.body = None
-        with patch.object(api, "_VOICE_DOWNLOAD_TIMEOUT", 0):
+        with patch.object(api, "_DOWNLOAD_TIMEOUT", 0):
             with self.assertRaisesRegex(Problem, "^unavailable$") as caught:
                 await self.download()
         self.assertIsNone(caught.exception.__context__)
@@ -165,11 +166,11 @@ class VoiceDownload(unittest.IsolatedAsyncioTestCase):
 
 class VoiceLimits(unittest.IsolatedAsyncioTestCase):
     async def test_off_and_oversized_notes_never_download(self):
-        with patch.object(voice, "async_download_voice") as download:
+        with patch.object(voice, "async_download_file") as download:
             for setting, note, error in (
                 ("off", NOTE, "watch_voice_off"),
                 ("automatic", api.Voice("sample", 601, None), "watch_voice_too_long"),
-                ("automatic", api.Voice("sample", 1, api.VOICE_BYTE_LIMIT + 1), "watch_voice_too_long"),
+                ("automatic", api.Voice("sample", 1, api.FILE_BYTE_LIMIT + 1), "watch_voice_too_long"),
             ):
                 with self.assertRaisesRegex(voice.VoiceError, f"^{error}$"):
                     await voice.async_transcribe(
@@ -191,7 +192,7 @@ class VoiceRecognition(unittest.IsolatedAsyncioTestCase):
         self.lookup = self.enterContext(patch.object(
             stt, "async_get_speech_to_text_engine", side_effect=lambda hass, eid: self.engines.get(eid),
         ))
-        self.download = self.enterContext(patch.object(voice, "async_download_voice", return_value=OGG))
+        self.download = self.enterContext(patch.object(voice, "async_download_file", return_value=OGG))
 
     async def recognize(self, setting="automatic", language="en-GB"):
         return await voice.async_transcribe(

@@ -3870,7 +3870,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             return {"message": {
                 "chat": {"id": self.chat, "type": "private"},
                 "from": {"id": self.chat}, "message_id": message_id,
-                "date": 1800000000, "photo": [{"file_id": "private"}],
+                "date": 1800000000, "video": {"file_id": "private"},
                 "caption": caption, "media_group_id": group,
             }}
 
@@ -3883,7 +3883,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             await self.emit(photo(50))
             await self.emit(photo(51))
             self.assertEqual(len(self.sent), before + 1)
-            self.assertEqual(self.text, "I can read text and voice messages")
+            self.assertEqual(self.text, self.reviews._channel.menu.label("telegram_unsupported"))
             self.assertEqual(self.buttons(), {})
             self.assertNotIn("private", json.dumps(self.sent[self.mid]))
             pinned = {"message": {

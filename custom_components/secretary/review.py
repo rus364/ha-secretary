@@ -1349,7 +1349,7 @@ class Reviews:
             runner.launch(runner.chat.callback, self._owner, incoming)
             return True
         if (
-            incoming.voice is not None or (
+            incoming.voice is not None or incoming.files or (
                 incoming.callback_id is None and incoming.reply_to is None
                 and (incoming.forwarded or incoming.value != COMMAND)
             )

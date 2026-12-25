@@ -43,6 +43,8 @@ In the private `/secretary` menu, open a numbered task or event and choose an ac
 
 With Watch enabled, send text or a voice message in the paired Telegram chat. Secretary replies to a voice message with the recognized text, then handles it like a typed message. The selected Home Assistant speech engine receives the audio and may be a cloud service. [Telegram voice settings](docs/watch.md#voice-messages)
 
+Send a photo, a PDF or an office document with a request such as “Put this concert in my calendar.” The file goes to the AI provider you selected for Watch. [Photos and documents](docs/watch.md#photos-and-documents)
+
 Reads never require choosing an account. A new event, message, contact or task needs one only when several accounts accept it. To avoid the calendar or list question, set **Default calendar ID** and **Default task list ID** in **Manage accounts → Features and access → Advanced**.
 
 **If the agent keeps asking or says it has no access:**

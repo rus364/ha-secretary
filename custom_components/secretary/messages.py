@@ -86,6 +86,13 @@ ENGLISH = {
     "watch_voice_unrecognized": "I couldn't recognize speech in this voice message.",
     "watch_voice_too_long": "Please send a shorter voice message.",
     "watch_voice_unavailable": "Voice recognition is temporarily unavailable.",
+    "watch_file_too_large": "Files in one message can take up to 20 MB in total. Send a smaller file.",
+    "watch_file_unavailable": "I couldn't download the file from Telegram. Send it again.",
+    "watch_file_unreadable": "I can't open this file. It may be damaged, protected with a password or too large inside.",
+    "watch_files_no_model": (
+        "The selected AI model can't see photos or PDF files. Choose another AI Task entity in the Secretary "
+        "settings or send the text."
+    ),
     "watch_handoff_sent": "Sent to the owner's private Telegram chat.",
     "watch_handoff_limit": "You can send only one Telegram handoff per turn.",
     "watch_task_schedule": "Schedule",
@@ -245,7 +252,10 @@ ENGLISH = {
     "telegram_used": "This button has already been used",
     "telegram_decided": "This request was already decided or has expired",
     "telegram_outdated": "These buttons were out of date. Check the card and choose again.",
-    "telegram_unsupported": "I can read text and voice messages",
+    "telegram_unsupported": (
+        "I can read text, voice messages, photos, PDF, Word, Excel, PowerPoint and OpenDocument files, "
+        "and text files such as TXT, CSV, HTML, ICS, VCF and EML."
+    ),
     "telegram_pending": "Pending requests",
     "recent": "Recent decisions",
     "telegram_agenda": "Agenda",
@@ -523,6 +533,13 @@ RUSSIAN = {
     "watch_voice_unrecognized": "Не удалось распознать речь в этом сообщении.",
     "watch_voice_too_long": "Отправьте более короткое голосовое сообщение.",
     "watch_voice_unavailable": "Распознавание речи временно недоступно.",
+    "watch_file_too_large": "Файлы в одном сообщении могут занимать до 20 МБ. Отправьте файл поменьше.",
+    "watch_file_unavailable": "Не удалось скачать файл из Telegram. Отправьте его ещё раз.",
+    "watch_file_unreadable": "Не удалось открыть файл. Возможно, он повреждён, защищён паролем или слишком большой внутри.",
+    "watch_files_no_model": (
+        "Выбранная модель не умеет смотреть фотографии и PDF. Выберите другую AI Task в настройках Секретаря "
+        "или отправьте текст."
+    ),
     "watch_handoff_sent": "Отправлено в личный чат владельца в Telegram.",
     "watch_handoff_limit": "За один ход можно отправить только один перенос в Telegram.",
     "watch_task_schedule": "Расписание",
@@ -719,7 +736,10 @@ RUSSIAN = {
     "telegram_used": "Эта кнопка уже использована",
     "telegram_decided": "Этот запрос уже обработан или его срок истёк",
     "telegram_outdated": "Эти кнопки устарели. Проверьте карточку и выберите действие снова.",
-    "telegram_unsupported": "Я понимаю текст и голосовые сообщения",
+    "telegram_unsupported": (
+        "Я понимаю текст, голосовые сообщения, фотографии, файлы PDF, Word, Excel, PowerPoint и OpenDocument, "
+        "а также текстовые файлы: TXT, CSV, HTML, ICS, VCF и EML."
+    ),
     "telegram_pending": "Ожидают решения",
     "recent": "Недавние решения",
     "telegram_agenda": "Расписание",

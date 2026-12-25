@@ -12,6 +12,7 @@ import secrets
 from time import monotonic
 
 from .bounded import read_bytes, read_json
+from .documents import file_kind
 from .planner import DOMAIN, Problem
 from .settings import TelegramBotConfig, _positive
 from .telegram_ui import CALLBACK, COMMAND, PREFIX, is_bot_command, split_button
@@ -44,8 +45,8 @@ _MEDIA_MESSAGES = frozenset((
     "paid_media", "giveaway", "giveaway_winners", "users_shared", "chat_shared",
     "connected_website", "write_access_allowed",
 ))
-VOICE_BYTE_LIMIT = 20 * 1024 * 1024
-_VOICE_DOWNLOAD_TIMEOUT = 30
+FILE_BYTE_LIMIT = 20 * 1024 * 1024  # Bots cannot download more.
+_DOWNLOAD_TIMEOUT = 60
 
 
 class MessageRejected(Problem):
@@ -254,6 +255,8 @@ class Incoming:
     date: int | None = None
     unsupported: bool = False
     media_group_id: str | None = None
+    files: tuple[File, ...] = ()
+    reply_files: tuple[File, ...] = ()
 
 
 @dataclass(frozen=True, repr=False)
@@ -276,27 +279,61 @@ class Voice:
         return None
 
 
-async def async_download_voice(hass, token, voice: Voice) -> bytes:
+@dataclass(frozen=True, repr=False)
+class File:
+    """A photo or a document that Secretary or the model can read."""
+
+    file_id: str
+    kind: str
+    name: str = ""
+    file_size: int | None = None
+
+    @classmethod
+    def parse(cls, message: dict) -> tuple[File, ...]:
+        """Return the largest photo size or a supported document."""
+        kind, name = "image/jpeg", ""
+        if "photo" in message:
+            sizes = message["photo"]
+            rows = [
+                row for row in (sizes if isinstance(sizes, list) else ())
+                if isinstance(row, dict) and _positive(row.get("width")) and _positive(row.get("height"))
+            ]
+            data = max(rows, key=lambda row: row["width"] * row["height"], default=None)
+        else:
+            data = message.get("document")
+            if isinstance(data, dict):
+                kind, name = file_kind(data.get("mime_type"), data.get("file_name")), data.get("file_name")
+        if not isinstance(data, dict) or kind is None:
+            return ()
+        file_id, size = data.get("file_id"), data.get("file_size")
+        if not isinstance(file_id, str) or not file_id.strip():
+            return ()
+        return cls(
+            file_id, kind, name if isinstance(name, str) else "", size if type(size) is int and size >= 0 else None,
+        ),
+
+
+async def async_download_file(hass, token, file_id: str, *, limit: int = FILE_BYTE_LIMIT) -> bytes:
     """Download an in-memory file without exposing the token or the path in errors."""
     error = "unavailable"
     try:
-        async with asyncio.timeout(_VOICE_DOWNLOAD_TIMEOUT):
-            result = await _post(hass, token, "getFile", {"file_id": voice.file_id})
+        async with asyncio.timeout(_DOWNLOAD_TIMEOUT):
+            result = await _post(hass, token, "getFile", {"file_id": file_id})
             path = result.get("file_path") if isinstance(result, dict) else None
             if not isinstance(path, str) or len(path) > 1024 or ".." in path or not _FILE_PATH.fullmatch(path):
                 raise Problem("unavailable")
             size = result.get("file_size")
-            if type(size) is int and size > VOICE_BYTE_LIMIT:
+            if type(size) is int and size > limit:
                 raise Problem("too_large")
             async with _session(hass).get(
                 f"https://api.telegram.org/file/bot{token}/{path}",
-                timeout=_timeout(20), allow_redirects=False,
+                timeout=_timeout(_DOWNLOAD_TIMEOUT), allow_redirects=False,
             ) as response:
                 if response.status != 200:
                     raise Problem("unavailable")
-                if response.content_length is not None and response.content_length > VOICE_BYTE_LIMIT:
+                if response.content_length is not None and response.content_length > limit:
                     raise Problem("too_large")
-                return await read_bytes(response, VOICE_BYTE_LIMIT)
+                return await read_bytes(response, limit)
     except Problem as err:
         if str(err) in ("partial", "too_large"):
             error = "too_large"
@@ -331,27 +368,32 @@ def parse_update(update: dict, *, allow_text: bool = False, bot_id: int | None =
     else:
         message = update["message"]
         value = message.get("text")
-        voice = None
+        voice, files = None, ()
+        group = message.get("media_group_id")
+        group = group if isinstance(group, str) and 0 < len(group) <= 128 else None
         if "voice" in message:
             if not allow_text or not _positive(message.get("message_id")):
                 return None
             voice = Voice.parse(message["voice"])
             if voice is not None:
                 value = ""
+        elif allow_text and _positive(message.get("message_id")) and (files := File.parse(message)):
+            caption = message.get("caption")
+            value = caption if isinstance(caption, str) else ""
         if isinstance(value, str):
             stamp = message.get("date")
             date = stamp if _positive(stamp) else None
             forwarded = _forwarded(message)
-            if not forwarded and (
+            if not forwarded and not files and (
                 value.strip() == COMMAND or _MENU_COMMAND.fullmatch(value.strip())
             ):
                 return Incoming(chat, COMMAND, date=date)
             reply = message.get("reply_to_message")
             if isinstance(reply, dict) and _positive(reply.get("message_id")):
-                quoted = reply.get("text")
+                quoted = reply.get("text", reply.get("caption"))
                 author = reply.get("from")
                 return Incoming(
-                    chat, value, message_id=message["message_id"] if voice else None,
+                    chat, value, message_id=message["message_id"] if voice or files else None,
                     reply_to=reply["message_id"],
                     reply_text=quoted if isinstance(quoted, str) else None,
                     forwarded=forwarded,
@@ -361,10 +403,14 @@ def parse_update(update: dict, *, allow_text: bool = False, bot_id: int | None =
                     ),
                     voice=voice,
                     date=date,
+                    media_group_id=group if files else None,
+                    files=files,
+                    reply_files=File.parse(reply) if allow_text else (),
                 )
-            if voice:
+            if voice or files:
                 return Incoming(
                     chat, value, message_id=message["message_id"], forwarded=forwarded, voice=voice, date=date,
+                    media_group_id=group if files else None, files=files,
                 )
             if allow_text and value.strip() and (
                 forwarded or (not is_bot_command(value) and not value.lstrip().startswith("sec-code "))
@@ -381,10 +427,8 @@ def parse_update(update: dict, *, allow_text: bool = False, bot_id: int | None =
         ):
             return None
         stamp = message.get("date")
-        group = message.get("media_group_id")
         return Incoming(
-            chat, "", unsupported=True,
-            media_group_id=group if isinstance(group, str) and 0 < len(group) <= 128 else None,
+            chat, "", unsupported=True, media_group_id=group,
             date=stamp if _positive(stamp) else None,
         )
     return None

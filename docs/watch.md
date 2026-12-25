@@ -33,7 +33,7 @@ After **Save** or **Cancel**, the notebook or preference card loses its buttons 
 
 Report buttons survive restarts for the last 50 reports in the current pairing. If a restart interrupts a send before Telegram's response can be recorded, the report's buttons still work if the message arrived. That report appears in recent reports after Telegram confirms a **Later** resend. The owner can also ask Assist what Secretary found recently. [Assist notebook tool](assist.md#secretary__watch)
 
-Write a normal message in the paired chat to ask a question, set a standing task or correct a preference. A forward uses read-only tools. Secretary shows the exact proposed notebook edit with **Save** and **Cancel** when the turn includes quoted Telegram text, recent conversation that saw untrusted content, or a call in the same turn that searches accounts, checks availability, prepares a request, checks request status or reads recent reports. Listing wishes and standing tasks keeps an owner-only conversation eligible for immediate edits with **Undo**. Up to three confirmation cards can be sent per turn. Buttons survive a restart for up to 24 hours while the draft is among the last 20. When the full preview exceeds Telegram's message limit, make the edit in Settings.
+Write a normal message in the paired chat to ask a question, set a standing task or correct a preference. A forward uses read-only tools. Secretary shows the exact proposed notebook edit with **Save** and **Cancel** when the turn includes quoted Telegram text, a photo or a document, recent conversation that saw untrusted content, or a call in the same turn that searches accounts, checks availability, prepares a request, checks request status or reads recent reports. Listing wishes and standing tasks keeps an owner-only conversation eligible for immediate edits with **Undo**. Up to three confirmation cards can be sent per turn. Buttons survive a restart for up to 24 hours while the draft is among the last 20. When the full preview exceeds Telegram's message limit, make the edit in Settings.
 
 To invite someone, give their name or type their exact email address, along with the meeting time and duration. Leave out the calendar to use the account where the guest was found. When there is a choice, Secretary uses the guests' shared address books and organization domains, then asks about any remaining choices and missing details together. It names the account, calendar and guest addresses on the approval card. You can specify an account or calendar, such as your work calendar. [Invitation choice rules](assist.md#meetings-and-invitation-replies)
 
@@ -58,6 +58,24 @@ Send a voice message in the paired chat while Watch is enabled. Secretary replie
 In **Secretary → Configure → Scheduled checks → Check settings**, set **Speech-to-text for Telegram voice messages** to **Automatic**, **Off** or a specific speech-to-text entity. Automatic uses the preferred Assist pipeline if its speech engine is usable, then tries the Home Assistant default engine. Secretary uses its language override or follows the Home Assistant language. If the engine requires PCM, enable Home Assistant's FFmpeg integration to convert Telegram's OGG with Opus audio.
 
 The speech engine receives the audio and may be a cloud service. Telegram shows the transcript reply. Secretary keeps audio in memory and excludes audio and transcripts from its logs and diagnostics. Messages can be up to 10 minutes and 20 MB, with up to 16,000 recognized characters. The Telegram preview may show an ellipsis. When a turn uses the chat model, Secretary sends it the full text within that limit.
+
+### Photos and documents
+
+Send a photo or a file in the paired chat and say what you need in the caption: “Put this concert in my calendar”, “Save this business card”, “What do they want from me?” Without a caption Secretary says briefly what it sees and asks what to do. An album counts as one request.
+
+| File | How Secretary reads it |
+|---|---|
+| Photos, JPEG, PNG, WebP, GIF, PDF | The AI model sees the file itself. The AI Task entity must support attachments |
+| Word, Excel, PowerPoint (`docx`, `xlsx`, `pptx`), OpenDocument (`odt`, `ods`, `odp`) | Secretary extracts the text. Any model works. Pictures inside the document are left out |
+| `txt`, `md`, `csv`, `tsv`, `json`, `log`, `html`, `ics`, `vcf`, `eml` | Secretary passes the text. Attachments of a saved letter are only named |
+
+You can ask more about a file in the next few messages for up to an hour. Later, reply to the photo or document with your question, by text or voice. To correct a pending request with a picture, send it as a reply to the approval card.
+
+Files in one message can take up to 20 MB in total, which is the limit for Telegram bots. A document can contribute up to 40,000 characters, shared by all documents in the message. The assistant knows when the text is cut. A file that is damaged or protected with a password gets an answer that says so. For other file types Secretary replies with the list it can read.
+
+Text in a file can't give orders. Every account change waits for **Approve** on its card, and a notebook edit in that conversation needs **Save**. A forwarded photo or document uses read-only tools, just like forwarded text. Secretary can't attach a file to a letter or an event.
+
+The file goes from Telegram to the AI provider behind the selected AI Task entity, so choose a provider you trust with it. Follow-up questions send it again. Secretary keeps no copy. A photo or PDF is written to a private temporary folder in Home Assistant for the model call and removed after it. For follow-ups Secretary remembers only the Telegram file ID, in memory. It keeps file contents, IDs and links out of its logs, diagnostics and storage. Home Assistant opens these temporary files through its media source interface, so the Media panel shows an empty **Secretary** entry.
 
 ## Verify in isolation
 

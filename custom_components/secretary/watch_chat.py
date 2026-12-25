@@ -8,7 +8,7 @@ from html import escape
 import re
 from uuid import uuid4
 
-from . import accounts, schedule, voice, watch_reads
+from . import accounts, files, schedule, voice, watch_reads
 from .planner import Problem
 from .telegram_bot_api import MessageRejected
 from .telegram_ui import (
@@ -26,6 +26,8 @@ _REMINDERS = {"hour": "watch_hour", "eve": "watch_evening", "tom": "watch_tomorr
 _REPORT_BUTTONS = {"ni": "watch_not_interesting", "lat": "watch_later", "why": "watch_why"}
 _FEEDBACK_LIMIT = 20
 _TYPING_INTERVAL = 4
+_ALBUM_SECONDS = 1.5
+_FILE_MEMORY = timedelta(hours=1)
 _FEEDBACK_ERRORS = ("watch_wishes_same", "watch_wishes_limit")
 _EDIT_ERRORS = ("watch_edit_changed", "watch_task_missing", "watch_task_limit", "watch_no_undo")
 
@@ -598,7 +600,7 @@ class WatchChat:
 
     @staticmethod
     def accepts(incoming):
-        return incoming.voice is not None or bool(incoming.value.strip()) and (
+        return incoming.voice is not None or bool(incoming.files) or bool(incoming.value.strip()) and (
             incoming.forwarded or not is_bot_command(incoming.value)
         )
 
@@ -614,6 +616,14 @@ class WatchChat:
         sent = incoming.date
         at = datetime.fromtimestamp(sent, UTC) if sent is not None and sent <= now.timestamp() else now
         turn = incoming, at.astimezone(self.runner.zone).isoformat(), reply
+        group = incoming.media_group_id
+        for index, (first, *rest) in enumerate(self.queues.get(owner, ())):
+            if group is not None and first.media_group_id == group:
+                # Telegram sends each picture of an album as its own message.
+                self.queues[owner][index] = (replace(
+                    first, files=first.files + incoming.files, value=first.value or incoming.value,
+                ), *rest)
+                return
         if owner in self.queues:
             if len(self.queues[owner]) < 8:
                 self.queues[owner].append(turn)
@@ -627,12 +637,22 @@ class WatchChat:
         try:
             queue = self.queues[owner]
             while queue and self.enabled(owner):
+                if queue[0][0].media_group_id is not None:
+                    await self._collect_album(queue)
                 turn = queue.popleft()
                 self.current[owner] = turn[0]
                 await self._turn(owner, *turn)
         finally:
             del self.queues[owner]
             self.current.pop(owner, None)
+
+    @staticmethod
+    async def _collect_album(queue):
+        """Wait until no more parts of the first queued album arrive."""
+        count = 0
+        while len(queue[0][0].files) != count:
+            count = len(queue[0][0].files)
+            await asyncio.sleep(_ALBUM_SECONDS)
 
     async def _typing(self, owner):
         channel = self.runner.channel(owner)
@@ -644,6 +664,40 @@ class WatchChat:
             await channel.typing()
             await asyncio.sleep(max(0, due - loop.time()))
 
+    def _channel_guard(self, owner, channel):
+        async def authorize():
+            await self.runner.authorize(owner)
+            if self.runner.channel(owner) is not channel:
+                raise Problem("no_access")
+
+        return authorize
+
+    async def _load_files(self, owner, incoming, history, at):
+        """Return file descriptions and attachments, or None after a notice to the owner."""
+        found = incoming.files + incoming.reply_files
+        earlier = not found and not incoming.forwarded
+        if earlier:
+            turn = next((turn for turn in reversed(history) if turn.get("sources")), None)
+            if turn and datetime.fromisoformat(at) - datetime.fromisoformat(turn["at"]) < _FILE_MEMORY:
+                found = turn["sources"]
+        channel = self.runner.channel(owner)
+        if not found or channel is None:
+            return [], []
+        authorize = self._channel_guard(owner, channel)
+        try:
+            rows, attachments = await files.async_read(
+                self.runner.hass, channel.bot.token, found, authorize=authorize,
+            )
+        except files.FileError as err:
+            await authorize()
+            if not earlier:
+                await self.send_notice(owner, str(err), reply_to=incoming.message_id)
+                return None
+            rows, attachments = [{"name": files.label(file), "unavailable": True} for file in found], []
+        if earlier:
+            rows = [{**row, "from_earlier_turn": True} for row in rows]
+        return rows, attachments
+
     async def _voice_request(self, owner, incoming):
         channel = self.runner.channel(owner)
         if channel is None:
@@ -652,11 +706,7 @@ class WatchChat:
         language = self.runner.runtime.settings.language
         if language == "follow":
             language = self.runner.hass.config.language
-
-        async def authorize():
-            await self.runner.authorize(owner)
-            if self.runner.channel(owner) is not channel:
-                raise Problem("no_access")
+        authorize = self._channel_guard(owner, channel)
 
         try:
             text = await voice.async_transcribe(
@@ -689,6 +739,7 @@ class WatchChat:
         api = None
         typing = None
         answer = ""
+        sources = incoming.files + incoming.reply_files
         try:
             await self.runner.authorize(owner)
             if incoming.voice is not None:
@@ -715,12 +766,20 @@ class WatchChat:
                 "home_time": at,
                 "home_time_zone": zone.key,
                 "untrusted_earlier_turns": [
-                    {key: value for key, value in turn.items() if key not in ("tainted", "linked_review")}
+                    {key: value for key, value in turn.items() if key not in ("tainted", "linked_review", "sources")}
                     for turn in history
                 ],
                 **({"quoted_message": incoming.reply_text[:4096]} if incoming.reply_text is not None else {}),
                 kind: request,
             }
+            if typing is None:
+                typing = asyncio.create_task(self._typing(owner), name="Secretary Watch typing")
+            loaded = await self._load_files(owner, incoming, history, at)
+            if loaded is None:
+                return
+            rows, attachments = loaded
+            if rows:
+                payload["untrusted_files"] = rows
             snapshot = None
             if not incoming.forwarded:
                 handle = history[-1].get("linked_review") if history and incoming.reply_to is None else None
@@ -734,9 +793,8 @@ class WatchChat:
             api = SecretaryWatchAPI(
                 self.runner, owner, mode, evidence, payload, history=history, replied_request=snapshot,
             )
-            if typing is None:
-                typing = asyncio.create_task(self._typing(owner), name="Secretary Watch typing")
-            result = await generate(self.runner, owner, mode, payload, evidence, api=api)
+            async with files.async_lend(self.runner.hass, attachments) as lent:
+                result = await generate(self.runner, owner, mode, payload, evidence, api=api, attachments=lent)
             if isinstance(result, str):
                 for key in api.review_keys:
                     result = result.replace(key, "")
@@ -755,8 +813,13 @@ class WatchChat:
                     await self._send(owner, escape(text, quote=False))
                 elif not api.prepared_reviews:
                     await self.send_notice(owner, "watch_answer_failed")
-        except Exception:
-            await self.send_notice(owner, "watch_answer_failed")
+        except Exception as err:
+            # A file that the model rejects must not break the next questions too.
+            sources = ()
+            for turn in history:
+                turn.pop("sources", None)
+            missing = str(err) == "watch_files_no_model"
+            await self.send_notice(owner, "watch_files_no_model" if missing else "watch_answer_failed")
         finally:
             if typing is not None:
                 typing.cancel()
@@ -768,6 +831,9 @@ class WatchChat:
                     turn["linked_review"], = api.prepared_reviews
                 elif not api.prepared_reviews and api.linked_review:
                     turn["linked_review"] = api.linked_review
+                if sources:
+                    # Telegram keeps the files. Only their IDs stay in memory for the next questions.
+                    turn["files"], turn["sources"] = [files.label(file) for file in sources], sources
                 if api.save_contact:
                     turn["save_contact"] = api.save_contact
                 history.append(turn)

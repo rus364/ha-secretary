@@ -43,6 +43,16 @@ class WatchDocumentation(unittest.TestCase):
             with self.subTest(phrase=phrase):
                 self.assertIn(phrase, watch)
 
+    def test_watch_guide_describes_files_and_where_they_go(self):
+        watch = (ROOT / "docs" / "watch.md").read_text(encoding="utf-8")
+        section = watch.split("### Photos and documents", 1)[1].split("\n## ", 1)[0]
+        for phrase in (
+            "must support attachments", "`docx`, `xlsx`, `pptx`", "An album counts as one request", "20 MB",
+            "read-only tools", "goes from Telegram to the AI provider", "keeps no copy",
+        ):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, section)
+
     def test_assist_reference_distinguishes_paused_next_runs(self):
         assist = (ROOT / "docs" / "assist.md").read_text(encoding="utf-8")
         watch = assist.split("## secretary__watch", 1)[1].split("## Daily briefing in scripts", 1)[0]

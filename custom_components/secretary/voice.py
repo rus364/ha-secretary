@@ -7,7 +7,7 @@ from itertools import product
 import shutil
 
 from .planner import Problem
-from .telegram_bot_api import VOICE_BYTE_LIMIT, Voice, async_download_voice
+from .telegram_bot_api import FILE_BYTE_LIMIT, Voice, async_download_file
 
 _DURATION_LIMIT = 600
 _TEXT_LIMIT = 16000
@@ -139,7 +139,7 @@ async def async_transcribe(hass, token, voice: Voice, *, setting, language, auth
     """Check access between the download and provider calls and return the full text."""
     if setting == "off":
         raise VoiceError("watch_voice_off")
-    if voice.duration > _DURATION_LIMIT or (voice.file_size is not None and voice.file_size > VOICE_BYTE_LIMIT):
+    if voice.duration > _DURATION_LIMIT or (voice.file_size is not None and voice.file_size > FILE_BYTE_LIMIT):
         raise VoiceError("watch_voice_too_long")
 
     error = "watch_voice_unavailable"
@@ -153,7 +153,7 @@ async def async_transcribe(hass, token, voice: Voice, *, setting, language, auth
         if selected is None:
             raise VoiceError("watch_voice_no_engine")
         engine, metadata, binary = selected
-        audio = await async_download_voice(hass, token, voice)
+        audio = await async_download_file(hass, token, voice.file_id)
         await authorize()
         if binary:
             try:
