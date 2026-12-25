@@ -4204,7 +4204,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         with self.fixed_clock(NOW):
             await self.check_from_chat(NOW)
         self.assertEqual(
-            self.f.text, "The limit for today is reached: 2 model calls."
+            self.f.text, "The limit for today is reached. Model calls: 2."
         )
         self.generate.assert_not_awaited()
         # A refused press is not a finished check.
@@ -4217,7 +4217,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         with self.fixed_clock(NOW):
             await self.check_from_chat(NOW)
         self.assertEqual(
-            self.f.text, "The limit for today is reached: 2 check messages."
+            self.f.text, "The limit for today is reached. Check messages: 2."
         )
         self.generate.assert_not_awaited()
         state = await self.state()
@@ -4240,7 +4240,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         with self.fixed_clock(NOW):
             await self.check_from_chat(NOW)
         self.assertEqual(
-            self.f.text, "The limit for today is reached: 1 check messages."
+            self.f.text, "The limit for today is reached. Check messages: 1."
         )
         state = await self.state()
         self.assertNotIn("reports", state)
@@ -4769,7 +4769,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
             report = self.f.mid
             await self.tap("Not interesting", report)
         self.assertEqual(
-            self.f.text, "The limit for today is reached: 1 model calls."
+            self.f.text, "The limit for today is reached. Model calls: 1."
         )
         self.assertEqual(self.generate.await_count, 1)
         self.assertNotIn("feedback_drafts", await self.state())
@@ -4966,7 +4966,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         with self.fixed_clock(NOW):
             await self.tap("Проверить сейчас", watch_mid)
         self.assertEqual(
-            self.f.text, "Достигнут лимит на сегодня: 60 вызовов модели."
+            self.f.text, "Лимит на сегодня исчерпан. Вызовов модели: 60."
         )
 
         await self.book.async_update_checks(lambda state, tasks: state.update(counts={
@@ -4975,7 +4975,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         with self.fixed_clock(NOW):
             await self.tap("Проверить сейчас", watch_mid)
         self.assertEqual(
-            self.f.text, "Достигнут лимит на сегодня: 4 сообщений о проверке."
+            self.f.text, "Лимит на сегодня исчерпан. Сообщений о проверке: 4."
         )
 
         await self.book.async_update_checks(lambda state, tasks: state.update(counts={

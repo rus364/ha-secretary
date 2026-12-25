@@ -109,8 +109,8 @@ ENGLISH = {
         "Checked. There is something new, but nothing worth a message. "
         "Ask me, for example: What is new in my mail?"
     ),
-    "watch_check_call_limit": "The limit for today is reached: {limit} model calls.",
-    "watch_check_message_limit": "The limit for today is reached: {limit} check messages.",
+    "watch_check_call_limit": "The limit for today is reached. Model calls: {limit}.",
+    "watch_check_message_limit": "The limit for today is reached. Check messages: {limit}.",
     "watch_report_waiting": "An earlier report is still waiting to be sent. New checks continue after that.",
     "watch_check_failed": "The check failed.",
     "watch_check_failed_next": "The check failed. Secretary will try again {time}.",
@@ -542,8 +542,8 @@ RUSSIAN = {
         "Проверено. Кое-что новое есть, но писать об этом не стоит. "
         "Спросите меня, например: «Что нового в почте?»"
     ),
-    "watch_check_call_limit": "Достигнут лимит на сегодня: {limit} вызовов модели.",
-    "watch_check_message_limit": "Достигнут лимит на сегодня: {limit} сообщений о проверке.",
+    "watch_check_call_limit": "Лимит на сегодня исчерпан. Вызовов модели: {limit}.",
+    "watch_check_message_limit": "Лимит на сегодня исчерпан. Сообщений о проверке: {limit}.",
     "watch_report_waiting": "Предыдущий отчёт ещё ждёт отправки. Новые проверки продолжатся после неё.",
     "watch_check_failed": "Проверка не удалась.",
     "watch_check_failed_next": "Проверка не удалась. Секретарь повторит попытку {time}.",
