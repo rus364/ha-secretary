@@ -2,6 +2,7 @@
 
 import asyncio
 from collections import deque
+from contextlib import suppress
 from dataclasses import replace
 from datetime import UTC, datetime, time, timedelta
 from html import escape
@@ -212,14 +213,17 @@ class WatchChat:
             guard=guard, raise_rejected=raise_rejected,
         )
 
-    def _task_line(self, task, size=140):
+    def _task_line(self, task, *, compact=False):
         title = self.label("watch_general_check") if task["builtin"] else task["text"]
         text = self._schedule_text(task["schedule"])
         # Words end with the time. Shorten the title to keep them whole.
-        when = _preview(text, 40 if text == task["schedule"] else 80)
-        line = f"{_preview(title, size + 10 - len(when))} · {when}"
+        limit = 40 if text == task["schedule"] else 80
+        when = _preview(text, limit if compact else schedule.MAX_LENGTH)
+        line = f"{_preview(title, max(24, 98 - len(when)))} · {when}"
         if task["paused"]:
             line += f" · {self.label('watch_paused')}"
+        elif task["next_run"]:
+            line += f" · {self._when(datetime.fromisoformat(task['next_run']))}"
         return line
 
     def _task_detail(self, task, field):
@@ -387,23 +391,23 @@ class WatchChat:
         wishes = _preview(data["wishes"], 250) or self.label("watch_no_wishes")
         lines.append(f"\n{self.label('watch_wishes_label')}\n{wishes}")
         lines.append(f"\n{self.label('watch_tasks_label')}")
-        for task in data["tasks"]:
-            line = self._task_line(task, 88)
-            if task["next_run"] and not task["paused"]:
-                line += f" · {self._when(datetime.fromisoformat(task['next_run']))}"
-            lines.append(line)
         rows = [
             self.button("watch_resume_button" if paused else "watch_pause_button", "resume" if paused else "pause"),
             self.button("watch_now", "now"),
         ]
+        tail = []
         for notice in data["state"].get("pending_notices", ()):
             change = notice["change_id"]
             if change is not None and change == data["change_id"] and notice["audience"] == self.runner.audience(owner):
-                lines.extend(("", self.label("watch_pending_change"), notice["text"]))
+                tail = ["", self.label("watch_pending_change"), notice["text"]]
                 rows.append(self.button("watch_undo_button", "u", change))
                 break
         rows.append(f"{self._menu().titled('secretary')}:{callback_token(NAV, 'shome')}")
-        await self._send(owner, "\n".join(lines), rows, message_id=message_id)
+        text = "\n".join((*lines, *map(self._task_line, data["tasks"]), *tail))
+        if not Screen(text).fits():
+            tasks = (self._task_line(task, compact=True) for task in data["tasks"])
+            text = "\n".join((*lines, *tasks, *tail))
+        await self._send(owner, text, rows, message_id=message_id)
 
     async def callback(self, owner, incoming):
         channel = self.runner.channel(owner)
@@ -450,17 +454,14 @@ class WatchChat:
                 await self._finish_card(owner, incoming.message_id, "watch_not_saved")
                 return
             elif verb == "now" and key == "0":
-                if owner in self.runner.running:
-                    await channel.answer(incoming.callback_id, label="watch_check_running")
-                    await self.runner.run_owner(owner, manual=True)
-                    return
-                await channel.answer(incoming.callback_id, label="watch_checking")
-                typing = asyncio.create_task(self._typing(owner), name="Secretary Watch typing")
-                try:
-                    await self.runner.run_owner(owner, manual=True)
-                finally:
-                    typing.cancel()
-                    await asyncio.gather(typing, return_exceptions=True)
+                busy = owner in self.runner.running
+                # A check can end while Telegram confirms the toast. Count the press first.
+                async with asyncio.TaskGroup() as group:
+                    group.create_task(self._requested_check(owner, typing=not busy))
+                    with suppress(Problem, TimeoutError):
+                        await channel.answer(
+                            incoming.callback_id, label="watch_check_running" if busy else "watch_checking",
+                        )
                 return
             elif verb in ("pause", "resume") and key == "0":
                 await book.async_edit("change", caller=owner, task=BUILTIN_TASK, paused=verb == "pause")
@@ -470,13 +471,19 @@ class WatchChat:
                 report = self.runner.report_for(owner, data["state"], key)
                 if report is None:
                     raise Problem("stale")
-                if verb == "ni" and owner in self.feedback:
-                    await channel.answer(incoming.callback_id, label="watch_feedback_busy")
-                    return
-                await channel.answer(incoming.callback_id)
-                if data["state"].get("pending_notices"):
-                    await self.flush_notices(owner)
-                await self._report_action(book, verb, report, data, message_id=incoming.message_id)
+                if verb == "ni":
+                    if owner in self.feedback:
+                        await channel.answer(incoming.callback_id, label="watch_feedback_busy")
+                        return
+                    self.feedback.add(owner)
+                try:
+                    await channel.answer(incoming.callback_id)
+                    if data["state"].get("pending_notices"):
+                        await self.flush_notices(owner)
+                    await self._report_action(book, verb, report, data, message_id=incoming.message_id)
+                finally:
+                    if verb == "ni":
+                        self.feedback.discard(owner)
                 return
             else:
                 raise Problem("stale")
@@ -495,6 +502,17 @@ class WatchChat:
                 if refused and match and match[1] in ("ea", "fa"):
                     # The stored decision is gone, so its buttons can no longer work.
                     await self._finish_card(owner, incoming.message_id, key)
+
+    async def _requested_check(self, owner, *, typing):
+        if not typing:
+            await self.runner.run_owner(owner, manual=True)
+            return
+        action = asyncio.create_task(self._typing(owner), name="Secretary Watch typing")
+        try:
+            await self.runner.run_owner(owner, manual=True)
+        finally:
+            action.cancel()
+            await asyncio.gather(action, return_exceptions=True)
 
     async def _finish_card(self, owner, message_id, label):
         await self._send(owner, escape(self.label(label), quote=False), message_id=message_id)
@@ -548,9 +566,6 @@ class WatchChat:
         from .watch_model import generate
 
         owner = book.owner
-        if owner in self.feedback:
-            return
-        self.feedback.add(owner)
         typing = None
         try:
             status = await self.runner.reserve_call(book)
@@ -594,7 +609,6 @@ class WatchChat:
             if typing is not None:
                 typing.cancel()
                 await asyncio.gather(typing, return_exceptions=True)
-            self.feedback.remove(owner)
 
     @staticmethod
     def accepts(incoming):
@@ -748,13 +762,12 @@ class WatchChat:
                     guard=lambda: self.runner.alive(owner, evidence),
                 )
                 answer = reply
-            elif not reply and not api.edits.pending_sent and not api.changed:
-                if api.without_card:
-                    # These requests are saved, but this chat did not get their cards.
-                    text = "\n".join(dict.fromkeys(api.without_card.values()))
-                    await self._send(owner, escape(text, quote=False))
-                elif not api.prepared_reviews:
-                    await self.send_notice(owner, "watch_answer_failed")
+            elif api.without_card:
+                # These requests are saved, but this chat did not get their cards.
+                text = "\n".join(dict.fromkeys(api.without_card.values()))
+                await self._send(owner, escape(text, quote=False))
+            elif not reply and not (api.edits.pending_sent or api.changed or api.prepared_reviews):
+                await self.send_notice(owner, "watch_answer_failed")
         except Exception:
             await self.send_notice(owner, "watch_answer_failed")
         finally:

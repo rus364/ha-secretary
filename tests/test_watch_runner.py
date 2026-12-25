@@ -4522,6 +4522,75 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         await self.open_watch()
         self.assertIn("on Mondays, Tuesdays, Wednesdays, Fridays and Saturdays at 9:30", self.f.text)
 
+    async def test_watch_screen_keeps_full_schedules_while_they_fit(self):
+        cron = "0,30 8,9,10,11,12,13,14,15,16,17,18 * * 1-5"
+        await self.book.async_edit("add", text="Check the samples", schedule=cron, notify=False)
+        await self.book.async_edit("add", text="Water the plants", schedule="59 23 * * 1,2,4-7", notify=False)
+        with patch.object(self.f.hass.config, "language", "ru"):
+            await self.runner.chat.show(self.owner)
+        self.assertIn(cron, self.f.text)
+        self.assertIn("23:59", self.f.text)
+        with patch.object(Screen, "fits", side_effect=[False, True, True]):
+            await self.runner.chat.show(self.owner)
+        self.assertNotIn(cron, self.f.text)
+        self.assertIn("23:59", self.f.text)
+
+    async def test_press_counts_before_telegram_confirms_the_toast(self):
+        self.fill()
+        watch_mid = await self.open_watch()
+        started, release, toast = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+        async def report(task, chat_log):
+            started.set()
+            await release.wait()
+            return REPORT
+
+        self.entity.respond.side_effect = report
+        channel = self.runner.channel(self.owner)
+        answer = channel.answer
+
+        async def slow(*args, **kwargs):
+            await toast.wait()
+            return await answer(*args, **kwargs)
+
+        before = len(self.f.sent)
+        self.runner.launch(self.runner.run_owner, self.owner, manual=True)
+        await asyncio.wait_for(started.wait(), 2)
+        with patch.object(type(channel), "answer", side_effect=slow):
+            await self.f.tap("Check now", watch_mid)
+            async with asyncio.timeout(2):
+                release.set()
+                while self.owner in self.runner.running:
+                    await asyncio.sleep(0)
+            toast.set()
+            await self.drain()
+        self.assertEqual(self.generate.await_count, 1)
+        self.assertEqual(len(self.f.sent), before + 1)
+        self.assertEqual(self.f.text, REPORT["message"])
+
+        # Two quick presses on a report get one proposal and one busy answer.
+        self.entity.respond.side_effect = None
+        self.entity.respond.return_value = {"rule": "Skip slow updates."}
+        toast.clear()
+        card, labels = self.f.mid, []
+
+        async def record(*args, **kwargs):
+            labels.append(kwargs.get("label"))
+            await toast.wait()
+            return await answer(*args, **kwargs)
+
+        with patch.object(type(channel), "answer", side_effect=record):
+            await self.f.tap("Not interesting", card)
+            await self.f.tap("Not interesting", card)
+            async with asyncio.timeout(2):
+                while len(labels) < 2:
+                    await asyncio.sleep(0)
+            toast.set()
+            await self.drain()
+        self.assertEqual(labels, [None, "watch_feedback_busy"])
+        self.assertEqual(len((await self.state())["feedback_drafts"]), 1)
+        self.assertFalse(self.runner.chat.feedback)
+
     async def test_refused_save_replaces_the_card(self):
         self.fill()
         await self.check()
@@ -4942,13 +5011,18 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
                 "start": (schedule.START + timedelta(hours=3)).isoformat(), "minutes": 30,
             }))
             self.assertEqual(second.data["status"], "pending")
+            # Neither does a notebook edit with its own card.
+            edit = await chat_log.llm_api.async_call_tool(llm.ToolInput("secretary__watch", {
+                "operation": "set_wishes", "wishes": "Skip sample alerts.",
+            }))
+            self.assertEqual(edit.data["status"], "pending_confirmation")
             return ""
 
         self.entity.respond.side_effect = revise
         before = len(self.f.sent)
         await self.f.emit(self.f.message("Rename the sample review."))
         await self.drain()
-        self.assertEqual(len(self.f.sent), before + 2)
+        self.assertEqual(len(self.f.sent), before + 3)
         self.assertIn("The change was saved. Telegram did not confirm delivery", self.f.text)
 
     async def test_check_now_shows_typing_and_keeps_the_menu_usable(self):
