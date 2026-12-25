@@ -1126,7 +1126,8 @@ class Reviews:
         # Another button of a request card that is no longer on screen must still work.
         parsed = parse_callback_token(incoming.value)
         request = self._request_by_hint(parsed[1] or "") if parsed and parsed[0] == DECIDE else None
-        return request is None or request.id in self._cards
+        card = self._cards.get(request.id) if request is not None else None
+        return request is None or card is not None and card.message_id == sent
 
     def _immediate_kind(self, incoming: Incoming) -> str | None:
         """Return the answer for a stale press that needs no lock or screen."""
@@ -1217,6 +1218,11 @@ class Reviews:
         except (Problem, TimeoutError):
             pass
 
+    async def _redraw(self, request: Request, notice: str = "") -> None:
+        # A card can fail to show its details and still offer Reject and Decide later.
+        if not await self._show(request, notice) and request.id not in self._cards:
+            await self._pending("telegram_decided")
+
     async def _stale_decision(self, incoming: Incoming, hint: str, users: set[str]) -> None:
         request = self._request_by_hint(hint)
         if request is None:
@@ -1235,8 +1241,7 @@ class Reviews:
             await self._answer_callback(incoming, label="telegram_used")
             return
         await self._answer_callback(incoming)
-        if not await self._show(request, notice="telegram_outdated") and request.id not in self._cards:
-            await self._pending("telegram_decided")
+        await self._redraw(request, "telegram_outdated")
 
     async def _stale_callback(self, incoming: Incoming, users: set[str]) -> None:
         value, message_id = incoming.value, incoming.message_id
@@ -1279,8 +1284,7 @@ class Reviews:
                     fresh = await self._channel.users(self._owner)
                     if self._visible(request, fresh):
                         await self._answer_callback(incoming)
-                        if not await self._show(request):
-                            await self._pending("telegram_decided")
+                        await self._redraw(request)
                         return
                 await self._answer_callback(incoming)
                 await self._pending("telegram_decided")
@@ -1548,8 +1552,7 @@ class Reviews:
                 fresh = await self._channel.users(self._owner)
                 if self._visible(request, fresh, recovery=recovery):
                     await self._answer_callback(incoming)
-                    if not await self._show(request, notice="telegram_outdated"):
-                        await self._pending("telegram_decided")
+                    await self._redraw(request, "telegram_outdated")
                 else:
                     await self._answer_callback(incoming, alert="telegram_decided")
                 return

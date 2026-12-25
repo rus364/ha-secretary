@@ -3569,9 +3569,25 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         await self.tap("Approve")
         self.execute.assert_awaited_once()
 
+    async def test_card_left_behind_still_works_after_the_request_is_opened_elsewhere(self):
+        key = await self.propose()
+        approve = self.callback(self.buttons()["Approve"])
+        with patch.object(api, "async_edit_message_text", return_value=None):
+            await self.tap("Pending requests")
+        await self.emit(self.message(COMMAND))
+        await self.reviews._show(self.reviews._book.pending[key])
+        await self.emit(approve)
+        self.execute.assert_not_awaited()
+        self.assertIn(self.reviews._channel.menu.label("telegram_outdated"), self.text)
+        self.assertIn("Approve", self.buttons())
+
     async def test_old_button_keeps_the_controls_that_replaced_a_card(self):
         key = await self.propose()
         old = self.callback(self.buttons()["Approve"])
+        await self.tap("Pending requests")
+        listed = self.callback(next(iter(
+            token for label, token in self.buttons().items() if label.startswith("1. ")
+        )))
         await self.reload()
         request = self.reviews._book.pending[key]
 
@@ -3581,8 +3597,9 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             return False
 
         with patch.object(self.reviews, "_show", too_long):
-            await self.emit(old)
-        self.assertIn("Reject", self.buttons())
+            for button in (old, listed):
+                await self.emit(button)
+                self.assertIn("Reject", self.buttons())
 
     async def test_uncertain_card_that_was_not_redrawn_recovers_from_its_old_button(self):
         self.execute.side_effect = TimeoutError
