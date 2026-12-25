@@ -380,9 +380,9 @@ def _lines(data):
 
 def _eml(data):
     message = BytesParser(policy=policy.default).parsebytes(data)
-    text = _extract(imap_parts(data, False))[0]
-    if not any(message[name] for name in ("From", "Subject", "Date")) or not text.strip() and any(
-        part.get_content_type() in _ENCRYPTED for part in message.walk()
+    # An encrypted letter says so in its own headers. Encrypted attachments are only named.
+    if message.get_content_type() in _ENCRYPTED or not any(
+        message[name] for name in ("From", "Subject", "Date")
     ):
         raise Problem("unreadable")
     for name in ("From", "To", "Cc", "Date", "Subject"):
@@ -391,7 +391,7 @@ def _eml(data):
     for part in message.walk():
         if name := part.get_filename():
             yield f"Attachment: {' '.join(name.split())}\n"
-    yield "\n" + text
+    yield "\n" + _extract(imap_parts(data, False))[0]
 
 
 _ARCHIVES = {"docx": _docx, "xlsx": _xlsx, "pptx": _pptx}

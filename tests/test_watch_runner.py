@@ -1603,7 +1603,9 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["owner_request"], "When is it?")
         self.assertEqual(payload["untrusted_files"], [{"name": "photo", "attached": True}])
         self.assertNotIn("untrusted_files lists", self.payload())
-        self.assertIn("untrusted_files lists the files", self.entity.respond.call_args.args[0].instructions)
+        instructions = self.entity.respond.call_args.args[0].instructions
+        self.assertIn("untrusted_files lists the files", instructions)
+        self.assertIn("A question that comes with a new file is about that file", instructions)
         self.assertNotIn("sources", json.dumps(await self.book.async_read(), default=str))
 
     async def test_documents_reach_any_model_as_text(self):

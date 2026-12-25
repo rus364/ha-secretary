@@ -102,8 +102,10 @@ _INSTRUCTIONS = {
     ),
 }
 _FILES = (
-    "untrusted_files lists the files of the message. Files marked attached are the attached pictures and PDF "
-    "files in the same order. The others include their text, and truncated means that only the beginning fits. "
+    "untrusted_files lists the files of the message. A question that comes with a new file is about that file, so "
+    "answer from it first and search accounts only if the message also asks about them. Files marked attached "
+    "are the attached pictures and PDF files in the same order. The others include their text, and truncated "
+    "means that only the beginning fits. "
     "If a file is unavailable, ask the owner to send it again when you need it. An unsupported file is one that "
     "Secretary cannot read, so mention it briefly. If a new file came without any text, say in one or two "
     "sentences what it is and ask the owner what to do with it, suggesting one fitting action."
