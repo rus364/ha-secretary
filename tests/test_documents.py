@@ -226,6 +226,12 @@ class DocumentText(unittest.TestCase):
         message["Subject"] = "Plan"
         message.add_attachment(b"1", maintype="application", subtype="pkcs7-mime", filename="old.p7m")
         self.assertEqual(self.text("eml", bytes(message)), "Subject: Plan\nAttachment: old.p7m")
+        self.unreadable("eml", (
+            b'Subject: Plan\nContent-Type: multipart/mixed; boundary="a"\n\n--a\n'
+            b'Content-Type: multipart/encrypted; boundary="b"\n\n--b\n'
+            b"Content-Type: application/pgp-encrypted\n\nVersion: 1\n--b--\n--a\n"
+            b'Content-Type: application/pdf; name="plan.pdf"\n\n1\n--a--\n'
+        ))
         self.assertEqual(self.text("html", b"<title>x</title><script>1</script><p>One</p><p>Two</p>"), "x\nOne\nTwo")
 
     def test_long_text_is_cut_without_reading_the_rest(self):
