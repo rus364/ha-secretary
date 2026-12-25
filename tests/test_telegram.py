@@ -3557,6 +3557,61 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         await self.tap("Approve")
         self.execute.assert_awaited_once()
 
+    async def test_card_left_behind_by_a_menu_button_still_works(self):
+        await self.propose()
+        approve = self.callback(self.buttons()["Approve"])
+        pending = self.callback(self.buttons()["Pending requests"])
+        with patch.object(api, "async_edit_message_text", return_value=None):
+            await self.emit(pending)
+            await self.assert_used(pending)
+            await self.emit(approve)
+        self.execute.assert_not_awaited()
+        await self.tap("Approve")
+        self.execute.assert_awaited_once()
+
+    async def test_card_left_behind_still_works_after_the_request_is_opened_elsewhere(self):
+        key = await self.propose()
+        approve = self.callback(self.buttons()["Approve"])
+        with patch.object(api, "async_edit_message_text", return_value=None):
+            await self.tap("Pending requests")
+        await self.emit(self.message(COMMAND))
+        await self.reviews._show(self.reviews._book.pending[key])
+        await self.emit(approve)
+        self.execute.assert_not_awaited()
+        self.assertIn(self.reviews._channel.menu.label("telegram_outdated"), self.text)
+        self.assertIn("Approve", self.buttons())
+
+    async def test_old_buttons_keep_the_warning_that_a_refresh_delivered(self):
+        key = await self.propose()
+        decide = self.callback(self.buttons()["Approve"])
+        await self.emit(self.message(COMMAND))
+        await self.tap("Pending requests")
+        listed = self.callback(next(
+            token for label, token in self.buttons().items() if label.startswith("1. ")
+        ))
+        card, menu = decide["callback_query"]["message"]["message_id"], self.mid
+        self.assertNotEqual(card, menu)
+        await self.reload()
+        request = self.reviews._book.pending[key]
+        label = self.reviews._channel.menu.label
+        warning = self.reviews._channel.menu.back(label("too_long"))
+
+        async def with_controls(*args, **kwargs):
+            await self.reviews._send_card(request, None, warning, ("reject", "defer"))
+            return False
+
+        async def in_list(*args, **kwargs):
+            await self.reviews._pending("too_long")
+            return False
+
+        for button, mid, show in ((decide, card, with_controls), (listed, menu, in_list)):
+            with patch.object(self.reviews, "_show", show):
+                await self.emit(button)
+            self.assertEqual(self.calls[-1][1]["message_id"], mid)
+            self.assertIn(label("too_long"), self.sent[mid]["text"])
+            self.assertNotIn(label("telegram_decided"), self.sent[mid]["text"])
+        self.assertIn("Reject", self.buttons(card))
+
     async def test_uncertain_card_that_was_not_redrawn_recovers_from_its_old_button(self):
         self.execute.side_effect = TimeoutError
         await self.propose()
@@ -5838,6 +5893,23 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         await self.tap("Add")
         await self.tap("1. Back")
         await self.emit(self.reply(self.mid, "New task"))
+        submit.assert_awaited_once_with("New task")
+
+    async def test_second_add_tap_keeps_the_title_prompt(self):
+        submit = AsyncMock()
+        listing = Listing(add=(("", MenuAction("menu_add", submit, "menu_title_prompt")),))
+        telegram.register_builtin(
+            self.hass, "blue", "tasks", replace(self.handler, browse=AsyncMock(return_value=listing)),
+            profile=self.entry.runtime_data.accounts["blue"],
+        )
+        await self.emit(self.message(COMMAND))
+        await self.tap("Tasks")
+        add = self.callback(self.buttons()["Add"])
+        await self.emit(add)
+        prompt = self.mid
+        await self.assert_used(add)
+        self.assertEqual(self.mid, prompt)
+        await self.emit(self.reply(prompt, "New task"))
         submit.assert_awaited_once_with("New task")
 
     async def test_browse_rejects_stale_forged_or_unauthorized_navigation(self):

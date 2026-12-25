@@ -577,6 +577,9 @@ class Menu:
             if p.previous_content and not screen.fits():
                 screen = self.back("\n".join((*lines, *self.card(request, shorten=True, conflict=conflict))))
             if conflict and not screen.fits():
+                if notice == "telegram_outdated":
+                    # The meeting matters more than this notice.
+                    return self.detail(request, conflict=True)
                 return self.back("\n".join(lines))
             return screen
         lines.append(self.label("uncertain" if request.uncertain else "review"))
