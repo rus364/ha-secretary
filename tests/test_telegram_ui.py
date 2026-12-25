@@ -297,6 +297,21 @@ class TelegramScreenTest(unittest.TestCase):
                 existing = replace(request, proposal=replace(request.proposal, action="cancel"))
                 self.assertIn(f"{organizer}: {exact(host)}", menu.detail(existing).text)
 
+    def test_conflict_card_drops_the_outdated_notice_before_its_details(self):
+        host = "host@example.invalid"
+        request = self.request(
+            feature="calendars", source=host, destination=host, title="Planning",
+            meeting=Meeting(scope="single", original="", notification="all", organizer=host),
+            attendees=("guest@example.invalid",), start=at(0, 10).isoformat(),
+            end=at(0, 11).isoformat(), time_zone=HOME.key,
+        )
+        menu = self.menu()
+        full = menu.detail(request, conflict=True)
+        self.assertIn("Planning", full.text)
+        limit = len(full.text.encode("utf-16-le")) // 2 + 1
+        with patch.object(telegram_ui, "MESSAGE_LIMIT", limit):
+            self.assertEqual(menu.detail(request, "telegram_outdated", conflict=True), full)
+
     def test_verified_conflict_card_keeps_localized_edit_error_when_compact(self):
         host, guest = "host@example.invalid", "guest@example.invalid"
         meeting = Meeting(scope="single", original="", notification="all", organizer=host)

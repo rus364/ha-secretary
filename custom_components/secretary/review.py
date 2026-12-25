@@ -187,8 +187,9 @@ class Reviews:
         self._inflight: frozenset[str] = frozenset()
         self._cards: dict[str, Card] = {}
         self._delivered_cards: dict[int, tuple[str, str | None]] = {}
-        # Messages Telegram refused to edit and the ones sent instead.
-        self._replaced: dict[int, int] = {}
+        # Messages Telegram refused to edit, the ones sent instead and the button behind them.
+        self._replaced: dict[int, tuple[int, str]] = {}
+        self._pressed = ""
         self._seen_media: dict[str, None] = {}
         self._pages = Pages(channel, self._send, self._retire_buttons, self._menu_action)
         self._text_prompt: Prompt | None = None
@@ -929,7 +930,7 @@ class Reviews:
                     if sent == target:
                         self._delivered_cards.pop(target, None)
                     else:
-                        self._replaced[target] = sent
+                        self._replaced[target] = sent, self._pressed
                         if len(self._replaced) > 128:
                             del self._replaced[next(iter(self._replaced))]
                 self._screens[sent] = mapping
@@ -1119,9 +1120,17 @@ class Reviews:
         await self._send(self._channel.menu.home(sections))
         return runner
 
-    def _superseded(self, message_id: int | None) -> bool:
+    def _superseded(self, incoming: Incoming) -> bool:
         """Telegram refused to edit this message, and the one sent instead still works."""
-        return self._replaced.get(message_id) in self._screens
+        sent, pressed = self._replaced.get(incoming.message_id, (None, ""))
+        if sent not in self._screens:
+            return False
+        if incoming.value == pressed:
+            return True
+        # Another button of a request card that is no longer on screen must still work.
+        parsed = parse_callback_token(incoming.value)
+        request = self._request_by_hint(parsed[1] or "") if parsed and parsed[0] == DECIDE else None
+        return request is None or request.id in self._cards
 
     def _immediate_kind(self, incoming: Incoming) -> str | None:
         """Return the answer for a stale press that needs no lock or screen."""
@@ -1147,7 +1156,7 @@ class Reviews:
                 request = self._request_by_hint(parsed[1])
                 if request is None or (not request.uncertain and request.expires <= _now()):
                     return "decided"
-            return "used" if self._superseded(message_id) else None
+            return "used" if self._superseded(incoming) else None
         if value.startswith(PAGE):
             current = self._pages.current
             return "used" if current is not None and current.message_id == message_id else None
@@ -1230,7 +1239,7 @@ class Reviews:
             await self._answer_callback(incoming, label="telegram_used")
             return
         await self._answer_callback(incoming)
-        if not await self._show(request, notice="telegram_outdated"):
+        if not await self._show(request, notice="telegram_outdated") and request.id not in self._cards:
             await self._pending("telegram_decided")
 
     async def _stale_callback(self, incoming: Incoming, users: set[str]) -> None:
@@ -1377,6 +1386,7 @@ class Reviews:
                 return self._channel.closed
             if incoming.chat_id != self._channel.chat_id:
                 return True
+            self._pressed = incoming.value if incoming.callback_id is not None else ""
             if incoming.callback_id is not None:
                 if self._text_prompt is not None and incoming.value == self._text_prompt.button:
                     # A double tap must not cancel the prompt that the first tap opened.
@@ -1397,7 +1407,7 @@ class Reviews:
                     users = await self._channel.users(self._owner)
                     if not users:
                         return self._channel.closed or self._channel.selected(self._owner)
-                    if self._superseded(incoming.message_id):
+                    if self._superseded(incoming):
                         # An earlier tap sent another message while this one waited for the lock.
                         await self._answer_callback(incoming, label="telegram_used")
                         return True
@@ -1480,10 +1490,13 @@ class Reviews:
             if not await self._channel.users(self._owner):
                 return None
             try:
-                return await self._pages.open(incoming.message_id, value)
+                submit = await self._pages.open(incoming.message_id, value)
             except (Problem, TimeoutError) as err:
                 await self._menu_error(err)
-            return None
+                return None
+            if self._text_prompt is not None:
+                self._text_prompt = replace(self._text_prompt, button=value)
+            return submit
         if self._stale_section(value):
             await self._answer_callback(incoming)
             await self._show_home()
