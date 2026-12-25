@@ -215,13 +215,12 @@ class WatchChat:
             guard=guard, raise_rejected=raise_rejected,
         )
 
-    def _task_line(self, task, *, compact=False):
+    def _task_line(self, task, title_size=0, cron_size=schedule.MAX_LENGTH):
         title = self.label("watch_general_check") if task["builtin"] else task["text"]
         text = self._schedule_text(task["schedule"])
         # Words end with the time. Shorten the title to keep them whole.
-        limit = 40 if text == task["schedule"] else 80
-        when = _preview(text, limit if compact else schedule.MAX_LENGTH)
-        line = f"{_preview(title, max(24, 98 - len(when)))} · {when}"
+        when = _preview(text, cron_size if text == task["schedule"] else schedule.MAX_LENGTH)
+        line = f"{_preview(title, title_size or max(24, 98 - len(when)))} · {when}"
         if task["paused"]:
             line += f" · {self.label('watch_paused')}"
         elif task["next_run"]:
@@ -405,10 +404,11 @@ class WatchChat:
                 rows.append(self.button("watch_undo_button", "u", change))
                 break
         rows.append(f"{self._menu().titled('secretary')}:{callback_token(NAV, 'shome')}")
-        text = "\n".join((*lines, *map(self._task_line, data["tasks"]), *tail))
-        if not Screen(text).fits():
-            tasks = (self._task_line(task, compact=True) for task in data["tasks"])
-            text = "\n".join((*lines, *tasks, *tail))
+        # Shorten titles first, then long cron expressions. Words always keep their time.
+        for sizes in ((), (24,), (24, 40)):
+            text = "\n".join((*lines, *(self._task_line(task, *sizes) for task in data["tasks"]), *tail))
+            if Screen(text).fits():
+                break
         await self._send(owner, text, rows, message_id=message_id)
 
     async def callback(self, owner, incoming):
@@ -456,14 +456,15 @@ class WatchChat:
                 await self._finish_card(owner, incoming.message_id, "watch_not_saved")
                 return
             elif verb == "now" and key == "0":
-                busy = owner in self.runner.running
                 # A check can end while Telegram confirms the toast. Count the press first.
+                if owner in self.runner.running:
+                    await self.runner.run_owner(owner, manual=True)
+                    await channel.answer(incoming.callback_id, label="watch_check_running")
+                    return
                 async with asyncio.TaskGroup() as group:
-                    group.create_task(self._requested_check(owner, typing=not busy))
+                    group.create_task(self._requested_check(owner))
                     with suppress(Problem, TimeoutError):
-                        await channel.answer(
-                            incoming.callback_id, label="watch_check_running" if busy else "watch_checking",
-                        )
+                        await channel.answer(incoming.callback_id, label="watch_checking")
                 return
             elif verb in ("pause", "resume") and key == "0":
                 await book.async_edit("change", caller=owner, task=BUILTIN_TASK, paused=verb == "pause")
@@ -505,10 +506,7 @@ class WatchChat:
                     # The stored decision is gone, so its buttons can no longer work.
                     await self._finish_card(owner, incoming.message_id, key)
 
-    async def _requested_check(self, owner, *, typing):
-        if not typing:
-            await self.runner.run_owner(owner, manual=True)
-            return
+    async def _requested_check(self, owner):
         action = asyncio.create_task(self._typing(owner), name="Secretary Watch typing")
         try:
             await self.runner.run_owner(owner, manual=True)
@@ -820,7 +818,7 @@ class WatchChat:
                     guard=lambda: self.runner.alive(owner, evidence),
                 )
                 answer = reply
-            elif api.without_card:
+            if api.without_card:
                 # These requests are saved, but this chat did not get their cards.
                 text = "\n".join(dict.fromkeys(api.without_card.values()))
                 await self._send(owner, escape(text, quote=False))
