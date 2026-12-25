@@ -189,6 +189,37 @@ class TranslationTest(unittest.TestCase):
                 self.assertEqual(menu.label("pending"), pending)
                 self.assertNotEqual(settings.message("pending", language), pending)
 
+    def test_watch_answers_and_schedule_words_cover_both_languages(self):
+        keys = (
+            "watch_message_limit", "watch_no_wishes", "watch_last_check",
+            "watch_outcome_report_sent", "watch_outcome_report_queued",
+            "watch_outcome_nothing_new", "watch_outcome_nothing_to_report",
+            "watch_outcome_message_limit", "watch_outcome_failed",
+            "watch_checking", "watch_check_running", "watch_check_nothing_new",
+            "watch_check_nothing_to_report", "watch_check_call_limit",
+            "watch_check_message_limit", "watch_check_failed", "watch_check_failed_next",
+            "watch_check_report_queued", "watch_feedback_busy", "watch_answer_failed",
+            "watch_saved", "watch_not_saved", "watch_reminder_set",
+            "schedule_minutes_one", "schedule_minutes_few",
+            "schedule_minutes_many", "schedule_hour", "schedule_hours_one",
+            "schedule_hours_few", "schedule_hours_many", "schedule_day",
+            "schedule_days_one", "schedule_days_few", "schedule_days_many",
+            "schedule_daily", "schedule_weekdays", "schedule_weekday_list",
+            "schedule_and", "weekdays_plural",
+        )
+        for key in keys:
+            with self.subTest(key=key):
+                self.assertIn(key, ENGLISH)
+                self.assertIn(key, RUSSIAN)
+                self.assertTrue(ENGLISH[key].strip())
+                self.assertTrue(RUSSIAN[key].strip())
+                self.assertNotIn("—", ENGLISH[key])
+                self.assertNotIn("—", RUSSIAN[key])
+                self.assertEqual(
+                    sorted(field for _, field, _, _ in Formatter().parse(ENGLISH[key]) if field),
+                    sorted(field for _, field, _, _ in Formatter().parse(RUSSIAN[key]) if field),
+                )
+
     def test_missing_translation_and_unknown_preference_use_english(self):
         russian = Settings.from_options({"language": "ru"})
         with patch.dict(RUSSIAN):

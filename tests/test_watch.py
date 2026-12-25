@@ -50,6 +50,56 @@ class ScheduleTest(unittest.TestCase):
                 schedule.parse(text)
             self.assertTrue(err.exception.hint)
 
+    def test_schedule_words_use_interface_language_and_keep_other_crons(self):
+        english = {
+            "every 15m": "every 15 minutes",
+            "every 1h": "every hour",
+            "every 2h": "every 2 hours",
+            "every 5h": "every 5 hours",
+            "every 2d": "every 2 days",
+            "2027-03-15T18:00": "15 March 2027, 18:00",
+            "30 8 * * *": "every day at 8:30",
+            "0 9 * * 1-5": "on weekdays at 9:00",
+            "0 9 * * 1,3": "on Mondays and Wednesdays at 9:00",
+            "0 9 * * 1,3,5": "on Mondays, Wednesdays and Fridays at 9:00",
+            "0 9 * * 0": "on Sundays at 9:00",
+        }
+        russian = {
+            "every 15m": "каждые 15 минут",
+            "every 30m": "каждые 30 минут",
+            "every 1h": "каждый час",
+            "every 2h": "каждые 2 часа",
+            "every 5h": "каждые 5 часов",
+            "every 1d": "каждый день",
+            "every 2d": "каждые 2 дня",
+            "every 5d": "каждые 5 дней",
+            "2027-03-15T18:00": "15 марта 2027, 18:00",
+            "30 8 * * *": "каждый день в 8:30",
+            "0 9 * * 1-5": "по будням в 9:00",
+            "0 9 * * 1,3": "по понедельникам и средам в 9:00",
+            "0 9 * * 1,3,5": "по понедельникам, средам и пятницам в 9:00",
+            "0 9 * * 0": "по воскресеньям в 9:00",
+        }
+        for spec, words in english.items():
+            with self.subTest(language="en", spec=spec):
+                self.assertEqual(schedule.describe(spec, "en", "ru"), words)
+        for spec, words in russian.items():
+            with self.subTest(language="ru", spec=spec):
+                self.assertEqual(schedule.describe(spec, "ru", "en"), words)
+        self.assertEqual(
+            schedule.describe("0 9 * * 1-5", "follow", "ru-RU"), "по будням в 9:00"
+        )
+        self.assertEqual(
+            schedule.describe("0 9 * * 1-5", "follow", "en-US"), "on weekdays at 9:00"
+        )
+        for spec in (
+            "*/5 * * * *", "0,30 8 * * *", "0 9 * * MON-FRI", "0 9 * * 1-3",
+            "0 9 1 * *", "0 9 * * 0,7", "0 9 * * 1,1",
+        ):
+            with self.subTest(spec=spec):
+                self.assertEqual(schedule.describe(spec, "en", "en"), spec)
+                self.assertEqual(schedule.describe(spec, "ru", "ru"), spec)
+
     @unittest.skipUnless(find_spec("cronsim"), "Requires cronsim")
     def test_cron_minimum_gap_and_clock_changes(self):
         home = ZoneInfo("America/New_York")
@@ -334,6 +384,32 @@ class NotebookTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((self.directory / book.key).exists())
         with self.assertRaisesRegex(Problem, "^no_access$"):
             await book.async_read()
+
+    async def test_old_store_and_unknown_last_check_are_ignored(self):
+        await self.book.async_read()
+        path = self.directory / self.book.key
+        data = json.loads(path.read_text())
+        data["state"]["last_check"] = {
+            "at": datetime(2027, 3, 12, 8, tzinfo=UTC).isoformat(),
+            "outcome": watch.OUTCOME_NOTHING_NEW,
+        }
+        path.write_text(json.dumps(data))
+        await self.restart()
+        self.assertEqual(
+            (await self.book.async_read())["state"]["last_check"],
+            {"at": "2027-03-12T08:00:00+00:00", "outcome": "nothing_new"},
+        )
+        data["state"]["last_check"] = {"at": "2027-03-12T08:00:00+00:00", "outcome": "unknown"}
+        path.write_text(json.dumps(data))
+        await self.restart()
+        self.assertNotIn("last_check", (await self.book.async_read())["state"])
+        del data["state"]["last_check"]
+        data["wishes"] = "Old wishes"
+        path.write_text(json.dumps(data))
+        await self.restart()
+        restored = await self.book.async_read()
+        self.assertNotIn("last_check", restored["state"])
+        self.assertEqual(restored["wishes"], "Old wishes")
 
     @unittest.skipUnless(find_spec("homeassistant"), "Requires Home Assistant Core")
     async def test_core_store_private_file_restart_and_removal(self):

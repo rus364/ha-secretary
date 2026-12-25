@@ -11,9 +11,13 @@ from uuid import uuid4
 from . import accounts, schedule, voice, watch_reads
 from .planner import Problem
 from .telegram_bot_api import MessageRejected
-from .telegram_ui import MESSAGE_LIMIT, WATCH_CALLBACK, Screen, block, exact, is_bot_command
-from .watch import BUILTIN_TASK, REPORT_LIMIT, append_wish
-from .watch_runner import counts, output_text, utcnow
+from .telegram_ui import MESSAGE_LIMIT, WATCH_CALLBACK, Menu, Screen, block, exact, is_bot_command
+from .watch import (
+    BUILTIN_TASK, LAST_CHECK_OUTCOMES, OUTCOME_CALL_LIMIT,
+    OUTCOME_MESSAGE_LIMIT, OUTCOME_NOTHING_NEW, OUTCOME_NOTHING_TO_REPORT, OUTCOME_REPORT_QUEUED,
+    REPORT_LIMIT, append_wish,
+)
+from .watch_runner import RESERVED, counts, output_text, utcnow
 
 _TOKEN = re.compile(r"([a-z]+):([0-9a-f]{32}|0)\Z")
 _REMINDERS = {"hour": "watch_hour", "eve": "watch_evening", "tom": "watch_tomorrow"}
@@ -91,7 +95,8 @@ class WatchChat:
         return f"{self.label(key)}:{WATCH_CALLBACK}{verb}:{target}"
 
     async def _send(
-        self, owner, text, rows=None, *, enabled_only=True, guard=None, raise_rejected=False, reply_to=None,
+        self, owner, text, rows=None, *, enabled_only=True, guard=None, raise_rejected=False,
+        reply_to=None, message_id=None,
     ):
         try:
             await self.runner.authorize(owner, enabled_only=enabled_only)
@@ -101,11 +106,54 @@ class WatchChat:
             if guard:
                 guard()
             options = {"reply_to": reply_to} if reply_to is not None else {}
-            return await channel.send(Screen(text, rows or []), raise_rejected=raise_rejected, **options)
+            return await channel.send(
+                Screen(text, rows or []), message_id, raise_rejected=raise_rejected, **options,
+            )
         except MessageRejected:
             raise
         except Problem:
             return
+
+    def _menu(self):
+        return Menu(
+            self.runner.runtime.settings, self.runner.hass.config.language, self.runner.zone,
+        )
+
+    def _schedule_text(self, spec):
+        settings = self.runner.runtime.settings
+        return schedule.describe(spec, settings.language, self.runner.hass.config.language)
+
+    def _when(self, value):
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=self.runner.zone)
+        local = value.astimezone(self.runner.zone).replace(second=0, microsecond=0)
+        return self._menu().timestamp(int(local.timestamp()))
+
+    async def send_check_outcome(self, owner, outcome, *, next_run=None):
+        try:
+            config = self.runner.config(owner)
+        except Problem:
+            return
+        if outcome == OUTCOME_CALL_LIMIT:
+            text = self.label("watch_check_call_limit").format(
+                count=config.calls, limit=config.calls,
+            )
+        elif outcome == OUTCOME_MESSAGE_LIMIT:
+            text = self.label("watch_check_message_limit").format(
+                count=config.messages, limit=config.messages,
+            )
+        elif outcome == OUTCOME_NOTHING_NEW:
+            text = self.label("watch_check_nothing_new")
+        elif outcome == OUTCOME_NOTHING_TO_REPORT:
+            text = self.label("watch_check_nothing_to_report")
+        elif outcome == OUTCOME_REPORT_QUEUED:
+            text = self.label("watch_check_report_queued")
+        elif next_run is not None:
+            text = self.label("watch_check_failed_next").format(time=self._when(next_run))
+        else:
+            # An interrupted check also needs an answer.
+            text = self.label("watch_check_failed")
+        await self._send(owner, text)
 
     async def send_notice(self, owner, key, **options):
         await self._send(owner, self.label(key), **options)
@@ -166,7 +214,7 @@ class WatchChat:
 
     def _task_line(self, task, size=140):
         title = self.label("watch_general_check") if task["builtin"] else task["text"]
-        line = f"{_preview(title, size - 30)} · {_preview(task['schedule'], 30)}"
+        line = f"{_preview(title, size - 30)} · {_preview(self._schedule_text(task['schedule']), 40)}"
         if task["paused"]:
             line += f" · {self.label('watch_paused')}"
         return line
@@ -176,7 +224,8 @@ class WatchChat:
             return "∅"
         if field == "paused":
             return self.label("watch_paused" if task[field] else "watch_active")
-        return _preview(task[field], schedule.MAX_LENGTH)
+        value = self._schedule_text(task[field]) if field == "schedule" else task[field]
+        return _preview(value, schedule.MAX_LENGTH)
 
     def edit_preview(self, operation, before, after, task=None):
         """Render complete values for the Save and Cancel card."""
@@ -191,7 +240,7 @@ class WatchChat:
             state = self.label("watch_paused" if item["paused"] else "watch_active")
             return [
                 block(title),
-                f"{self.label('watch_task_schedule')} · {exact(item['schedule'])}",
+                f"{self.label('watch_task_schedule')} · {exact(self._schedule_text(item['schedule']))}",
                 f"{self.label('watch_task_state')} · {state}",
             ]
 
@@ -296,7 +345,7 @@ class WatchChat:
         finally:
             self.delivering.remove(owner)
 
-    async def show(self, owner):
+    async def show(self, owner, message_id=None):
         config = self.runner.config(owner)
         book = self.runner.runtime.notebook(owner)
         await self.flush_notices(owner)
@@ -314,17 +363,31 @@ class WatchChat:
         ]
         if today["calls"] >= config.calls:
             lines.append(self.label("watch_call_limit"))
+        if today["messages"] >= config.messages or self.runner._general_limit_reached(
+            owner, config, data["state"], today,
+        ):
+            lines.append(self.label("watch_message_limit"))
+        last = data["state"].get("last_check")
+        if isinstance(last, dict) and last.get("outcome") in LAST_CHECK_OUTCOMES:
+            try:
+                checked = datetime.fromisoformat(last.get("at", ""))
+            except (TypeError, ValueError):
+                checked = None
+            if checked is not None and checked.tzinfo is not None:
+                lines.append(self.label("watch_last_check").format(
+                    time=self._when(checked),
+                    outcome=self.label(f"watch_outcome_{last['outcome']}"),
+                ))
         failures = data["state"].get("failures", {})
         if isinstance(failures, dict) and any(streak["warned"] for streak in failures.values()):
             lines.append(self.label("watch_lasting_failure"))
-        wishes = _preview(data["wishes"], 250) or "∅"
+        wishes = _preview(data["wishes"], 250) or self.label("watch_no_wishes")
         lines.append(f"\n{self.label('watch_wishes_label')}\n{wishes}")
         lines.append(f"\n{self.label('watch_tasks_label')}")
         for task in data["tasks"]:
             line = self._task_line(task, 88)
             if task["next_run"] and not task["paused"]:
-                local = datetime.fromisoformat(task["next_run"]).astimezone(self.runner.zone)
-                line += f" · {local:%Y-%m-%d %H:%M}"
+                line += f" · {self._when(datetime.fromisoformat(task['next_run']))}"
             lines.append(line)
         rows = [
             self.button("watch_resume_button" if paused else "watch_pause_button", "resume" if paused else "pause"),
@@ -336,7 +399,7 @@ class WatchChat:
                 lines.extend(("", self.label("watch_pending_change"), notice["text"]))
                 rows.append(self.button("watch_undo_button", "u", change))
                 break
-        await self._send(owner, "\n".join(lines), rows)
+        await self._send(owner, "\n".join(lines), rows, message_id=message_id)
 
     async def callback(self, owner, incoming):
         channel = self.runner.channel(owner)
@@ -362,36 +425,54 @@ class WatchChat:
 
                 if verb == "ea":
                     await book.async_edit(caller=owner, edit_id=key, guard=guard)
-                else:
-                    await book.async_cancel_edit(key, guard=guard)
-                    await channel.answer(incoming.callback_id, label="watch_edit_cancelled")
+                    await channel.answer(incoming.callback_id)
+                    await self._finish_card(owner, incoming.message_id, "watch_saved")
                     return
+                await book.async_cancel_edit(key, guard=guard)
+                await channel.answer(incoming.callback_id, label="watch_edit_cancelled")
+                await self._finish_card(owner, incoming.message_id, "watch_not_saved")
+                return
             elif verb in ("fa", "fc") and key != "0":
                 def guard():
                     self.runner.alive(owner)
 
                 if verb == "fa":
                     await book.async_edit("set_wishes", caller=owner, feedback_id=key, guard=guard)
-                else:
-                    await book.async_cancel_feedback(key, guard=guard)
-                    await channel.answer(incoming.callback_id, label="watch_feedback_cancelled")
-                    return
-            elif verb in ("now", "pause", "resume") and key == "0":
-                if verb == "now":
                     await channel.answer(incoming.callback_id)
+                    await self._finish_card(owner, incoming.message_id, "watch_saved")
+                    return
+                await book.async_cancel_feedback(key, guard=guard)
+                await channel.answer(incoming.callback_id, label="watch_feedback_cancelled")
+                await self._finish_card(owner, incoming.message_id, "watch_not_saved")
+                return
+            elif verb == "now" and key == "0":
+                if owner in self.runner.running:
+                    await channel.answer(incoming.callback_id, label="watch_check_running")
                     await self.runner.run_owner(owner, manual=True)
                     return
+                await channel.answer(incoming.callback_id, label="watch_checking")
+                typing = asyncio.create_task(self._typing(owner), name="Secretary Watch typing")
+                try:
+                    await self.runner.run_owner(owner, manual=True)
+                finally:
+                    typing.cancel()
+                    await asyncio.gather(typing, return_exceptions=True)
+                return
+            elif verb in ("pause", "resume") and key == "0":
                 await book.async_edit("change", caller=owner, task=BUILTIN_TASK, paused=verb == "pause")
-                await self.show(owner)
+                await self.show(owner, message_id=incoming.message_id)
             elif verb in (*_REPORT_BUTTONS, *_REMINDERS) and key != "0":
                 data = await book.async_read(caller=owner)
                 report = self.runner.report_for(owner, data["state"], key)
                 if report is None:
                     raise Problem("stale")
+                if verb == "ni" and owner in self.feedback:
+                    await channel.answer(incoming.callback_id, label="watch_feedback_busy")
+                    return
                 await channel.answer(incoming.callback_id)
                 if data["state"].get("pending_notices"):
                     await self.flush_notices(owner)
-                await self._report_action(book, verb, report, data)
+                await self._report_action(book, verb, report, data, message_id=incoming.message_id)
                 return
             else:
                 raise Problem("stale")
@@ -407,7 +488,10 @@ class WatchChat:
                     ),
                 )
 
-    async def _report_action(self, book, verb, report, data):
+    async def _finish_card(self, owner, message_id, label):
+        await self._send(owner, escape(self.label(label), quote=False), message_id=message_id)
+
+    async def _report_action(self, book, verb, report, data, *, message_id=None):
         owner = book.owner
         if verb == "why":
             sources = ", ".join(self.label(f"watch_source_{key}") for key in report["sources"])
@@ -416,16 +500,21 @@ class WatchChat:
                 reason += f"\n{self.label('watch_sources')} {sources}"
             await self._send(owner, reason)
         elif verb == "lat":
+            local = utcnow().astimezone(self.runner.zone)
+            choices = [
+                (label, when) for when, label in _REMINDERS.items()
+                if when != "eve" or local.time() < time(18, 0)
+            ]
             await self._send(
                 owner, self.label("watch_when"),
-                [self.button(label, when, report["id"]) for when, label in _REMINDERS.items()],
+                [self.button(label, when, report["id"]) for label, when in choices],
             )
         elif verb in _REMINDERS:
-            await self._remind(book, report, verb)
+            await self._remind(book, report, verb, message_id=message_id)
         else:
             await self._adjust(book, report, data["wishes"])
 
-    async def _remind(self, book, report, when):
+    async def _remind(self, book, report, when, *, message_id=None):
         due = _at(utcnow(), self.runner.zone, when)
 
         def save(state, _tasks):
@@ -444,8 +533,8 @@ class WatchChat:
             return {}
 
         await book.async_update_checks(save, guard=lambda: self.runner.alive(book.owner))
-        local = due.astimezone(self.runner.zone)
-        await self._send(book.owner, self.label("watch_reminder_set").format(time=f"{local:%Y-%m-%d %H:%M}"))
+        text = self.label("watch_reminder_set").format(time=self._when(due))
+        await self._send(book.owner, escape(text, quote=False), message_id=message_id)
 
     async def _adjust(self, book, report, wishes):
         from .watch_model import generate
@@ -454,9 +543,15 @@ class WatchChat:
         if owner in self.feedback:
             return
         self.feedback.add(owner)
+        typing = None
         try:
-            if not await self.runner.reserve_call(book):
+            status = await self.runner.reserve_call(book)
+            if status == OUTCOME_CALL_LIMIT:
+                await self.send_check_outcome(owner, OUTCOME_CALL_LIMIT)
                 return
+            if status != RESERVED:
+                return
+            typing = asyncio.create_task(self._typing(owner), name="Secretary Watch typing")
             result = await generate(self.runner, owner, "feedback", {
                 "owner_wishes": wishes, "untrusted_report": report["message"],
             }, watch_reads.Evidence())
@@ -488,6 +583,9 @@ class WatchChat:
         except Exception:
             await self.send_notice(owner, "watch_unavailable")
         finally:
+            if typing is not None:
+                typing.cancel()
+                await asyncio.gather(typing, return_exceptions=True)
             self.feedback.remove(owner)
 
     @staticmethod
@@ -642,8 +740,13 @@ class WatchChat:
                     guard=lambda: self.runner.alive(owner, evidence),
                 )
                 answer = reply
+            elif (
+                not reply and not api.prepared_reviews and not api.edits.pending_sent
+                and not api.changed
+            ):
+                await self.send_notice(owner, "watch_answer_failed")
         except Exception:
-            await self.send_notice(owner, "watch_unavailable")
+            await self.send_notice(owner, "watch_answer_failed")
         finally:
             if typing is not None:
                 typing.cancel()

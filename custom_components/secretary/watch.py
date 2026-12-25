@@ -22,6 +22,18 @@ DATA_WATCH_SETTLEMENTS = f"{DATA_WATCH}.settlements"
 _CLEANUP_KEY = f"{DATA_WATCH}.pending_report_cleanup"
 BUILTIN_TASK = "0" * 32
 REPORT_LIMIT = 50
+OUTCOME_REPORT_SENT = "report_sent"
+OUTCOME_REPORT_QUEUED = "report_queued"
+OUTCOME_NOTHING_NEW = "nothing_new"
+OUTCOME_NOTHING_TO_REPORT = "nothing_to_report"
+OUTCOME_CALL_LIMIT = "call_limit"
+OUTCOME_MESSAGE_LIMIT = "message_limit"
+OUTCOME_FAILED = "failed"
+OUTCOME_NOT_RUN = "not_run"
+LAST_CHECK_OUTCOMES = frozenset({
+    OUTCOME_REPORT_SENT, OUTCOME_REPORT_QUEUED, OUTCOME_NOTHING_NEW,
+    OUTCOME_NOTHING_TO_REPORT, OUTCOME_MESSAGE_LIMIT, OUTCOME_FAILED,
+})
 MAX_TASKS = 20
 MAX_TEXT = 500
 MAX_WISHES = 4000
@@ -149,6 +161,7 @@ class Notebook:
             for task in data["tasks"]:
                 self._load_task(task)
             state = data["state"]
+            self._load_last_check(state)
             queued = set()
             for delivery in state.get("pending_reports") or ():
                 queued.add(delivery["report"]["id"])
@@ -191,6 +204,23 @@ class Notebook:
             "next_run": await self._next_run(text, False),
         }
         return {"wishes": "", "tasks": [builtin], "state": {}, "history": []}, True
+
+    @staticmethod
+    def _load_last_check(state):
+        last = state.get("last_check")
+        if last is None:
+            return
+        valid = (
+            isinstance(last, dict) and set(last) == {"at", "outcome"}
+            and last["outcome"] in LAST_CHECK_OUTCOMES and isinstance(last["at"], str)
+        )
+        if valid:
+            try:
+                valid = datetime.fromisoformat(last["at"]).utcoffset() is not None
+            except ValueError:
+                valid = False
+        if not valid:
+            state.pop("last_check", None)
 
     def _load_task(self, task):
         if "completed" not in task:

@@ -49,7 +49,9 @@ _INSTRUCTIONS = {
         "Look up people by name across accessible contacts and check availability when possible. "
         "For an invitation, use the automatic target when the owner leaves it open and say which "
         "account and calendar prepare returned. Ask one concise question "
-        "covering all missing details. Always ask for the duration of a new meeting if omitted. "
+        "covering all missing details. Ask for a calendar only when prepare returns calendar choices. "
+        "When the owner answers which account or address book they mean, pass that account to prepare. "
+        "Always ask for the duration of a new meeting if omitted. "
         "If you cannot find a contact's email, offer both creating a solo event without invitations "
         "and typing the address here. An email address the owner typed in this chat is confirmed, and "
         "so is one in a handoff draft the owner continues. Put typed guest addresses directly in people. "
@@ -63,7 +65,7 @@ _INSTRUCTIONS = {
         "conflict at the exact time the owner gave, still prepare the proposal. "
         "If prepare returns meeting_conflict, offer the alternatives. "
         "The card is the confirmation. Once the required details are known, call prepare at once and "
-        "never ask the owner to confirm an account, address or wording they gave. Say a request is "
+        "never ask to confirm a deletion or any other change; the card does that. Say a request is "
         "ready only after prepare returned pending. A short reply such as yes, a name or a time "
         "answers your last question. It authorizes what the owner_request of the earlier turn asked "
         "for, so take the other details from there. "
@@ -121,6 +123,7 @@ class SecretaryWatchAPI(llm.API):
         self.linked_review = payload.get("replied_request", {}).get("request")
         self.prepared_reviews = set()
         self.save_contact = None
+        self.changed = False
         self.review_keys = {self.linked_review} if self.linked_review else set()
         at = payload.get("home_time")
         self.today = datetime.fromisoformat(at).date() if at else None
@@ -163,6 +166,10 @@ class SecretaryWatchAPI(llm.API):
             self.review_keys.update(item["request"] for item in data.get("items", ()))
             if key := args.get("request"):
                 self.review_keys.add(key)
+        if not error and operation == "watch" and (
+            data.get("operation") == "undo" or data.get("change_id")
+        ):
+            self.changed = True
         return data, error
 
 

@@ -41,9 +41,18 @@ ENGLISH = {
     "watch_title": "Watch",
     "watch_active": "Active",
     "watch_wishes_label": "Wishes",
+    "watch_no_wishes": "No wishes yet. Write to me what matters and what does not.",
     "watch_tasks_label": "Scheduled tasks",
     "watch_counts": "Today: {messages}/{message_limit} check messages, {calls}/{call_limit} model calls.",
     "watch_call_limit": "Daily model call limit reached.",
+    "watch_message_limit": "Daily check message limit reached.",
+    "watch_last_check": "Last check {time}: {outcome}",
+    "watch_outcome_report_sent": "report sent",
+    "watch_outcome_report_queued": "report queued or unconfirmed",
+    "watch_outcome_nothing_new": "nothing new",
+    "watch_outcome_nothing_to_report": "nothing worth reporting",
+    "watch_outcome_message_limit": "daily message limit reached",
+    "watch_outcome_failed": "check failed",
     "watch_lasting_failure": "Several checks failed. Secretary will keep trying.",
     "watch_pause_button": "Pause checks",
     "watch_resume_button": "Resume checks",
@@ -92,7 +101,39 @@ ENGLISH = {
     "watch_hour": "In one hour",
     "watch_evening": "This evening",
     "watch_tomorrow": "Tomorrow morning",
-    "watch_reminder_set": "Reminder set for {time}.",
+    "watch_reminder_set": "I will remind you {time}.",
+    "watch_checking": "Checking…",
+    "watch_check_running": "A check is already running.",
+    "watch_check_nothing_new": "Checked. Nothing new since the last check.",
+    "watch_check_nothing_to_report": (
+        "Checked. There is something new, but nothing worth a message. "
+        "Ask me, for example: What is new in my mail?"
+    ),
+    "watch_check_call_limit": "The limit for today is reached: {count} of {limit} model calls.",
+    "watch_check_message_limit": "The limit for today is reached: {count} of {limit} check messages.",
+    "watch_check_failed": "The check failed.",
+    "watch_check_failed_next": "The check failed. Secretary will try again {time}.",
+    "watch_check_report_queued": "Checked. There is something new, but the report could not be sent yet.",
+    "watch_feedback_busy": "A preference is already being prepared.",
+    "watch_answer_failed": "I could not answer. Try again later.",
+    "watch_saved": "Saved",
+    "watch_not_saved": "Not saved",
+    "schedule_minutes_one": "every {count} minute",
+    "schedule_minutes_few": "every {count} minutes",
+    "schedule_minutes_many": "every {count} minutes",
+    "schedule_hour": "every hour",
+    "schedule_hours_one": "every {count} hour",
+    "schedule_hours_few": "every {count} hours",
+    "schedule_hours_many": "every {count} hours",
+    "schedule_day": "every day",
+    "schedule_days_one": "every {count} day",
+    "schedule_days_few": "every {count} days",
+    "schedule_days_many": "every {count} days",
+    "schedule_daily": "every day at {time}",
+    "schedule_weekdays": "on weekdays at {time}",
+    "schedule_weekday_list": "on {days} at {time}",
+    "schedule_and": " and ",
+    "weekdays_plural": "Mondays Tuesdays Wednesdays Thursdays Fridays Saturdays Sundays",
     "watch_sources": "Sources:",
     "watch_source_agenda": "Agenda",
     "watch_source_availability": "Availability",
@@ -144,7 +185,9 @@ ENGLISH = {
         "when the user gives a name and one exact address for an invitation or letter. When the "
         "tool returns save_contact, offer once to save the address. Save it only if the user asks. "
         "Use the matching contact when present. Otherwise search by name and choose an existing "
-        "card or create a personal contact."
+        "card or create a personal contact. Never ask to confirm a deletion or another change; the "
+        "card does that. When the user answers which account or address book they mean, pass that "
+        "account to prepare. Ask for a calendar only when prepare returns calendar choices."
     ),
     "invalid_app_password": "Contacts rejected the app password. Reconnect Contacts.",
     "choose_calendar": "Choose one connected account and an allowed calendar.",
@@ -430,9 +473,18 @@ RUSSIAN = {
     "watch_title": "Наблюдение",
     "watch_active": "Активно",
     "watch_wishes_label": "Пожелания",
+    "watch_no_wishes": "Пожеланий пока нет. Напишите, что важно, а что нет.",
     "watch_tasks_label": "Запланированные задачи",
     "watch_counts": "Сегодня: {messages}/{message_limit} сообщений о проверке, {calls}/{call_limit} вызовов модели.",
     "watch_call_limit": "Достигнут дневной лимит вызовов модели.",
+    "watch_message_limit": "Достигнут дневной лимит сообщений о проверке.",
+    "watch_last_check": "Последняя проверка {time}: {outcome}",
+    "watch_outcome_report_sent": "отчёт отправлен",
+    "watch_outcome_report_queued": "отчёт в очереди или не подтверждён",
+    "watch_outcome_nothing_new": "нового нет",
+    "watch_outcome_nothing_to_report": "нечего сообщать",
+    "watch_outcome_message_limit": "достигнут лимит сообщений",
+    "watch_outcome_failed": "проверка не удалась",
     "watch_lasting_failure": "Несколько проверок не удались. Секретарь продолжит попытки.",
     "watch_pause_button": "Приостановить проверки",
     "watch_resume_button": "Возобновить проверки",
@@ -481,7 +533,39 @@ RUSSIAN = {
     "watch_hour": "Через час",
     "watch_evening": "Сегодня вечером",
     "watch_tomorrow": "Завтра утром",
-    "watch_reminder_set": "Напоминание на {time} установлено.",
+    "watch_reminder_set": "Напомню {time}.",
+    "watch_checking": "Проверяю…",
+    "watch_check_running": "Проверка уже идёт.",
+    "watch_check_nothing_new": "Проверено. С последней проверки ничего нового.",
+    "watch_check_nothing_to_report": (
+        "Проверено. Кое-что новое есть, но писать об этом не стоит. "
+        "Спросите меня, например: «Что нового в почте?»"
+    ),
+    "watch_check_call_limit": "Достигнут лимит на сегодня: {count} из {limit} вызовов модели.",
+    "watch_check_message_limit": "Достигнут лимит на сегодня: {count} из {limit} сообщений о проверке.",
+    "watch_check_failed": "Проверка не удалась.",
+    "watch_check_failed_next": "Проверка не удалась. Секретарь повторит попытку {time}.",
+    "watch_check_report_queued": "Проверено. Кое-что новое есть, но отчёт пока не отправлен.",
+    "watch_feedback_busy": "Пожелание уже готовится.",
+    "watch_answer_failed": "Не удалось ответить. Повторите попытку позже.",
+    "watch_saved": "Сохранено",
+    "watch_not_saved": "Не сохранено",
+    "schedule_minutes_one": "каждые {count} минуту",
+    "schedule_minutes_few": "каждые {count} минуты",
+    "schedule_minutes_many": "каждые {count} минут",
+    "schedule_hour": "каждый час",
+    "schedule_hours_one": "каждые {count} час",
+    "schedule_hours_few": "каждые {count} часа",
+    "schedule_hours_many": "каждые {count} часов",
+    "schedule_day": "каждый день",
+    "schedule_days_one": "каждые {count} день",
+    "schedule_days_few": "каждые {count} дня",
+    "schedule_days_many": "каждые {count} дней",
+    "schedule_daily": "каждый день в {time}",
+    "schedule_weekdays": "по будням в {time}",
+    "schedule_weekday_list": "по {days} в {time}",
+    "schedule_and": " и ",
+    "weekdays_plural": "понедельникам вторникам средам четвергам пятницам субботам воскресеньям",
     "watch_sources": "Источники:",
     "watch_source_agenda": "Повестка",
     "watch_source_availability": "Свободное время",
@@ -569,7 +653,10 @@ RUSSIAN = {
         "создать личный контакт. Передайте guest_name, когда пользователь указал имя и один точный адрес "
         "для приглашения или письма. Если инструмент вернул save_contact, один раз предложите сохранить "
         "адрес. Сохраняйте его только по просьбе пользователя. Используйте найденный контакт, если "
-        "он указан. Иначе найдите контакт по имени и выберите подходящую карточку или создайте личный контакт."
+        "он указан. Иначе найдите контакт по имени и выберите подходящую карточку или создайте личный контакт. "
+        "Не просите подтвердить удаление или другое изменение: это делает карточка. Когда пользователь "
+        "выбрал аккаунт или адресную книгу, передайте его в prepare. Спрашивайте календарь только когда "
+        "prepare вернул варианты календарей."
     ),
     "invalid_app_password": "Контакты отклонили пароль приложения. Подключите Контакты заново.",
     "choose_calendar": "Выберите один подключённый аккаунт и доступный календарь.",
@@ -852,10 +939,15 @@ RUSSIAN = {
 }
 
 
-def message(key: str, preference: str, ha_language: str) -> str:
+def language(preference: str, ha_language: str) -> str:
     """Resolve Follow at delivery time, including regional HA language codes."""
     if preference == "follow":
         preference = ha_language.lower().replace("_", "-").split("-", 1)[0]
-    if preference == "ru" and key in RUSSIAN:
+    return "ru" if preference == "ru" else "en"
+
+
+def message(key: str, preference: str, ha_language: str) -> str:
+    """Resolve Follow at delivery time, including regional HA language codes."""
+    if language(preference, ha_language) == "ru" and key in RUSSIAN:
         return RUSSIAN[key]
     return ENGLISH[key]

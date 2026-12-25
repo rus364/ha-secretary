@@ -2472,11 +2472,15 @@ class Contracts(unittest.TestCase):
                 "without asking first", "marked accounts first", "first name", "diminutive", "before asking for an email",
                 "without invitations", "leave the account and calendar open", "availability", "one concise question",
                 "duration if omitted", "exact email address the user gave", "in people",
+                "Never ask to confirm a deletion or another change",
+                "pass that account to prepare", "Ask for a calendar only when prepare returns calendar choices",
             )),
             (RUSSIAN, (
                 "не переспрашивайте", "отмеченные аккаунты", "уменьшительная форма", "после поиска",
                 "без приглашений", "не указывайте аккаунт и календарь", "одним коротким вопросом",
                 "длительность, если она не указана", "точный адрес, который указал пользователь", "в people",
+                "Не просите подтвердить удаление или другое изменение",
+                "передайте его в prepare", "Спрашивайте календарь только когда prepare вернул варианты календарей",
             )),
         ):
             for fragment in fragments:
@@ -2499,6 +2503,9 @@ class Contracts(unittest.TestCase):
                 "can_propose=true", "guests in people", "account and calendar_label",
                 "Leave out time_zone unless the user names another zone",
                 "Mention only conflicts it reports.",
+                "do not ask to confirm a deletion or any other change; the approval card does that",
+                "pass that account to prepare",
+                "Ask for a calendar only when prepare returns calendar choices",
             )),
         ):
             description = platform._DESCRIPTIONS[tool]
@@ -2507,6 +2514,7 @@ class Contracts(unittest.TestCase):
             self.assertNotIn("—", description)
         self.assertNotIn("nominative", platform._DESCRIPTIONS["search"])
         self.assertNotIn("use 30", platform._DESCRIPTIONS["availability"])
+        self.assertNotIn("second confirmation", platform._DESCRIPTIONS["prepare"])
 
     def test_confirmed_email_defaults_contact_source_to_email(self):
         fields = {"kind": "contact", "query": schedule.GUEST_DOMAIN, "confirmed_email": schedule.GUEST}

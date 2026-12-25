@@ -4,6 +4,7 @@ from datetime import UTC, date, datetime, timedelta, tzinfo
 from itertools import pairwise
 import re
 
+from . import messages
 from .planner import Problem
 
 MIN_GAP = timedelta(minutes=15)
@@ -12,6 +13,10 @@ MAX_LENGTH = 254
 _INTERVAL = re.compile(r"every\s+([0-9]+)\s*(m(?:inutes?)?|h(?:ours?)?|d(?:ays?)?)", re.I)
 _MOMENT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}")
 _UNITS = {"m": "minutes", "h": "hours", "d": "days"}
+_CANONICAL_INTERVAL = re.compile(r"every ([0-9]+)([mhd])\Z")
+_CRON = re.compile(r"([0-9]{1,2}) ([0-9]{1,2}) \* \* ([^ ]+)\Z")
+_WEEKDAY_LIST = re.compile(r"[0-7](?:,[0-7])*\Z")
+_WEEKDAY_INDEX = {0: 6, 1: 0, 2: 1, 3: 2, 4: 3, 5: 4, 6: 5, 7: 6}
 
 
 def _invalid(hint="Use every 30m, a five-field cron expression or 2027-03-15T18:00"):
@@ -117,3 +122,64 @@ def upcoming(text: str, after: datetime, tz: tzinfo) -> datetime | None:
     except OverflowError:
         raise _invalid("Use a date and time that can be represented in the home time zone") from None
     return None
+
+
+def describe(text: str, preference: str, ha_language: str) -> str:
+    """Return an unambiguous canonical schedule in words, or the text as written."""
+    if not isinstance(text, str):
+        return text
+    language = messages.language(preference, ha_language)
+
+    def label(key: str) -> str:
+        return messages.message(key, preference, ha_language)
+
+    if match := _CANONICAL_INTERVAL.fullmatch(text):
+        count, unit = int(match[1]), match[2]
+        if count == 1 and unit != "m":
+            return label(f"schedule_{dict(h='hour', d='day')[unit]}")
+        base = dict(m="schedule_minutes", h="schedule_hours", d="schedule_days")[unit]
+        if language == "ru":
+            if count % 10 == 1 and count % 100 != 11:
+                form = "one"
+            elif 2 <= count % 10 <= 4 and not 12 <= count % 100 <= 14:
+                form = "few"
+            else:
+                form = "many"
+        else:
+            form = "many"
+        return label(f"{base}_{form}").format(count=count)
+
+    if _MOMENT.fullmatch(text):
+        try:
+            stamp = datetime.fromisoformat(text)
+        except (ValueError, OverflowError):
+            return text
+        months = label("months").split()
+        if not 1 <= stamp.month <= len(months):
+            return text
+        return f"{stamp.day} {months[stamp.month - 1]} {stamp.year}, {stamp.hour}:{stamp.minute:02d}"
+
+    match = _CRON.fullmatch(text)
+    if match is None:
+        return text
+    minute, hour, weekdays = int(match[1]), int(match[2]), match[3]
+    if not (0 <= minute <= 59 and 0 <= hour <= 23):
+        return text
+    clock = f"{hour}:{minute:02d}"
+    if weekdays == "*":
+        return label("schedule_daily").format(time=clock)
+    if weekdays == "1-5":
+        return label("schedule_weekdays").format(time=clock)
+    if not _WEEKDAY_LIST.fullmatch(weekdays):
+        return text
+    values = [int(value) for value in weekdays.split(",")]
+    if len(values) != len(set(_WEEKDAY_INDEX[value] for value in values)):
+        return text
+    if set(values) == {1, 2, 3, 4, 5}:
+        return label("schedule_weekdays").format(time=clock)
+    names = label("weekdays_plural").split()
+    selected = [names[_WEEKDAY_INDEX[value]] for value in sorted(values, key=_WEEKDAY_INDEX.get)]
+    days = selected[0] if len(selected) == 1 else (
+        ", ".join(selected[:-1]) + label("schedule_and") + selected[-1]
+    )
+    return label("schedule_weekday_list").format(days=days, time=clock)

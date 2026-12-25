@@ -70,8 +70,8 @@ _DESCRIPTIONS = {
     ),
     "prepare": (
         "Queue a change for the owner's private Telegram review. Nothing happens before the "
-        "owner approves there, so do not ask for a second confirmation of details the user "
-        "already gave. Never invent details. Never retry automatically. "
+        "owner approves there, so do not ask to confirm a deletion or any other change; the "
+        "approval card does that. Never invent details. Never retry automatically. "
         "create needs title, start and minutes, with optional location and guests in people. Pass "
         "person handles or exact addresses the user provided. reschedule needs event, start and minutes. cancel, accept, tentative and "
         "decline need only event, a handle from agenda. send needs to, subject and body. reply "
@@ -96,8 +96,10 @@ _DESCRIPTIONS = {
         "Always ask for minutes when duration was "
         "omitted. Never invent a duration. "
         "Leave out account, calendar and task_list unless the user named or chose them. "
-        "Ask one concise question combining all missing details and any contact, account, "
-        "calendar or list choices. With choose_account, offer marked candidates first and include any calendars listed for each "
+        "When the user answers which account or address book they mean, pass that account to prepare. "
+        "Ask for a calendar only when prepare returns calendar choices. "
+        "Ask one concise question combining all missing details and any contact, account or list choices. "
+        "With choose_account, offer marked candidates first and include any calendars listed for each "
         "account in the same question. If a guest contact has no email, offer a solo event without "
         "invitations. unchecked_guests counts guests with unknown availability. Tell the user. "
         "When prepare returns pending, the request waits in Telegram. Mention only conflicts it reports. "
