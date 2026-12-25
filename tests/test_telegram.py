@@ -3557,6 +3557,19 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         await self.tap("Approve")
         self.execute.assert_awaited_once()
 
+    async def test_uncertain_card_that_was_not_redrawn_recovers_from_its_old_button(self):
+        self.execute.side_effect = TimeoutError
+        await self.propose()
+        approve = self.callback(self.buttons()["Approve"])
+        with (
+            patch.object(api, "async_edit_message_text", return_value=None),
+            patch.object(api, "async_send_message", return_value=None),
+        ):
+            await self.emit(approve)
+        await self.emit(approve)
+        self.execute.assert_awaited_once()
+        self.assertIn("Check result", self.buttons())
+
     async def test_second_edit_tap_keeps_the_open_prompt(self):
         key = await self.propose()
         edit = self.callback(self.buttons()["Edit content"])

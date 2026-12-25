@@ -987,8 +987,8 @@ class Reviews:
             menu.detail(request, notice, conflict=conflict) if verified
             else menu.back(menu.label("unavailable"))
         )
-        if verified and notice and not screen.fits():
-            # The request and its buttons matter more than the notice.
+        if verified and notice == "telegram_outdated" and not screen.fits():
+            # The request and its buttons matter more than this notice.
             screen = menu.detail(request, conflict=conflict)
         verbs = ("reject", "defer")
         if request.uncertain:
@@ -1115,6 +1115,10 @@ class Reviews:
         await self._send(self._channel.menu.home(sections))
         return runner
 
+    def _superseded(self, message_id: int | None) -> bool:
+        """Telegram refused to edit this message, and the one sent instead still works."""
+        return self._replaced.get(message_id) in self._screens
+
     def _immediate_kind(self, incoming: Incoming) -> str | None:
         """Return the answer for a stale press that needs no lock or screen."""
         if self._channel.closed:
@@ -1139,8 +1143,7 @@ class Reviews:
                 request = self._request_by_hint(parsed[1])
                 if request is None or (not request.uncertain and request.expires <= _now()):
                     return "decided"
-            # The message sent instead of this one still works.
-            return "used" if self._replaced.get(message_id) in self._screens else None
+            return "used" if self._superseded(message_id) else None
         if value.startswith(PAGE):
             current = self._pages.current
             return "used" if current is not None and current.message_id == message_id else None
@@ -1373,7 +1376,8 @@ class Reviews:
             if incoming.callback_id is not None:
                 if self._text_prompt is not None and incoming.value == self._text_prompt.button:
                     # A double tap must not cancel the prompt that the first tap opened.
-                    await self._answer_callback(incoming, label="telegram_used")
+                    if await self._channel.users(self._owner):
+                        await self._answer_callback(incoming, label="telegram_used")
                     return True
                 logical = self._screens.get(incoming.message_id, {}).get(incoming.value)
                 if logical is not None:
@@ -1388,9 +1392,10 @@ class Reviews:
                     users = await self._channel.users(self._owner)
                     if not users:
                         return self._channel.closed or self._channel.selected(self._owner)
-                    if self.is_known_stale(incoming):
-                        # An earlier tap may have finished while this one waited for the lock.
-                        return await self.answer_stale(incoming)
+                    if self._superseded(incoming.message_id):
+                        # An earlier tap sent another message while this one waited for the lock.
+                        await self._answer_callback(incoming, label="telegram_used")
+                        return True
                     self._reply_to = None if queued else incoming.message_id
                     self._text_prompt = None
                     try:

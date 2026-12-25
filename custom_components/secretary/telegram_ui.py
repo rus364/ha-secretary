@@ -516,7 +516,7 @@ class Menu:
             elif p.builtin is None:
                 label = self.label(p.feature)
             else:
-                label = self.known(p) if p.builtin else p.action
+                label = p.builtin and self.known(p) or p.action
             rows.append(f"{i}. {button_label(label)[:60] or '…'}:{VIEW}{request.id}")
         if left:
             lines.append(f"{self.label('more_rows')} · {left}")
