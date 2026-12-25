@@ -1487,8 +1487,10 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
             }}
 
         before = len(self.f.sent)
+        self.enterContext(patch.object(watch_chat, "_ALBUM_SECONDS", 0.01))
         await self.f.emit(photo(100, "album-1"))
         await self.f.emit(photo(101, "album-1"))
+        await self.drain()
         self.assertEqual(len(self.f.sent), before + 1)
         self.assertTrue(self.f.text.startswith("I can read text, voice messages, photos, PDF, Word"))
         self.assertNotIn("private", json.dumps(self.f.sent[self.f.mid]))
@@ -1651,6 +1653,44 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
             for call in self.entity.respond.await_args_list
         ]
         self.assertEqual(requests, ["Compare these", "Next question"])
+
+    async def test_mixed_album_keeps_the_caption_of_an_unreadable_part(self):
+        self.entity.respond.return_value = "Two pictures and a video."
+        video = self.file_update(group="album", caption="Add it to my calendar")
+        video["message"]["video"] = video["message"].pop("photo")[0]
+        before = len(self.f.sent)
+        with self.telegram_files():
+            await self.f.emit(video)
+            await self.f.emit(self.file_update("photo1", group="album", mid=101))
+            await self.f.emit(self.file_update("photo2", group="album", mid=102))
+            await self.drain()
+        self.assertEqual(len(self.f.sent), before + 1)
+        payload = self.payload()
+        self.assertEqual(payload["owner_request"], "Add it to my calendar")
+        self.assertEqual(payload["untrusted_files"][:2], [{"name": "photo", "attached": True}] * 2)
+        self.assertTrue(payload["untrusted_files"][2]["unsupported"])
+        self.assertEqual(len(self.seen[0]), 2)
+
+    async def test_pdf_reaches_the_model(self):
+        self.entity.respond.return_value = "A plan."
+        with self.telegram_files(plan=b"%PDF-1.7 sample"):
+            await self.f.emit(self.file_update("plan.pdf", caption="What is it?"))
+            await self.drain()
+        self.assertEqual(self.seen, [[("application/pdf", b"%PDF-1.7 sample")]])
+        self.assertEqual(self.payload()["untrusted_files"], [{"name": "plan.pdf", "attached": True}])
+
+    async def test_access_is_checked_after_waiting_for_the_disk(self):
+        write, before = files._write, dict(self.f.sent)
+
+        def revoke(*args):
+            self.f.owner.is_active = False
+            return write(*args)
+
+        with self.telegram_files(), patch.object(files, "_write", side_effect=revoke):
+            await self.f.emit(self.file_update())
+            await self.drain()
+        self.generate.assert_not_awaited()
+        self.assertEqual(self.f.sent, before)
 
     async def test_follow_up_and_reply_can_use_an_earlier_photo(self):
         self.entity.respond.return_value = "For how long?"
@@ -5319,6 +5359,22 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         await self.drain()
         texts = [message["text"] for message in self.f.sent.values()]
         self.assertEqual(texts.count(notice), 3)
+
+        # A repeated notice that Telegram rejected does not count.
+        send, rejected = self.runner.chat._send, []
+
+        async def reject_once(owner, text, *args, **kwargs):
+            if text == notice and not rejected:
+                rejected.append(text)
+                return None
+            return await send(owner, text, *args, **kwargs)
+
+        with patch.object(self.runner.chat, "_send", side_effect=reject_once):
+            await self.f.emit(self.f.message("And one more time."))
+            await self.drain()
+        self.assertTrue(rejected)
+        texts = [message["text"] for message in self.f.sent.values()]
+        self.assertEqual(texts.count(notice), 4)
 
     async def test_check_now_shows_typing_and_keeps_the_menu_usable(self):
         watch_mid = await self.open_watch()

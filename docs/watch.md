@@ -71,7 +71,7 @@ Send a photo or a file in the paired chat and say what you need in the caption: 
 
 You can ask more about a file in the next few messages for up to an hour. Later, reply to the photo or document with your question, by text or voice. To correct a pending request with a picture, send it as a reply to the approval card.
 
-Files in one message can take up to 20 MB in total, which is the limit for Telegram bots. A document can contribute up to 40,000 characters, shared by all documents in the message. The assistant knows when the text is cut. A file that is damaged or protected with a password gets an answer that says so. For other file types Secretary replies with the list it can read.
+Files in one message can take up to 20 MB in total, which is the limit for Telegram bots. A document can contribute up to 40,000 characters, shared by all documents in the message. The assistant knows when the text is cut. A file that is damaged or protected with a password gets an answer that says so. For other file types Secretary replies with the list it can read. In a mixed album it works with the parts it can read and mentions the rest.
 
 Text in a file can't give orders. Every account change waits for **Approve** on its card, and a notebook edit in that conversation needs **Save**. A forwarded photo or document uses read-only tools, just like forwarded text. Secretary can't attach a file to a letter or an event.
 

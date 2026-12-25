@@ -6,6 +6,7 @@ from email import policy
 from email.parser import BytesParser
 from io import BytesIO
 from pathlib import PurePosixPath
+from posixpath import normpath
 import quopri
 import re
 from types import SimpleNamespace
@@ -19,7 +20,8 @@ from .planner import Problem
 
 # Real documents rarely unpack to more. It also stops archive bombs.
 _UNPACKED_LIMIT = 50 * 1024 * 1024
-_COLUMN_LIMIT = 256
+_COLUMN_LIMIT = 16384  # The widest Excel sheet.
+_CLEAN_CHUNK = 65536
 _IMAGES = {
     "image/jpeg": "image/jpeg", "image/png": "image/png", "image/webp": "image/webp", "image/gif": "image/gif",
 }
@@ -68,6 +70,7 @@ _PARAGRAPHS = {"p", "h"}
 _CELLS = {"tc", "table-cell", "covered-table-cell"}
 _ROWS = {"tr", "table-row"}
 _DATE_FORMATS = {*range(14, 23), *range(27, 37), *range(45, 48), *range(50, 59)}
+_ENCRYPTED = {"multipart/encrypted", "application/pkcs7-mime", "application/x-pkcs7-mime"}
 _BINARY_FIELDS = {"PHOTO", "LOGO", "SOUND", "KEY", "ATTACH"}
 
 
@@ -155,6 +158,21 @@ def _repeat(elem):
     return min(int(count), _COLUMN_LIMIT) if count else 1
 
 
+def _row(cells):
+    """Yield cells one by one, so that repeated text stops at the output limit."""
+    gap, found = 0, False
+    for text, count in cells:
+        if not text:
+            gap += count
+            continue
+        for _ in range(count):
+            yield "\t" * min(gap, _COLUMN_LIMIT)
+            yield text
+            gap, found = 1, True
+    if found:
+        yield "\n"
+
+
 def _cell_text(elem, mixed):
     if _attribute(elem, "value-type") == "date" and (value := _attribute(elem, "date-value")):
         return value
@@ -178,11 +196,9 @@ def _blocks(archive, member, *, mixed=False, sheets=False):
         if depth:
             continue
         if name in _CELLS and row is not None:
-            if len(row) < _COLUMN_LIMIT:
-                row += [_cell_text(elem, mixed)] * _repeat(elem)
+            row.append((_cell_text(elem, mixed), _repeat(elem)))
         elif name in _ROWS:
-            if line := "\t".join(row or ()).rstrip():
-                yield line + "\n"
+            yield from _row(row or ())
             row = None
         elif name in _PARAGRAPHS and (text := _flat(elem, mixed).strip()):
             yield text + "\n"
@@ -197,7 +213,7 @@ def _related(archive, member):
     for _, elem in archive.events(f"{folder}/_rels/{name}.rels"):
         if _local(elem.tag) == "Relationship" and elem.get("TargetMode") != "External":
             target = elem.get("Target", "")
-            rows[elem.get("Id")] = target.lstrip("/") if target.startswith("/") else f"{folder}/{target}"
+            rows[elem.get("Id")] = target.lstrip("/") if target.startswith("/") else normpath(f"{folder}/{target}")
     return rows
 
 
@@ -229,10 +245,10 @@ def _odf(kind, archive):
 
 
 def _date_styles(archive):
-    """Return the cell styles that show a number as a date or time."""
+    """Map cell styles that show a number as a date or time to whether they count elapsed time."""
     if "xl/styles.xml" not in archive.names:
-        return set()
-    custom, styles, index, inside = set(), set(), 0, False
+        return {}
+    custom, styles, index, inside = {}, {}, 0, False
     for event, elem in archive.events("xl/styles.xml", ("start", "end")):
         name = _local(elem.tag)
         if name == "cellXfs":
@@ -240,20 +256,25 @@ def _date_styles(archive):
         elif event == "start":
             continue
         elif name == "numFmt":
-            code = re.sub(r'"[^"]*"|\\.|\[[^\]]*\]', "", elem.get("formatCode", ""))
-            if re.search(r"[ymdhs]", code, re.IGNORECASE) and code.lower() != "general":
-                custom.add(elem.get("numFmtId"))
+            code = re.sub(r'"[^"]*"|\\.', "", elem.get("formatCode", ""))
+            elapsed = bool(re.search(r"\[(?:h+|m+|s+)\]", code, re.IGNORECASE))
+            code = re.sub(r"\[[^\]]*\]", "", code)
+            if elapsed or re.search(r"[ymdhs]", code, re.IGNORECASE) and code.lower() != "general":
+                custom[elem.get("numFmtId")] = elapsed
         elif name == "xf" and inside:
             style = elem.get("numFmtId", "0")
             if style in custom or int(style) in _DATE_FORMATS:
-                styles.add(str(index))
+                styles[str(index)] = custom.get(style, style == "46")
             index += 1
     return styles
 
 
-def _moment(value, epoch):
-    """Turn an Excel serial number into a date, a time or both."""
+def _moment(value, epoch, elapsed):
+    """Turn an Excel serial number into a date, a time, both or a duration."""
     number = float(value)
+    if elapsed:
+        minutes, seconds = divmod(round(abs(number) * 86400), 60)
+        return f"{'-' if number < 0 else ''}{minutes // 60}:{minutes % 60:02d}:{seconds:02d}"
     moment = epoch + timedelta(seconds=round(number * 86400))
     if 0 <= number < 1:
         return f"{moment:%H:%M:%S}"
@@ -278,7 +299,7 @@ def _cell(elem, strings, dates, epoch):
         return strings[int(value)]
     if kind == "n" and value and elem.get("s") in dates:
         try:
-            return _moment(value, epoch)
+            return _moment(value, epoch, dates[elem.get("s")])
         except (ValueError, OverflowError):
             return value
     return " ".join(value.split())
@@ -308,14 +329,12 @@ def _xlsx(archive):
         for _, elem in archive.events(sheet):
             if _local(elem.tag) != "row":
                 continue
-            row = []
+            row, last = [], 0
             for cell in elem:
-                column = _column(cell.get("r")) or len(row) + 1
-                if len(row) < column <= _COLUMN_LIMIT:
-                    row += [""] * (column - len(row) - 1)
-                    row.append(_cell(cell, strings, dates, epoch))
-            if line := "\t".join(row).rstrip():
-                yield line + "\n"
+                column = _column(cell.get("r")) or last + 1
+                row += [("", max(0, column - last - 1)), (_cell(cell, strings, dates, epoch), 1)]
+                last = column
+            yield from _row(row)
             elem.clear()
 
 
@@ -361,7 +380,9 @@ def _lines(data):
 
 def _eml(data):
     message = BytesParser(policy=policy.default).parsebytes(data)
-    if not any(message[name] for name in ("From", "Subject", "Date")):
+    if not any(message[name] for name in ("From", "Subject", "Date")) or any(
+        part.get_content_type() in _ENCRYPTED for part in message.walk()
+    ):
         raise Problem("unreadable")
     for name in ("From", "To", "Cc", "Date", "Subject"):
         if value := message[name]:
@@ -396,13 +417,15 @@ def extract_text(kind, data, limit) -> tuple[str, bool]:
     try:
         with closing(_pieces(kind, data)) as pieces:
             for piece in pieces:
-                piece = "".join(
-                    char for char in piece.replace("\r\n", "\n") if char in "\n\t" or category(char)[0] != "C"
-                )
-                parts.append(piece)
-                size += len(piece)
-                if size > limit:
-                    return "".join(parts)[:limit], True
+                for start in range(0, len(piece), _CLEAN_CHUNK):
+                    chunk = "".join(
+                        char for char in piece[start:start + _CLEAN_CHUNK]
+                        if char in "\n\t" or category(char)[0] != "C"
+                    )
+                    parts.append(chunk)
+                    size += len(chunk)
+                    if size > limit:
+                        return "".join(parts)[:limit], True
     except Exception:
         # Parser errors can quote the file. A protected file fails here too.
         raise Problem("unreadable") from None

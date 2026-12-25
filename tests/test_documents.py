@@ -2,6 +2,7 @@
 
 from email.message import EmailMessage
 from io import BytesIO
+import tracemalloc
 import unittest
 from unittest.mock import patch
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -115,6 +116,33 @@ class DocumentText(unittest.TestCase):
                    workbook='<workbookPr date1904="1"/>')
         self.assertEqual(self.text("xlsx", old), "[Plan]\n00:00:00\t1904-01-02")
 
+    def test_excel_keeps_durations_and_wide_rows(self):
+        rows = (
+            '<row><c r="A1" s="0"><v>1.5</v></c><c r="B1" s="1"><v>0.0625</v></c><c r="C1" s="0"><v>-0.5</v></c>'
+            '<c r="IW1"><v>257</v></c></row>'
+        )
+        data = xlsx(
+            rows, formats='<numFmt numFmtId="164" formatCode="[h]:mm"/>',
+            styles='<xf numFmtId="164"/><xf numFmtId="46"/>',
+        )
+        self.assertEqual(self.text("xlsx", data), "[Plan]\n36:00:00\t1:30:00\t-12:00:00" + "\t" * 254 + "257")
+
+    def test_repeated_cells_stop_at_the_output_limit(self):
+        word = "x" * 1000
+        sheet = (
+            '<d xmlns:table="b" xmlns:text="t"><table:table-row><table:table-cell '
+            f'table:number-columns-repeated="1000000000"><text:p>{word}</text:p></table:table-cell></table:table-row></d>'
+        )
+        shared = xlsx("<row>" + '<c t="s"><v>0</v></c>' * 5000 + "</row>", shared=f"<si><t>{word}</t></si>")
+        far = xlsx(f'<row><c r="{"Z" * 40}1"><v>1</v></c></row>')
+        for kind, data in (("ods", packed(**{"content.xml": sheet})), ("xlsx", shared), ("xlsx", far)):
+            tracemalloc.start()
+            text, cut = extract_text(kind, data, 3000)
+            peak = tracemalloc.get_traced_memory()[1]
+            tracemalloc.stop()
+            self.assertEqual((len(text), cut), (3000, True))
+            self.assertLess(peak, 5_000_000)
+
     def test_powerpoint_follows_the_presentation_order(self):
         slide = '<p:sld xmlns:p="p" xmlns:a="a"><a:p><a:r><a:t>{}</a:t></a:r><a:br/><a:r><a:t>end</a:t></a:r></a:p></p:sld>'
         data = packed(**{
@@ -122,7 +150,7 @@ class DocumentText(unittest.TestCase):
                 f'<p:presentation xmlns:p="p" xmlns:r="{RELS}"><p:sldIdLst><p:sldId id="256" r:id="r2"/>'
                 '<p:sldId id="257" r:id="r1"/></p:sldIdLst></p:presentation>'
             ),
-            "ppt/_rels/presentation.xml.rels": relationships("slides/slide1.xml", "/ppt/slides/slide2.xml"),
+            "ppt/_rels/presentation.xml.rels": relationships("../ppt/slides/slide1.xml", "/ppt/slides/slide2.xml"),
             "ppt/slides/slide1.xml": slide.format("One"), "ppt/slides/slide2.xml": slide.format("Two"),
         })
         self.assertEqual(self.text("pptx", data), "[1]\nTwo\nend\n[2]\nOne\nend")
@@ -187,6 +215,8 @@ class DocumentText(unittest.TestCase):
             text, "From: Пат <pat@example.invalid>\nSubject: Встреча\nAttachment: plan.pdf\n\nPlain body",
         )
         self.unreadable("eml", b"no headers here")
+        for kind in ('multipart/encrypted; boundary="b"', "application/pkcs7-mime; smime-type=enveloped-data"):
+            self.unreadable("eml", f"From: a@example.invalid\nSubject: Plan\nContent-Type: {kind}\n\nsecret".encode())
         self.assertEqual(self.text("html", b"<title>x</title><script>1</script><p>One</p><p>Two</p>"), "x\nOne\nTwo")
 
     def test_long_text_is_cut_without_reading_the_rest(self):

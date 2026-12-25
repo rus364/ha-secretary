@@ -233,7 +233,7 @@ class BotApiTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             api.parse_update(album, allow_text=True),
             api.Incoming(
-                self.chat, "", unsupported=True, media_group_id="album-1", date=1800000000,
+                self.chat, "", message_id=9, unsupported=True, media_group_id="album-1", date=1800000000,
             ),
         )
         invalid_voice = raw(10, voice={"file_id": "", "duration": 0})
@@ -3894,12 +3894,12 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         await self.emit(self.message("/help extra"))
         self.assertEqual(len(self.calls), before)
 
-        def photo(message_id, caption="private words", group="album-1"):
+        def photo(message_id, caption="private words"):
             return {"message": {
                 "chat": {"id": self.chat, "type": "private"},
                 "from": {"id": self.chat}, "message_id": message_id,
                 "date": 1800000000, "video": {"file_id": "private"},
-                "caption": caption, "media_group_id": group,
+                "caption": caption,
             }}
 
         fake = NS(chat=NS(enabled=lambda _: True))
@@ -3909,7 +3909,6 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         ):
             before = len(self.sent)
             await self.emit(photo(50))
-            await self.emit(photo(51))
             self.assertEqual(len(self.sent), before + 1)
             self.assertEqual(self.text, self.reviews._channel.menu.label("telegram_unsupported"))
             self.assertEqual(self.buttons(), {})
@@ -3925,9 +3924,9 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             with patch.object(
                 self.reviews._watch_runner.return_value.chat, "enabled", return_value=False,
             ):
-                await self.emit(photo(53, group="album-2"))
+                await self.emit(photo(53))
             self.assertEqual(len(self.sent), before)
-            other = photo(54, group="album-3")
+            other = photo(54)
             other["message"]["chat"]["id"] = other["message"]["from"]["id"] = self.other
             await self.emit(other)
             self.assertEqual(len(self.sent), before)

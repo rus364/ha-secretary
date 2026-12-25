@@ -191,7 +191,6 @@ class Reviews:
         self._replaced: dict[int, tuple[int, str]] = {}
         self._pressed = ""
         self._deliveries = 0
-        self._seen_media: dict[str, None] = {}
         self._pages = Pages(channel, self._send, self._retire_buttons, self._menu_action)
         self._text_prompt: Prompt | None = None
         self._prompt_messages: deque[int] = deque(maxlen=32)
@@ -1318,15 +1317,8 @@ class Reviews:
             runner = self._watch_runner()
             if not runner or not runner.chat.enabled(self._owner):
                 return True
-            group = incoming.media_group_id
-            if group is not None and group in self._seen_media:
-                return True
             if not await self._channel.users(self._owner):
                 return self._channel.closed or self._channel.selected(self._owner)
-            if group is not None:
-                self._seen_media[group] = None
-                if len(self._seen_media) > 128:
-                    del self._seen_media[next(iter(self._seen_media))]
             self._reply_to = None
             try:
                 await self._send(Screen(self._channel.menu.label("telegram_unsupported")))
@@ -1345,6 +1337,10 @@ class Reviews:
             if incoming.chat_id != self._channel.chat_id:
                 return True
             if not runner or not runner.chat.enabled(self._owner):
+                return True
+            if incoming.media_group_id is not None:
+                # Other parts of the album can be readable.
+                runner.chat.enqueue(self._owner, incoming)
                 return True
             return await self._unsupported(incoming)
         if incoming.callback_id and incoming.value.startswith(WATCH_CALLBACK):

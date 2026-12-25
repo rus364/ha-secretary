@@ -82,6 +82,10 @@ async def _post(hass, token, method, payload, *, wait=0):
                 error = "invalid_token"
             if method == "sendMessage" and response.status == 429:
                 rejected = True
+            elif method == "getFile" and response.status == 400:
+                body = await read_json(response)
+                if isinstance(body, dict) and "file is too big" in str(body.get("description")).lower():
+                    error = "too_large"
             elif response.status == 200 or method == "sendMessage" and 400 <= response.status < 600:
                 body = await read_json(response)
                 if isinstance(body, dict):
@@ -427,8 +431,12 @@ def parse_update(update: dict, *, allow_text: bool = False, bot_id: int | None =
         ):
             return None
         stamp = message.get("date")
+        caption = message.get("caption")
         return Incoming(
-            chat, "", unsupported=True, media_group_id=group,
+            # The caption of an album can belong to a part that Secretary cannot read.
+            chat, caption if group and isinstance(caption, str) else "",
+            message_id=message["message_id"] if group else None, unsupported=True, media_group_id=group,
+            forwarded=bool(group) and _forwarded(message),
             date=stamp if _positive(stamp) else None,
         )
     return None

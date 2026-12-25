@@ -612,9 +612,9 @@ class WatchChat:
 
     @staticmethod
     def accepts(incoming):
-        return incoming.voice is not None or bool(incoming.files) or bool(incoming.value.strip()) and (
-            incoming.forwarded or not is_bot_command(incoming.value)
-        )
+        if incoming.voice is not None or incoming.files or incoming.unsupported:
+            return True
+        return bool(incoming.value.strip()) and (incoming.forwarded or not is_bot_command(incoming.value))
 
     def awaits_voice(self, owner):
         """Tell whether an earlier voice message is still in the queue."""
@@ -634,6 +634,7 @@ class WatchChat:
                 # Telegram sends each picture of an album as its own message.
                 self.queues[owner][index] = (replace(
                     first, files=first.files + incoming.files, value=first.value or incoming.value,
+                    unsupported=first.unsupported or incoming.unsupported,
                 ), *rest)
                 return
         if owner in self.queues:
@@ -661,9 +662,9 @@ class WatchChat:
     @staticmethod
     async def _collect_album(queue):
         """Wait until no more parts of the first queued album arrive."""
-        count = 0
-        while len(queue[0][0].files) != count:
-            count = len(queue[0][0].files)
+        seen = None
+        while queue[0] is not seen:
+            seen = queue[0]
             await asyncio.sleep(_ALBUM_SECONDS)
 
     async def _typing(self, owner):
@@ -751,9 +752,14 @@ class WatchChat:
         api = None
         typing = None
         answer = ""
+        delivered = None
         sources = incoming.files + incoming.reply_files
+        channel = self.runner.channel(owner)
         try:
             await self.runner.authorize(owner)
+            if incoming.unsupported and not incoming.files:
+                await self.send_notice(owner, "telegram_unsupported")
+                return
             if incoming.voice is not None:
                 typing = asyncio.create_task(self._typing(owner), name="Secretary Watch typing")
                 request = await self._voice_request(owner, incoming)
@@ -790,6 +796,8 @@ class WatchChat:
             if loaded is None:
                 return
             rows, attachments = loaded
+            if incoming.unsupported:
+                rows.append({"name": "another file of the album", "unsupported": True})
             if rows:
                 payload["untrusted_files"] = rows
             snapshot = None
@@ -806,6 +814,8 @@ class WatchChat:
                 self.runner, owner, mode, evidence, payload, history=history, replied_request=snapshot,
             )
             async with files.async_lend(self.runner.hass, attachments) as lent:
+                # Access can change while the turn waits for the review queue or the disk.
+                await self._channel_guard(owner, channel)()
                 result = await generate(self.runner, owner, mode, payload, evidence, api=api, attachments=lent)
             if isinstance(result, str):
                 for key in api.review_keys:
@@ -813,14 +823,14 @@ class WatchChat:
             reply = output_text(result, 1500)
             if reply and (not api.edits.pending_sent or reply != self.label("watch_edit_pending")):
                 self.runner.alive(owner, evidence)
-                await self._send(
+                delivered = await self._send(
                     owner, _preview(reply, MESSAGE_LIMIT, collapse=False),
                     guard=lambda: self.runner.alive(owner, evidence),
                 )
                 answer = reply
             if api.without_card:
                 # These requests are saved, but this chat did not get their cards.
-                waiting = [text for text in dict.fromkeys(api.without_card.values()) if text not in answer]
+                waiting = [text for text in dict.fromkeys(api.without_card.values()) if not (delivered and text in answer)]
                 if waiting:
                     await self._send(owner, escape("\n".join(waiting), quote=False))
             elif not reply and not (api.edits.pending_sent or api.changed or api.prepared_reviews):

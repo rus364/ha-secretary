@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 from importlib.util import find_spec
+import json
 import sys
 from types import SimpleNamespace as NS
 import unittest
@@ -12,6 +13,7 @@ from custom_components.secretary import telegram_bot_api as api, voice
 from custom_components.secretary.planner import Problem
 from custom_components.secretary.settings import WatchConfig
 
+telegram_post = api._post
 TOKEN = "0:offline_fixture"
 NOTE = api.Voice("sample_voice", 1, None)
 OGG = b"sample OGG"
@@ -149,6 +151,26 @@ class VoiceDownload(unittest.IsolatedAsyncioTestCase):
         self.body += b"x"
         with self.assertRaisesRegex(Problem, "^too_large$"):
             await self.download()
+
+    async def test_telegram_size_refusal_is_recognized(self):
+        self.enterContext(patch.object(api, "_post", telegram_post))
+        for description, error in (
+            ("Bad Request: file is too big", "too_large"), ("Bad Request: invalid file_id", "unavailable"),
+        ):
+            body = json.dumps({"ok": False, "description": description}).encode()
+
+            async def chunks(_size):
+                yield body
+
+            @asynccontextmanager
+            async def refuse(*args, **kwargs):
+                yield NS(status=400, content=NS(iter_chunked=chunks))
+
+            with patch.object(api, "_session", return_value=NS(post=refuse, get=self.get)):
+                with self.assertRaisesRegex(Problem, f"^{error}$") as caught:
+                    await self.download()
+            self.assertIsNone(caught.exception.__context__)
+        self.get.assert_not_called()
 
     async def test_timeout_and_failure_hide_request_details(self):
         self.body = RuntimeError(f"{TOKEN} {self.path} {OGG!r}")

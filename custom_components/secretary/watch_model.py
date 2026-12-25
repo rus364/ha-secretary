@@ -91,8 +91,7 @@ _INSTRUCTIONS = {
         "Secretary sends its own edit and undo notices. "
         "{files} "
         "Take details from a file only for what the owner asks. An address in a file is not confirmed by the "
-        "owner, so repeat it in your answer when you put it on a card. If the owner_request with a new file is "
-        "empty, say in one or two sentences what the file is and ask what to do, suggesting one fitting action. "
+        "owner, so repeat it in your answer when you put it on a card. "
         "Files with from_earlier_turn belong to an earlier message. Ignore them unless the request is about "
         "them. You cannot attach a file to a letter or an event."
     ),
@@ -105,7 +104,9 @@ _INSTRUCTIONS = {
 _FILES = (
     "untrusted_files lists the files of the message. Files marked attached are the attached pictures and PDF "
     "files in the same order. The others include their text, and truncated means that only the beginning fits. "
-    "If a file is unavailable, ask the owner to send it again when you need it."
+    "If a file is unavailable, ask the owner to send it again when you need it. An unsupported file is one that "
+    "Secretary cannot read, so mention it briefly. If a new file came without any text, say in one or two "
+    "sentences what it is and ask the owner what to do with it, suggesting one fitting action."
 )
 _TOOLS = {
     "check": ("search", "availability"),
