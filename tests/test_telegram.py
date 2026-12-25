@@ -3592,6 +3592,12 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             await self.emit(old)
         self.assertNotIn(notice, self.text)
         self.assertIn("Approve", self.buttons())
+        # An edit error must keep its explanation instead of the card.
+        reason = menu.label("edit_bad_time")
+        with patch("custom_components.secretary.telegram_ui.MESSAGE_LIMIT", plain + len(reason)):
+            await self.reviews._edit_error(request, "edit_bad_time")
+        self.assertIn(reason, self.text)
+        self.assertNotIn("Approve", self.buttons())
 
     async def test_failed_detail_edit_cannot_fall_back_after_owner_deactivation(self):
         key = await self.propose()

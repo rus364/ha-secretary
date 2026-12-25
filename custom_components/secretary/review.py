@@ -1376,8 +1376,9 @@ class Reviews:
             if incoming.callback_id is not None:
                 if self._text_prompt is not None and incoming.value == self._text_prompt.button:
                     # A double tap must not cancel the prompt that the first tap opened.
-                    if await self._channel.users(self._owner):
-                        await self._answer_callback(incoming, label="telegram_used")
+                    if not await self._channel.users(self._owner):
+                        return self._channel.closed or self._channel.selected(self._owner)
+                    await self._answer_callback(incoming, label="telegram_used")
                     return True
                 logical = self._screens.get(incoming.message_id, {}).get(incoming.value)
                 if logical is not None:
