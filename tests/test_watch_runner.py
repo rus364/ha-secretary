@@ -1645,7 +1645,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
             await self.f.emit(self.f.message("Next question"))
             await self.f.emit(self.file_update("photo2", group="album", mid=101))
             await asyncio.sleep(0.01)
-            await self.f.emit(self.file_update("photo3", group="album", mid=102))
+            await self.f.emit(self.file_update("photo3", group="album", mid=102, caption="Which is newer?"))
             await self.drain()
         self.assertEqual(self.downloads[:3], ["photo1", "photo2", "photo3"])
         self.assertEqual([len(rows) for rows in self.seen], [3, 3])
@@ -1654,7 +1654,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
             json.loads(call.args[0].instructions.splitlines()[-1])["owner_request"]
             for call in self.entity.respond.await_args_list
         ]
-        self.assertEqual(requests, ["Compare these", "Next question"])
+        self.assertEqual(requests, ["Compare these\nWhich is newer?", "Next question"])
 
     async def test_mixed_album_keeps_the_caption_of_an_unreadable_part(self):
         self.entity.respond.return_value = "Two pictures and a video."

@@ -633,7 +633,8 @@ class WatchChat:
             if group is not None and first.media_group_id == group:
                 # Telegram sends each picture of an album as its own message.
                 self.queues[owner][index] = (replace(
-                    first, files=first.files + incoming.files, value=first.value or incoming.value,
+                    first, files=first.files + incoming.files,
+                    value="\n".join(filter(None, (first.value, incoming.value))),
                     unsupported=first.unsupported or incoming.unsupported,
                 ), *rest)
                 return
