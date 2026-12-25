@@ -4528,12 +4528,13 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         await self.book.async_edit("add", text="Water the plants", schedule="59 23 * * 1,2,4-7", notify=False)
         with patch.object(self.f.hass.config, "language", "ru"):
             await self.runner.chat.show(self.owner)
-        self.assertIn(cron, self.f.text)
-        self.assertIn("23:59", self.f.text)
-        with patch.object(Screen, "fits", side_effect=[False, True, True]):
-            await self.runner.chat.show(self.owner)
-        self.assertNotIn(cron, self.f.text)
-        self.assertIn("23:59", self.f.text)
+            self.assertIn(cron, self.f.text)
+            self.assertIn("23:59", self.f.text)
+            for tries, shown in (([False], True), ([False, False], False)):
+                with patch.object(Screen, "fits", side_effect=[*tries, True, True]):
+                    await self.runner.chat.show(self.owner)
+                self.assertEqual(cron in self.f.text, shown)
+                self.assertIn("воскресеньям в 23:59", self.f.text)
 
     async def test_press_counts_before_telegram_confirms_the_toast(self):
         self.fill()
@@ -5024,6 +5025,18 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         await self.drain()
         self.assertEqual(len(self.f.sent), before + 3)
         self.assertIn("The change was saved. Telegram did not confirm delivery", self.f.text)
+
+        # A normal answer to another question does not hide it either.
+        async def answer(task, chat_log):
+            await revise(task, chat_log)
+            return "It is sunny."
+
+        self.entity.respond.side_effect = answer
+        await self.f.emit(self.f.message("Rename it again. How is the weather?"))
+        await self.drain()
+        texts = [message["text"] for message in self.f.sent.values()]
+        self.assertIn("It is sunny.", texts)
+        self.assertTrue(texts[-1].startswith("The change was saved. Telegram did not confirm delivery"))
 
     async def test_check_now_shows_typing_and_keeps_the_menu_usable(self):
         watch_mid = await self.open_watch()
