@@ -475,13 +475,12 @@ class Menu:
     def request_summary(self, request: Request, *, uncertain: bool | None = None) -> str:
         """Name a request with its action, title and account when details are safe."""
         p = request.proposal
-        action = self.action(p)
+        known = self.known(p) if p.builtin else ""
         hidden = request.uncertain if uncertain is None else uncertain
-        if p.builtin is not True or not self.known(p):
-            kind = self.label("check") if hidden else self.label(p.feature)
-            return f"{kind} · {quoted(p.account[:24])} · {quoted(p.action[:32])}"
         if hidden:
-            return f"{action} · {self.label('check')}"
+            return f"{known or self.label(p.feature)} · {self.label('check')}"
+        if p.builtin is None:
+            return f"{self.label(p.feature)} · {quoted(p.account[:24])} · {quoted(p.action[:32])}"
         title = p.contact.name if p.contact is not None else p.title
         if not title:
             title = self.label(
@@ -489,7 +488,7 @@ class Menu:
                 else "task_untitled" if p.feature == "tasks"
                 else "untitled"
             )
-        parts = [action, plain(title, 80), plain(p.account, 24)]
+        parts = [known or quoted(p.action[:32]), plain(title, 80), plain(p.account, 24)]
         if p.meeting is not None:
             parts.append(self.moment(p.start, p.time_zone))
         return " · ".join(parts)
@@ -514,10 +513,10 @@ class Menu:
                 left += 1
             if request.uncertain:
                 label = self.label("check")
-            elif p.builtin is True and self.known(p):
-                label = self.action(p)
-            else:
+            elif p.builtin is None:
                 label = self.label(p.feature)
+            else:
+                label = self.known(p) if p.builtin else p.action
             rows.append(f"{i}. {button_label(label)[:60] or '…'}:{VIEW}{request.id}")
         if left:
             lines.append(f"{self.label('more_rows')} · {left}")
@@ -694,9 +693,9 @@ class Menu:
             lines.append(self.label("contact_omitted").format(count=omitted))
         return [*lines, expires]
 
-    def contact_result(self, proposal, result):
-        header = [self.label("applied"), self.label("contact_adjusted"),
-                  f"{self.label('account')}: {exact(proposal.account)}"]
+    def contact_result(self, request, result):
+        header = [self.label("applied"), self.request_summary(request, uncertain=False),
+                  self.label("contact_adjusted")]
         lines = list(header)
         stored = dict(result.stored)
         for key in result.adjusted:

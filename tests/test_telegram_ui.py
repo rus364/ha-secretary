@@ -151,7 +151,7 @@ class TelegramScreenTest(unittest.TestCase):
                 self.assertNotIn("<code>", menu.recent([done]).text)
         custom = shown(self.menu().pending([self.request(**mail, builtin=False)]))
         self.assertIn('<code>"Send email"</code>', custom)
-        self.assertNotIn("Lunch", custom)
+        self.assertIn(" · Lunch · Home\n", custom)
 
     def test_a_repeated_hour_shows_its_offset(self):
         menu = Menu(self.settings, "en", ZoneInfo("Europe/Paris"))
@@ -445,7 +445,16 @@ class TelegramScreenTest(unittest.TestCase):
                 [f"1. {menu.label('check')}", f"2. {menu.label('check')}"],
             )
 
-            unknown = self.request(builtin=False, title="Hidden title")
+            custom = self.request(builtin=False, title="Visible title")
+            screen = menu.pending([custom])
+            self.assertIn('<code>"create"</code> · Visible title · Home', shown(screen))
+            self.assertTrue(screen.rows[0].startswith("1. create:"))
+            custom.uncertain = True
+            text = shown(menu.pending([custom]))
+            self.assertIn(f"1. {menu.label('tasks')} · {menu.label('check')}\n", text)
+            self.assertNotIn("Home", text)
+
+            unknown = self.request(builtin=None, title="Hidden title")
             unknown_screen = menu.pending([unknown], summary="TOP")
             text = shown(unknown_screen)
             self.assertIn("TOP\n", text)

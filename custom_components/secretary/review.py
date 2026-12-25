@@ -152,6 +152,7 @@ class Prompt:
     request: Request | None = None
     action: MenuAction | None = None
     field: str = ""
+    button: str = ""
 
 
 class _Dispatch:
@@ -186,6 +187,8 @@ class Reviews:
         self._inflight: frozenset[str] = frozenset()
         self._cards: dict[str, Card] = {}
         self._delivered_cards: dict[int, tuple[str, str | None]] = {}
+        # Messages Telegram refused to edit and the ones sent instead.
+        self._replaced: dict[int, int] = {}
         self._seen_media: dict[str, None] = {}
         self._pages = Pages(channel, self._send, self._retire_buttons, self._menu_action)
         self._text_prompt: Prompt | None = None
@@ -918,8 +921,13 @@ class Reviews:
                 # Retire the original keyboard on fallback and renew an edited screen's place.
                 if target is not None:
                     self._screens.pop(target, None)
+                    self._replaced.pop(target, None)
                     if sent == target:
                         self._delivered_cards.pop(target, None)
+                    else:
+                        self._replaced[target] = sent
+                        if len(self._replaced) > 128:
+                            del self._replaced[next(iter(self._replaced))]
                 self._screens[sent] = mapping
                 if len(self._screens) > 128:
                     del self._screens[next(iter(self._screens))]
@@ -979,6 +987,9 @@ class Reviews:
             menu.detail(request, notice, conflict=conflict) if verified
             else menu.back(menu.label("unavailable"))
         )
+        if verified and notice and not screen.fits():
+            # The request and its buttons matter more than the notice.
+            screen = menu.detail(request, conflict=conflict)
         verbs = ("reject", "defer")
         if request.uncertain:
             # A retained attempt needs a read-only way out even if labels grew.
@@ -1128,7 +1139,8 @@ class Reviews:
                 request = self._request_by_hint(parsed[1])
                 if request is None or (not request.uncertain and request.expires <= _now()):
                     return "decided"
-            return None
+            # The message sent instead of this one still works.
+            return "used" if self._replaced.get(message_id) in self._screens else None
         if value.startswith(PAGE):
             current = self._pages.current
             return "used" if current is not None and current.message_id == message_id else None
@@ -1359,6 +1371,10 @@ class Reviews:
             if incoming.chat_id != self._channel.chat_id:
                 return True
             if incoming.callback_id is not None:
+                if self._text_prompt is not None and incoming.value == self._text_prompt.button:
+                    # A double tap must not cancel the prompt that the first tap opened.
+                    await self._answer_callback(incoming, label="telegram_used")
+                    return True
                 logical = self._screens.get(incoming.message_id, {}).get(incoming.value)
                 if logical is not None:
                     incoming = replace(incoming, value=logical)
@@ -1372,6 +1388,9 @@ class Reviews:
                     users = await self._channel.users(self._owner)
                     if not users:
                         return self._channel.closed or self._channel.selected(self._owner)
+                    if self.is_known_stale(incoming):
+                        # An earlier tap may have finished while this one waited for the lock.
+                        return await self.answer_stale(incoming)
                     self._reply_to = None if queued else incoming.message_id
                     self._text_prompt = None
                     try:
@@ -1539,13 +1558,13 @@ class Reviews:
             elif verb == "reject":
                 await self._reject(request)
             elif verb == "edit":
-                await self._prompt(request)
+                await self._prompt(request, button=value)
             elif verb == "edit_fields":
                 await self._pick_field(request)
             elif verb == "edit_back":
                 await self._show(request)
             elif verb in _FIELD_PROMPTS:
-                await self._prompt(request, verb)
+                await self._prompt(request, verb, button=value)
             elif verb in ("edit_clear_guests", "edit_clear_location"):
                 await self._edit_field(request, verb, "")
             elif verb == "approve":
@@ -1580,14 +1599,14 @@ class Reviews:
             (*_edit_fields(p), "edit_back"),
         )
 
-    async def _prompt(self, request: Request, field: str = "") -> None:
+    async def _prompt(self, request: Request, field: str = "", *, button: str = "") -> None:
         registration = self._registration(request.proposal)
         if not registration:
             return
         p = request.proposal
         await self._send_prompt(
             (field or "edit") + "_prompt", p.account, p.feature, registration,
-            request=request, field=field,
+            request=request, field=field, button=button,
         )
 
     async def _send_prompt(self, label, account, feature, registration, **details):
@@ -1919,7 +1938,7 @@ class Reviews:
             if contact and contact.adjusted:
                 target = self._reply_to
                 try:
-                    for screen in self._channel.menu.contact_result(request.proposal, contact):
+                    for screen in self._channel.menu.contact_result(request, contact):
                         await self._send(screen)
                         self._reply_to = None
                 finally:

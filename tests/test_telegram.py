@@ -3277,8 +3277,8 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.chat = self.other
         await self.emit(self.message(COMMAND))
         await self.tap("Pending requests")
-        self.assertEqual(self.buttons()["1. Calendars"], self.actions()[VIEW + retained])
-        await self.tap("1. Calendars")
+        self.assertEqual(self.buttons()["1. create invitation"], self.actions()[VIEW + retained])
+        await self.tap("1. create invitation")
         await self.tap("Reject")
         other = telegram.get_reviews(self.hass, account="green")
         self.assertEqual(other._book.history[0].status, "rejected")
@@ -3317,7 +3317,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         await self.tap("Approve")
         self.refresh.assert_not_awaited()
         self.execute.assert_not_awaited()
-        await self.tap("1. Calendars")
+        await self.tap("1. create invitation")
         await self.tap("Reject")
         other = telegram.get_reviews(self.hass, account="green")
         self.assertEqual(other._book.history[0].status, "rejected")
@@ -3533,18 +3533,52 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(edit.await_args.args[3], menu + 1)
         self.assertEqual(self.mid, menu + 2)
         self.assertEqual(self.calls[-1][0], "sendMessage")
-        await self.emit(self.callback(view, menu + 1))
-        self.assertEqual(self.mid, menu + 1)
-        self.assertEqual(self.calls[-1][0], "editMessageText")
-        self.assertFalse(self.answered[-1]["show_alert"])
-        self.assertIn("Approve", self.buttons())
+        # Presses on the message that could not be edited do not add more messages.
+        await self.assert_used(self.callback(view, menu + 1))
         await self.assert_used(old)
+        self.assertEqual(self.mid, menu + 2)
         self.execute.assert_not_awaited()
         await self.tap("Approve")
         self.assertEqual(self.execute.await_count, 1)
         self.assertEqual(self.calls[-1][0], "editMessageText")
-        self.assertEqual(self.calls[-1][1]["message_id"], menu + 1)
+        self.assertEqual(self.calls[-1][1]["message_id"], menu + 2)
         await self.assert_menu()
+
+    async def test_old_card_that_cannot_be_edited_is_replaced_once(self):
+        await self.propose()
+        mid, old = self.mid, self.callback(self.buttons()["Approve"])
+        await self.reload()
+        with patch.object(api, "async_edit_message_text", return_value=None):
+            await self.emit(old)
+            self.assertEqual((self.mid, len(self.sent)), (mid + 1, 2))
+            await self.assert_used(old)
+        self.assertEqual(len(self.sent), 2)
+        self.execute.assert_not_awaited()
+        await self.tap("Approve")
+        self.execute.assert_awaited_once()
+
+    async def test_second_edit_tap_keeps_the_open_prompt(self):
+        key = await self.propose()
+        edit = self.callback(self.buttons()["Edit content"])
+        await self.emit(edit)
+        prompt = self.mid
+        await self.assert_used(edit)
+        await self.emit(self.reply(prompt, "Revised text"))
+        self.assertEqual(self.reviews._book.pending[key].proposal.content, "Revised text")
+        self.assertIn("Approve", self.buttons())
+
+    async def test_outdated_notice_never_costs_a_long_card_its_buttons(self):
+        key = await self.propose()
+        old = self.callback(self.buttons()["Approve"])
+        await self.reload()
+        menu = self.reviews._channel.menu
+        request = self.reviews._book.pending[key]
+        notice = menu.label("telegram_outdated")
+        plain = len(menu.detail(request).text.encode("utf-16-le")) // 2
+        with patch("custom_components.secretary.telegram_ui.MESSAGE_LIMIT", plain + len(notice)):
+            await self.emit(old)
+        self.assertNotIn(notice, self.text)
+        self.assertIn("Approve", self.buttons())
 
     async def test_failed_detail_edit_cannot_fall_back_after_owner_deactivation(self):
         key = await self.propose()
@@ -3957,7 +3991,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         key = await self.propose()
         await self.tap("Decide later")
         mid = self.mid
-        view = self.buttons()["1. Calendars"]
+        view = self.buttons()["1. create invitation"]
         await self.emit(self.callback(view, mid))
         self.assertEqual(self.mid, mid)
         approve = self.callback(self.buttons()["Approve"], mid)
@@ -3970,7 +4004,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         key = await self.propose()
         await self.open_pending()
         mid = self.mid
-        first_view = self.buttons()["1. Calendars"]
+        first_view = self.buttons()["1. create invitation"]
         first_home = self.buttons()["Secretary"]
         self.assertTrue(first_view.startswith(NAV))
         self.assertLessEqual(len(first_view.encode()), 64)
@@ -3980,14 +4014,14 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Approve", self.buttons())
         await self.tap("Pending requests")
         self.assertEqual(self.mid, mid)
-        second_view = self.buttons()["1. Calendars"]
+        second_view = self.buttons()["1. create invitation"]
         self.assertNotEqual(second_view, first_view)
         self.assertNotEqual(self.buttons()["Secretary"], first_home)
 
         for stale in (first_view, first_home, VIEW + key, COMMAND):
             await self.assert_used(self.callback(stale, mid))
         self.assertNotIn("Approve", self.buttons())
-        self.assertEqual(self.buttons()["1. Calendars"], second_view)
+        self.assertEqual(self.buttons()["1. create invitation"], second_view)
         await self.emit(self.callback(second_view, mid))
         self.assertEqual(self.mid, mid)
         self.assertFalse(self.answered[-1]["show_alert"])
@@ -4003,7 +4037,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         ]
         await self.tap("Pending requests")
         callbacks.append(self.callback(self.buttons()["Secretary"]))
-        callbacks.append(self.callback(self.buttons()["1. Calendars"]))
+        callbacks.append(self.callback(self.buttons()["1. create invitation"]))
 
         await self.reload(language="ru")
         self.assertIn(key, self.reviews._book.pending)
@@ -4284,7 +4318,7 @@ class TelegramTest(unittest.IsolatedAsyncioTestCase):
         old = self.callback(self.buttons()["Approve"], mid)
         await self.tap("Pending requests")
         await self.assert_used(old)
-        view = self.buttons()["1. Calendars"]
+        view = self.buttons()["1. create invitation"]
         await self.emit(self.callback(view, mid))
         self.assertIn("Approve", self.buttons())
         await self.tap("Reject")

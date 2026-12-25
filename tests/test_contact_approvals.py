@@ -712,6 +712,7 @@ class ContactApprovalsTest(harness.ProviderChat, unittest.IsolatedAsyncioTestCas
         await self.propose("edit", ContactChange(display_name="Reviewed spelling"))
         await self.tap("Approve")
         self.assertIn("stored these fields differently", self.sent[-1]["message"])
+        self.assertIn(" · home\n", self.sent[-1]["message"])
         self.assertIn("Display name", self.sent[-1]["message"])
         self.assertIn("Provider spelling", self.sent[-1]["message"])
 
