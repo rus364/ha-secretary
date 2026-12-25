@@ -1251,8 +1251,12 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.f.sent)
         self.assertNotIn("known", await self.state())
         await self.f.reload()
+        # A requested check reports its failure in its own answer.
         await self.check()
-        await self.check()
+        self.assertFalse(self.f.sent)
+        for _ in range(2):
+            await self.due()
+            await self.runner.run_owner(self.owner, now=NOW)
         self.assertEqual(len(self.f.sent), 1)
         self.assertIn("Several checks failed", self.f.text)
         self.entity.respond.side_effect = None
@@ -4343,7 +4347,7 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
             await self.drain()
         self.assertTrue(self.f.text.startswith("The check failed."), self.f.text)
         self.assertEqual(len(self.f.sent), before + 2)
-        self.assertFalse(self.runner.pending_manual)
+        self.assertFalse(self.runner.pressed)
         self.assertFalse(self.runner.running)
 
     async def test_check_now_repeated_presses_share_one_report_or_answer(self):
@@ -4400,6 +4404,88 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
             "Ask me, for example: What is new in my mail?",
         )
         self.assertEqual(self.generate.await_count, 2)
+
+    async def test_check_now_press_after_the_account_check_runs_a_new_one(self):
+        await self.configure(first_hour=0, last_hour=24)
+        self.fill()
+        await self.due(when=NOW)
+        await self.standing("Run the standing sample.", "2027-03-12T11:00", when=NOW)
+        watch_mid = await self.open_watch()
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def respond(task, chat_log):
+            if "owner_standing_task" in json.loads(task.instructions.splitlines()[-1]):
+                started.set()
+                await release.wait()
+                return {"message": "", "reason": ""}
+            return REPORT
+
+        self.entity.respond.side_effect = respond
+        self.runner.launch(self.runner.run_owner, self.owner, now=NOW)
+        await asyncio.wait_for(started.wait(), 2)
+        self.assertEqual(self.f.text, REPORT["message"])
+        before = len(self.f.sent)
+        await self.f.tap("Check now", watch_mid)
+        await self.wait_answered(2, "A check is already running.")
+        release.set()
+        await self.drain()
+        self.assertEqual(len(self.f.sent), before + 1)
+        self.assertEqual(self.f.text, "Checked. Nothing new since the last check.")
+
+    async def test_check_now_failures_give_one_answer_and_no_past_retry(self):
+        self.fill()
+        watch_mid = await self.open_watch()
+        self.entity.respond.side_effect = Problem("unavailable")
+        await self.due(when=NOW - timedelta(minutes=20))
+        for count in range(1, 5):
+            before = len(self.f.sent)
+            with patch.object(self.runner, "_now", return_value=NOW):
+                await self.tap("Check now", watch_mid)
+            self.assertEqual(len(self.f.sent), before + 1)
+            self.assertEqual(self.f.text, "The check failed.")
+
+    async def test_waiting_report_is_named_instead_of_a_wrong_count(self):
+        await self.configure(first_hour=8, last_hour=22, messages=1)
+        self.fill()
+        current = NOW.replace(hour=18, minute=59)
+        await self.due(when=current)
+
+        async def respond(task, chat_log):
+            nonlocal current
+            current += timedelta(minutes=2)
+            return REPORT
+
+        self.entity.respond.side_effect = respond
+        with patch.object(self.runner, "_now", side_effect=lambda: current):
+            await self.runner.run_owner(self.owner)
+        waiting = "An earlier report is still waiting to be sent. New checks continue after that."
+        with self.fixed_clock(current):
+            await self.check_from_chat(current)
+            self.assertEqual(self.f.text, waiting)
+            await self.open_watch()
+        self.assertIn(waiting, self.f.text)
+        self.assertIn("Today: 0/1 check messages", self.f.text)
+        self.assertNotIn("limit reached", self.f.text)
+
+    async def test_long_schedule_words_keep_the_time_on_the_watch_screen(self):
+        await self.book.async_edit(
+            "add", text="Check the sample workshop and every other sample place in the long list",
+            schedule="30 9 * * MON-WED,FRI-SAT", notify=False,
+        )
+        await self.open_watch()
+        self.assertIn("on Mondays, Tuesdays, Wednesdays, Fridays and Saturdays at 9:30", self.f.text)
+
+    async def test_refused_save_replaces_the_card(self):
+        self.fill()
+        await self.check()
+        self.entity.respond.return_value = {"rule": "Skip sample tasks."}
+        await self.tap("Not interesting")
+        card = self.f.mid
+        await self.book.async_edit("set_wishes", wishes="Skip sample tasks.", notify=False)
+        await self.tap("Save", card)
+        self.assertTrue(self.f.answered[-1]["show_alert"])
+        self.assertEqual(self.f.sent[card]["text"], self.f.answered[-1]["text"])
+        self.assertEqual(self.f.buttons(card), {})
 
     async def test_check_now_press_during_manual_check_gets_one_answer(self):
         self.fill()
@@ -4791,6 +4877,26 @@ class WatchBehavior(unittest.IsolatedAsyncioTestCase):
             "I could not answer. Try again later.",
             [message["text"] for message in self.f.sent.values()],
         )
+
+        from custom_components.secretary.approvals import status_key
+
+        key, = self.f.reviews._book.pending
+
+        async def revise(task, chat_log):
+            with patch.object(self.f.reviews, "_send_card", return_value=False):
+                result = await chat_log.llm_api.async_call_tool(llm.ToolInput("secretary__prepare", {
+                    "action": "revise", "request": status_key(key), "title": "Renamed review",
+                }))
+            self.assertFalse(result.error, result.data)
+            self.assertIs(result.data["card_delivered"], False)
+            return ""
+
+        self.entity.respond.side_effect = revise
+        before = len(self.f.sent)
+        await self.f.emit(self.f.message("Rename the sample review."))
+        await self.drain()
+        self.assertEqual(len(self.f.sent), before + 1)
+        self.assertIn("The change was saved. Telegram did not confirm delivery", self.f.text)
 
     async def test_check_now_shows_typing_and_keeps_the_menu_usable(self):
         watch_mid = await self.open_watch()

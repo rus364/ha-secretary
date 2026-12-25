@@ -16,7 +16,8 @@ from .telegram_bot_api import MessageRejected
 from .watch import (
     BUILTIN_TASK, DATA_WATCH_SETTLEMENTS, LAST_CHECK_OUTCOMES, OUTCOME_CALL_LIMIT,
     OUTCOME_FAILED, OUTCOME_MESSAGE_LIMIT, OUTCOME_NOTHING_NEW, OUTCOME_NOTHING_TO_REPORT,
-    OUTCOME_NOT_RUN, OUTCOME_REPORT_QUEUED, OUTCOME_REPORT_SENT, REPORT_LIMIT,
+    OUTCOME_NOT_RUN, OUTCOME_REPORT_QUEUED, OUTCOME_REPORT_SENT, OUTCOME_REPORT_WAITING,
+    REPORT_LIMIT,
 )
 
 _PENDING_REPORT_LIMIT = 20
@@ -112,7 +113,7 @@ class WatchRunner:
         self.hass = runtime.hass
         self.chat = WatchChat(self)
         self.running = set()
-        self.pending_manual = set()
+        self.pressed = {}
         self.jobs = set()
         self._settlements = self.hass.data.setdefault(DATA_WATCH_SETTLEMENTS, {}).setdefault(
             runtime.entry.entry_id, {},
@@ -227,57 +228,48 @@ class WatchRunner:
 
     async def run_owner(self, owner, *, now=None, manual=False):
         """Run what is due. A requested check always ends with one answer."""
+        if manual:
+            # Only an account check that ends after the latest press can answer it.
+            self.pressed[owner] = None
         if owner in self.running:
-            if manual:
-                self.pending_manual.add(owner)
-            return None
+            return
         self.running.add(owner)
         clock = self._now if now is None else lambda: now
         try:
-            outcome = await self._run_owner(owner, clock, manual=manual)
-            if outcome is None and not manual and owner in self.pending_manual:
-                # Only other tasks ran, so the owner's press still needs its own check.
-                outcome = await self._run_owner(owner, clock, manual=True)
+            if not manual:
+                await self._run_owner(owner, clock, manual=False)
+            if owner in self.pressed and self.pressed[owner] is None:
+                self.pressed[owner] = await self._run_owner(owner, clock, manual=True) or OUTCOME_NOT_RUN
         except Exception as err:
-            if not manual and owner not in self.pending_manual:
+            if owner not in self.pressed:
                 raise
             _LOGGER.warning("Requested Watch check failed (%s)", type(err).__name__)
-            outcome = OUTCOME_FAILED
+            self.pressed[owner] = self.pressed[owner] or OUTCOME_FAILED
         finally:
             self.running.discard(owner)
-            answer = manual or owner in self.pending_manual
-            self.pending_manual.discard(owner)
-        if answer and outcome != OUTCOME_REPORT_SENT:
-            await self._answer_manual(owner, outcome)
-        return outcome
+            outcome = self.pressed.pop(owner, None)
+        if outcome not in (None, OUTCOME_REPORT_SENT):
+            await self.chat.send_check_outcome(
+                owner, outcome,
+                next_run=await self._builtin_next_run(owner, clock()) if outcome == OUTCOME_FAILED else None,
+            )
 
-    async def _answer_manual(self, owner, outcome):
-        next_run = await self._builtin_next_run(owner) if outcome == OUTCOME_FAILED else None
-        await self.chat.send_check_outcome(owner, outcome, next_run=next_run)
-
-    async def _builtin_next_run(self, owner):
+    async def _builtin_next_run(self, owner, now):
         try:
             data = await self.runtime.notebook(owner).async_read(caller=owner, create=False)
         except (Problem, OSError):
             return None
-        if data is None:
-            return None
-        task = next((item for item in data["tasks"] if item["id"] == BUILTIN_TASK), None)
+        task = next((item for item in data["tasks"] if item["id"] == BUILTIN_TASK), None) if data else None
         if task is None or task["paused"] or not task["next_run"]:
             return None
-        try:
-            return datetime.fromisoformat(task["next_run"])
-        except ValueError:
-            return None
+        due = datetime.fromisoformat(task["next_run"])
+        # An overdue check waits for active hours, so its stored time promises nothing.
+        return due if due > now else None
 
     async def _run_owner(self, owner, clock, *, manual):
-        general_outcome = None
-
         def note(run, outcome):
-            nonlocal general_outcome
-            if run.general and outcome not in (None, OUTCOME_NOT_RUN):
-                if outcome == OUTCOME_REPORT_SENT or general_outcome != OUTCOME_REPORT_SENT:
-                    general_outcome = outcome
+            if run.general and outcome != OUTCOME_NOT_RUN and owner in self.pressed:
+                self.pressed[owner] = outcome
 
         config = self.runtime.watch_config(owner)
         if config is None or not config.enabled:
@@ -306,7 +298,7 @@ class WatchRunner:
         if pending := data["state"].get("pending_reports"):
             await self._retry_reports(book, pending, clock)
             if self._settlements.get(owner):
-                return general_outcome
+                return None
             data = await book.async_read(caller=owner)
         for reminder in data["state"].get("reminders", ()):
             now = clock()
@@ -326,7 +318,7 @@ class WatchRunner:
                         continue
                     note(run, await self._check(book, run, data, clock))
             if self._settlements.get(owner):
-                return general_outcome
+                return None
             data = await book.async_read(caller=owner)
         for task_id in [task["id"] for task in data["tasks"]]:
             task = next((item for item in data["tasks"] if item["id"] == task_id), None)
@@ -349,7 +341,7 @@ class WatchRunner:
                         await book.async_update_checks(advance, guard=lambda: self.alive(owner))
                         data = await book.async_read(caller=owner)
                     except Problem:
-                        return general_outcome
+                        return None
                     if next_due is None or next_due > now:
                         continue
                     task = {**task, "next_run": next_due.isoformat()}
@@ -360,19 +352,18 @@ class WatchRunner:
             if run.respect_hours and not self._active_hours(owner, now):
                 continue
             if cron and now - due > _CRON_LATENESS:
-                note(run, await self._finish(
-                    book, run, clock, watch_reads.Evidence(), outcome=OUTCOME_NOT_RUN,
-                ))
+                await self._finish(book, run, clock, watch_reads.Evidence())
             else:
                 note(run, await self._check(book, run, data, clock))
             if self._settlements.get(owner):
-                return general_outcome
+                return None
             data = await book.async_read(caller=owner)
         # A successful check on this tick clears its pending warning.
         failures = data["state"].get("failures")
         if isinstance(failures, dict) and failures.get(BUILTIN_TASK, {}).get("pending_warning"):
-            await self._flush_warning(book, clock)
-        return general_outcome
+            if owner not in self.pressed:
+                await self._flush_warning(book, clock)
+        return None
 
     async def _eligible_cron(self, owner, run, due, now):
         earliest = now - _CRON_LATENESS
@@ -451,7 +442,7 @@ class WatchRunner:
         if today["calls"] >= config.calls:
             return OUTCOME_CALL_LIMIT
         if run.general and self._general_limit_reached(owner, config, state, today):
-            return OUTCOME_MESSAGE_LIMIT
+            return OUTCOME_MESSAGE_LIMIT if today["messages"] >= config.messages else OUTCOME_REPORT_WAITING
         evidence = watch_reads.Evidence()
         known = None
         report = None
@@ -880,10 +871,11 @@ class WatchRunner:
                 failures = state["failures"] = {}
             streak = failures.setdefault(run.task_id, {"count": 0, "warned": False})
             streak["count"] = min(_FAILURE_LIMIT, streak["count"] + 1)
+            # A requested check has no task here. Its answer already reports the failure.
             if streak["count"] >= _FAILURE_LIMIT and not streak["warned"]:
                 if run.general and run.task is not None:
                     streak["pending_warning"] = True
-                elif not streak.get("pending_warning"):
+                elif run.task is not None and not streak.get("pending_warning"):
                     warn = streak["warned"] = True
             if run.general:
                 state["last_check"] = {"at": clock().isoformat(), "outcome": OUTCOME_FAILED}

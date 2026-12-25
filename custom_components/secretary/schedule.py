@@ -15,8 +15,8 @@ _MOMENT = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}[T ][0-9]{2}:[0-9]{2}")
 _UNITS = {"m": "minutes", "h": "hours", "d": "days"}
 _CANONICAL_INTERVAL = re.compile(r"every ([0-9]+)([mhd])\Z")
 _CRON = re.compile(r"([0-9]{1,2}) ([0-9]{1,2}) \* \* ([^ ]+)\Z")
-_WEEKDAY_LIST = re.compile(r"[0-7](?:,[0-7])*\Z")
-_WEEKDAY_INDEX = {0: 6, 1: 0, 2: 1, 3: 2, 4: 3, 5: 4, 6: 5, 7: 6}
+_WEEKDAYS = {name: index for index, name in enumerate(("SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"))}
+_WEEKDAYS.update((str(index), index) for index in range(8))
 
 
 def _invalid(hint="Use every 30m, a five-field cron expression or 2027-03-15T18:00"):
@@ -124,6 +124,17 @@ def upcoming(text: str, after: datetime, tz: tzinfo) -> datetime | None:
     return None
 
 
+def _weekdays(field: str) -> list[int] | None:
+    """Return the matching days with Monday as 0, or None for anything but days and ranges."""
+    days = set()
+    for part in field.split(","):
+        ends = [_WEEKDAYS.get(end) for end in part.split("-")]
+        if None in ends or len(ends) > 2 or ends[0] > ends[-1]:
+            return None
+        days.update((day - 1) % 7 for day in range(ends[0], ends[-1] + 1))
+    return sorted(days)
+
+
 def describe(text: str, preference: str, ha_language: str) -> str:
     """Return an unambiguous canonical schedule in words, or the text as written."""
     if not isinstance(text, str):
@@ -162,24 +173,16 @@ def describe(text: str, preference: str, ha_language: str) -> str:
     match = _CRON.fullmatch(text)
     if match is None:
         return text
-    minute, hour, weekdays = int(match[1]), int(match[2]), match[3]
-    if not (0 <= minute <= 59 and 0 <= hour <= 23):
+    minute, hour = int(match[1]), int(match[2])
+    days = list(range(7)) if match[3] == "*" else _weekdays(match[3])
+    if days is None or minute > 59 or hour > 23:
         return text
     clock = f"{hour}:{minute:02d}"
-    if weekdays == "*":
+    if len(days) == 7:
         return label("schedule_daily").format(time=clock)
-    if weekdays == "1-5":
-        return label("schedule_weekdays").format(time=clock)
-    if not _WEEKDAY_LIST.fullmatch(weekdays):
-        return text
-    values = [int(value) for value in weekdays.split(",")]
-    if len(values) != len(set(_WEEKDAY_INDEX[value] for value in values)):
-        return text
-    if set(values) == {1, 2, 3, 4, 5}:
+    if days == [0, 1, 2, 3, 4]:
         return label("schedule_weekdays").format(time=clock)
     names = label("weekdays_plural").split()
-    selected = [names[_WEEKDAY_INDEX[value]] for value in sorted(values, key=_WEEKDAY_INDEX.get)]
-    days = selected[0] if len(selected) == 1 else (
-        ", ".join(selected[:-1]) + label("schedule_and") + selected[-1]
-    )
-    return label("schedule_weekday_list").format(days=days, time=clock)
+    *rest, last = (names[day] for day in days)
+    listed = ", ".join(rest) + label("schedule_and") + last if rest else last
+    return label("schedule_weekday_list").format(days=listed, time=clock)

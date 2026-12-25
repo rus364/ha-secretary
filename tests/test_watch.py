@@ -63,6 +63,10 @@ class ScheduleTest(unittest.TestCase):
             "0 9 * * 1,3": "on Mondays and Wednesdays at 9:00",
             "0 9 * * 1,3,5": "on Mondays, Wednesdays and Fridays at 9:00",
             "0 9 * * 0": "on Sundays at 9:00",
+            "0 8 * * MON-FRI": "on weekdays at 8:00",
+            "0 9 * * 1-3": "on Mondays, Tuesdays and Wednesdays at 9:00",
+            "0 9 * * SAT,SUN": "on Saturdays and Sundays at 9:00",
+            "0 9 * * 0-6": "every day at 9:00",
         }
         russian = {
             "every 15m": "каждые 15 минут",
@@ -79,6 +83,7 @@ class ScheduleTest(unittest.TestCase):
             "0 9 * * 1,3": "по понедельникам и средам в 9:00",
             "0 9 * * 1,3,5": "по понедельникам, средам и пятницам в 9:00",
             "0 9 * * 0": "по воскресеньям в 9:00",
+            "0 8 * * MON-FRI": "по будням в 8:00",
         }
         for spec, words in english.items():
             with self.subTest(language="en", spec=spec):
@@ -93,8 +98,8 @@ class ScheduleTest(unittest.TestCase):
             schedule.describe("0 9 * * 1-5", "follow", "en-US"), "on weekdays at 9:00"
         )
         for spec in (
-            "*/5 * * * *", "0,30 8 * * *", "0 9 * * MON-FRI", "0 9 * * 1-3",
-            "0 9 1 * *", "0 9 * * 0,7", "0 9 * * 1,1",
+            "*/5 * * * *", "0,30 8 * * *", "0 9 * * 5-1", "0 9 * * MON#1",
+            "0 9 1 * *", "0 9 * * */2", "0 9 * * L",
         ):
             with self.subTest(spec=spec):
                 self.assertEqual(schedule.describe(spec, "en", "en"), spec)

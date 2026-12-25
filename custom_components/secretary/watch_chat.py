@@ -15,7 +15,7 @@ from .telegram_ui import MESSAGE_LIMIT, WATCH_CALLBACK, Menu, Screen, block, exa
 from .watch import (
     BUILTIN_TASK, LAST_CHECK_OUTCOMES, OUTCOME_CALL_LIMIT,
     OUTCOME_MESSAGE_LIMIT, OUTCOME_NOTHING_NEW, OUTCOME_NOTHING_TO_REPORT, OUTCOME_REPORT_QUEUED,
-    REPORT_LIMIT, append_wish,
+    OUTCOME_REPORT_WAITING, REPORT_LIMIT, append_wish,
 )
 from .watch_runner import RESERVED, counts, output_text, utcnow
 
@@ -148,6 +148,8 @@ class WatchChat:
             text = self.label("watch_check_nothing_to_report")
         elif outcome == OUTCOME_REPORT_QUEUED:
             text = self.label("watch_check_report_queued")
+        elif outcome == OUTCOME_REPORT_WAITING:
+            text = self.label("watch_report_waiting")
         elif next_run is not None:
             text = self.label("watch_check_failed_next").format(time=self._when(next_run))
         else:
@@ -214,7 +216,10 @@ class WatchChat:
 
     def _task_line(self, task, size=140):
         title = self.label("watch_general_check") if task["builtin"] else task["text"]
-        line = f"{_preview(title, size - 30)} · {_preview(self._schedule_text(task['schedule']), 40)}"
+        text = self._schedule_text(task["schedule"])
+        # Words end with the time. Shorten the title to keep them whole.
+        when = _preview(text, 40 if text == task["schedule"] else 80)
+        line = f"{_preview(title, size + 10 - len(when))} · {when}"
         if task["paused"]:
             line += f" · {self.label('watch_paused')}"
         return line
@@ -363,10 +368,10 @@ class WatchChat:
         ]
         if today["calls"] >= config.calls:
             lines.append(self.label("watch_call_limit"))
-        if today["messages"] >= config.messages or self.runner._general_limit_reached(
-            owner, config, data["state"], today,
-        ):
+        if today["messages"] >= config.messages:
             lines.append(self.label("watch_message_limit"))
+        elif self.runner._general_limit_reached(owner, config, data["state"], today):
+            lines.append(self.label("watch_report_waiting"))
         last = data["state"].get("last_check")
         if isinstance(last, dict) and last.get("outcome") in LAST_CHECK_OUTCOMES:
             try:
@@ -480,13 +485,17 @@ class WatchChat:
         except Problem as err:
             if await channel.users(owner):
                 key = str(err)
+                refused = key in (*_FEEDBACK_ERRORS, *_EDIT_ERRORS)
                 await channel.answer(
                     incoming.callback_id, stale=True,
                     label=(
-                        key if key in (*_FEEDBACK_ERRORS, *_EDIT_ERRORS)
+                        key if refused
                         else {"unavailable": "watch_unavailable"}.get(key, "watch_outdated")
                     ),
                 )
+                if refused and match and match[1] in ("ea", "fa"):
+                    # The stored decision is gone, so its buttons can no longer work.
+                    await self._finish_card(owner, incoming.message_id, key)
 
     async def _finish_card(self, owner, message_id, label):
         await self._send(owner, escape(self.label(label), quote=False), message_id=message_id)
@@ -740,11 +749,12 @@ class WatchChat:
                     guard=lambda: self.runner.alive(owner, evidence),
                 )
                 answer = reply
-            elif (
-                not reply and not api.prepared_reviews and not api.edits.pending_sent
-                and not api.changed
-            ):
-                await self.send_notice(owner, "watch_answer_failed")
+            elif not reply and not api.edits.pending_sent and not api.changed:
+                if api.saved_message:
+                    # The request is saved, but this chat did not get its card.
+                    await self._send(owner, escape(api.saved_message, quote=False))
+                elif not api.prepared_reviews:
+                    await self.send_notice(owner, "watch_answer_failed")
         except Exception:
             await self.send_notice(owner, "watch_answer_failed")
         finally:

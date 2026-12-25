@@ -206,6 +206,10 @@ class Reviews:
             for r in self._book.pending.values()
         ) or any(d.caller_key == proof for d in self._book.history)
 
+    def has_card(self, key: str) -> bool:
+        """Check that the owner's chat shows a current card for this request."""
+        return any(status_key(request_id) == key for request_id in self._cards)
+
     async def status(self, proposer: str, key: str, *, meeting=False) -> tuple[str, str]:
         """Read a single request, never detached attempts or another caller's history."""
         async with self._lock:
