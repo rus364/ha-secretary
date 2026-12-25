@@ -190,6 +190,7 @@ class Reviews:
         # Messages Telegram refused to edit, the ones sent instead and the button behind them.
         self._replaced: dict[int, tuple[int, str]] = {}
         self._pressed = ""
+        self._deliveries = 0
         self._seen_media: dict[str, None] = {}
         self._pages = Pages(channel, self._send, self._retire_buttons, self._menu_action)
         self._text_prompt: Prompt | None = None
@@ -919,6 +920,7 @@ class Reviews:
         try:
             sent = await self._channel.send(replace(screen, rows=rows), target)
             if sent is not None:
+                self._deliveries += 1
                 # Retire the original keyboard on fallback and renew an edited screen's place.
                 if target is not None:
                     self._screens.pop(target, None)
@@ -1219,9 +1221,11 @@ class Reviews:
             pass
 
     async def _redraw(self, request: Request, notice: str = "") -> None:
-        # A card can fail to show its details and still offer Reject and Decide later.
-        if not await self._show(request, notice) and request.id not in self._cards:
-            await self._pending("telegram_decided")
+        # A refresh can deliver a size warning instead of the card. Keep it.
+        before = self._deliveries
+        if not await self._show(request, notice) and self._deliveries == before:
+            waiting = request.id in self._book.pending
+            await self._pending("unavailable" if waiting else "telegram_decided")
 
     async def _stale_decision(self, incoming: Incoming, hint: str, users: set[str]) -> None:
         request = self._request_by_hint(hint)
